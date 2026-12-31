@@ -32,11 +32,11 @@ import {
   type MarketTopupPaymentInstructions,
   type MarketWalletTopup,
 } from "@/lib/market-wallet-api";
-import { formatMinorUsd, formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
+import { formatTopupCountdown, walletTopupCheckoutHref } from "@/lib/market-wallet-money";
 import { TopupPaymentReport } from "@/components/market/topup-payment-report";
 import { reportState } from "@/lib/topup-report";
 import { chainReviewText } from "@/lib/dujiaopay-review";
-import { topupReversalText } from "@/lib/topup-reversal";
+import { topupCreditedText, topupReversalText } from "@/lib/topup-reversal";
 import { perpayStatus } from "@/lib/perpay-review";
 import { walletErrorText } from "@/lib/wallet-errors";
 import { cn } from "@/lib/utils";
@@ -143,22 +143,27 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
         const payableOrder = isDirectTopup(current) && current.status === "pending" && !current.buyerAbandonedAt
           && current.hasPaymentInstructions !== false;
         if (payableOrder) {
-          const next = await getMarketWalletTopupPaymentInstructions(topupId);
+          const next = await getMarketWalletTopupPaymentInstructions(topupId).catch((cause: unknown) => {
+            if (cause instanceof ApiError && cause.status === 409) return null;
+            throw cause;
+          });
           if (!active) return;
-          // A cancel may have landed while this request was in flight.
-          if (orderRef.current.buyerAbandonedAt || CLOSED_STATUS.has(orderRef.current.status)) {
-            setInstructions(null);
-          } else {
-            setInstructions(next);
+          if (next) {
+            // A cancel may have landed while this request was in flight.
+            const latest = orderRef.current;
+            setInstructions(latest.buyerAbandonedAt || CLOSED_STATUS.has(latest.status) ? null : next);
+            const offset = Date.parse(next.serverNow) - Date.now();
+            if (Number.isFinite(offset)) setServerOffsetMs(offset);
           }
-          const offset = Date.parse(next.serverNow) - Date.now();
-          if (Number.isFinite(offset)) setServerOffsetMs(offset);
-          if (!next.canPay && !["pending", "awaiting_payment", "confirming"].includes(next.gatewayStatus)) {
-            // The gateway order is ending; pick up the local outcome promptly.
-            current = await refreshOrder();
+          if (!next || (!next.canPay && !["pending", "awaiting_payment", "confirming"].includes(next.gatewayStatus))) {
+            // A 409 may mean the payment just landed. Keep the current view until this one read settles.
+            try {
+              current = await refreshOrder();
+            } finally {
+              if (active && !next) setInstructions(null);
+            }
             if (!active) return;
             if (CLOSED_STATUS.has(current.status)) {
-              setInstructions(null);
               setPollState("live");
               return;
             }
@@ -175,7 +180,7 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
           setPollState("rate_limited");
           delayMs = retryAfterMs(cause) ?? Math.min(delayMs * 2, MAX_BACKOFF_MS);
         } else if (cause instanceof ApiError && cause.status === 409) {
-          // A review or settlement can land while instructions are in flight.
+          // A conflict on the order read itself waits for the next scheduled poll.
           setInstructions(null);
           tick = ORDER_REFRESH_EVERY - 1;
         } else if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) {
@@ -307,8 +312,10 @@ function FeeBreakdown({ order }: { order: MarketWalletTopup }) {
   const { locale, t } = useLocaleText();
   return (
     <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-xs tabular-nums">
-      <dt className="text-muted-foreground">{t("walletPolicy.credit")}</dt><dd>{usdText(order.creditAmountMinor ?? order.amountMinor, locale)}</dd>
-      <dt className="text-muted-foreground">{t("walletPolicy.fee", { rate: (order.platformFeeRateBps ?? 0) / 100 })}</dt><dd>{usdText(order.platformFeeMinor ?? 0, locale)}</dd>
+      {order.platformFeeMinor > 0 && <>
+        <dt className="text-muted-foreground">{t("walletPolicy.credit")}</dt><dd>{usdText(order.creditAmountMinor ?? order.amountMinor, locale)}</dd>
+        <dt className="text-muted-foreground">{t("walletPolicy.fee", { rate: (order.platformFeeRateBps ?? 0) / 100 })}</dt><dd>{usdText(order.platformFeeMinor, locale)}</dd>
+      </>}
       <dt className="font-medium">{t("walletPolicy.total")}</dt><dd>{usdText(order.amountMinor, locale)}</dd>
     </dl>
   );
@@ -352,10 +359,8 @@ function closedText(t: Translate, order: MarketWalletTopup) {
   if (order.perpay) return perpayStatus(order, t);
   if (order.refundReference) return chainReviewText(order, t);
   if (order.correctionOrderId) return t("walletPage.corrected");
-  if (order.correctsOrderId) return t("marketWallet.chainCredited", {
-    credit: formatMinorUsd(order.creditAmountMinor), fee: formatMinorUsd(order.platformFeeMinor),
-  });
-  if (order.status === "credited") return t("marketCheckout.credited");
+  if (order.correctsOrderId) return topupCreditedText(order, t);
+  if (order.status === "credited") return topupCreditedText(order, t);
   if (order.localCloseReason === "never_created") return t("marketCheckout.closedNeverCreated");
   return order.status === "expired" ? t("marketCheckout.closedExpired") : t("marketCheckout.closedCancelled");
 }
@@ -518,7 +523,7 @@ export function DirectTopupCheckoutPage({ topupId, initialOrder, backHref }: {
                 </p>
                 <CopyTextButton value={instructions.payableAmount!} label={t("marketCheckout.copyAmount")} />
               </div>
-              <p className="text-xs text-muted-foreground">{t("marketCheckout.fiatEquivalent", { amount: usdText(fiatMinor, locale) })}</p>
+              <p className="text-xs text-muted-foreground">{t("marketCheckout.fiatEquivalent", { amount: usdText(order.creditAmountMinor ?? order.amountMinor, locale) })}</p>
               <FeeBreakdown order={order} />
             </div>
             <div className="grid gap-2">
@@ -569,7 +574,7 @@ function DialogCashier({ topupId, initialOrder, onOrderChange, onDone, onCancell
 }) {
   const { locale, t } = useLocaleText();
   const view = useDirectCheckout(topupId, initialOrder, onOrderChange);
-  const { order, instructions, closed, payable, confirming, remainingSeconds, fiatMinor, symbol, chainName } = view;
+  const { order, instructions, closed, payable, confirming, remainingSeconds, symbol, chainName } = view;
 
   if (closed) {
     return (
@@ -611,7 +616,7 @@ function DialogCashier({ topupId, initialOrder, onOrderChange, onDone, onCancell
                   </p>
                   <CopyTextButton value={instructions.payableAmount!} label={t("marketCheckout.copyAmount")} />
                 </div>
-                <p className="text-xs text-muted-foreground">{t("marketCheckout.fiatEquivalent", { amount: usdText(fiatMinor, locale) })}</p>
+                <p className="text-xs text-muted-foreground">{t("marketCheckout.fiatEquivalent", { amount: usdText(order.creditAmountMinor ?? order.amountMinor, locale) })}</p>
               </div>
               <div className="grid gap-1.5">
                 <p className={DIALOG_LABEL}>{t("marketCheckout.address", { chain: chainName })}</p>

@@ -37,8 +37,8 @@ export function walletTopupNeeds({ goal, availableUnits, fresh, errand }: {
   return { target, goalNeedMinor, needMinor };
 }
 
-export function voucherTopup(needMinor: number | null, returnPath: string | null) {
-  return { amount: needMinor ? formatMinorUsd(needMinor) : "", keepOrder: !!needMinor && !!returnPath };
+export function voucherTopup(needMinor: number | null, returnPath: string | null, forOrder = true) {
+  return { amount: needMinor ? formatMinorUsd(needMinor) : "", keepOrder: forOrder && !!needMinor && !!returnPath };
 }
 
 /** Update only the credit still needed. A null path means no history write. */

@@ -10,8 +10,9 @@ import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSellerStart } from "@/components/market/seller-start";
 import { SellBalanceLink } from "@/components/market/seller-steps";
 import { Alert, Button } from "@heroui/react";
-import { Loader2, Plus } from "lucide-react";
+import { ChevronDown, Coins, Gauge, Loader2, Plus, Search, Users, Wallet, X } from "lucide-react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { RentalStat } from "@/components/dashboard/share-market/rental-ui";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
@@ -22,8 +23,9 @@ import { Dialog, Empty, field, heading, useData, type Supply } from "@/component
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
-import { Block, card, daily, Discount, discountText, label, Notice, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { Block, card, choice, chosen, daily, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -213,7 +215,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const feedback = useDaily<ClaimFeed>(authed ? "me/claims" : null, version, 30_000);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
-  const offers = useDaily<{ items: Offer[]; sellerRecord: SellerRecord; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
+  const offers = useDaily<{ items: Offer[]; summary?: SellingSummary; sellerRecord: SellerRecord; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
   const approval = offers.data?.approvalRequired ? t("marketAccess.approvalRequired") : "";
   // The check of a self-entered address is asked for in the Token Market.
   const custom = [...(shares.data?.items ?? []), ...(offers.data?.items ?? [])].some((item) => item.source?.custom);
@@ -223,38 +225,48 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
     bump();
     changed();
   };
-  // A Share that is down comes first, it is losing money right now.
-  const mine = listedOffers(offers.data?.items ?? []);
+  const mine = sellingRows(listedOffers(offers.data?.items ?? []), useNow(), w);
   const { guide, hasSales } = useSellerStart("share", {
     enabled: !authed || !!(shares.data && offers.data),
     hasShares: !!shares.data?.items.length,
     hasListings: !!offers.data?.items?.length || !!legacy,
     refreshShares: bump,
   });
-  const open = mine.filter((offer) => offer.status !== "closed");
-  const closed = mine.filter((offer) => offer.status === "closed");
+  const visible = mine.map(row => row.offer);
+  const hasOpen = visible.some(offer => offer.status !== "closed");
+  const [query, search] = React.useState("");
+  const [onlyAttention, filter] = React.useState(false);
+  const { matching, searchable, attentionCount } = filterSelling(mine, query, onlyAttention, w);
+  const open = matching.filter(({ offer }) => offer.status !== "closed");
+  const closed = matching.filter(({ offer }) => offer.status === "closed");
   const free = (shares.data?.items ?? []).filter((share) => !share.offerId);
-  const idle = useDaily<SpareSum>(authed && open.length && free.length ? "me/spare" : null, version, 60_000);
+  const idle = useDaily<SpareSum>(authed && hasOpen && free.length ? "me/spare" : null, version, 60_000);
   const more = moreIdle(idle.data, w);
   const error = shares.error || offers.error;
   // The form is the page until something is on sale, one button afterwards.
   const [adding, add] = React.useState<boolean>();
-  const visible = [...open, ...closed];
-  // A relisted Share can still have paid buyers on the closed offer.
-  const target = visible.find((offer) => offer.shareId === focus && !buyer && offer.ending)
-    ?? visible.find((offer) => offer.shareId === focus);
-  const gone = !!(offers.data && focus && buyer && !target);
+  const target = sellingTarget(visible, focus, buyer);
+  const gone = !!(offers.data && buyer && !target);
   const missingListing = useMissing(JSON.stringify([focus, buyer]), loaded(offers, shares) ? gone : undefined);
-  const firstEarned = visible.find((offer) => BigInt(offer.escrowUnits) > 0n || BigInt(offer.creditedUnits) > 0n);
-  const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !open.length);
+  const overview = sellingOverview(visible, offers.data?.summary);
+  const [expanded, expand] = React.useState<Record<string, boolean>>({});
+  React.useEffect(() => {
+    expand({});
+    search("");
+    filter(false);
+  }, [focus, buyer]);
+  const clock = useClock();
+  const searchLabel = w("搜子域名或标题", "Subdomain or title");
+  const firstGroup = hasOpen ? "on" : "off";
+  const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !hasOpen);
   return (
-    <div className="grid min-w-0 gap-5">
+    <div className={cn("grid min-w-0", visible.length ? "gap-3" : "gap-5")}>
       {missingListing && (
         <AccountNotice missing={w(
           "当前账号里没找到这个挂售，可能已下架，也可能属于你的另一个账号。",
           "This listing isn't in the current account. It may be taken down or belong to another account of yours.",
         )}>
-          {!open.length && !!free.length && !form && (
+          {!hasOpen && !!free.length && !form && (
             <Button size="sm" variant="outline" className="h-9 focus-visible:outline-offset-[-2px]" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售 Share", "Sell a Share")}</Button>
           )}
         </AccountNotice>
@@ -262,6 +274,32 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
       {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
       <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
+      {overview && (
+        <dl className="grid min-w-0 grid-cols-2 gap-2 [overflow-wrap:anywhere] lg:grid-cols-4">
+          <RentalStat icon={Gauge} label={w("每天已卖出", "Sold per day")} value={`$${overview.sold.toLocaleString("en-US")}`}>
+            <span className="block text-[11px] leading-4 text-slate-600">
+              {w(`还能卖 $${overview.available}`, `$${overview.available} left`)}
+              {overview.whole > 0 && w(`，另有 ${overview.whole} 份整租`, ` · ${overview.whole} whole ${overview.whole === 1 ? "Share" : "Shares"}`)}
+            </span>
+          </RentalStat>
+          <RentalStat icon={Coins} label={w("本月净收入", "Net this month")} value={money(overview.monthNetUnits)}
+            hint={w("UTC 1 日起", "Since the 1st UTC")} />
+          <RentalStat icon={Wallet} label={w("待进钱包", "On its way")} value={money(overview.pendingUnits)}
+            hint={w("结算 7 天后进钱包", "7 days after settlement")}>
+            <SellBalanceLink />
+          </RentalStat>
+          <RentalStat icon={Users} label={w("买家", "Buyers")} value={String(overview.buyers)}>
+            {BigInt(overview.refunded30dUnits) > 0n && (
+              <span className="block text-[11px] leading-4 text-slate-600">
+                {w(`近 30 天退给买家 ${money(overview.refunded30dUnits)}`, `${money(overview.refunded30dUnits)} refunded in the last 30 days`)}
+              </span>
+            )}
+          </RentalStat>
+        </dl>
+      )}
+      {visible.length > 0 && hasRefunds(visible, overview) && (
+        <p className={cn(sub, overview && "-mt-1")}>{t("market.platformCoverHelp")}</p>
+      )}
       {authed && <MaintenancePanel />}
       {guide}
       <BuyersWaiting market="share" version={version} names={alertNames} />
@@ -273,7 +311,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>
       ) : shares.data && form ? (
-        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={open.length ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
+        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={hasOpen ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
       ) : null}
       {approval && visible.length > 0 && (
         <p className={sub}>
@@ -287,18 +325,52 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
         ["on", w("挂售中", "On sale"), open] as const,
         ["off", closedWithBuyers(w), closed] as const,
       ].map(([key, title, list]) =>
-        list.length ? (
-          <section key={key} className="grid min-w-0 gap-3" aria-labelledby={"daily-" + key}>
-            <div className="flex min-h-9 flex-wrap items-center justify-between gap-2">
-              <h3 id={"daily-" + key} className={heading}>{title}<span className="ml-1.5 tabular-nums text-slate-400">{list.length}</span></h3>
+        list.length || (key === firstGroup && visible.length) ? (
+          <section key={key} className={cn("grid min-w-0 gap-2", key === "off" && "border-t border-slate-200 pt-5")} aria-labelledby={"daily-" + key}>
+            <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-2">
+              <h3 id={"daily-" + key} className={heading}>
+                {title}{list.length > 0 && <span className="ml-1.5 tabular-nums text-slate-400">{list.length}</span>}
+              </h3>
+              {key === firstGroup && attentionCount > 0 && (
+                <button type="button" aria-pressed={onlyAttention} onClick={() => filter(!onlyAttention)}
+                  className={cn(choice, onlyAttention ? chosen : [other, "font-semibold text-amber-700"])}>
+                  {w("要处理", "Needs attention")}
+                  <span className={cn("tabular-nums", onlyAttention ? "text-sky-700" : "text-amber-600")}>{attentionCount}</span>
+                </button>
+              )}
+              {key === firstGroup && searchable && (
+                <label className="flex h-9 w-44 min-w-0 grow items-center gap-1.5 rounded-md border border-input bg-white px-2.5 text-sm focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring sm:grow-0">
+                  <Search className="size-3.5 shrink-0 text-slate-500" aria-hidden />
+                  <input aria-label={searchLabel} placeholder={searchLabel} value={query} onChange={event => search(event.target.value)}
+                    className="min-w-0 flex-1 bg-transparent text-xs outline-none" />
+                  {query && (
+                    <button type="button" aria-label={t("common.reset")} onClick={() => search("")}
+                      className="rounded focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                      <X className="size-3.5 text-slate-500" aria-hidden />
+                    </button>
+                  )}
+                </label>
+              )}
               {key === "on" && free.length && !form ? (
-                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <div className="ml-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                   {more ? <p className={cn(sub, "tabular-nums")}>{more}</p> : null}
                   <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
                 </div>
               ) : null}
             </div>
-            {list.map((offer) => <Listing key={offer.id} reviews={reviews} offer={offer} focused={offer === target} buyer={offer === target ? buyer : undefined} showSellLink={offer === firstEarned} spare={shares.data?.items.find((share) => share.offerId === offer.id)?.spare} policy={shares.data?.policy} shop={shop} changed={refresh} />)}
+            {!matching.length && <Empty>{w("没有符合条件的挂售。", "No matching listings.")}</Empty>}
+            {list.map(row => {
+              const { offer } = row;
+              const shown = listingExpanded(expanded, offer.id, visible.length, target?.id);
+              return (
+                <ListingRow key={offer.id} row={row} day={clock.day} expanded={shown}
+                  toggle={() => expand(previous => ({ ...previous, [offer.id]: !shown }))}>
+                  <Listing reviews={reviews} offer={offer} focused={offer === target && expanded[offer.id] === undefined} buyer={offer === target ? buyer : undefined}
+                    spare={shares.data?.items.find(share => share.offerId === offer.id)?.spare}
+                    policy={shares.data?.policy} shop={shop} changed={refresh} />
+                </ListingRow>
+              );
+            })}
           </section>
         ) : null,
       )}
@@ -499,7 +571,56 @@ function Rents({ rents }: { rents: number[] }) {
   );
 }
 
-function Listing({ reviews, offer, focused, buyer, showSellLink, spare, policy, shop, changed }: { reviews: SourceReviews; offer: Offer; focused: boolean; buyer?: string; showSellLink: boolean; spare?: Candidate["spare"]; policy?: Policy; shop: Item[]; changed: () => void }) {
+function ListingRow({ row: { offer, attention }, day, expanded, toggle, children }: {
+  row: ReturnType<typeof sellingRows>[number];
+  day: (ms: number) => string;
+  expanded: boolean;
+  toggle: () => void;
+  children: React.ReactNode;
+}) {
+  const w = useWords();
+  const id = React.useId();
+  const status = offerStatus(offer, w, true);
+  const name = offer.shareName || planName(offer, w);
+  return (
+    <div className="group/listing relative min-w-0">
+      <button type="button" aria-expanded={expanded} aria-controls={id} onClick={toggle}
+        aria-label={w(expanded ? "收起" : "展开", expanded ? "Collapse" : "Expand") + " " + name}
+        className={cn("absolute z-10 flex cursor-pointer items-center justify-end text-slate-600 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          expanded ? "right-3 top-4 size-9 justify-center rounded-lg hover:bg-slate-100 sm:right-4 sm:top-5" : "inset-0 rounded-xl pr-2 md:pr-4")}>
+        <ChevronDown aria-hidden className={cn("size-4 transition-transform motion-reduce:transition-none", expanded && "rotate-180")} />
+      </button>
+      <div id={id}>
+        {expanded ? children : (
+          <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-xl border border-slate-200 bg-white py-1.5 pl-2.5 pr-8 text-xs tabular-nums text-slate-700 wrap-anywhere transition-colors group-hover/listing:bg-slate-50 md:min-h-16 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(6rem,0.6fr)] md:gap-x-5 md:py-3 md:pl-4 md:pr-12">
+            <div className="min-w-0 max-md:col-span-full">
+              <Who compact offered={offer} tag={<Tag tone={status.tone}>{status.label}</Tag>}>
+                <span className="flex min-w-0 flex-wrap gap-x-2 max-md:text-[11px]">
+                  <span>{offer.shareName && offer.shareName + " · "}{offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : discountText(offer.rateMilli, w)}</span>
+                  {attention && <span className={cn("font-medium", attention.danger ? "text-rose-700" : "text-amber-800")}>{attention.text}</span>}
+                </span>
+              </Who>
+            </div>
+            <div className="flex min-w-0 items-center gap-1.5 max-md:text-[11px] md:grid">
+              {!offer.whole && (
+                <div className="w-14 shrink-0 md:w-full">
+                  <Block total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} />
+                </div>
+              )}
+              <span>{listingSales(offer, w, day)}</span>
+            </div>
+            <div className="flex min-w-0 items-baseline justify-end gap-x-1 text-right md:grid">
+              <span className="text-slate-600 max-md:text-[11px]">{w("待进钱包", "On its way")}</span>
+              <strong className="font-semibold text-slate-900 md:text-sm">{money(offer.escrowUnits)}</strong>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed }: { reviews: SourceReviews; offer: Offer; focused: boolean; buyer?: string; spare?: Candidate["spare"]; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -520,7 +641,8 @@ function Listing({ reviews, offer, focused, buyer, showSellLink, spare, policy, 
   const place = React.useRef<HTMLElement>(null);
   const buyerRow = React.useRef<HTMLTableRowElement>(null);
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
-  const { data } = useDaily<Offer>("me/offers/" + offer.id, version + offer.revision + offer.soldDailyUsd, 60_000);
+  // Listing mounts only while expanded. useDaily cancels both the fetch and timer on collapse.
+  const { data } = useDaily<Offer>(`me/offers/${encodeURIComponent(offer.id)}`, version + offer.revision + offer.soldDailyUsd, 60_000);
   React.useEffect(() => {
     if (!focused) return;
     // Buyer tables, here and in the listings above, load later and move the row. Follow it until the seller takes over.
@@ -592,7 +714,7 @@ function Listing({ reviews, offer, focused, buyer, showSellLink, spare, policy, 
   }]);
   return (
     <article ref={place} className={cn(card, "scroll-mt-36 lg:scroll-mt-24", focused && "ring-2 ring-inset ring-sky-200")}>
-      <header className="flex flex-wrap items-center justify-between gap-3">
+      <header className="flex flex-wrap items-center justify-between gap-3 pr-10">
         <Who
           offered={offer}
           tag={<Tag tone={status.tone}>{status.label}</Tag>}
@@ -697,11 +819,11 @@ function Listing({ reviews, offer, focused, buyer, showSellLink, spare, policy, 
             [w("已进钱包", "Paid out"), offer.creditedUnits],
             [w("退给买家", "Refunded"), offer.refundedUnits],
           ] as const
-        ).map(([name, value], index) => (
+        ).map(([name, value]) => (
           <div key={name}>
             <dt className={sub}>{name}</dt>
             <dd className="flex flex-wrap items-baseline gap-x-2 text-sm font-semibold text-slate-900">
-              {money(value)}{index === 0 && showSellLink && <SellBalanceLink />}
+              {money(value)}
             </dd>
           </div>
         ))}
@@ -712,7 +834,6 @@ function Listing({ reviews, offer, focused, buyer, showSellLink, spare, policy, 
           </div>
         )}
       </dl>
-      {BigInt(offer.refundedUnits) > 0n && <p className={cn(sub, "mt-2")}>{t("market.platformCoverHelp")}</p>}
       {buyers.length ? (
         <table className="mt-4 w-full text-left text-sm wrap-anywhere tabular-nums max-lg:block">
           <thead className="border-b border-slate-200 text-xs text-slate-600 max-lg:sr-only">

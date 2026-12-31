@@ -45,7 +45,7 @@ export default {
  "binancePay.cashier.tab.app": "Binance App",
  "binancePay.cashier.tab.manual": "Manual",
  "binancePay.cashier.tab.scan": "Scan",
- "binancePay.cashier.tagline": "Credited instantly · 0 fees",
+ "binancePay.cashier.tagline": "Confirms by itself after you pay",
  "binancePay.cashier.timeLeft": "Time left",
  "binancePay.cashier.timeLeftLabel": "Time left to pay: {time}",
  "binancePay.cashier.title": "Binance Pay transfer",
