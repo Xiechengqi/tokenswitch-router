@@ -229,6 +229,7 @@ function SellerTools({ installationId, onTerminationOpen }: { installationId: st
     <SellerWorkspace
       listings={listings}
       items={items}
+      record={listings[0]?.rentalRecord}
       loaded={loaded}
       addOpen={false}
       initialInstallation={null}
