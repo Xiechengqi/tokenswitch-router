@@ -388,6 +388,8 @@ fn web_and_subscription_continuations_share_the_same_buyer_budget() {
                 T,
                 None,
                 &funding,
+                None,
+                None,
             )
         });
         assert_eq!(

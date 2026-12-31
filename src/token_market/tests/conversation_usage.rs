@@ -55,7 +55,7 @@ fn one_private_tag_spans_models_and_keys_but_never_buyers() {
                 },
                 ts,
                 None,
-                &trial::Funding::Wallet,
+                &trial::Funding::Wallet(spend::admission_level_tx(c, buyer)?.1),
                 Some(&tag(buyer)),
                 Some(crate::agent_detect::AgentKey::Codex),
             )
