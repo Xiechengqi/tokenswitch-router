@@ -49,8 +49,9 @@ export function LeaseActions({
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
-  const { shareImpact, outage, outageWaiver, priceWaiver, changeWaiver } = preview?.preview ?? {};
+  const { shareImpact, outage, outageWaiver, priceWaiver, changeWaiver, reclaiming, reclaimPayUnits, reclaimViolation } = preview?.preview ?? {};
   const waived = outageWaiver || priceWaiver || !!changeWaiver;
+  const asksReason = !waived && !reclaiming;
   const offline = preview ? outage?.startedAt != null : interrupted;
   const query = useSearchParams();
   const linked = showConsole && canEnd && query.get("recordId") === `lease:${id}` && query.get("leaseAction") === "end";
@@ -154,7 +155,7 @@ export function LeaseActions({
               <p>{t(moved ? "workspace.move.endNotice" : offline ? "clientMarket.outage.endNotice" : "online.endNotice")}</p>
               {preview && (
                 <>
-                  <div className="grid min-w-0 gap-1">
+                  {!reclaiming && <div className="grid min-w-0 gap-1">
                     <p>{t("clientTermination.compensation")} · {formatWalletUnits(preview.preview.compensationUnits, "$", locale)}</p>
                     {waived ? (
                       <p className="text-xs font-medium text-emerald-800">
@@ -165,11 +166,13 @@ export function LeaseActions({
                         duration: outageDuration(outage.waitSeconds, locale, true),
                       })}</p>
                     ) : null}
-                  </div>
+                  </div>}
                   <p>
                     {t("clientTermination.return")} ·{" "}
                     {formatWalletUnits(preview.preview.returnUnits, "$", locale)}
                   </p>
+                  {reclaimViolation ? <p>{t("clientMarket.mine.reclaimViolation")}</p>
+                    : reclaimPayUnits && reclaimPayUnits !== "0" ? <p>{t("clientMarket.mine.reclaimPay", { amount: formatWalletUnits(reclaimPayUnits, "$", locale) })}</p> : null}
                   {shareImpact && (shareImpact.listedShares > 0 || shareImpact.openSeatRentals > 0) ? (
                     <Alert status="warning">
                       <div className="grid w-full min-w-0 gap-1">
@@ -191,7 +194,7 @@ export function LeaseActions({
                       </div>
                     </Alert>
                   ) : null}
-                  {!waived && <div className="grid gap-1.5">
+                  {asksReason && <div className="grid gap-1.5">
                     <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.reason")}</span>
                     <CompactSelect
                       value={reason}
@@ -206,7 +209,7 @@ export function LeaseActions({
                       ]}
                     />
                   </div>}
-                  {!waived && reason !== "voluntary" && (
+                  {asksReason && reason !== "voluntary" && (
                     <label className="grid gap-1.5">
                       <span className="text-xs font-medium text-muted-foreground">{t("clientTermination.claim")}</span>
                       <TextArea
@@ -229,7 +232,7 @@ export function LeaseActions({
               <Button
                 variant="primary"
                 className="min-h-11"
-                isDisabled={busy || (!waived && reason !== "voluntary" && !terminationExplanationValid(claim))}
+                isDisabled={busy || (asksReason && reason !== "voluntary" && !terminationExplanationValid(claim))}
                 onPress={() =>
                   void run(async () => {
                     if (!preview || terminationPreviewExpired(preview)) {

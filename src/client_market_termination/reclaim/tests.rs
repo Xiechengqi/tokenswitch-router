@@ -311,6 +311,11 @@ fn a_tenant_who_leaves_during_the_notice_is_still_paid() {
     let mut notice = json!({});
     upcoming_tx(&conn, INSTALL, &mut notice).unwrap();
     assert_eq!(notice, json!({"reclaimPayUnits":cents(1000).to_string()}));
+    // The confirmation the tenant reads before leaving names the same amount.
+    let preview = json!(preview_tx(&conn, INSTALL, "buyer", &at).unwrap());
+    assert_eq!(preview["reclaiming"], true);
+    assert_eq!(preview["reclaimPayUnits"], cents(1000).to_string());
+    assert_eq!(preview["compensationUnits"], "0");
     end(&conn, &at);
     settle(&conn, &at);
     assert_eq!(row(&conn).paid_units, cents(1000));

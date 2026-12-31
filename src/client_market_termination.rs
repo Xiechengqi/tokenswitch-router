@@ -302,6 +302,11 @@ struct Preview {
     #[serde(skip_serializing_if = "Option::is_none")]
     next_rental_trial: Option<crate::market_client_trials::TrialState>,
     trial_seconds_remaining: Option<i64>,
+    /// The seller is already taking the Client back: leaving now is recorded as
+    /// that reclaim, so the buyer picks no reason and may be paid.
+    reclaiming: bool,
+    #[serde(flatten)]
+    reclaim: serde_json::Value,
 }
 fn preview_tx(
     conn: &Connection,
@@ -317,12 +322,19 @@ fn preview_tx(
     }
     // Estimate against the exact exit instant without splitting a UTC billing
     // hour every time the buyer opens or refreshes the preview.
+    let mut reclaim = json!({});
     let b = if let Some(c) = b.contract.as_deref() {
         conn.execute_batch("SAVEPOINT client_exit_estimate")
             .map_err(db_error("start exit estimate"))?;
         let estimate =
             crate::market_platform_contracts::settle_client_termination_tail_tx(conn, c, at)
-                .and_then(|_| basis_tx(conn, installation));
+                .and_then(|_| {
+                    let b = basis_tx(conn, installation)?;
+                    if b.reclaiming {
+                        reclaim_notice_tx(conn, installation, &mut reclaim)?;
+                    }
+                    Ok(b)
+                });
         conn.execute_batch("ROLLBACK TO client_exit_estimate; RELEASE client_exit_estimate")
             .map_err(db_error("finish exit estimate"))?;
         estimate?
@@ -401,6 +413,8 @@ fn preview_tx(
             })
             .transpose()
             .map_err(db_error("read termination trial remainder"))?,
+        reclaiming: b.reclaiming,
+        reclaim,
     })
 }
 

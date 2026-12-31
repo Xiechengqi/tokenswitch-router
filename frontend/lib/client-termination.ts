@@ -19,6 +19,10 @@ export type ClientTerminationPreview = {
   shareImpact?: { listedShares: number; openSeatRentals: number };
   nextRentalTrial?: import("./types").ClientTrialState;
   trialSecondsRemaining?: number | null;
+  /** The seller is already taking the Client back: no reason to pick, and the seller may owe the tenant. */
+  reclaiming?: boolean;
+  reclaimPayUnits?: string;
+  reclaimViolation?: boolean;
 };
 /** What the seller pays for taking the Client back inside a paid month. Absent when nothing was agreed. */
 export type ClientReclaimCompensation = {
