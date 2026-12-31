@@ -131,6 +131,7 @@ test("every state of a reclaim compensation reads well for both sides in both la
   assert.match(zh(reclaim("paid"), true), /没有另外补偿/);
   assert.match(zh(reclaim("contestable", "0", until), true), /不认可可以在 .* 前申请，由站长裁定，最多 \$10\.00/);
   assert.match(zh(reclaim("contested", "0", until), true), /等站长裁定/);
+  assert.match(zh({ ...reclaim("contestable", "0", until), capUnits: "0" }, true), /没有可退的部分/);
   assert.match(zh(reclaim("expired", "0", until), true), /期限已过/);
   assert.match(zh(reclaim("resolved", "0", until), true), /不补偿/);
   assert.match(zh(reclaim("resolved", "8640000", until), true), /裁定补偿你 \$1\.00/);

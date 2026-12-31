@@ -150,6 +150,10 @@ fn reclaim_result(p: &Value) -> Option<(String, String)> {
                 ),
             )
         }
+        ("contestable", _) if p["reclaimCapUnits"] == "0" => (
+            "卖家说你违规，所以没有自动补偿。这笔租金收入也没有可退的部分。".into(),
+            " The seller reported a violation, so no compensation was paid. This rental also has no refundable income left.".into(),
+        ),
         ("contestable", _) => {
             let (at, cap) = (until()?, positive_units(p, "reclaimCapUnits")?);
             (
