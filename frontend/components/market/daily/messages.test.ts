@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -191,6 +191,46 @@ test("Router rates use the service sample and only private views explain exclude
   assert.equal(serviceFailure({ code: "429", count: 10 }, zh), "429 上游限流 10 次");
   assert.equal(serviceFailure({ code: "429", count: 10 }, en), "429 upstream rate limits × 10");
   assert.match(serviceFailure({ code: "5xx", count: 4 }, zh), /5xx.*4 次/);
+});
+
+test("the short and full next period agree on price, consent, stops and shortfalls in both languages", () => {
+  const s = { status: "active", nextDailyUsd: 30, nextPeriodDays: 30, periodEndMs: 26, lockedRateMilli: 100,
+    renewal: { rateMilli: 100, amountUnits: "777600000", priced: true, needsConfirmation: false,
+      termChanged: false, confirmed: false, declined: false, deadlineMs: null } } as Subscription;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const w = locale === "zh-CN" ? zh : en;
+    const period = (fields: Partial<Subscription> = {}, renewal: Partial<NonNullable<Subscription["renewal"]>> = {}) =>
+      nextPeriod({ ...s, ...fields, renewal: { ...s.renewal!, ...renewal } }, w,
+        (key, values) => interpolate(messages[locale][key], values), day => w(`1月${day}日`, `Jan ${day}`));
+    const normal = period();
+    assert.equal(normal.summary, w("1月26日续 30 天 $90.00", "Renews Jan 26 for 30 days at $90.00"));
+    assert.equal(normal.text, w("每天 $30，30 天共 $90.00", "$30/day, $90.00 for 30 days"));
+    assert.equal(normal.hint, w("自动续订", "Renews automatically"));
+    assert.ok(!normal.shortfall);
+    const whole = period({ whole: true, nextDailyUsd: 10 });
+    assert.equal(whole.summary, normal.summary);
+    assert.equal(whole.text, w("30 天 $90.00", "30 days $90.00"));
+    assert.equal(period({}, { shortfallUnits: "1" }).shortfall, w("余额不够", "Insufficient balance"));
+    for (const change of [{ rateMilli: 120 }, { termChanged: true }]) {
+      const pending = period({}, { ...change, needsConfirmation: true });
+      assert.equal(pending.hint, w("等待确认续订", "Waiting for renewal confirmation"));
+      assert.ok(pending.summary.includes(pending.hint));
+      assert.doesNotMatch(pending.summary, /\$|自动续订|Renews/);
+      const later = period({}, { ...change, priced: false });
+      assert.ok(later.summary.includes(w("到期前 3 天请你确认", "Confirm in the last 3 days")));
+      assert.doesNotMatch(later.summary, /\$/);
+    }
+    for (const [stopped, reason] of [
+      [period({ nextDailyUsd: 0 }), w("不续订，到期结束", "Cancelled at period end")],
+      [period({}, { declined: true, shortfallUnits: "1" }), w("卖家不再续订，到期结束", "The seller will not renew. The subscription will end.")],
+      [period({ status: "closing", nextDailyUsd: 0 }), w("不再续订", "No renewal")],
+    ] as const) {
+      assert.equal(stopped.text, reason);
+      assert.ok(stopped.summary.includes(w("1月26日", "Jan 26")) && stopped.summary.includes(reason));
+      assert.ok(!stopped.shortfall && !stopped.hint);
+      assert.doesNotMatch(stopped.summary, /\$/);
+    }
+  }
 });
 
 test("the renewal row shows the server total, first short date and full funding gap", () => {

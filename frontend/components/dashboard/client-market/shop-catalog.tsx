@@ -2,23 +2,14 @@
 
 import { PublicItemList } from "@/components/market/public-item-list";
 import * as React from "react";
-import Link from "next/link";
-import { Button, Drawer, toast } from "@heroui/react";
-import { UserRound } from "lucide-react";
-import { InfoHint } from "@/components/common/info-hint";
+import { Button, toast } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatmap";
-import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { MarketPagination } from "@/components/dashboard/share-market/market-pagination";
 import { ClientTerminationHostAction } from "@/components/market/client-termination-host-action";
-import { ShareButton } from "@/components/market/daily/share-button";
-import { ViolationBadge } from "@/components/dashboard/violation-badge";
 import type { ClientTerminationHostSummary } from "@/lib/client-termination";
-import { providerRankingHref } from "@/lib/dashboard-nav";
-import { clientDisplayName, type OnlineListing } from "@/lib/online-client-market";
+import type { OnlineListing } from "@/lib/online-client-market";
 import { usePersistentState } from "@/lib/use-persistent-state";
 import { AI_SERVICES, hasAiReach, matchesAiReach } from "@/lib/client-ai-reach";
-import { ClientAiReachStatus } from "./client-ai-reach";
 import { RentalMarketLinks, type OpenMarkets } from "./rental-account";
 import {
   aggregateOnlineShopCountries,
@@ -40,17 +31,13 @@ import {
   type UpdateCatalogSearch,
 } from "./host-utils";
 import {
-  ClientEgressLine,
   useRegionName,
-  ClientHardware,
   ClientOfferAction,
   ClientOfferCard,
-  ClientReliability,
   ClientShopFilters,
   ONLINE_CLIENT_CARD_GRID_CLASS,
-  useListingPrice,
 } from "./online-shop";
-import { ClientSellerRecord } from "./seller-record-block";
+import { ClientDetailDrawer } from "./lazy-dialogs";
 import { CompactSelect } from "@/components/common/compact-select";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
@@ -331,116 +318,16 @@ export function ShopCatalog({
           {waitRow}
         </section>
       )}
-      <ClientDetailDrawer
-        listing={reopen ? null : selected}
+      {!reopen && selected && <ClientDetailDrawer
+        listing={selected}
         shareOpen={markets.share}
-        authenticated={authenticated}
-        busy={busy}
         onClose={closeDetails}
-        onRent={(listing) => {
+        action={<ClientOfferAction listing={selected} authenticated={authenticated} busy={busy} onRent={() => {
           closeDetails();
-          onRent(listing);
-        }}
-      />
+          onRent(selected);
+        }} />}
+      />}
       </>}
     </div>
-  );
-}
-
-function ClientDetailDrawer({
-  listing,
-  shareOpen,
-  authenticated,
-  busy,
-  onClose,
-  onRent,
-}: {
-  listing: OnlineListing | null;
-  shareOpen: boolean;
-  authenticated: boolean;
-  busy: boolean;
-  onClose: () => void;
-  onRent: (listing: OnlineListing) => void;
-}) {
-  const { t } = useLocaleText();
-  const priceOf = useListingPrice();
-  const terms = listing ? priceOf(listing) : null;
-  const publicTerms = listing?.owned ? priceOf({ ...listing, owned: false }) : terms;
-  const section = "grid gap-2";
-  // Same as the Share seat drawer headings (buyer-catalog.tsx).
-  const label = "text-xs font-semibold uppercase text-slate-500";
-  return (
-    <Drawer.Backdrop isOpen={!!listing} onOpenChange={(open) => !open && onClose()}>
-      <Drawer.Content placement="right">
-        <Drawer.Dialog className={drawerDialogClassName}>
-          <Drawer.CloseTrigger />
-          <Drawer.Header>
-            <div className="flex min-w-0 flex-wrap items-center gap-2 pr-10">
-              <Drawer.Heading className="min-w-0 truncate text-base">{listing ? clientDisplayName(listing) : ""}</Drawer.Heading>
-              {listing && publicTerms ? (
-                <ShareButton
-                  href={"/client-market/?" + new URLSearchParams({ focus: listing.installationId })}
-                  text={clientDisplayName(listing) + " · " + publicTerms.price + (publicTerms.monthly ? t("online.perMonth") : "")}
-                />
-              ) : null}
-            </div>
-          </Drawer.Header>
-          <Drawer.Body className="min-h-0 overflow-y-auto">
-            {listing ? (
-              <div className="grid gap-6">
-                <p className="text-sm leading-6 text-muted-foreground">
-                  {t("workspace.setup")}
-                  {shareOpen && <a className="block text-accent hover:underline focus-visible:outline-offset-[-2px]" href="/share-market/">{t("workspace.direct")}</a>}
-                </p>
-                <section className={section}>
-                  <div className="flex min-w-0 items-center gap-1">
-                    <h3 className={label}>{t("clientMarket.detail.egress")}</h3>
-                    <InfoHint className="normal-case">{t("clientMarket.detail.egressHint")}</InfoHint>
-                  </div>
-                  <ClientEgressLine listing={listing} emphasize />
-                  <ClientAiReachStatus reach={listing.aiReach} mode="detail" />
-                </section>
-                <section className={section}>
-                  <h3 className={label}>{t("clientMarket.detail.reliability")}</h3>
-                  <ClientReliability listing={listing} inline />
-                  <ClientOnlineHeatmap installationId={listing.installationId} />
-                </section>
-                <section className={section}>
-                  <h3 className={label}>{t("clientMarket.shop.summarySpecs")}</h3>
-                  <ClientHardware listing={listing} />
-                </section>
-                {listing.sellerEmail ? (
-                  <section className={section}>
-                    <h3 className={label}>{t("clientMarket.detail.seller")}</h3>
-                    <p className="flex min-w-0 items-center gap-2 text-sm">
-                      <UserRound className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                      <span className="min-w-0 break-all font-medium">{listing.sellerEmail}</span>
-                      <ViolationBadge count={listing.violations30d} />
-                    </p>
-                    {listing.providerId ? (
-                      <Link className="w-fit text-sm text-accent hover:underline" href={providerRankingHref(listing.providerId)}>
-                        {t("clientMarket.detail.sellerRank")}
-                      </Link>
-                    ) : null}
-                    <ClientSellerRecord record={listing.rentalRecord} />
-                  </section>
-                ) : null}
-              </div>
-            ) : null}
-          </Drawer.Body>
-          {listing && terms ? (
-            <div className="flex shrink-0 flex-wrap items-end justify-between gap-3 border-t border-border bg-card pt-4">
-              <div className="min-w-0">
-                <strong className="text-lg tabular-nums">{terms.price}</strong>
-                {terms.monthly ? <span className="text-xs text-muted-foreground">{t("online.perMonth")}</span> : null}
-                {terms.term ? <p className="text-xs text-muted-foreground">{terms.term}</p> : null}
-                {terms.monthly && listing.trialHours > 0 && <p className="text-xs leading-5 text-slate-700">{t("workspace.trialStart")}</p>}
-              </div>
-              <ClientOfferAction listing={listing} authenticated={authenticated} busy={busy} onRent={() => onRent(listing)} />
-            </div>
-          ) : null}
-        </Drawer.Dialog>
-      </Drawer.Content>
-    </Drawer.Backdrop>
   );
 }

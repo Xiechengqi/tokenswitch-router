@@ -15,7 +15,8 @@ import { getClientSeatContext } from "@/lib/client-share-market";
 import { maskKey } from "@/components/market/token/setup";
 import { ShareSetupGuide } from "./share-setup-guide";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { ShareConnectionTestRow } from "@/components/dashboard/share-connection-test";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { ShareConnectionTests, preloadConnectionTests } from "./lazy-share-connect";
 import {
   shareEnabledApps,
   SHARE_APP_LABELS,
@@ -104,6 +105,9 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
   const shareAppLabel = shareApps.map((app) => SHARE_APP_LABELS[app]).join(" / ");
 
   const [tab, setTab] = React.useState<ConnectTab>(autoImage ? "test" : initialTab);
+  // Keep the panel (including any running tests) across tab switches.
+  const [tested, setTested] = React.useState(false);
+  React.useEffect(() => { if (tab === "test") setTested(true); }, [tab]);
   React.useEffect(() => {
     if (open) setTab(autoImage ? "test" : initialTab);
   }, [open, share?.shareId, autoImage, initialTab]);
@@ -163,6 +167,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                   aria-selected={tab === item.id}
                   aria-controls={`share-connect-panel-${item.id}`}
                   tabIndex={tab === item.id ? 0 : -1}
+                  {...preloadOnIntent(item.id === "test" ? preloadConnectionTests : undefined)}
                   onClick={() => setTab(item.id)}
                   onKeyDown={(event) => {
                     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -244,27 +249,14 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                     ) : null}
                   </p>
                 ) : null}
-                <div className="grid gap-2">
-                  {testApps.map((app) => (
-                    <div key={app} className="min-w-0 rounded-lg border border-slate-300 bg-white px-3">
-                      <ShareConnectionTestRow
-                        key={`${JSON.stringify(target)}:${credentials.actor}:${apiTokenPlain.slice(0,14) || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
-                        share={share}
-                        initialImage={app === "codex" ? target : undefined}
-                        responsesWebsocket={app === "codex" && responsesWebsocket} allowWebSearch={allowWebSearch}
-                        app={app}
-                        apiToken={apiTokenPlain}
-                        baseUrl={baseUrl}
-                        authenticated={authenticated}
-                        canExecute={canConnect && credentials.matchesActor}
-                        tokenLoading={tokenBusy}
-                        tokenError={credentials.error}
-                        isCurrentActor={credentials.isCurrent}
-                        accountId={session?.user?.id || ""}
-                      />
-                    </div>
-                  ))}
-                </div>
+                {(tab === "test" || tested) && <ShareConnectionTests
+                  apps={testApps} share={share} initialImage={target} actor={credentials.actor}
+                  responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch}
+                  apiToken={apiTokenPlain} baseUrl={baseUrl} authenticated={authenticated}
+                  canExecute={canConnect && credentials.matchesActor} tokenLoading={tokenBusy}
+                  tokenError={credentials.error} isCurrentActor={credentials.isCurrent}
+                  accountId={session?.user?.id || ""}
+                />}
               </div>
             </Modal.Body>
             <Modal.Footer className="shrink-0 gap-2 border-t border-slate-200 bg-white !px-6 !py-3">
@@ -272,7 +264,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 {t("dashboard.connectDialog.close")}
               </Button>
               {tab === "setup" && canConnect ? (
-                <Button variant="primary" onPress={() => setTab("test")}>
+                <Button variant="primary" {...preloadOnIntent(preloadConnectionTests)} onPress={() => setTab("test")}>
                   {t("dashboard.connectDialog.goTest")}
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </Button>

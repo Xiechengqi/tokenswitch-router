@@ -6,11 +6,11 @@ import { ChevronDown, Info, Loader2, RefreshCw, ShieldAlert, Wallet } from "luci
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { SpendWarning } from "@/components/wallet/upcoming-charges";
-import type { InPlaceTopup as InPlaceTopupComponent } from "@/components/market/in-place-topup";
+import { InPlaceTopup as LazyInPlaceTopup, preloadTopup } from "@/components/market/lazy-in-place-topup";
 import { ApiError, createMarketAccessRequest } from "@/lib/api";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { readAuthState } from "@/lib/auth";
-import { readRentalAccount, rememberRentalAccount, rentalAccountState, trialDuration, type RentalAccount } from "@/lib/client-checkout";
+import { clientOrderKey, readPending, type Pending, type AfterTrial, readRentalAccount, rememberRentalAccount, rentalAccountState, trialDuration, type RentalAccount } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
 import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { validPaidWalletQuoteFunding } from "@/lib/market-wallet-quote";
@@ -24,39 +24,18 @@ import {
 } from "@/lib/online-client-market";
 import { sameLoginContext } from "@/lib/password-auth";
 import { useLoginContextKey } from "@/lib/use-login-context";
-import { lazyModule } from "@/components/common/lazy-module";
+import { preloadOnIntent } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
-import { filterReachableClients, onlineListingRentable, requestRentalLogin, type UpdateCatalogSearch } from "./host-utils";
+import { filterReachableClients, onlineListingRentable, type UpdateCatalogSearch } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
 import { EarlyEndTerms, ReclaimNotice } from "./seller-record-block";
 import { ApprovalTrial, RentalAccountQuestion, type OpenMarkets } from "./rental-account";
 
-type InPlaceTopupProps = React.ComponentProps<typeof InPlaceTopupComponent>;
-const [LazyInPlaceTopup] = lazyModule<InPlaceTopupProps>(async () => (await import("@/components/market/in-place-topup")).InPlaceTopup, { regions: ["market", "settings", "other"] });
-
-type AfterTrial = "end" | "continue";
-type Pending = { quoteId: string; afterTrial: AfterTrial | null };
 type Receipt = { leaseId: string; state?: string };
 type CheckoutTarget = { kind: "listing"; listing: OnlineListing } | { kind: "receipt" };
 type QuotedOffer = { state: "ready" | "stale"; quote: OnlineQuote; deadline: number };
 type Offer = QuotedOffer | { state: "access_required" };
 type IsCurrent = () => boolean;
-
-function readPending(key: string): Pending | null {
-  try {
-    const raw = key ? sessionStorage.getItem(key) : null;
-    if (!raw) return null;
-    // Earlier builds stored the bare quote id.
-    if (!raw.startsWith("{")) return { quoteId: raw, afterTrial: null };
-    const value = JSON.parse(raw) as Partial<Pending> | null;
-    if (!value || typeof value.quoteId !== "string" || !value.quoteId) return null;
-    const choice = value.afterTrial;
-    if (choice !== null && choice !== "end" && choice !== "continue") return null;
-    return { quoteId: value.quoteId, afterTrial: choice };
-  } catch {
-    return null;
-  }
-}
 
 function sameRentalTerms(left: OnlineQuote, right: OnlineQuote) {
   const terms = (quote: OnlineQuote) => [
@@ -100,7 +79,7 @@ export function useClientCheckout({
 }) {
   const { locale, t } = useLocaleText();
   const { session } = useAuth();
-  const recoveryKey = session?.user?.id ? "cc-client-order:" + session.user.id : "";
+  const recoveryKey = clientOrderKey(session?.user?.id);
   const loginContext = useLoginContextKey();
   const scope = `${recoveryKey}:${loginContext}`;
   const [stateScope, setStateScope] = React.useState(scope);
@@ -119,7 +98,6 @@ export function useClientCheckout({
   const [requestedAccess, setRequestedAccess] = React.useState<ReadonlySet<string>>(new Set());
   const flight = React.useRef<symbol | null>(null);
   const quoteRequest = React.useRef<AbortController | null>(null);
-  const loginRequest = React.useRef<AbortController | null>(null);
   React.useEffect(() => {
     setStateScope(scope);
     reset();
@@ -130,7 +108,6 @@ export function useClientCheckout({
     return () => {
       flight.current = null;
       quoteRequest.current?.abort();
-      loginRequest.current?.abort();
     };
   }, [recoveryKey, scope]);
   const remember = (value: Pending | null) => {
@@ -249,12 +226,7 @@ export function useClientCheckout({
   }, [quoted, quoteReady, selected, pending, busy, topupOpen, topupBusy, auto]);
 
   function open(listing: OnlineListing) {
-    if (!authenticated) {
-      loginRequest.current?.abort();
-      if (catalog) loginRequest.current = requestRentalLogin(listing.installationId, catalog.updateSearch);
-      return;
-    }
-    if (flight.current) return;
+    if (!authenticated || flight.current) return;
     reset();
     const outstanding = (visible ? pending : null) ?? readPending(recoveryKey);
     if (outstanding) {
@@ -660,7 +632,7 @@ export function useClientCheckout({
                     {t("online.quote")}
                   </Button>
                 ) : shortfall && funding ? (
-                  <Button className="min-h-11" variant="primary" isDisabled={busy || topupBusy} onPress={() => setTopupOpen(true)}>
+                  <Button className="min-h-11" variant="primary" isDisabled={busy || topupBusy} {...preloadOnIntent(preloadTopup)} onPress={() => setTopupOpen(true)}>
                     <Wallet className="size-4" aria-hidden />
                     {t("clientMarket.shop.topup")}
                   </Button>
@@ -695,4 +667,22 @@ export function useClientCheckout({
     ) : null;
 
   return { open, dialog, pendingBanner, requestedAccess, busy: busy && visible && !!target };
+}
+
+export type CheckoutStatus = { busy: boolean; requestedAccess: ReadonlySet<string> };
+
+// Each press or return link creates one request. Polls only update the listings.
+export function ClientCheckout({ request, showBanner, onStatus, ...options }: Parameters<typeof useClientCheckout>[0] & {
+  request: { listing?: OnlineListing };
+  showBanner?: boolean;
+  onStatus?: (state: CheckoutStatus) => void;
+}) {
+  const { open, busy, requestedAccess, pendingBanner, dialog } = useClientCheckout(options);
+  const openRef = React.useRef(open);
+  openRef.current = open;
+  React.useEffect(() => {
+    if (request.listing) openRef.current(request.listing);
+  }, [request]);
+  React.useEffect(() => onStatus?.({ busy, requestedAccess }), [busy, requestedAccess, onStatus]);
+  return <>{showBanner && pendingBanner}{dialog}</>;
 }

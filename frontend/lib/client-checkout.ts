@@ -7,6 +7,29 @@ export const RENTAL_ACCOUNTS = ["claude", "openai", "other", "none"] as const;
 export type RentalAccount = typeof RENTAL_ACCOUNTS[number];
 const accountKey = "tokenswitch.client-market.account";
 
+export type AfterTrial = "end" | "continue";
+export type Pending = { quoteId: string; afterTrial: AfterTrial | null };
+
+export function clientOrderKey(userId?: string) {
+  return userId ? "cc-client-order:" + userId : "";
+}
+
+export function readPending(key: string): Pending | null {
+  try {
+    const raw = key ? sessionStorage.getItem(key) : null;
+    if (!raw) return null;
+    // Earlier builds stored the bare quote id.
+    if (!raw.startsWith("{")) return { quoteId: raw, afterTrial: null };
+    const value = JSON.parse(raw) as Partial<Pending> | null;
+    if (!value || typeof value.quoteId !== "string" || !value.quoteId) return null;
+    const choice = value.afterTrial;
+    if (choice !== null && choice !== "end" && choice !== "continue") return null;
+    return { quoteId: value.quoteId, afterTrial: choice };
+  } catch {
+    return null;
+  }
+}
+
 export function readRentalAccount() {
   try {
     const saved = window.localStorage.getItem(accountKey);

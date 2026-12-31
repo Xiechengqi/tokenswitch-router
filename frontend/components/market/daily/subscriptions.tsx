@@ -27,8 +27,8 @@ import { Adjust } from "./adjust";
 import { Switch } from "./switch";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { buyerCause, changeText, continuationMessage, endReason, renewalPause, renewalSummary, startWaitNotice, subscriptionOutage } from "./messages";
-import { adjustPrefill, canExpand, cardFit, continuationReason, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, enableContinuation, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
+import { buyerCause, changeText, continuationMessage, endReason, nextPeriod, renewalPause, renewalSummary, startWaitNotice, subscriptionOutage } from "./messages";
+import { adjustPrefill, canExpand, cardFit, continuationReason, cost, coversOutage, DAY, dayFee, downFirst, downOn, duration, enableContinuation, fitKey, HOUR, money, outageContinuation, overflowHalt, planName, searchStatus, subscriptionDetailPath, suggestedDailyUsd, unsoldModels, used, type Detail, type Item, type Policy, type RenewalSummary, type Subscription } from "./model";
 import { warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 import { Limits, priceOf, selfUse, violationText } from "./whole";
 
@@ -69,7 +69,7 @@ export function Subscriptions({
   const urgent = running.filter(s => needsAttention(s, now));
   const cards: React.ReactNode[] = [...urgent, ...running.filter(s => !urgent.includes(s))].map(s =>
     s.kind === "trial" ? <TrialCard key={s.id} s={s} changed={changed} policy={policy} buy={() => buy(s.offerId)} />
-      : <Card key={s.id} s={s} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open}
+      : <Card key={s.id} s={s} single={running.length === 1} focused={s.id === focus} changed={changed} offers={offers} policy={policy} open={open}
           alternative={alternatives.get(s.id)} autoAdjust={s.id === focus ? autoAdjust : undefined} adjustHandled={adjustHandled} />);
   cards.splice(urgent.length, 0, ...suggestions);
   const past = (items ?? []).filter((s) => !running.includes(s));
@@ -146,39 +146,42 @@ function SwitchedExtraNote({ s, now }: { s: Subscription; now: number }) {
   );
 }
 
-function CardHeader({ s, changed, tag, children }: {
-  s: Subscription; changed: () => void; tag: React.ReactNode; children: React.ReactNode;
+function CardHeader({ s, changed, tag, expanded = true, children }: {
+  s: Subscription; changed: () => void; tag: React.ReactNode; expanded?: boolean; children: React.ReactNode;
 }) {
   const w = useWords();
   const { t } = useLocaleText();
   const clock = useClock();
-  const [giving,give] = React.useState(false);
+  const [giving, give] = React.useState(false);
   const [open, setOpen] = React.useState(false);
   const [called, setCalled] = React.useState(false);
   const connect = s.shareName && s.status === "active";
+  const colleague = connect && expanded && <Button variant="outline" size="sm" className="h-9" onPress={() => give(true)}>{t("account.apiKeys.colleague")}</Button>;
+  const searchEnds = s.allowWebSearch && s.renewal?.allowWebSearch === false && !s.renewal.declined && s.nextDailyUsd !== 0;
   return (
     <>
-      <header className="flex flex-wrap items-center justify-between gap-3">
+      <header className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3", !expanded && "gap-y-1")}>
         <Who offered={s} tag={tag}>
           {s.shareName}
-          <SpeedLine speed={s.speed} personal ownLimits={s.ownLimits} />
+          {expanded && <SpeedLine speed={s.speed} personal ownLimits={s.ownLimits} />}
         </Who>
-        <div className="flex flex-wrap gap-2">
-          {connect && <Button variant="outline" size="sm" className="h-9" onPress={() => give(true)}>{t("account.apiKeys.colleague")}</Button>}
+        <div className={cn("flex min-w-0 flex-wrap gap-2", s.kind === "paid" && "max-sm:gap-1 max-sm:*:gap-1 max-sm:*:px-2 max-sm:*:text-xs")}>
+          {s.kind === "trial" && colleague}
           {connect && (
             <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}>
               <KeyRound aria-hidden className="size-4" />{w("连接", "Connect")}
             </Button>
           )}
           {children}
+          {s.kind === "paid" && colleague}
         </div>
       </header>
-      <p className={sub}>
-        {searchStatus(s, w)}
-        {s.allowWebSearch && s.renewal?.allowWebSearch === false && !s.renewal.declined && s.nextDailyUsd !== 0 && (
-          <span className="text-amber-800">{w("。续订后不含联网搜索。", ". Web search ends at renewal.")}</span>
-        )}
-      </p>
+      {(expanded || searchEnds) && (
+        <p className={sub}>
+          {expanded && searchStatus(s, w)}
+          {searchEnds && <span className="text-amber-800">{expanded && w("。", ". ")}{w("续订后不含联网搜索。", "Web search ends at renewal.")}</span>}
+        </p>
+      )}
       <MaintenanceLine plan={s.maintenance} />
       {continuationReason(s) === "account" ? null : s.outage && s.outageReason === "quota" ? (
         !subscriptionOutage(s, w, clock.at) && <span className="text-xs leading-5 text-amber-800">{buyerCause("quota", w, s.outageResetMs, clock.at)}</span>
@@ -207,6 +210,7 @@ function TrialCard({ s, policy, buy, changed }: { s: Subscription; policy?: Poli
       <CardHeader s={s} changed={changed}
         tag={<Tag tone={s.status === "pending" ? "idle" : "ok"}>{s.status === "pending" ? w("正在开通", "Starting") : w("试用中", "Trial")}</Tag>}>
         <Button size="sm" variant="primary" className="h-9" onPress={buy}>{w("正式购买", "Buy it")}</Button>
+        <ProviderContactButton seller={s.seller} />
       </CardHeader>
       <div className="mt-4 grid max-w-xl gap-2">
         <Meter spent={spent} quota={total} caption={w("试用额度", "trial quota")} />
@@ -215,20 +219,24 @@ function TrialCard({ s, policy, buy, changed }: { s: Subscription; policy?: Poli
             ? w(`还剩 ${duration(s.trialEndsMs - now, w)}，到时间自动停止，不扣款。`, `${duration(s.trialEndsMs - now, w)} left. It stops by itself; nothing is charged.`)
             : w("等待卖家的 Client 确认，一般几秒钟。", "Waiting for the seller's Client, usually seconds.")}
         </p>
-        <ProviderContactButton seller={s.seller} />
       </div>
     </article>
   );
 }
 
-function Meter({ spent, quota, caption, continuing }: { spent: number; quota: number; caption: string; continuing?: boolean }) {
+function Meter({ spent, quota, caption, continuing, remaining }: {
+  spent: number; quota: number; caption: string; continuing?: boolean; remaining?: string;
+}) {
   const w = useWords();
   const part = quota ? Math.min(100, (spent / quota) * 100) : 0;
   return (
     <>
-      <p className="flex items-baseline gap-1.5 tabular-nums">
-        <b className="text-3xl font-semibold text-slate-900">${spent.toFixed(2)}</b>
-        <span className="text-sm text-slate-600">/ ${quota} {caption}</span>
+      <p className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 tabular-nums">
+        <span className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-slate-600">
+          <b className={cn("font-semibold text-slate-900", remaining ? "text-xl" : "text-3xl")}>${spent.toFixed(2)}</b>
+          <span>/ ${quota} {caption}</span>
+        </span>
+        {remaining && <span className={sub}>{remaining}</span>}
       </p>
       <div role="progressbar" aria-label={w("已用", "Used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part)} className="h-2.5 overflow-hidden rounded-full bg-slate-200">
         <span className={cn("block h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none", continuing ? "bg-sky-600" : part >= 100 ? "bg-rose-500" : part >= 80 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
@@ -239,13 +247,20 @@ function Meter({ spent, quota, caption, continuing }: { spent: number; quota: nu
 
 type DaySelection = { day?: number; open: boolean; scroll?: boolean };
 
-function Card({ s, focused, changed, offers, policy, open, alternative, autoAdjust, adjustHandled }: { s: Subscription; alternative?: React.ReactNode; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy; open: (id: string) => void; autoAdjust?: string | null; adjustHandled?: () => void }) {
+function Card({ s, single, focused, changed, offers, policy, open, alternative, autoAdjust, adjustHandled }: {
+  s: Subscription; single: boolean; focused: boolean; changed: () => void; offers: Item[]; policy?: Policy;
+  open: (id: string) => void; alternative?: React.ReactNode; autoAdjust?: string | null; adjustHandled?: () => void;
+}) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
   const { session } = useAuth();
+  const panel = React.useId();
+  const [choice, setExpanded] = React.useState<boolean>();
+  const expanded = choice ?? (single || focused);
+  const showPeriod = expanded && !!s.periodStartMs;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
-  const { data: detail } = useDaily<Detail>("me/subscriptions/" + s.id, version + s.revision, 60_000);
+  const { data: detail } = useDaily<Detail>(subscriptionDetailPath(s, expanded), version + s.revision, 60_000);
   const { t, locale } = useLocaleText();
   const changes = s.exit?.changes ?? [];
   const changedService = changes.length > 0;
@@ -260,7 +275,11 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const closeAdjust = () => setAdjusting(null);
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
-    if (focused) place.current?.scrollIntoView({ block: "start" });
+    if (!focused) return;
+    setExpanded(undefined);
+    if (autoAdjust !== "usage" || !s.periodStartMs) place.current?.scrollIntoView({ block: "start" });
+    // Clearing a handled adjust parameter must not scroll back from usage.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focused]);
   const refresh = () => {
     bump();
@@ -305,11 +324,16 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const today = Math.floor(now / DAY);
   const [selection, select] = React.useState<DaySelection>();
   React.useEffect(() => select(undefined), [quota, today, s.periodStartMs]);
+  React.useEffect(() => { if (!expanded) select(undefined); }, [expanded]);
+  const showUsage = React.useCallback(() => {
+    setExpanded(true);
+    select({ day: today, open: true, scroll: true });
+  }, [today]);
   const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
   const expandable = canExpand(s) && !s.pending;
   const key = fitKey(s);
-  const [visibleKey, showFit] = React.useState<string | null>(null);
-  React.useEffect(() => {
+  const [visibleKey, showFit] = React.useState<string | null>(key);
+  React.useLayoutEffect(() => {
     try { showFit(localStorage.getItem(key) ? null : key); } catch { showFit(key); }
   }, [key]);
   const dismissFit = () => {
@@ -319,23 +343,41 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   const fit = visibleKey === key && cardFit(s, quota);
   React.useEffect(() => {
     if (!autoAdjust) return;
-    if (autoAdjust === "usage") select({ day: today, open: true, scroll: true });
+    if (autoAdjust === "usage") showUsage();
     if (autoAdjust === "overflow" && overflow) setSettings(true);
     const prefill = adjustPrefill(s, quota, autoAdjust);
     if (prefill !== undefined) openAdjust(prefill);
     adjustHandled?.();
-  }, [adjustHandled, autoAdjust, overflow, quota, s, today]);
+  }, [adjustHandled, autoAdjust, overflow, quota, s, showUsage]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   const pause = renewalPause(s, w, clock.at);
-  // The price is fixed three days before the end. Until then the seller may
-  // still change it, and a higher one is never charged without consent.
-  const dearer = !!renewal && !renewal.confirmed && renewal.rateMilli > (s.lockedRateMilli ?? renewal.rateMilli);
+  const period = nextPeriod(s, w, t, clock.day);
+  const { dearer } = period;
+  const shortfall = period.shortfall && <span className="font-semibold text-amber-800">{period.shortfall}</span>;
+  const summary = !expanded && [
+    s.periodStartMs && period.summary,
+    shortfall,
+    BigInt(s.refundedUnits ?? 0) > 0n && w(`本期已退 ${money(s.refundedUnits)}`, `${money(s.refundedUnits)} refunded this period`),
+    s.exit && s.exit.weekMs > 0 && w(`近 7 天中断 ${duration(s.exit.weekMs, w)}`, `Down ${duration(s.exit.weekMs, w)} in the last 7 days`),
+  ].filter(Boolean);
+  const claims = (detail?.claims ?? (s.latestClaim ? [s.latestClaim] : []))
+    .filter((c, i) => !c.resolvedMs || (expanded && i === 0))
+    .map(c => <ClaimLine key={c.id} claim={c} changed={refresh} />);
+  const usedToday = used(s.usedTodayPicos);
+  const left = Math.max(0, s.currentDailyUsd - usedToday).toFixed(2);
+  const reset = duration(s.resetsAtMs - now, w);
+  const remaining = w(`还剩 $${left}，${reset}后重置`, `$${left} left, resets in ${reset}`);
+  const prompt = !showSettingOnly && fallback === "prompt" && (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900">
+      {t(overflow?.outage ? "shareMarket.overflow.accountPrompt" : overflow?.account ? "shareMarket.overflow.outagePrompt" : "shareMarket.overflow.bothPrompt")}
+      <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.open")}</Button>
+    </div>
+  );
   const end = s.periodEndMs ?? 0;
   const sellerRow: [string, React.ReactNode][] = canContactSeller(s.seller)
     ? [[w("卖家", "Seller"), <ProviderContactButton key="seller" seller={s.seller} />]]
     : [];
-  const lets = renewal?.declined ? w("卖家不再续订，到期结束", "The seller will not renew. The subscription will end.") : null;
   const waiting = startWaitNotice(s, now, w, clock.at);
   const state = waiting ?? (s.pending?.scheduled && s.pending.firstDay > today
     ? { tone: "sky" as const, text: w(`${clock.at(s.pending.firstDay * DAY)} 开始`, `Starts ${clock.at(s.pending.firstDay * DAY)}`) }
@@ -361,8 +403,8 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
   // on top, for the part that could not be used.
   const daysLeft = Math.max(0, Math.round((end - (today + 1) * DAY) / DAY));
   return (
-    <article ref={place} className={cn(card, "scroll-mt-24", focused && "ring-2 ring-sky-200")}>
-      <CardHeader s={s} changed={refresh}
+    <article ref={place} className={cn(card, "scroll-mt-24", !expanded && "p-3 sm:py-3", focused && "ring-2 ring-sky-200")}>
+      <CardHeader s={s} changed={refresh} expanded={expanded}
         tag={<>{!notice && <Tag tone={state.tone}>{state.text}</Tag>}{s.whole ? <Tag tone="sky">{w("整租", "Whole Share")}</Tag> : null}</>}>
         {s.whole && (active || s.status === "renewing") ? (
           s.nextDailyUsd === 0 ? (
@@ -373,9 +415,13 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
         ) : active || s.status === "renewing" ? (
           <Button size="sm" variant="primary" className="h-9" isDisabled={!!s.pending} onPress={() => openAdjust()}>{w("调整额度", "Change quota")}</Button>
         ) : null}
+        <Button size="sm" variant="ghost" className="h-9 outline-offset-[-2px]!" aria-expanded={expanded} aria-controls={panel}
+          onPress={() => setExpanded(!expanded)}>
+          {expanded ? w("收起", "Collapse") : w("详情", "Details")}
+          <ChevronDown aria-hidden className={cn("size-4", expanded && "rotate-180")} />
+        </Button>
       </CardHeader>
-      {(detail?.claims ?? (s.latestClaim ? [s.latestClaim] : [])).filter((c, i) => !i || !c.resolvedMs)
-        .map(c => <ClaimLine key={c.id} claim={c} changed={refresh} />)}
+      {expanded && claims}
 
       {notice ? (
         <Notice compact tone={continuing ? "sky" : "danger"}
@@ -409,7 +455,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
               ) : limit ? null : (
                 <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
               )}
-              <Button size="sm" variant="ghost" className="h-9" onPress={() => select({ day: today, open: true, scroll: true })}>
+              <Button size="sm" variant="ghost" className="h-9" onPress={showUsage}>
                 {w("看花在哪了", "See where it went")}
               </Button>
             </div>
@@ -420,7 +466,7 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
             {paid || !halt ? t(paid ? "shareMarket.overflow.reset" : "shareMarket.overflow.ready", { limit }) : null}
           </>
             : quota === "exhausted"
-            ? w(`${duration(s.resetsAtMs - now, w)}后恢复。`, `It resumes in ${duration(s.resetsAtMs - now, w)}.`)
+            ? w(`${reset}后恢复。`, `It resumes in ${reset}.`)
             : w("用完后新请求会被拒绝，到重置后恢复。", "When it is gone, new requests are refused until the reset.")}
           {alternative}
           <SwitchedExtraNote s={s} now={now} />
@@ -482,42 +528,42 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
         </p>
       ) : null}
 
-      {s.periodStartMs ? (
-        <div className="mt-5 grid min-w-0 gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
-          <div className="grid min-w-0 content-start gap-2">
-            {s.whole && s.account ? (
-              <>
-                <p className="flex items-baseline gap-1.5 tabular-nums">
-                  <b className="text-3xl font-semibold text-slate-900">${used(s.usedTodayPicos).toFixed(2)}</b>
-                  <span className="text-sm text-slate-600">{w("今天用量，不限额", "used today, no quota")}</span>
-                </p>
-                <Limits rental={s.account} now={now} />
-              </>
-            ) : active ? (
-              <>
-                <Meter continuing={continuing} spent={used(s.usedTodayPicos)} quota={s.currentDailyUsd} caption={interrupted ? w("今日已用", "used today") : w("今日额度", "today")} />
-                {!interrupted && <p className={cn(sub, "tabular-nums")}>
-                  {w(
-                    `还剩 $${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)}，${duration(s.resetsAtMs - now, w)}后重置`,
-                    `$${Math.max(0, s.currentDailyUsd - used(s.usedTodayPicos)).toFixed(2)} left, resets in ${duration(s.resetsAtMs - now, w)}`,
-                  )}
-                </p>}
-              </>
-            ) : null}
-            {overflow && (
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <span className={sub}>{showSettingOnly ? w("按量设置", "Pay-as-you-go settings") : t("shareMarket.overflow.title")}</span>
-                <Button size="sm" variant="outline" className="h-9" onPress={() => setSettings(true)}>
-                  {!limit ? t("shareMarket.overflow.stop") : showSettingOnly ? w(`每天最多 $${limit}`, `Up to $${limit}/day`) : t("shareMarket.overflow.summary", { limit })}
-                </Button>
-              </div>
-            )}
-            {!showSettingOnly && fallback === "prompt" && (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900">
-                {t(overflow?.outage ? "shareMarket.overflow.accountPrompt" : overflow?.account ? "shareMarket.overflow.outagePrompt" : "shareMarket.overflow.bothPrompt")}
-                <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.open")}</Button>
-              </div>
-            )}
+      {!expanded && prompt}
+      {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
+      <div id={panel} className={cn("grid min-w-0", showPeriod
+        ? "mt-5 gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]" : s.periodStartMs && "mt-2")}>
+        <div className={cn("grid min-w-0 content-start", expanded ? "gap-2" : "gap-1")}>
+          {s.periodStartMs && s.whole ? (
+            <>
+              <p className="flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
+                <b className={cn("font-semibold text-slate-900", expanded ? "text-3xl" : "text-xl")}>${usedToday.toFixed(2)}</b>
+                <span className="text-sm text-slate-600">{w("今天用量，不限额", "used today, no quota")}</span>
+              </p>
+              {s.account && <Limits rental={s.account} now={now} />}
+            </>
+          ) : s.periodStartMs && active ? (
+            <>
+              <Meter continuing={continuing} spent={usedToday} quota={s.currentDailyUsd} remaining={expanded ? undefined : remaining}
+                caption={interrupted ? w("今日已用", "used today") : w("今日额度", "today")} />
+              {expanded && !interrupted && <p className={cn(sub, "tabular-nums")}>{remaining}</p>}
+            </>
+          ) : null}
+          {showPeriod && overflow && (
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <span className={sub}>{showSettingOnly ? w("按量设置", "Pay-as-you-go settings") : t("shareMarket.overflow.title")}</span>
+              <Button size="sm" variant="outline" className="h-9" onPress={() => setSettings(true)}>
+                {!limit ? t("shareMarket.overflow.stop") : showSettingOnly ? w(`每天最多 $${limit}`, `Up to $${limit}/day`) : t("shareMarket.overflow.summary", { limit })}
+              </Button>
+            </div>
+          )}
+          {expanded && prompt}
+          {summary && summary.length > 0 && (
+            <p className={cn(sub, "wrap-anywhere tabular-nums")}>
+              {summary.map((part, i) => <React.Fragment key={i}>{i > 0 && " · "}{part}</React.Fragment>)}
+            </p>
+          )}
+          {!expanded && claims}
+          {showPeriod ? (
             <div className="mt-2">
               <Facts
                 rows={[
@@ -535,24 +581,11 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                   ...(s.exit ? [[w("近 7 天中断", "Downtime, 7 days"), s.exit.weekMs ? duration(s.exit.weekMs, w) : w("没有", "None")] as [React.ReactNode, React.ReactNode]] : []),
                   [
                     w("下期", "Next period"),
-                    s.status === "closing"
-                      ? w("不再续订", "None")
-                      : next === 0
-                      ? w("不续订，到期结束", "Cancelled; it ends")
-                      : lets ?? (
-                        <span className="block min-w-0 wrap-anywhere tabular-nums">
-                          {s.whole
-                            ? t("shareMarket.term.price", { days: s.nextPeriodDays, amount: money(renewal?.amountUnits ?? 0) })
-                            : t("shareMarket.term.next", { daily: next, days: s.nextPeriodDays, amount: money(renewal?.amountUnits ?? 0) })}
-                          <span className={cn("block", sub)}>
-                            {renewal?.needsConfirmation ? t("shareMarket.change.waiting")
-                              : renewal?.termChanged || dearer ? t("shareMarket.term.ask")
-                              : changedService && !renewal?.confirmed ? t("shareMarket.change.later")
-                              : t("shareMarket.term.renews")}
-                          </span>
-                          {active && BigInt(renewal?.shortfallUnits ?? "0") > 0n && <span className="font-semibold text-amber-800">{w("余额不够", "Insufficient balance")}</span>}
-                        </span>
-                      ),
+                    <span className="block min-w-0 wrap-anywhere tabular-nums">
+                      {period.text}
+                      {period.hint && <span className={cn("block", sub)}>{period.hint}</span>}
+                      {shortfall}
+                    </span>,
                   ],
                 ]}
               />
@@ -564,29 +597,30 @@ function Card({ s, focused, changed, offers, policy, open, alternative, autoAdju
                   ].filter(Boolean).join(locale === "zh-CN" ? "" : " ")}
                 </p>
               )}
-              {fit && (
-                <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-2 text-sm text-slate-700">
-                  <p className="min-w-0 grow basis-56 wrap-anywhere leading-5 tabular-nums">
-                    {fit.unused ? t("shareMarket.fit.unused", { days: fit.days }) : <>
-                      {t("shareMarket.fit.peak", { days: fit.days, peak: used(fit.peakPicos).toFixed(2) })}{" "}
-                      {t("shareMarket.fit.saving", { daily: fit.dailyUsd, saving: money(fit.savingUnits) })}
-                    </>}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-1">
-                    <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy}
-                      onPress={() => fit.unused ? cancel(true) : openAdjust(fit.dailyUsd)}>
-                      {fit.unused ? t("shareMarket.fit.stop") : t("shareMarket.fit.apply", { daily: fit.dailyUsd })}
-                    </Button>
-                    <Button size="sm" variant="ghost" className="h-9" onPress={dismissFit}>{t("shareMarket.fit.dismiss")}</Button>
-                  </div>
-                </div>
-              )}
             </div>
-          </div>
-          {detail?.periodStartMs ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} /> : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />}
+          ) : expanded && sellerRow.length ? <div className="mt-3 max-w-xl"><Facts rows={sellerRow} /></div> : null}
+          {fit && (
+            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-2 text-sm text-slate-700">
+              <p className="min-w-0 grow basis-56 wrap-anywhere leading-5 tabular-nums">
+                {fit.unused ? t("shareMarket.fit.unused", { days: fit.days }) : <>
+                  {t("shareMarket.fit.peak", { days: fit.days, peak: used(fit.peakPicos).toFixed(2) })}{w("", " ")}
+                  {t("shareMarket.fit.saving", { daily: fit.dailyUsd, saving: money(fit.savingUnits) })}
+                </>}
+              </p>
+              <div className="flex flex-wrap items-center gap-1">
+                <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy}
+                  onPress={() => fit.unused ? cancel(true) : openAdjust(fit.dailyUsd)}>
+                  {fit.unused ? t("shareMarket.fit.stop") : t("shareMarket.fit.apply", { daily: fit.dailyUsd })}
+                </Button>
+                <Button size="sm" variant="ghost" className="h-9" onPress={dismissFit}>{t("shareMarket.fit.dismiss")}</Button>
+              </div>
+            </div>
+          )}
         </div>
-      ) : sellerRow.length ? <div className="mt-3 max-w-xl"><Facts rows={sellerRow} /></div> : null}
-      {task.error ? <Alert status="danger" className="mt-4">{task.error}</Alert> : null}
+        {showPeriod && (detail?.periodStartMs
+          ? <Calendar key={detail.periodStartMs} s={detail} subscription={s} selected={selected} select={select} now={now} changed={refresh} />
+          : <div aria-hidden className="h-28 rounded-lg bg-slate-50" />)}
+      </div>
       {settings && overflow && <OverflowSettings s={s} close={() => setSettings(false)} done={() => { setSettings(false); refresh(); }} />}
       {adjusting ? <Adjust sub={s} suggested={adjusting.suggested} close={closeAdjust} done={() => { closeAdjust(); refresh(); }} /> : null}
       {switching ? <Switch from={s} shop={offers} policy={policy} close={() => swap(false)} done={(id) => { swap(false); refresh(); open(id); }} /> : null}

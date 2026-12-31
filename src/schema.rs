@@ -711,9 +711,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (235, include_str!("../schema/0235_token_market_trials.sql")),
     (236, include_str!("../schema/0236_client_idle_release.sql")),
+    (237, include_str!("../schema/0237_claude_supplier_key.sql")),
     (
-        237,
-        include_str!("../schema/0237_token_market_conversations.sql"),
+        238,
+        include_str!("../schema/0238_token_market_conversations.sql"),
     ),
 ];
 
@@ -1318,9 +1319,182 @@ mod tests {
     }
 
     #[test]
-    fn token_conversations_backfill_retained_orders_by_buyer_utc_day_and_key() {
+    fn migration_237_unifies_claude_usage_and_preserves_price_history() {
+        use crate::model_price_catalog::supplier::{Edit, edit};
+        use crate::store::share_value_quotas::owner_prices::OwnerRates;
+
         let c = memory_connection();
         install_schema_through(&c, 236);
+        c.execute_batch(
+            "INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64)
+             VALUES('i','i','linux','1','now','now','fixture');
+             INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,
+                 token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at,subdomain)
+             VALUES('s','s','i','Example Share','owner@example.com','claude',-1,0,0,'active','now','later','now','example-share');
+             INSERT INTO share_protection(share_id,policy,revision,since_ms,enabled) VALUES('s','{}',1,0,1);
+             INSERT INTO supplier_models VALUES
+                ('i','official_oauth','only','Only','family.official_oauth','official_oauth',1,0),
+                ('i','official_oauth','both','Old','family.official_oauth',NULL,1,0),
+                ('i','claude_oauth','both','Keep','family.claude_oauth',NULL,2,0);
+             INSERT INTO supplier_model_usage VALUES
+                ('official_oauth','both',1,3),('claude_oauth','both',1,5),('official_oauth','both',2,7),
+                ('codebuddy_oauth','both',1,9);
+             INSERT INTO share_usage_hours VALUES
+                ('s',0,'p','both','standard','base',1,2,3,4,5,6,7,8,'official_oauth'),
+                ('s',3600,'p','both','standard','base',9,8,7,6,5,4,3,2,'codebuddy_oauth');
+             INSERT INTO share_request_logs(request_id,installation_id,share_id,share_name,provider_id,provider_name,
+                app_type,model,request_model,status_code,latency_ms,input_tokens,output_tokens,cache_read_tokens,
+                cache_creation_tokens,is_streaming,created_at,user_email,price_supplier)
+             SELECT id,'i','s','Example Share','p','Example','claude','both','both',200,1,3,4,5,6,0,
+                unixepoch()-age*86400,'buyer@example.com',supplier FROM (
+                SELECT 'recent' id,1 age,'official_oauth' supplier UNION ALL
+                SELECT 'old',61,'official_oauth' UNION ALL SELECT 'other',1,'codebuddy_oauth');
+             DELETE FROM share_usage_dirty_hours;
+             UPDATE share_protection SET dirty=0;"
+        ).unwrap();
+        let save = |supplier, model, revision, rate| {
+            let action = if rate == 0 {
+                Edit::Restore
+            } else {
+                Edit::Manual(OwnerRates {
+                    input: rate,
+                    output: rate,
+                    cache_read: 0,
+                    cache_write_5m: 0,
+                    cache_write_1h: None,
+                })
+            };
+            edit(
+                &c,
+                supplier,
+                model,
+                revision,
+                action,
+                "owner@example.com",
+                if revision.is_some() { 2000 } else { 1000 },
+            )
+            .unwrap()
+        };
+        save("official_oauth", "only", None, 1);
+        save("official_oauth", "only", Some(1), 2);
+        save("official_oauth", "both", None, 3);
+        save("claude_oauth", "both", None, 4);
+        save("official_oauth", "auto", None, 5);
+        save("claude_oauth", "auto", None, 6);
+        save("claude_oauth", "auto", Some(1), 0);
+        let before = save("codebuddy_oauth", "both", None, 7);
+        let other = || {
+            [
+                "share_request_logs",
+                "share_usage_hours",
+                "supplier_model_usage",
+                "supplier_model_prices",
+                "supplier_price_history",
+            ]
+            .map(|table| {
+                let key = if table.starts_with("share_") {
+                    "price_supplier"
+                } else {
+                    "supplier"
+                };
+                c.query_row(
+                    &format!("SELECT * FROM {table} WHERE {key}='codebuddy_oauth'"),
+                    [],
+                    |row| {
+                        (0..row.column_count())
+                            .map(|i| row.get::<_, Value>(i))
+                            .collect::<crate::db::Result<Vec<_>>>()
+                    },
+                )
+                .unwrap()
+            })
+        };
+        let untouched = other();
+        let started = Utc::now().timestamp();
+        apply(&c).unwrap();
+        apply(&c).unwrap();
+        assert_eq!(other(), untouched);
+        let check = |sql| {
+            assert!(
+                c.query_row(sql, [], |r| r.get::<_, bool>(0)).unwrap(),
+                "{sql}"
+            );
+        };
+        check("SELECT count(*)=3 FROM share_request_logs");
+        check(
+            "SELECT price_supplier='claude_oauth' AND input_tokens=3 FROM share_request_logs WHERE request_id='recent'",
+        );
+        check(
+            "SELECT price_supplier='official_oauth' FROM share_request_logs WHERE request_id='old'",
+        );
+        check("SELECT dirty=0 FROM share_protection");
+        check("SELECT count(*)=0 FROM share_usage_dirty_hours");
+        check("SELECT count(*)=2 FROM share_usage_hours");
+        check(
+            "SELECT price_supplier='claude_oauth' AND output_tokens=2 FROM share_usage_hours WHERE hour=0",
+        );
+        check("SELECT count(*)=2 FROM supplier_models");
+        check(
+            "SELECT count(*)=2 FROM supplier_models WHERE supplier='claude_oauth' AND display_name IN ('Only','Keep')",
+        );
+        check("SELECT provider_type='claude_oauth' FROM supplier_models WHERE model='only'");
+        check("SELECT count(*)=3 FROM supplier_model_usage");
+        check(
+            "SELECT requests=8 FROM supplier_model_usage WHERE supplier='claude_oauth' AND day=1",
+        );
+        check(
+            "SELECT requests=7 FROM supplier_model_usage WHERE supplier='claude_oauth' AND day=2",
+        );
+        check("SELECT count(*)=3 FROM supplier_model_prices");
+        check(
+            "SELECT revision=2 FROM supplier_model_prices WHERE supplier='claude_oauth' AND model='only'",
+        );
+        check("SELECT count(*)=7 FROM supplier_price_history");
+        check(
+            "SELECT count(*)=2 FROM supplier_price_history WHERE supplier='claude_oauth' AND model='only'",
+        );
+        check("SELECT count(*)=2 FROM supplier_price_history h JOIN model_price_catalog p ON p.price_key=h.tariff_key
+            WHERE h.supplier='official_oauth' AND h.until_sec=p.effective_to AND h.until_sec>h.from_sec");
+        let after = crate::model_price_catalog::load(&c, started).unwrap();
+        for (model, original) in [("only", "official_oauth"), ("both", "claude_oauth")] {
+            let price = after
+                .supplier_price("claude_oauth", model, started)
+                .unwrap();
+            assert_eq!(Some(price), before.supplier_price(original, model, started));
+        }
+        assert!(after.choice("claude_oauth", "auto", started).is_none());
+        c.execute(
+            "UPDATE share_request_logs SET input_tokens=5 WHERE request_id='recent'",
+            [],
+        )
+        .unwrap();
+        check("SELECT dirty=1 FROM share_protection");
+        check("SELECT count(*)=1 FROM share_usage_dirty_hours");
+    }
+
+    #[test]
+    fn migration_237_without_legacy_keys_changes_no_rows() {
+        let c = memory_connection();
+        install_schema_through(&c, 236);
+        c.execute(
+            "INSERT INTO supplier_model_usage VALUES('claude_oauth','model',1,2)",
+            [],
+        )
+        .unwrap();
+        let changes = || {
+            c.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = changes();
+        c.execute_batch(MIGRATIONS.iter().find(|(v, _)| *v == 237).unwrap().1)
+            .unwrap();
+        assert_eq!(changes(), before);
+    }
+
+    #[test]
+    fn token_conversations_backfill_retained_orders_by_buyer_utc_day_and_key() {
+        let c = memory_connection();
+        install_schema_through(&c, 237);
         c.execute_batch("INSERT INTO market_wallet_holds(id,user_id,asset_code,source_kind,source_id,purpose,
             amount_units,remaining_units,status,created_at,updated_at)
             SELECT value,case when value='other' then 'b' else 'a' end,'USD','token_order',value,'generation',

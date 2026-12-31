@@ -11,6 +11,7 @@ import { Button } from "@heroui/react";
 import { ChevronDown } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { cn } from "@/lib/utils";
+import { preloadOnIntent } from "./lazy-module";
 
 export type RecordTableColumn<T> = {
   id: string;
@@ -38,6 +39,7 @@ export function ExpandableRecordTable<T>({
   rowLabel,
   columns,
   renderDetail,
+  preloadDetail,
   rowTone,
   compact,
   ariaLabel,
@@ -52,6 +54,7 @@ export function ExpandableRecordTable<T>({
   rowLabel: (row: T) => string;
   columns: RecordTableColumn<T>[];
   renderDetail: (row: T) => React.ReactNode;
+  preloadDetail?: () => void;
   rowTone?: (row: T) => RecordTone | undefined;
   compact?: boolean;
   ariaLabel: string;
@@ -140,6 +143,7 @@ export function ExpandableRecordTable<T>({
               <React.Fragment key={key}>
                 <tr
                   data-record-key={key}
+                  {...preloadOnIntent(preloadDetail)}
                   className={cn(
                     "cursor-pointer border-t border-border align-middle transition-colors hover:bg-muted/40 motion-reduce:transition-none",
                     open && "bg-muted/40",

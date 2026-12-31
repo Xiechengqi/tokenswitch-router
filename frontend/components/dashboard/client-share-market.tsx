@@ -1,30 +1,31 @@
 "use client";
-import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import { RentalQuotaPanel, RentalQuotaProvider } from "./share-market/rental-quota";
 
 import * as React from "react";
-import { Button, Modal } from "@heroui/react";
-import { Loader2, Settings2, ShoppingCart } from "lucide-react";
+import { Button } from "@heroui/react";
+import { Settings2, ShoppingCart } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
-import { useClientChat } from "@/components/chat/client-chat";
-import { MarketAccessDialog } from "@/components/common/seller-approval-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { connectHref, connectRequested, type RentalReceipt } from "@/lib/share-onboarding";
-import { ShareConnectCredentials } from "./share-connect-dialog";
-import { ShareRentalDetail, ShareRentalHeader } from "./share-market/share-rental-detail";
+import { lazyModule, preloadOnIntent } from "@/components/common/lazy-module";
+import { ShareConnectCredentials, preloadCredentials } from "./lazy-share-connect";
 import { getShareRentalOrderStatus } from "@/lib/api";
 import { closeRental, openRental } from "@/lib/rental-navigation";
-import { ClientShareOwnerManagement } from "./client-share-owner-management";
-import { useShareMarketRentalActions } from "./share-market/rental-controls";
-import { useShareSeatCheckout, type ShareCheckoutSeat } from "./share-market/share-seat-checkout";
-import { useQuotaActor } from "./share-market/seat-value-quota";
-import { formatSeatPrice, formatSeatQuota, subscriptionStatusKey } from "./share-market/market-utils";
-import { clientSeatAction, clientSeatGroups, clientShareEntryLabel, clientShareHref, getClientRentalContexts, getClientSeatContext, getClientShareEntries,
+import { clientSeatGroups, clientShareEntryLabel, getClientRentalContexts, getClientSeatContext, getClientShareEntries,
   type ClientShareEntry, type ClientShareSeatContext } from "@/lib/client-share-market";
 import { readAuthState } from "@/lib/auth";
-import { valueReadinessActor } from "@/lib/use-value-quota-readiness";
+import { useQuotaActor, valueReadinessActor } from "@/lib/use-value-quota-readiness";
 import { readShareCheckoutRecovery } from "@/lib/share-checkout-recovery";
-import type { MarketEligibility } from "@/lib/types";
+
+const seatRegions = ["clients", "market", "share-market", "client-market", "account", "other"] as const;
+const [ClientShareDialogs, preloadSeat] = lazyModule(
+  async () => (await import("./client-share-dialogs")).ClientShareDialogs,
+  { regions: seatRegions },
+);
+const [ClientShareOwnerManagement, preloadOwner] = lazyModule(
+  async () => (await import("./client-share-owner-management")).ClientShareOwnerManagement,
+  { regions: [...seatRegions, "settings"] },
+);
 
 type Selection = { shareId: string; seatId?: string; subscriptionId?: string };
 type Context = {
@@ -42,11 +43,6 @@ type Context = {
 };
 const MarketContext = React.createContext<Context | null>(null);
 const POLL_MS = 15_000;
-const SEAT_ACTION_KEYS = {
-  login: "clientShares.login", rent: "clientShares.rent", approval: "clientShares.approval",
-  occupied: "shareMarket.occupied", unavailable: "shareMarket.unavailable",
-} as const;
-
 function fromLocation(): Selection | null {
   const q = new URLSearchParams(window.location.search);
   const shareId = q.get("marketShare");
@@ -77,13 +73,10 @@ export function ClientShareMarketProvider({ children, onChanged, catalog = false
   return <ClientShareMarketSession key={`${userId}:${actor}`} catalog={catalog} actor={actor} userId={userId} onChanged={onChanged}>{children}</ClientShareMarketSession>;
 }
 
-function ClientShareMarketSession({ children, actor, userId, onChanged, catalog }: {
-  catalog: boolean;
-  children: React.ReactNode; actor: string; userId: string; onChanged: () => Promise<void> | void;
-}) {
-  const { session, passwordSettingsOpen } = useAuth();
-  const { t, locale } = useLocaleText();
-  const chat = useClientChat();
+type SessionProps = { catalog: boolean; actor: string; userId: string; onChanged: () => Promise<void> | void };
+
+function useShareSession({ actor, userId, onChanged, catalog }: SessionProps) {
+  const { passwordSettingsOpen } = useAuth();
   const registrations = React.useRef(new Map<string, number>());
   const [ids, setIds] = React.useState<string[]>([]);
   const [entries, setEntries] = React.useState(new Map<string, ClientShareEntry>());
@@ -103,7 +96,6 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const [detailPages, setDetailPages] = React.useState(1);
   const [detailError, setDetailError] = React.useState(false);
   const [detailLoading, setDetailLoading] = React.useState(false);
-  const [access, setAccess] = React.useState<(ShareCheckoutSeat & { eligibility: MarketEligibility }) | null>(null);
   const [loginWaiting, setLoginWaiting] = React.useState(false);
   const current = React.useCallback(() => actor === valueReadinessActor(), [actor]);
   const register = React.useCallback((id: string) => {
@@ -125,15 +117,16 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
     retry();
     await onChanged();
   };
-  const rentals = useShareMarketRentalActions(changed);
   const onConnect = React.useCallback((receipt: RentalReceipt) => {
     setSelection(null);
     setDetail(null);
     window.history.replaceState(window.history.state, "", connectHref(receipt.shareId, receipt.subscriptionId));
     window.dispatchEvent(new Event(connectRequested));
   }, []);
-  const checkout = useShareSeatCheckout({ recover: !catalog, onConnect, onChanged: changed, onAccessRequired: (item, eligibility) => setAccess({ ...item, eligibility }) });
-  const blocked = checkout.interactionActive || rentals.interactionActive || !!access || passwordSettingsOpen || loginWaiting;
+  const [interacting, setInteracting] = React.useState(false);
+  const blocked = interacting || passwordSettingsOpen || loginWaiting;
+  // A purchase without a receipt needs the checkout even on a plain home URL.
+  const [pendingOrder] = React.useState(() => !catalog && !!userId && !!readShareCheckoutRecovery(userId + ":" + actor)?.pending);
 
   React.useEffect(() => {
     let lookup: AbortController | undefined;
@@ -233,20 +226,6 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
       .finally(() => { if (!controller.signal.aborted && current()) setDetailLoading(false); });
     return () => controller.abort();
   }, [shareId, selectedSub, detailPages, tick, userId, current, ownerMode, waitingForEntry]);
-  // Restore only a non-sensitive top-up draft; always obtain a fresh quote,
-  // and never submit merely because a return link was opened.
-  const restored = React.useRef("");
-  React.useEffect(() => {
-    if (catalog || !userId || !detail?.listing || detailLoading || detailError || blocked || !selection?.seatId) return;
-    const recovery = readShareCheckoutRecovery(`${userId}:${actor}`);
-    const draft = recovery?.draft;
-    const seat = detail.listing.seats.find(s => s.id === selection.seatId);
-    const key = `${detail.shareId}:${seat?.id}`;
-    if (!recovery?.pending && draft?.shareId === detail.shareId && draft.seatId === seat?.id && seat?.canRent && restored.current !== key) {
-      restored.current = key;
-      void checkout.open({ listing: detail.listing, seat });
-    }
-  }, [catalog, userId, actor, detail, selection, detailLoading, detailError, blocked, checkout]);
   const open = (next: Selection) => {
     if (!current() || blocked) return;
     setLinkError(false);
@@ -263,21 +242,6 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
     if (catalog && selectedSub) closeRental("subscriptionId");
     else replaceSelection(null);
   };
-  const showRental = (id: string, seatId: string) => {
-    if (!selection) return;
-    const next = { ...selection, subscriptionId: id, seatId };
-    setSelection(next); replaceSelection(next);
-  };
-  const trigger = (item: ShareCheckoutSeat) => {
-    checkout.setError("");
-    if (!userId) {
-      const next = { shareId: item.listing.shareId, seatId: item.seat.id };
-      setSelection(next); replaceSelection(next); setLoginWaiting(true);
-      window.dispatchEvent(new CustomEvent("router-open-login"));
-    } else if (clientSeatAction(item.seat, true) === "approval") {
-      setAccess({ ...item, eligibility: item.seat.eligibility });
-    } else if (item.seat.canRent && !detailError) void checkout.open(item);
-  };
   const groups = detail ? clientSeatGroups(detail) : null;
   const requestedSub = detail?.subscriptions.find(s => s.id === selectedSub);
   const sub = requestedSub ?? (!selectedSub && groups?.mine.length === 1 ? groups.mine[0] : undefined);
@@ -285,8 +249,24 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
   const entryMap = new Map([...recovery.map(e => [e.shareId, e] as const), ...entries]);
   const state = detail?.resourceState;
   const viewingRental = !!selectedSub || ownLive || !!sub || entryMap.get(shareId ?? "")?.entryKind === "rental";
-  return <MarketContext.Provider value={{ entries: entryMap, revision: tick, recovery, recoveryError, summaryError, more, loading, loadMore: () => setPages(n => n + 1), retry, register, open }}>
-    <RentalQuotaProvider enabled={!!userId && (catalog || viewingRental || Array.from(entryMap.values()).some(entry => entry.entryKind === "rental"))} revision={tick}>
+  const context = { entries: entryMap, revision: tick, recovery, recoveryError, summaryError, more, loading, loadMore: () => setPages(n => n + 1), retry, register, open };
+  const quota = !!userId && (catalog || viewingRental || Array.from(entryMap.values()).some(entry => entry.entryKind === "rental"));
+  const dialogs = {
+    actor, userId, catalog, selection, setSelection, replaceSelection, setLoginWaiting, setInteracting,
+    detail, detailLoading, detailError, setDetailPages, waitingForEntry, viewingRental, groups, requestedSub, sub,
+    loginWaiting, passwordSettingsOpen, current, changed, onConnect, close, retry, state, shareId, ownLive, entryMap, ownerMode,
+  };
+  return { context, quota, dialogs, blocked, linkError, retryLookup, setLinkError, pendingOrder, interacting };
+}
+
+export type ClientShareDialogProps = ReturnType<typeof useShareSession>["dialogs"];
+
+function ClientShareMarketSession({ children, ...props }: SessionProps & { children: React.ReactNode }) {
+  const { t } = useLocaleText();
+  const { context, quota, dialogs, blocked, linkError, retryLookup, setLinkError, pendingOrder, interacting } = useShareSession(props);
+  const { ownerMode, selection, current, actor, close, changed } = dialogs;
+  return <MarketContext.Provider value={context}>
+    <RentalQuotaProvider enabled={quota} revision={context.revision}>
     {linkError && <div role="alert" className="flex items-center gap-2 text-sm text-danger">
       {t("clientRentals.detailError")}
       <Button size="sm" variant="outline" onPress={retryLookup}>{t("common.retry")}</Button>
@@ -294,47 +274,7 @@ function ClientShareMarketSession({ children, actor, userId, onChanged, catalog 
     </div>}
     {children}
     {ownerMode && selection && !blocked && current() ? <ClientShareOwnerManagement key={`${actor}:${selection.shareId}`} shareId={selection.shareId} actor={actor} onClose={close} onChanged={changed} /> : null}
-    <Modal.Backdrop isOpen={!!selection && !ownerMode && !blocked && current()} onOpenChange={value => !value && close()}>
-      <Modal.Container placement="center">
-        <Modal.Dialog className="light flex max-h-[calc(100dvh-1rem)] w-[min(560px,calc(100vw-1rem))] max-w-none flex-col overflow-hidden !bg-white !p-0 !text-slate-900">
-          <Modal.CloseTrigger />
-          <Modal.Header className="shrink-0 border-b border-slate-200 !px-4 !py-4 sm:!px-5">
-            {sub ? <ShareRentalHeader subscription={sub} /> : <div className="min-w-0 pr-11"><Modal.Heading>{t(viewingRental ? "shareMarket.workspace.rentals" : "clientShares.title")}</Modal.Heading><p className="mt-1 break-all text-xs text-slate-600">{detail?.listing?.shareName || entryMap.get(shareId ?? "")?.subdomain || shareId}</p></div>}
-          </Modal.Header>
-          <Modal.Body className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto !px-4 !py-4 sm:!px-5">
-            {(detailLoading || waitingForEntry) && !sub && !groups ? <p role="status" className="flex gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />{t("common.loading")}</p> : null}
-            {detailError || checkout.error || rentals.error ? <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-900">
-              <span className="min-w-0 break-words">{detailError ? t("clientShares.loadError") : checkout.error || rentals.error}</span>
-              {detailError ? <Button size="sm" variant="outline" className="h-9 shrink-0" onPress={retry}>{t("common.retry")}</Button> : null}
-            </div> : null}
-            {state && state !== "listed" ? <p className="text-xs text-muted-foreground">{t(state === "missing" ? "clientShares.missing" : "clientShares.unlisted")}</p> : null}
-            {sub ? <ShareRentalDetail key={sub.id} showHistory={!catalog} subscription={sub} busy={detailError || rentals.busyId === sub.id} {...(!detailError ? rentals.rowActions(sub) : {})} onChanged={changed} /> : groups ? <>
-              {groups.mine.length ? <section className="grid gap-2"><h3 className="text-sm font-semibold">{t("clientShares.mine")}</h3>{groups.mine.map(s => <Button key={s.id} variant="outline" className="min-h-11 justify-between whitespace-normal" onPress={() => showRental(s.id, s.seatId)}><span>#{s.seatPosition}</span><span>{t(subscriptionStatusKey(s.status) ?? "shareMarket.unavailable")}</span></Button>)}</section> : null}
-              {!ownLive && detail?.listing && !detail.listing.isOwner && <SellerRequestNotice />}
-              {!ownLive && detail?.listing ? <>{[["clientShares.available", groups.available], ["clientShares.occupied", groups.occupied]].map(([heading, items]) => {
-                const seats = items as typeof groups.available;
-                return seats.length ? <section key={heading as string} className="grid gap-2"><h3 className="text-sm font-semibold">{t(heading as "clientShares.available")}</h3>{seats.map(seat => {
-                  const action = clientSeatAction(seat, !!userId);
-                  const canAct = !ownLive && !detailError && ["login", "rent", "approval"].includes(action);
-                  return <div key={seat.id} data-client-share-seat={seat.id} className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
-                    <div className="min-w-0"><p className="text-sm font-medium">#{seat.position} · {formatSeatPrice(seat, locale, t("shareMarket.free"), t("market.day"))}</p><p className="mt-1 break-words text-xs text-muted-foreground">{formatSeatQuota(seat, locale, t("common.unlimited"), p => t(`shareMarket.period.${p}`), amount => t("shareMarket.quota.usdAmount", { amount }))}</p></div>
-                    <Button size="sm" variant="primary" isDisabled={!canAct} onPress={() => detail?.listing && trigger({ listing: detail.listing, seat })}>{t(SEAT_ACTION_KEYS[action])}</Button>
-                  </div>;
-                })}</section> : null;
-              })}</> : null}
-              {!ownLive && groups.history.length ? <section className="grid gap-2"><h3 className="text-sm font-semibold">{t("clientShares.history")}</h3>{groups.history.map(s => <Button key={s.id} variant="outline" className="min-h-11 justify-between whitespace-normal" onPress={() => showRental(s.id, s.seatId)}><span>#{s.seatPosition}</span><span>{t("clientShares.settlement")}</span></Button>)}</section> : null}
-              {!groups.mine.length && !groups.available.length && !groups.occupied.length && !groups.history.length && !detailLoading ? <p className="text-sm text-muted-foreground">{t("clientShares.empty")}</p> : null}
-              {detail?.nextCursor ? <Button variant="outline" onPress={() => setDetailPages(n => n + 1)}>{t("clientShares.more")}</Button> : null}
-            </> : null}
-          </Modal.Body>
-          {!catalog && requestedSub && groups?.mine.length !== 1 ? <Modal.Footer className="shrink-0 justify-start border-t border-slate-200 !px-4 !py-3 sm:!px-5">
-            <Button size="sm" variant="ghost" className="h-9" onPress={() => { const next = { shareId: shareId! }; setSelection(next); replaceSelection(next); }}>{t("clientShares.previous")}</Button>
-          </Modal.Footer> : null}
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
-    {checkout.dialog}{rentals.dialog}
-    <MarketAccessDialog key={access?.seat.id ?? "none"} open={!!access && current()} product="share" ownerEmail={access?.listing.ownerEmail ?? ""} buyerEmail={session?.user?.email ?? ""} targetKind="share_seat" targetId={access?.seat.id ?? ""} eligibility={access?.eligibility ?? { allowed: false, status: "access_required" }} onOpenChange={value => !value && setAccess(null)} onOpenChat={() => access ? chat.openClientChat(access.listing.installationId) : undefined} onRequestChanged={changed} />
+    {((selection && !ownerMode) || interacting || pendingOrder) && <ClientShareDialogs {...dialogs} />}
     </RentalQuotaProvider>
   </MarketContext.Provider>;
 }
@@ -349,11 +289,12 @@ export function ClientShareMarketEntryButton({ shareId }: { shareId: string }) {
   const rental = entry.entryKind === "rental";
   const Icon = rental || entry.entryKind === "manage" ? Settings2 : ShoppingCart;
   return <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5" data-no-row-drawer>
-    {rental && <RentalQuotaPanel shareId={shareId} onManage={() => context?.open({ shareId })} />}
+    {rental && <RentalQuotaPanel shareId={shareId} preloadManage={preloadSeat} onManage={() => context?.open({ shareId })} />}
     {rental && entry.rentalState && entry.rentalState !== "ready" && <span className="text-xs text-amber-800">
       {t(entry.rentalState === "pending" ? "onboard.sync" : "shareRent.receipt.inactive")}
     </span>}
     <button type="button" data-no-row-drawer aria-haspopup="dialog"
+      {...preloadOnIntent(entry.entryKind === "manage" ? preloadOwner : preloadSeat)}
       className="inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-xs font-semibold text-primary hover:bg-primary/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onClick={event => { event.stopPropagation(); context?.open({ shareId }); }}>
       <Icon className="size-3.5" />{t(rental ? "onboard.manage" : clientShareEntryLabel(entry.entryKind))}
@@ -368,6 +309,7 @@ export function useCatalogRentals() {
     entries,
     revision: context.revision,
     open: context.open,
+    preload: preloadSeat,
     loading: context.loading,
     failed: context.recoveryError,
     retry: context.retry,
@@ -388,8 +330,8 @@ function RecoveryCard({ entry, open }: { entry: ClientShareEntry; open: Context[
       </p>
     </div>
     <div className="flex flex-wrap gap-2">
-      {address && <Button variant="primary" size="sm" aria-expanded={expanded} onPress={() => setExpanded(!expanded)}>{t("dashboard.connectAction")}</Button>}
-      <Button variant="outline" size="sm" onPress={() => open({ shareId: entry.shareId })}>{t(clientShareEntryLabel(entry.entryKind))}</Button>
+      {address && <Button variant="primary" size="sm" aria-expanded={expanded} {...preloadOnIntent(preloadCredentials)} onPress={() => setExpanded(!expanded)}>{t("dashboard.connectAction")}</Button>}
+      <Button variant="outline" size="sm" {...preloadOnIntent(entry.entryKind === "manage" ? preloadOwner : preloadSeat)} onPress={() => open({ shareId: entry.shareId })}>{t(clientShareEntryLabel(entry.entryKind))}</Button>
     </div>
     {address && expanded && <ShareConnectCredentials shareId={entry.shareId} subdomain={address} />}
   </article>;

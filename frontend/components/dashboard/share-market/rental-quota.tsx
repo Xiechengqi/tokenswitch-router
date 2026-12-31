@@ -9,7 +9,8 @@ import { Button } from "@heroui/react";
 import { ArrowLeftRight, Check, History, Loader2, Plus, RefreshCw, Zap } from "lucide-react";
 import { DetailDisclosure, DetailRow } from "@/components/common/detail-rows";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { InPlaceTopup } from "@/components/market/in-place-topup";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { InPlaceTopup, preloadTopup } from "@/components/market/lazy-in-place-topup";
 import { ApiError, changeShareRental, shareRentalQuotas } from "@/lib/api";
 import { trialHours } from "@/lib/client-checkout";
 import type { MessageKey } from "@/lib/i18n";
@@ -231,7 +232,7 @@ function ChangeConfirm({ change }: { change: RentalChange }) {
       <div className="flex justify-end gap-2">
         <Button variant="ghost" size="sm" className="h-9" isDisabled={busy || charging} onPress={change.cancel}>{t("common.cancel")}</Button>
         {funding ? null : (
-          <Button size="sm" className="h-9" variant="primary" isDisabled={busy} onPress={() => void change.submit()}>
+          <Button size="sm" className="h-9" variant="primary" isDisabled={busy} {...preloadOnIntent(preloadTopup)} onPress={() => void change.submit()}>
             {busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
             {t("rental.confirm")}
           </Button>
@@ -246,11 +247,12 @@ function meterTone(q: RentalQuota): RentalTone {
 }
 
 /** Compact balance for a Share card. Buying and switching plans live in the rental dialog. */
-export function RentalQuotaPanel({ shareId, lease, onManage }: {
+export function RentalQuotaPanel({ shareId, lease, onManage, preloadManage }: {
   shareId: string;
   lease?: ShareMarketSubscription;
   /** Opens the rental dialog, offered only when the allowance is running out. */
   onManage?: () => void;
+  preloadManage?: () => void;
 }) {
   const { locale, t } = useLocaleText();
   const { q, failed, refresh } = useRentalQuota(shareId, lease?.id);
@@ -295,7 +297,7 @@ export function RentalQuotaPanel({ shareId, lease, onManage }: {
         </>
       ) : null}
       {canAdd && onManage ? (
-        <Button size="sm" variant="outline" className="h-9 w-full" onPress={onManage}>
+        <Button size="sm" variant="outline" className="h-9 w-full" {...preloadOnIntent(preloadManage)} onPress={onManage}>
           <Plus aria-hidden className="size-3.5" />{t("rental.addon.title")}
         </Button>
       ) : null}

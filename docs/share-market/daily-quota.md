@@ -330,6 +330,15 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 选购接口的 `soldParts` 只有每份的额度，不含买家身份。`uptimeDays` 是最近 7 个 24 小时的可用率（千分比），观察不足 1 小时为 `null`。
 
+### 我的订阅
+
+只有一份进行中的订阅时，正式卡默认展开。有两份或更多时，正式卡默认收起，拼团订阅也一样。试用计入份数，卡片始终展开，「联系卖家」和「正式购买」放在一起。点「详情」或「收起」只改变这张卡，轮询刷新保留选择，离开页面后不保存。
+
+- 收起时保留连接、调整额度或续订操作和全部提醒。额度条旁显示今天还剩多少、多久后重置。整租显示今天用量和账号上限。
+- 下方列出下期日期、天数和金额。待确认时改为提示确认，不续订时写明原因。有余额缺口、本期退款或近 7 天中断时一并列出。未处理完的申诉和额度建议仍可操作。
+- 点「详情」查看联网搜索、请求表现、按量设置、本期信息、已处理的申诉、排队统计和每日用量。通知或邮件中的 `?view=mine&daily=<id>` 会展开对应的正式卡，买家仍可收起。
+- 只有展开或列表里有 `latestClaim` 时才查询 `GET /v1/share-daily/me/subscriptions/:id`，每 60 秒刷新。即使最新申诉已处理，也要检查更早的申诉是否仍在等待处理。
+
 ### 挂售页
 
 有挂售时，「买家反馈」下方显示四个数。筛选和搜索都不改变合计。
@@ -390,7 +399,7 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 ### 每日用量
 
-在「我的订阅」选有用量的一天，点「花在哪了」查看各模型用量和最近、最贵的各 20 条请求。单次用量达到当天的 25% 时会单独标出。今天额度用到 80% 或用完时自动展开，提醒里的「看花在哪了」会定位到今天。收起后不再查询。
+在「我的订阅」展开卡片，选有用量的一天，点「花在哪了」查看各模型用量和最近、最贵的各 20 条请求。单次用量达到当天的 25% 时会单独标出。今天额度用到 80% 或用完时，展开的卡片默认显示今天的用量明细。点提醒里的「看花在哪了」或打开带 `adjust=usage` 的链接，会展开卡片并滚到今天的用量。收起卡片会清除选中的日期，再次展开不会自动滚动。
 
 `GET /v1/share-daily/me/subscriptions/:id/usage?day=<UTC 日序号>` 只返回买家本人在该订阅生效期间的请求，整租也只展示租客本人。以 Client 计量为准，未定价的模型不占额度。超过一美分的未匹配用量会单列，日志过期后只保留总量。
 
@@ -418,13 +427,13 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 按日购买、整租和试用生效后，点「接入工具」（Connect a tool）即可复制配置。也可以从「我的订阅」的「连接」（Connect）进入。模型和密钥的填写规则见[账户市场接入步骤](../market/account-market-ux.md#接入工具)。
 
 1. 选好工具，点一次「生成 Key 并复制」即可。直连只允许这份 Share，统一地址默认允许全部 Share，包括以后购买的。新 Key 以工具命名，完整内容只显示这一次。也可点「用已有的 Key」粘贴一把可用的 Key，再复制完整配置。「测试连接」用当前登录身份，无需管理 Key。
-2. 给同事使用时，在订阅卡片点「给同事一把 Key」。页面已选好这份 Share，填名字和每天上限，再确认创建。可在「账户 → 安全」修改、设到期时间或单独停用。
+2. 给同事使用时，先展开订阅卡片，再点「给同事一把 Key」。页面已选好这份 Share，填名字和每天上限，再确认创建。可在「账户 → 安全」修改、设到期时间或单独停用。
 3. 每把 Key 的每天上限按官方价美元累计，UTC 00:00 重置。请求结束后才计入，用量可能略超上限。各 Key 共用账号的 Share 额度，没有单独预留。设了上限的 Key 只用订阅额度，不会按量继续。达到上限返回 429 和重置时间，工具应停止自动重试。其他 Key 可照常使用。
 4. 超出可用范围时，直连返回 403，统一地址跳过该 Share，整条队列都被排除时也返回 403。模型目录只显示可用模型。停用或到期后，下一次请求返回 401，已连接的 WebSocket 每轮都检查。
 
 **Connect a tool** · Click **Generate and copy key** once. A direct key works for this Share. A gateway key covers all current and future Shares by default. Save the key now or paste one under **Use an existing key**. Copy the complete configuration. Connection tests use your login.
 
-**Give a colleague a key** · Start from the subscription card. Enter a name and daily limit for the selected Share. Manage or disable the key under **Account → Security**. All keys share your quota. Usage at official USD prices posts after requests finish, so the daily limit can be slightly exceeded. Keys with daily limits never switch to pay-as-you-go. If the subscription quota runs out or the seller goes offline, direct calls return 403. A 429 includes the reset time at 00:00 UTC. Stop automatic retries. Other keys keep working. Direct access outside the selected Shares returns 403. The gateway skips those Shares and returns 403 if none remain. Disabled or expired keys return 401 on the next request, including the next WebSocket turn.
+**Give a colleague a key** · If the subscription card is collapsed, select **Details** first. Enter a name and daily limit for the selected Share. Manage or disable the key under **Account → Security**. All keys share your quota. Usage at official USD prices posts after requests finish, so the daily limit can be slightly exceeded. Keys with daily limits never switch to pay-as-you-go. If the subscription quota runs out or the seller goes offline, direct calls return 403. A 429 includes the reset time at 00:00 UTC. Stop automatic retries. Other keys keep working. Direct access outside the selected Shares returns 403. The gateway skips those Shares and returns 403 if none remain. Disabled or expired keys return 401 on the next request, including the next WebSocket turn.
 
 **统一地址和直连**
 

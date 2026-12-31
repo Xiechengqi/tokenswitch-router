@@ -39,10 +39,11 @@ import {
   shareOutputThroughput,
   resolveShareAppRuntime,
   shareDisplayTitle,
+  shareEditPendingLabel,
   shareExpiryProgress,
   expiryTitle,
   type CoreShareApp,
-} from "@/components/dashboard/data-tables";
+} from "@/components/dashboard/share-dashboard-utils";
 import type { ShareRequestLog, ShareView } from "@/lib/types";
 import {
   cn,
@@ -59,7 +60,6 @@ import {
   shareEnabledApps,
   SHARE_APP_LABELS,
 } from "@/lib/share-app";
-import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";

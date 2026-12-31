@@ -3,7 +3,8 @@
 import { toast } from "@heroui/react";
 import { CircleX, Clock3, Loader2, Rocket } from "lucide-react";
 import * as React from "react";
-import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ConfirmAlertDialog, preloadConfirm } from "@/components/common/lazy-confirm-dialog";
+import { preloadOnIntent } from "@/components/common/lazy-module";
 import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
@@ -453,7 +454,7 @@ export function useClientUpgrade({ installationId, leased, upgradeTarget, canIns
   const attention = state.phase === "starting" || state.phase === "running" || state.phase === "failed"
     || (state.phase === "recovering" && state.recoveryReason === "start") || !!state.statusUnavailable;
 
-  const dialog = (
+  const dialog = confirmOpen && (
     <ConfirmAlertDialog
       open={confirmOpen}
       title={t("dashboard.clientUpgradeConfirmTitle")}
@@ -503,6 +504,7 @@ export function ClientUpgradeControl(props: ClientUpgradeInput) {
         aria-busy={upgrade.locked || undefined}
         title={upgrade.errorMessage}
         disabled={upgrade.disabled}
+        {...preloadOnIntent(preloadConfirm)}
         onClick={(event) => {
           event.stopPropagation();
           upgrade.request();
