@@ -381,7 +381,7 @@ export function Routes({ version }: { version: number }) {
           </DetailRows>
         </>
       ) : view === "table" ? (
-        <RouteTables scope="site" version={version} live={live} />
+        <RouteTables version={version} live={live} />
       ) : (
         <Affinity view={view} range={range} live={live} version={version} trace={trace} />
       )}

@@ -612,6 +612,9 @@ try {
             open: false,
             nextTransitionMs: expiry - 3600000,
           },
+          ...(sellerRoutes ? Object.fromEntries(["share-a", "share-c", "share-d", "share-e", "share-f"].map((id) => [id, {
+            scheduleRevision: 1, plan: { mode: "always" }, windows: [], open: true, confirmed: id < "share-d",
+          }])) : {}),
         },
         items: [
           {
@@ -629,6 +632,20 @@ try {
             grantRevision: 0,
             passthrough: false,
           },
+          // Shares beside it: two in the order, one that could sell too, and two that cannot.
+          ...(sellerRoutes ? [
+            ["share-a", "gpt-6.1-fixture", "quota", { authorized: true, selected: true, eligible: true }],
+            ["share-a", "gpt-6.1-other", "eligible", { authorized: true, eligible: true }],
+            ["share-c", "gpt-6.1-fixture", "personal_only", { authorized: true, selected: true }],
+            ["share-d", "gpt-6.1-fixture", "eligible", { eligible: true, available: true, requests7d: 7 }],
+            ["share-e", "gpt-6.1-fixture", "rental", {}],
+            ["share-f", undefined, "verification_required", {}],
+          ] : []).map(([shareId, model, reason, patch]) => ({
+            shareId, model, reason, subdomain: routeNames[shareId] ?? shareId + "--home", name: "", api: "responses", supplier: "openrouter",
+            providerType: "openrouter", quote: shareId, coefficientPpm: 100000, eligible: false, selected: false,
+            available: false, authorized: false, defaultExpiresAt: expiry, configRevision: 1, grantRevision: 0,
+            passthrough: false, policy: patch.authorized ? { parallelLimit: 3, tokenPeriod: "lifetime" } : undefined, ...patch,
+          })),
         ],
       });
     if (ledger && pathname === "/v1/token-market/me/orders") {
@@ -1155,7 +1172,7 @@ try {
   await page.goto("https://fixture.test/token-market/?view=selling&share=share-1");
   await connection.getByText("挂售设置", { exact: true }).waitFor();
   assert.equal(hours, undefined);
-  await page.getByText("等待时段", { exact: true }).waitFor();
+  await page.getByText("等待时段", { exact: true }).first().waitFor();
   await connection.getByText(/^接单时段 /).click();
   await connection.getByRole("button", { name: "全天", exact: true }).click();
   await connection.getByRole("button", { name: "保存", exact: true }).click();
@@ -1163,9 +1180,34 @@ try {
   assert.deepEqual(hours.scheduleEdit, { expectedScheduleRevision: 2, plan: { mode: "always" } });
   assert.equal(hours.policy, undefined);
   // A seller arranges their own Shares, and sees only how many others there are.
-  const mine = page.getByRole("region", { name: /^接单顺序/ });
-  const ownQueue = mine.getByRole("list", { name: "GPT-6.1 Fixture 的接单顺序" }).getByRole("listitem");
-  assert.match(await ownQueue.nth(1).innerText(), /3\/3[^]*gamma--home[^]*只给自己用/);
+  const mine = page.getByRole("region", { name: /^Share 路由表/ });
+  const entry = (name) => mine.getByRole("navigation", { name: "模型" }).getByRole("button", { name });
+  // What waits for the seller comes first. Models follow, then the Shares that are not listed.
+  assert.match(
+    (await mine.getByRole("navigation", { name: "模型" }).getByRole("button").allInnerTexts()).join("\n"),
+    /^需要处理[^]*\nGPT-6\.1 Fixture[^]*\nfixture[^]*\n可挂售[^]*\n暂不可挂售/,
+  );
+  assert.match(await entry(/^需要处理/).innerText(), /只给自己用[^]*1/);
+  await entry(/^暂不可挂售/).click();
+  assert.match(await mine.getByRole("listitem").filter({ hasText: "share-f--home" }).innerText(), /待核验[^]*申请核验/);
+  assert.match(await entry(/^GPT-6\.1 Fixture/).innerText(), /1 \/ 3[^]*可挂售 1/);
+  await entry(/^GPT-6\.1 Fixture/).click();
+  const ownQueue = mine.getByRole("list", { name: "GPT-6.1 Fixture 的接单顺序" }).locator(":scope > li");
+  assert.match(await ownQueue.nth(0).innerText(), /1\/3[^]*alpha--home[^]*到手 0\.9 折[^]*上游限流[^]*今日净收益[^]*额度 不限[^]*挂售设置/);
+  assert.match(await ownQueue.nth(1).innerText(), /3\/3[^]*gamma--home[^]*到手 1\.8 折[^]*只给自己用[^]*关闭「先只给自己用」/);
+  // Listing and unlisting happen in the same place.
+  const ready = mine.getByRole("region", { name: /^可挂售/ }).getByRole("listitem");
+  assert.match(await ready.innerText(), /share-d--home[^]*7 次请求[^]*设置并挂售/);
+  assert.match(await mine.getByRole("region", { name: /^暂不可挂售/ }).innerText(), /share-e--home[^]*出租中/);
+  await ready.getByRole("button", { name: "设置并挂售" }).click();
+  await connection.getByText("share-d--home").waitFor();
+  await page.keyboard.press("Escape");
+  await connection.waitFor({ state: "hidden" });
+  await ownQueue.nth(0).getByRole("button", { name: /^挂售详情/ }).click();
+  await ownQueue.nth(0).getByRole("button", { name: "下架" }).click();
+  await connection.getByRole("button", { name: "确认下架" }).waitFor();
+  await page.keyboard.press("Escape");
+  await connection.waitFor({ state: "hidden" });
   await mine.getByText("你的 2 个").waitFor();
   await mine.getByText("全市场 1 / 3 个可接单").waitFor();
   assert.equal(await mine.getByText("beta--home").count(), 0);
@@ -1177,7 +1219,7 @@ try {
   const first = listed;
   ended = true;
   await page.reload();
-  await page.getByText("已自动下架", { exact: true }).waitFor();
+  await page.getByText("已自动下架", { exact: true }).first().waitFor();
   await button("重新挂售").click();
   await connection.locator("summary", { hasText: "不自动下架" }).waitFor();
   await connection.getByRole("button", { name: "重新挂售", exact: true }).click();

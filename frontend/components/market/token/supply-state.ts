@@ -115,10 +115,12 @@ export function offerPrice(w: Words, ppm: number, fee: number, change?: OfferCha
   return price + w(`（${day}前 ${before}）`, ` (${before} before ${day})`);
 }
 
-/** One line per price move. A change of a whole source names its models together. */
-export function listingChanges(w: Words, s: Supply, fee: number) {
+/** One line per price move. A change of a whole source names its models together.
+ * `stops`: only what the site no longer sells, for a row that shows its own price. */
+export function listingChanges(w: Words, s: Supply, fee: number, stops = false) {
   const groups = new Map<string, { change: OfferChange; models: Set<string> }>();
   for (const change of recentOffers(s)) {
+    if (stops && change.toPpm !== null) continue;
     const key = change.toPpm === null ? "stopped" : offerPrice(w, change.toPpm, fee, change);
     const group = groups.get(key) ?? { change, models: new Set<string>() };
     group.models.add(modelName(change.model));
@@ -134,7 +136,7 @@ export function listingChanges(w: Words, s: Supply, fee: number) {
       ? w(`站长已停售 ${text}`, `The site admin stopped sales of ${text}`)
       : text + " · " + price;
   });
-  for (const [model, change] of Object.entries(officialOffers(s) ?? {})) {
+  for (const [model, change] of stops ? [] : Object.entries(officialOffers(s) ?? {})) {
     const text = officialPriceText(w, change, s.serverNowMs);
     if (text) lines.push(modelName(model) + " · " + text);
   }
