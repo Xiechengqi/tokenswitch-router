@@ -332,6 +332,10 @@ try {
         contentEn: "",
         contentZhCn: "",
       });
+    if (path === "/v1/me/secret-protection")
+      return json(route, { block: false, items: [] });
+    if (path === "/v1/market-guide")
+      return json(route, { families: [], client: null });
     if (path.endsWith("inbox-summary"))
       return json(route, { pendingRequests: 0 });
     if (path.endsWith("/rooms"))
