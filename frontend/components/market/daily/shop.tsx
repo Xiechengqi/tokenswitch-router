@@ -13,7 +13,6 @@ import { useBarHeight } from "@/components/layout/app-bars";
 import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
-import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { MaintenanceLine, maintenanceText } from "@/components/market/maintenance";
 import { Empty, field, heading } from "@/components/market/token/common";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
@@ -24,11 +23,12 @@ import { LimitLine, LimitWindows } from "./limits";
 import { Block, DailyBuyer, WorkTime, choice, chosen, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords } from "./common";
 import { dayAdvice } from "./guidance";
 import { BuyerAccess } from "./access";
+import { EmptyShop } from "./empty-shop";
 import { SellerNamed, SellerNotice } from "./custom-source";
 import { accessMessage, limitWarning, shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
-import { compactSpeed, mobileStats, shopReminder } from "./shop-summary";
+import { compactSpeed, isEmptyShop, mobileStats, shareAlertCriteria, shopReminder } from "./shop-summary";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { toolName, toolsFor, toolShelf, worksIn } from "./tools";
@@ -126,6 +126,8 @@ export function Shop({
   loading,
   error,
   refresh,
+  recruiting,
+  openPools,
   linkedOffer,
   wanted,
   whole,
@@ -143,6 +145,8 @@ export function Shop({
   loading: boolean;
   error?: string;
   refresh: () => void;
+  recruiting: number;
+  openPools: () => void;
   linkedOffer?: string;
   wanted: number;
   whole: boolean;
@@ -251,14 +255,29 @@ export function Shop({
   const emptyIdentity = (key: string) =>
     providerCategoryKeyLabel(key, locale) ? providerCategoryIdentity(key as Parameters<typeof providerCategoryIdentity>[0], locale) : undefined;
   const { text, suggested, warning } = dayAdvice(React.useContext(DailyBuyer).usual, wanted, w, shown, minimum);
-  // The alert watches the selected family exactly as the shop groups it:
-  // the key is the family, whatever provider types it mixes.
-  const criteria = (): AlertCriteria => {
-    const out: AlertCriteria = whole ? { whole: true } : { whole: false, dailyUsd: wanted };
-    if (selected) out.provider = selected;
-    return out;
-  };
-  const remind = <AlertButton market="share" criteria={criteria()} alerts={alerts} />;
+  const empty = isEmptyShop({ data, error });
+  const presets = PRESETS.filter((daily) => daily >= minimum);
+  const criteria = shareAlertCriteria(empty ? Math.max(wanted, minimum) : wanted, whole, selected);
+  const remind = <AlertButton market="share" criteria={criteria} alerts={alerts} />;
+  const actions = <>
+    <MyAlerts compact market="share" alerts={alerts} names={{ providerName: name }} />
+    <MarketRefreshButton busy={loading} onRefresh={refresh} />
+  </>;
+  React.useEffect(() => {
+    if (empty && !whole && wanted < minimum) want(minimum);
+  }, [empty, whole, wanted, minimum, want]);
+  if (empty) return (
+    <EmptyShop
+      {...{ criteria, name, actions, remind, recruiting, openPools }}
+      families={filterKeys.map((key) => ({ key, identity: emptyIdentity(key) }))}
+      amounts={presets.length ? presets : [minimum]}
+      change={(provider, daily) => {
+        choose(provider);
+        if (daily === undefined) rentWhole();
+        else want(daily);
+      }}
+    />
+  );
   const accountAction = (item: Item) => item.own ? (
     <span className={cn(sub, "lg:justify-self-end")}>{w("你的商品", "Yours")}</span>
   ) : item.subscriptionId ? (
@@ -308,7 +327,7 @@ export function Shop({
           </div>
           <div className="contents lg:grid lg:min-w-0 lg:gap-2">
             <div role="group" aria-label={w("常用额度", "Common amounts")} className="flex shrink-0 gap-2 lg:min-w-0 lg:flex-wrap lg:gap-1">
-              {PRESETS.filter((daily) => daily >= minimum).map((daily) => (
+              {presets.map((daily) => (
                 <button key={daily} type="button" aria-pressed={wanted === daily} className={cn(choice, wanted === daily ? chosen : other)} onClick={() => want(daily)}>
                   ${daily}
                 </button>
@@ -383,8 +402,7 @@ export function Shop({
             <option value="first">{w("首字最快", "Fastest first token")}</option>
             {whole ? null : <option value="left">{w("剩余额度从多到少", "Most quota left")}</option>}
           </select>
-          <MyAlerts compact market="share" alerts={alerts} names={{ providerName: name }} />
-          <MarketRefreshButton busy={loading} onRefresh={refresh} />
+          {actions}
         </div>
       </div>
 

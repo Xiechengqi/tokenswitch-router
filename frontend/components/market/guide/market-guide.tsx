@@ -9,7 +9,7 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { choice, chosen, other, Tag, useDaily } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
-import { priceBadge } from "@/components/market/token/pricing";
+import { tokenStat, useMarketGuide } from "./use-market-guide";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { cn } from "@/lib/utils";
@@ -42,57 +42,6 @@ function writeCollapsed(collapsed: boolean) {
   } catch {
     // The choice is only a convenience.
   }
-}
-
-function useMarketGuide() {
-  const [state, setState] = React.useState<{ data?: MarketGuideResponse; settled: boolean }>({ settled: false });
-  React.useEffect(() => {
-    let active = true;
-    let running = false;
-    let controller: AbortController | undefined;
-    const load = async () => {
-      if (running) return;
-      running = true;
-      controller = new AbortController();
-      try {
-        const response = await fetch("/v1/market-guide", { cache: "no-store", signal: controller.signal });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = (await response.json()) as MarketGuideResponse;
-        if (active) setState({ data, settled: true });
-      } catch {
-        if (active) setState((old) => ({ ...old, settled: true }));
-        // The guide keeps its last good numbers; a first failure simply shows no numbers.
-      } finally {
-        running = false;
-      }
-    };
-    const refresh = () => {
-      if (!document.hidden) void load();
-    };
-    void load();
-    const timer = window.setInterval(refresh, 30_000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-      controller?.abort();
-    };
-  }, []);
-  return state;
-}
-
-function tokenStat(guide: MarketGuideResponse | undefined, w: Words) {
-  const token = guide?.token;
-  if (!token || !token.open) return "";
-  if (token.models <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
-  const parts: string[] = [];
-  if (token.lowestPpm != null) {
-    const price = priceBadge(token.lowestPpm, w);
-    parts.push(w(price + "起", (token.lowestPpm < 1_000_000 ? "up to " : "from ") + price));
-  }
-  parts.push(w(`${token.models} 个模型可用`, token.models === 1 ? "1 model available" : `${token.models} models available`));
-  return parts.join(" · ");
 }
 
 function shareStat(guide: MarketGuideResponse | undefined, w: Words) {
