@@ -391,10 +391,10 @@ fn share_operational_evaluation(
 ) -> (OperationalSummary, ShareServiceReadiness) {
     let status = share.share_status.trim().to_ascii_lowercase();
     if status != "active" {
-        let (code, severity) = if status == "expired" {
-            ("expired", "critical")
-        } else {
-            ("manually_disabled", "info")
+        let (state, code, severity) = match status.as_str() {
+            "unavailable" => ("degraded", "settings_unreadable", "critical"),
+            "expired" => ("disabled", "expired", "critical"),
+            _ => ("disabled", "manually_disabled", "info"),
         };
         let reasons = vec![operational_reason(
             code,
@@ -406,7 +406,7 @@ fn share_operational_evaluation(
             None,
         )];
         return (
-            operational_summary("disabled", reasons.clone()),
+            operational_summary(state, reasons.clone()),
             ShareServiceReadiness::blocked(reasons),
         );
     }
@@ -9254,69 +9254,49 @@ impl AppStore {
         share_id: &str,
     ) -> Result<Option<ShareForTest>, AppError> {
         let conn = self.conn.lock().await;
-        let row = conn
-            .query_row(
-                "SELECT share_access_policy_version, COALESCE(subdomain, '-'), owner_email,
-                        COALESCE(user_grants_json, '{}'), bindings_json,
-                        enabled_claude, enabled_codex, enabled_gemini,
-                        app_runtimes_json, app_providers_json,
-                        COALESCE(grok_image_generation_enabled, 0),
-                        COALESCE(grok_image_edit_enabled, 0),
-                        COALESCE(grok_video_generation_enabled, 0), COALESCE(free_access, 0)
-                 FROM shares WHERE share_id = ?1",
-                params![share_id],
-                |row| {
-                    Ok((
-                        share_read::version(row, 0, share_id)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        parse_share_user_grants(row.get(3)?)?,
-                        parse_share_bindings(row.get(4)?)?,
-                        ShareSupport {
-                            claude: row.get::<_, i64>(5)? != 0,
-                            codex: row.get::<_, i64>(6)? != 0,
-                            gemini: row.get::<_, i64>(7)? != 0,
-                        },
-                        parse_app_runtimes(row.get(8)?)?,
-                        parse_app_providers(row.get(9)?)?,
-                        crate::models::GrokMediaPolicy {
-                            image_generation_enabled: row.get::<_, i64>(10)? != 0,
-                            image_edit_enabled: row.get::<_, i64>(11)? != 0,
-                            video_generation_enabled: row.get::<_, i64>(12)? != 0,
-                        },
-                        row.get::<_, i64>(13)? != 0,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("query share for test failed: {e}")))?;
-        let Some((
-            contract_version,
-            subdomain,
-            owner_email,
-            user_grants,
-            bindings,
-            support,
-            app_runtimes,
-            app_providers,
-            grok_media_policy,
-            free_access,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        Ok(Some(ShareForTest {
-            contract_version,
-            subdomain,
-            owner_email,
-            user_grants,
-            bindings,
-            support,
-            app_runtimes,
-            app_providers,
-            grok_media_policy,
-            free_access,
-        }))
+        conn.query_row(
+            "SELECT share_access_policy_version, bindings_json, user_grants_json, capability_policy_json,
+                    COALESCE(subdomain, '-'), owner_email, enabled_claude, enabled_codex, enabled_gemini,
+                    app_runtimes_json, app_providers_json,
+                    COALESCE(grok_image_generation_enabled, 0),
+                    COALESCE(grok_image_edit_enabled, 0),
+                    COALESCE(grok_video_generation_enabled, 0), COALESCE(free_access, 0)
+             FROM shares WHERE share_id = ?1",
+            params![share_id],
+            |row| {
+                let access = share_read::required_access(row, share_id, [0, 1, 2, 3])?;
+                let bindings = if access.bindings_unreadable {
+                    conn.prepare("SELECT app_type, provider_id FROM share_bindings WHERE share_id=?1")?
+                        .query_map(params![share_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<crate::db::Result<_>>()?
+                } else {
+                    access.bindings
+                };
+                let mut snapshot = share_read::Snapshot::new(share_id, access.version);
+                Ok(ShareForTest {
+                    contract_version: access.version,
+                    user_grants: access.grants,
+                    bindings,
+                    subdomain: row.get(4)?,
+                    owner_email: row.get(5)?,
+                    support: ShareSupport {
+                        claude: row.get(6)?,
+                        codex: row.get(7)?,
+                        gemini: row.get(8)?,
+                    },
+                    app_runtimes: snapshot.runtimes(row.get(9)?, false),
+                    app_providers: snapshot.providers(row.get(10)?),
+                    grok_media_policy: crate::models::GrokMediaPolicy {
+                        image_generation_enabled: row.get(11)?,
+                        image_edit_enabled: row.get(12)?,
+                        video_generation_enabled: row.get(13)?,
+                    },
+                    free_access: row.get(14)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::Internal(format!("query share for test failed: {e}")))
     }
 
     pub async fn recover_share_app_scheduling_after_successful_test(
@@ -26218,7 +26198,7 @@ fn read_shares(
             let access = access.unwrap_or_default();
             // Missing identity evidence must not retire a review or trigger a stop notice.
             if matches!(purpose, Purpose::Observe | Purpose::Sample(_))
-                && (access.adjusted_version || access.dropped_binding || access.bindings.is_empty())
+                && (access.adjusted_version || access.dropped_binding)
             {
                 return Ok(None);
             }
@@ -34073,10 +34053,7 @@ fn inspect_share_access(
              WHERE share_id = ?1",
             params![share_id, app_type, email],
             |row| {
-                let access = share_read::access(row, share_id, [10, 11, 2, 12])?.ok_or_else(|| {
-                    crate::db::Error::FromSqlConversionFailure(2, crate::db::types::Type::Text,
-                        "parse canonical Share user grants failed".into())
-                })?;
+                let access = share_read::required_access(row, share_id, [10, 11, 2, 12])?;
                 let target = ModelRouteTargetRow {
                     subdomain: row.get(0)?,
                     owner_email: row.get(1)?,

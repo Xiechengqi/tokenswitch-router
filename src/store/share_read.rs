@@ -268,7 +268,7 @@ pub(crate) struct Access {
     pub version: u16,
     pub(super) adjusted_version: bool,
     pub bindings: BTreeMap<String, String>,
-    bindings_unreadable: bool,
+    pub(super) bindings_unreadable: bool,
     pub(super) dropped_binding: bool,
     pub grants: BTreeMap<String, ShareUserGrant>,
     pub policy: Option<crate::share_capabilities::ShareCapabilityPolicy>,
@@ -402,6 +402,20 @@ pub(super) fn access(
         dropped_binding,
         bindings,
     }))
+}
+
+pub(super) fn required_access(
+    row: &Row<'_>,
+    id: &str,
+    columns: [usize; 4],
+) -> crate::db::Result<Access> {
+    access(row, id, columns)?.ok_or_else(|| {
+        crate::db::Error::FromSqlConversionFailure(
+            columns[2],
+            crate::db::types::Type::Text,
+            "parse canonical Share user grants failed".into(),
+        )
+    })
 }
 
 pub(crate) fn bound_access(

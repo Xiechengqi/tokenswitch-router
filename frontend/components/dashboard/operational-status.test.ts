@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { clientOfflineDeadline, summarizeShareAvailability } from "@/components/dashboard/operational-status";
+import {
+  clientOfflineDeadline,
+  operationalImpactLabel,
+  operationalReasonLabel,
+  shareOperationalSummary,
+  shareServiceReadiness,
+  summarizeShareAvailability,
+} from "@/components/dashboard/operational-status";
+import { messages, type MessageKey } from "@/lib/i18n-all";
 import type { DashboardClient, ShareView } from "@/lib/types";
 
 test("offline deadlines distinguish stopping orders from removing a Client", () => {
@@ -108,6 +116,36 @@ test("paused Shares do not become the availability denominator", () => {
   assert.equal(summary.enabledCount, 0);
   assert.equal(summary.availableCount, 0);
   assert.equal(summary.issueCount, 0);
+});
+
+test("unreadable settings count as unavailable and degraded while paused Shares stay disabled", () => {
+  const unavailable = share({ shareStatus: "unavailable", isOnline: false });
+  const paused = share({ shareId: "paused", shareStatus: "paused", isOnline: false });
+  const summary = shareOperationalSummary(unavailable);
+  const disabled = shareOperationalSummary(paused);
+  assert.equal(summary.state, "degraded");
+  assert.equal(summary.primaryReason?.code, "settings_unreadable");
+  assert.equal(summary.primaryReason?.severity, "critical");
+  assert.equal(shareServiceReadiness(unavailable).ready, false);
+  assert.equal(shareServiceReadiness(unavailable).primaryBlocker?.code, "settings_unreadable");
+  assert.equal(disabled.state, "disabled");
+  assert.equal(disabled.primaryReason?.code, "manually_disabled");
+
+  for (const [locale, reason, impact, pausedReason] of [
+    ["zh-CN", "暂时不可用", "部分设置读取失败，请求可能失败。", "已主动停用"],
+    ["en", "Temporarily unavailable", "Some settings could not be read. Requests may fail.", "Disabled intentionally"],
+  ] as const) {
+    const t = (key: MessageKey) => messages[locale][key];
+    assert.equal(operationalReasonLabel(summary.primaryReason, t), reason);
+    assert.equal(operationalImpactLabel("share", summary.primaryReason, t), impact);
+    assert.equal(operationalReasonLabel(disabled.primaryReason, t), pausedReason);
+  }
+
+  const counts = summarizeShareAvailability([unavailable, paused]);
+  assert.equal(counts.enabledCount, 1);
+  assert.equal(counts.availableCount, 0);
+  assert.equal(counts.issueCount, 1);
+  assert.equal(counts.degradedCount, 1);
 });
 
 test("legacy responses retain the previous strict operational-state fallback", () => {

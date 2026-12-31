@@ -49,6 +49,73 @@ async fn examples() -> AppStore {
     store
 }
 
+#[tokio::test]
+async fn share_for_test_recovers_bindings_and_display_fields_without_widening_access() {
+    let store = examples().await;
+    store.conn.lock().await.execute_batch(
+        r#"UPDATE shares SET bindings_json='{' WHERE share_id='sample-a';
+           UPDATE share_bindings SET provider_id='image-provider'
+             WHERE share_id='sample-a' AND app_type='codex';
+           UPDATE shares SET app_runtimes_json='{"codex":{"app":"codex","kind":"sample","quota":false}}'
+             WHERE share_id='sample-b';
+           UPDATE shares SET app_providers_json='{"codex":[{"app":"codex","id":"provider-test",
+             "name":"Sample","enabled":true,"codexImageGenerationEnabled":true,"quota":false}]}'
+             WHERE share_id='sample-c';"#,
+    ).unwrap();
+
+    let a = store.get_share_for_test("sample-a").await.unwrap().unwrap();
+    let b = store.get_share_for_test("sample-b").await.unwrap().unwrap();
+    let c = store.get_share_for_test("sample-c").await.unwrap().unwrap();
+    for share in [&a, &b, &c] {
+        assert!(share.can_test_connection(READER));
+        assert!(!share.can_test_connection("stranger@example.com"));
+    }
+    assert_eq!(a.bindings["codex"], "image-provider");
+    assert_eq!(a.bindings["claude"], "provider-test");
+    assert_eq!(b.bindings["codex"], "provider-test");
+    assert!(b.app_runtimes.codex.unwrap().quota.is_none());
+    let provider = &c.app_providers.codex[0];
+    assert_eq!(provider.id, c.bindings["codex"]);
+    assert!(
+        provider.enabled && provider.codex_image_generation_enabled && provider.quota.is_none()
+    );
+
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "DELETE FROM share_bindings WHERE share_id='sample-a';
+         UPDATE shares SET bindings_json='{}' WHERE share_id='sample-b';",
+        )
+        .unwrap();
+    for id in ["sample-a", "sample-b"] {
+        let share = store.get_share_for_test(id).await.unwrap().unwrap();
+        assert!(share.bindings.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn share_for_test_rejects_unreadable_or_unsafe_grants_even_on_a_free_share() {
+    let store = examples().await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            r#"UPDATE shares SET free_access=1, user_grants_json='{' WHERE share_id='sample-a';
+           UPDATE shares SET free_access=1, user_grants_json=json_set(user_grants_json,
+             '$."reader@example.com".policy.parallelLimit',0) WHERE share_id='sample-b';"#,
+        )
+        .unwrap();
+    for id in ["sample-a", "sample-b"] {
+        assert!(matches!(
+            store.get_share_for_test(id).await,
+            Err(AppError::Internal(_))
+        ));
+    }
+}
+
 fn stored_runtime(c: &Connection, value: &str, requests: bool) -> ShareAppRuntimes {
     c.execute(
         "UPDATE shares SET app_runtimes_json=?1 WHERE share_id='sample-b'",
@@ -318,6 +385,40 @@ async fn dashboard(store: &AppStore, viewer: &str) -> DashboardResponse {
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn unreadable_settings_block_readiness_without_reporting_a_manual_pause() {
+    let store = examples().await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET bindings_json='{' WHERE share_id='sample-a';
+         UPDATE shares SET share_status='paused' WHERE share_id='sample-b';",
+        )
+        .unwrap();
+    let dash = dashboard(&store, OWNER).await;
+    for (status, state, code, severity) in [
+        ("unavailable", "degraded", "settings_unreadable", "critical"),
+        ("paused", "disabled", "manually_disabled", "info"),
+    ] {
+        let share = dash
+            .shares
+            .iter()
+            .find(|s| s.share_status == status)
+            .unwrap();
+        let reason = share.operational_summary.primary_reason.as_ref().unwrap();
+        assert_eq!(share.operational_summary.state, state);
+        assert_eq!(reason.code, code);
+        assert_eq!(reason.severity, severity);
+        assert!(!share.service_readiness.ready);
+        assert_eq!(
+            share.service_readiness.primary_blocker.as_ref(),
+            Some(reason)
+        );
+    }
 }
 
 #[tokio::test]

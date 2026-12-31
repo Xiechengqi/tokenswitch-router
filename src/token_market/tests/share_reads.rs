@@ -127,7 +127,17 @@ async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota(
             2,
             "{update}"
         );
-        if !update.starts_with("user_grants_json") {
+        if matches!(update, "bindings_json=NULL" | "bindings_json='{}'") {
+            for items in [
+                store::observed_shares(&c, None, Some("sample-b")),
+                store::sampled_shares(&c, market, Some("sample-b"), &mut Default::default()),
+            ] {
+                assert!(
+                    matches!(items.as_deref(), Ok([(_, s)]) if s.bindings.is_empty()),
+                    "{update}"
+                );
+            }
+        } else if !update.starts_with("user_grants_json") {
             assert!(matches!(
                 store::observed_shares(&c, None, Some("sample-b")),
                 Err(e) if e.code() == Some("share_unavailable")
