@@ -109,7 +109,7 @@ async fn pending_notification_defers_removal_but_not_unlisting() {
     {
         let c = store.conn.lock().await;
         online_listing(&c, "pending", "seller", "owner@example.com");
-        insert_test_notification_event(&c, "pending", "client_offline", stale);
+        insert_test_notification_event(&c, "pending", "client_offline", Utc::now());
     }
     mark_installation_last_seen(&store, "pending", stale).await;
     let first = store.cleanup_expired_data(&config, &proxy).await.unwrap();
@@ -310,4 +310,24 @@ async fn rental_and_unsettled_terminations_keep_runtime_until_obligations_clear(
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(queued, 3);
+}
+
+#[tokio::test]
+async fn abandoned_pending_offline_event_cannot_pin_an_expired_client_forever() {
+    let (_dir, store, config) = fixture();
+    let stale = Utc::now()
+        - Duration::seconds(
+            config.client_installation_retention_secs
+                + config.client_notifications.cooldown_secs
+                + 60,
+        );
+    {
+        let c = store.conn.lock().await;
+        insert_test_notification_event(&c, "expired", "client_offline", stale);
+    }
+    let result = store
+        .cleanup_expired_data(&config, &ProxyRegistry::default())
+        .await
+        .unwrap();
+    assert_eq!(result.deleted_installations, 1);
 }

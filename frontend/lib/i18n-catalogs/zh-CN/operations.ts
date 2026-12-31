@@ -231,6 +231,7 @@ export default {
  "notifications.operatorTarget": "运维渠道",
  "notifications.pageSummary": "{count} 条记录 · 第 {page} / {pages} 页",
  "notifications.recipient": "收件人",
+ "notifications.recovered": "Client 恢复在线",
  "notifications.registered": "Client 已注册",
  "notifications.registrationOverflow": "Client 注册摘要",
  "notifications.requeue": "重新投递",

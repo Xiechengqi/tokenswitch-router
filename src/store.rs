@@ -107,11 +107,12 @@ use crate::namespace::{
 };
 use crate::notification_channels::{NotificationChannelId, NotificationTargets};
 use crate::notifications::{
-    BARK_MAX_BODY_BYTES, BARK_PAYLOAD_VERSION, ClientNotificationBatch, ClientNotificationClaim,
-    ClientNotificationDeliveryView, ClientNotificationPolicy, DigestEmailClient, DigestEmailData,
-    NotificationAggregateStats, NotificationReconcileStats, NotificationTemplateContext,
-    OfflineEmailData, RegistrationEmailData, RegistrationOverflowEmailData, mask_email_like_tokens,
-    mask_notification_target, render_digest_email, render_offline_email, render_registration_email,
+    BARK_MAX_BODY_BYTES, BARK_PAYLOAD_VERSION, ClientDeadline, ClientNotificationBatch,
+    ClientNotificationClaim, ClientNotificationDeliveryView, ClientNotificationPolicy,
+    ClientStatusData, DigestEmailClient, DigestEmailData, NotificationAggregateStats,
+    NotificationReconcileStats, NotificationTemplateContext, RegistrationEmailData,
+    RegistrationOverflowEmailData, mask_email_like_tokens, mask_notification_target,
+    render_client_status_email, render_digest_email, render_registration_email,
     render_registration_overflow_email,
 };
 use crate::telegram::TelegramParseMode;
@@ -1770,6 +1771,7 @@ struct PendingClientNotificationEvent {
     kind: String,
     installation_id: String,
     occurred_at: DateTime<Utc>,
+    not_before: DateTime<Utc>,
     snapshot: serde_json::Value,
     verified_owner_email: Option<String>,
     tunnel_subdomain: Option<String>,
@@ -1827,7 +1829,7 @@ impl NotificationLane {
 
     fn event_sql_predicate(self) -> &'static str {
         match self {
-            Self::Offline => "e.kind = 'client_offline'",
+            Self::Offline => "e.kind IN ('client_offline', 'client_recovered')",
             Self::Registration => "e.kind IN ('client_registered', 'client_registration_overflow')",
         }
     }
@@ -4660,40 +4662,18 @@ impl AppStore {
             match state.presence_state.as_str() {
                 "online" if last_seen.max(presence_floor) <= offline_cutoff => {
                     let episode = state.offline_episode.saturating_add(1);
-                    let event_allowed_by_cooldown =
-                        state.last_offline_event_at.is_none_or(|last| {
-                            now - last >= Duration::seconds(policy.cooldown_secs.max(1))
-                        });
-                    let event_status = if state.intentional_stop {
-                        "suppressed_intentional"
-                    } else if !policy.enabled || !policy.offline_enabled {
-                        "suppressed_disabled"
-                    } else if !event_allowed_by_cooldown {
-                        "suppressed_cooldown"
-                    } else {
-                        "pending"
-                    };
-                    let suppression_reason = match event_status {
-                        "suppressed_disabled" => Some("notifications disabled"),
-                        "suppressed_cooldown" => Some("client notification cooldown"),
-                        "suppressed_intentional" => Some("client stopped on purpose"),
-                        _ => None,
-                    };
+                    let event_status = offline_notification_status(
+                        state.intentional_stop,
+                        policy.enabled && policy.offline_enabled,
+                    );
                     let timestamp = now.to_rfc3339();
                     tx.execute(
                         "UPDATE installation_notification_state
                          SET presence_state = 'offline', offline_candidate_since = NULL,
                              offline_since = ?2, recovery_candidate_since = NULL,
-                             offline_episode = ?3,
-                             last_offline_event_at = CASE WHEN ?4 = 1 THEN ?2 ELSE last_offline_event_at END,
-                             updated_at = ?2
+                             offline_episode = ?3, updated_at = ?2
                          WHERE installation_id = ?1 AND presence_state = 'online'",
-                        params![
-                            state.installation_id,
-                            timestamp,
-                            episode,
-                            i64::from(event_status == "pending")
-                        ],
+                        params![state.installation_id, timestamp, episode],
                     )
                     .map_err(|error| {
                         AppError::Internal(format!("confirm client offline failed: {error}"))
@@ -4743,26 +4723,17 @@ impl AppStore {
                         "lastHeartbeatAt": last_seen,
                         "offlineSince": now,
                     });
-                    tx.execute(
-                        "INSERT OR IGNORE INTO client_notification_events (
-                            id, dedupe_key, kind, installation_id, episode, status,
-                            occurred_at, not_before, snapshot_json, suppression_reason,
-                            created_at, updated_at
-                         ) VALUES (?1, ?2, 'client_offline', ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?6, ?6)",
-                        params![
-                            Uuid::new_v4().to_string(),
-                            format!("offline:{}:{episode}", state.installation_id),
-                            state.installation_id,
-                            episode,
-                            event_status,
-                            timestamp,
-                            snapshot.to_string(),
-                            suppression_reason,
-                        ],
-                    )
-                    .map_err(|error| {
-                        AppError::Internal(format!("insert client offline event failed: {error}"))
-                    })?;
+                    insert_offline_notification_tx(
+                        &tx,
+                        &state.installation_id,
+                        episode,
+                        event_status,
+                        snapshot,
+                        now,
+                        last_seen.max(presence_floor),
+                        state.last_offline_event_at,
+                        policy.cooldown_secs,
+                    )?;
                     if event_status == "pending" {
                         stats.offline_events += 1;
                     } else if event_status == "suppressed_disabled" {
@@ -4793,6 +4764,37 @@ impl AppStore {
                         .map_err(|error| {
                             AppError::Internal(format!("confirm client recovery failed: {error}"))
                         })?;
+                        // If recovery beat the first provider call, this queued
+                        // alert must not delay the next outage. A previous
+                        // episode's clock predates this event and stays intact.
+                        tx.execute(
+                            "UPDATE installation_notification_state AS ns
+                             SET last_offline_event_at=NULL
+                             WHERE installation_id=?1 AND EXISTS (
+                                 SELECT 1 FROM client_notification_events e
+                                 WHERE e.installation_id=?1 AND e.episode=?2
+                                   AND e.kind='client_offline' AND e.status IN ('pending','batched')
+                                   AND e.occurred_at<=ns.last_offline_event_at
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM notification_delivery_items bi
+                                       JOIN notification_deliveries d ON d.id=bi.batch_id
+                                       WHERE bi.event_id=e.id AND (d.status='sent' OR d.attempts>0)
+                                   )
+                             )",
+                            params![state.installation_id, state.offline_episode],
+                        )?;
+                        tx.execute(
+                            "UPDATE client_notification_events
+                             SET status='cancelled_recovered', updated_at=?3,
+                                 suppression_reason='client recovered before delivery'
+                             WHERE installation_id=?1 AND episode=?2
+                               AND kind='client_offline' AND status='pending'",
+                            params![
+                                state.installation_id,
+                                state.offline_episode,
+                                now.to_rfc3339()
+                            ],
+                        )?;
                         let recovered_last_seen = last_seen.to_rfc3339();
                         // A Client resumed after an intentional stop got no
                         // offline notice, so it gets no recovery notice either.
@@ -4813,6 +4815,9 @@ impl AppStore {
                                     "read intentional stop for recovery failed: {error}"
                                 ))
                             })?;
+                        if policy.enabled && policy.offline_enabled && !stopped_on_purpose {
+                            enqueue_client_recovery_tx(&tx, &state, candidate, now)?;
+                        }
                         enqueue_client_presence_operator_signal_tx(
                             &tx,
                             &state.installation_id,
@@ -4912,7 +4917,11 @@ impl AppStore {
             clear_inactive_setup_password_hints_tx(&tx, now)?;
         }
         let cutoff = now - Duration::seconds(policy.batch_window_secs.max(1));
-        let events = load_pending_notification_events(&tx, now, cutoff, lane)?;
+        let offline_ready = lane == NotificationLane::Registration
+            || self
+                .presence
+                .offline_notifications_ready(&tx, now, policy.offline_alert_secs)?;
+        let events = load_pending_notification_events(&tx, now, lane, offline_ready)?;
         if events.is_empty() {
             tx.commit().map_err(|error| {
                 AppError::Internal(format!(
@@ -4923,10 +4932,14 @@ impl AppStore {
         }
 
         let mut by_recipient =
-            BTreeMap::<(i64, String), Vec<PendingClientNotificationEvent>>::new();
+            BTreeMap::<(i64, String, bool), Vec<PendingClientNotificationEvent>>::new();
         for event in &events {
             let recipients = notification_event_recipients(event);
             if recipients.is_empty() {
+                // Keep the existing grace for a missing owner on a new event.
+                if lane == NotificationLane::Offline && event.occurred_at > cutoff {
+                    continue;
+                }
                 let (status, reason) = if event.kind == "client_registered" {
                     ("awaiting_owner", "waiting for verified client owner")
                 } else {
@@ -4960,14 +4973,27 @@ impl AppStore {
                     .is_some();
                 if !already_materialized {
                     by_recipient
-                        .entry((recipient.priority, recipient.email))
+                        .entry((
+                            recipient.priority,
+                            recipient.email,
+                            event.kind == "client_recovered",
+                        ))
                         .or_default()
                         .push(event.clone());
                 }
             }
         }
 
-        for ((recipient_priority, recipient), mut recipient_events) in by_recipient {
+        for ((recipient_priority, recipient, recovery), mut recipient_events) in by_recipient {
+            // One window per owner and transition. Once the earliest due item
+            // has waited a full window, include every other item already due.
+            if lane == NotificationLane::Offline
+                && !recipient_events
+                    .iter()
+                    .any(|event| event.not_before.max(event.occurred_at) <= cutoff)
+            {
+                continue;
+            }
             recipient_events.truncate(100);
             // A binding read inside the transaction: if the user unbinds while
             // this pass runs, the fan-out either fully includes Telegram or
@@ -4987,31 +5013,19 @@ impl AppStore {
                 lane.allows_push_channels(),
             );
             let event_family = lane.as_str();
-            let storm_kind = Some(lane.storm_event_kind());
-            let storm_window_start =
-                (now - Duration::seconds(policy.storm_window_secs.max(1))).to_rfc3339();
-            let recent_storm_events = tx
-                .query_row(
-                    "SELECT COUNT(DISTINCT e.installation_id)
-                     FROM client_notification_events e
-                     INNER JOIN installations i ON i.id = e.installation_id
-                     WHERE e.occurred_at >= ?1
-                       AND e.occurred_at >= COALESCE(
-                           (SELECT enabled_since FROM client_notification_runtime WHERE id = 1), ?1
-                       )
-                       AND e.status IN ('pending', 'batched')
-                       AND (?2 IS NULL OR e.kind = ?2)
-                       AND i.owner_verified_at IS NOT NULL
-                       AND i.owner_email IS NOT NULL
-                       AND TRIM(i.owner_email) != ''
-                       AND LOWER(i.owner_email) = LOWER(?3)",
-                    params![storm_window_start, storm_kind, recipient],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("count notification storm window failed: {error}"))
-                })?;
-            let storm_threshold = if lane == NotificationLane::Registration {
+            let (recent_storm_events, incident_clients) = if recovery {
+                (0, Vec::new())
+            } else {
+                load_incident_clients(
+                    &tx,
+                    lane,
+                    now - Duration::seconds(policy.storm_window_secs.max(1)),
+                    now,
+                    &recipient,
+                    &template.dashboard_url,
+                )?
+            };
+            let storm_threshold = if lane == NotificationLane::Registration || recovery {
                 policy.storm_min_clients
             } else {
                 let monitored_clients = tx
@@ -5066,33 +5080,59 @@ impl AppStore {
             } else {
                 false
             };
-            let rendered = if incident {
-                let incident_clients = load_incident_clients(
-                    &tx,
-                    storm_kind,
-                    &storm_window_start,
-                    Some(recipient.as_str()),
-                    &template.dashboard_url,
-                )?;
+            // A reminder must not repeat earlier alerts or swallow newly due
+            // Clients. Freeze only items we can revalidate before sending.
+            let mut incident = incident;
+            if lane == NotificationLane::Offline && incident {
+                let due: HashSet<_> = incident_clients
+                    .iter()
+                    .map(|c| &c.installation_id)
+                    .collect();
+                incident = !storm_suppressed
+                    && recipient_events
+                        .iter()
+                        .any(|e| due.contains(&e.installation_id));
+                if incident {
+                    recipient_events.retain(|e| due.contains(&e.installation_id));
+                }
+            }
+            let incident_key = incident_key.filter(|_| incident);
+            let storm_suppressed = storm_suppressed && lane == NotificationLane::Registration;
+            let rendered = if incident && lane == NotificationLane::Registration {
                 render_digest_email(&DigestEmailData {
-                    event_label: match event_family {
-                        "registration" => "registrations",
-                        "offline" => "offline clients",
-                        _ => "lifecycle events",
-                    }
-                    .into(),
+                    event_label: "registrations".into(),
                     incident: true,
                     clients: incident_clients,
                     occurred_at: now.to_rfc3339(),
                     dashboard_url: template.dashboard_url.clone(),
                 })
             } else {
-                render_client_notification_batch(
-                    &recipient_events,
-                    false,
-                    &template.dashboard_url,
-                    now,
-                )?
+                // Keep every item represented in the frozen message. The
+                // remaining events stay pending for the next aggregation.
+                if lane == NotificationLane::Offline {
+                    recipient_events.truncate(crate::notifications::MAX_DIGEST_CLIENTS);
+                }
+                loop {
+                    let message = render_client_notification_batch(
+                        &tx,
+                        &recipient_events,
+                        incident,
+                        template,
+                        now,
+                    )?;
+                    let too_large = delivery_targets.iter().any(|target| {
+                        (target.channel.is_bark() && message.text.len() > BARK_MAX_BODY_BYTES)
+                            || (target.channel.is_telegram()
+                                && !message
+                                    .telegram
+                                    .text
+                                    .contains(&crate::telegram::escape_html(&message.action_url)))
+                    });
+                    if !too_large || recipient_events.len() == 1 {
+                        break message;
+                    }
+                    recipient_events.truncate(recipient_events.len() / 2);
+                }
             };
             // One notification, one correlation id, one selected destination.
             // The correlation id remains stable across cancellation and
@@ -5185,7 +5225,7 @@ impl AppStore {
                             "title": &rendered.subject,
                             "body": &text_body,
                             "group": "tokenswitch-router",
-                            "url": &template.dashboard_url,
+                            "url": &rendered.action_url,
                             "id": &idempotency_key,
                             "level": "active",
                         }),
@@ -5285,6 +5325,22 @@ impl AppStore {
                     AppError::Internal(format!("count event delivery items failed: {error}"))
                 })?;
             if materialized >= expected_recipients.len() as i64 {
+                // Rebuilding a delivery for another channel or owner must
+                // not start a second interval for this episode.
+                if event.kind == "client_offline" {
+                    tx.execute(
+                        "UPDATE installation_notification_state SET last_offline_event_at=?2
+                         WHERE installation_id=?1 AND offline_episode=(
+                             SELECT episode FROM client_notification_events WHERE id=?3
+                         ) AND (last_offline_event_at IS NULL OR last_offline_event_at <= ?4)",
+                        params![
+                            event.installation_id,
+                            now.to_rfc3339(),
+                            event.id,
+                            event.occurred_at.to_rfc3339()
+                        ],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE client_notification_events
                      SET status = 'batched', updated_at = ?2
@@ -5380,21 +5436,36 @@ impl AppStore {
             tx.commit()?;
             return Ok(ClientNotificationClaim::Empty);
         }
-        tx.execute(
-            "UPDATE notification_delivery_attempts
+        // There is at most one live attempt per delivery.
+        let abandoned = tx
+            .query_row(
+                "UPDATE notification_delivery_attempts
              SET status = CASE WHEN status = 'started' THEN 'failed' ELSE 'cancelled' END,
                  finished_at = ?2,
                  error_message = CASE
-                     WHEN status = 'started' THEN 'delivery worker disappeared after provider call started'
+                     WHEN status = 'started' THEN ?3
                      ELSE 'delivery reservation expired before provider call'
                  END
              WHERE delivery_id = ?1 AND status IN ('reserved', 'started')
-               AND reservation_expires_at <= ?2",
-            params![batch_id, timestamp],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("retire expired notification attempt failed: {error}"))
-        })?;
+               AND reservation_expires_at <= ?2 RETURNING status='failed'",
+                params![batch_id, timestamp, PROVIDER_RESULT_UNKNOWN],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        // Telegram sendMessage has no idempotency key. Unlike a reservation,
+        // an interrupted call may already have delivered this exact message.
+        if abandoned && lane == NotificationLane::Offline && channel.is_telegram() {
+            tx.execute(
+                "UPDATE notification_deliveries SET status='dead_letter',
+                     failure_kind='provider_result_unknown', error_message=?2, updated_at=?3,
+                     next_attempt_at=NULL, claim_owner=NULL, claim_expires_at=NULL
+                 WHERE id=?1",
+                params![batch_id, PROVIDER_RESULT_UNKNOWN, timestamp],
+            )?;
+            tx.commit()?;
+            return Ok(ClientNotificationClaim::Empty);
+        }
         let (
             offline_recipient_limit,
             offline_global_limit,
@@ -5890,132 +5961,10 @@ impl AppStore {
             })?;
         }
 
-        let stale_offline_events = tx
-            .query_row(
-                "SELECT COUNT(*)
-                 FROM notification_delivery_items bi
-                 INNER JOIN client_notification_events e ON e.id = bi.event_id
-                 LEFT JOIN installation_notification_state ns
-                   ON ns.installation_id = e.installation_id
-                 WHERE bi.batch_id = ?1 AND e.kind = 'client_offline'
-                   AND (ns.installation_id IS NULL OR ns.offline_episode != e.episode
-                        OR ns.presence_state NOT IN ('offline', 'recovering'))",
-                params![batch_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "validate offline notification episode failed: {error}"
-                ))
-            })?;
-        if stale_offline_events > 0 {
-            let (stale_event_ids, valid_event_ids) = {
-                let mut statement = tx
-                    .prepare(
-                        "SELECT e.id,
-                                e.kind = 'client_offline'
-                                AND (ns.installation_id IS NULL OR ns.offline_episode != e.episode
-                                     OR ns.presence_state NOT IN ('offline', 'recovering'))
-                         FROM notification_delivery_items bi
-                         INNER JOIN client_notification_events e ON e.id = bi.event_id
-                         LEFT JOIN installation_notification_state ns
-                           ON ns.installation_id = e.installation_id
-                         WHERE bi.batch_id = ?1",
-                    )
-                    .map_err(|error| {
-                        AppError::Internal(format!(
-                            "prepare digest event validation failed: {error}"
-                        ))
-                    })?;
-                let rows = statement
-                    .query_map(params![batch_id], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-                    })
-                    .map_err(|error| {
-                        AppError::Internal(format!("query digest event validation failed: {error}"))
-                    })?;
-                let mut stale = Vec::new();
-                let mut valid = Vec::new();
-                for row in rows {
-                    let (event_id, is_stale) = row.map_err(|error| {
-                        AppError::Internal(format!("read digest event validation failed: {error}"))
-                    })?;
-                    if is_stale {
-                        stale.push(event_id);
-                    } else {
-                        valid.push(event_id);
-                    }
-                }
-                (stale, valid)
-            };
-            cancel_notification_batch_tx(
-                &tx,
-                batch_id,
-                worker_id,
-                "cancelled_recovered",
-                "offline episode recovered before delivery",
-                now,
-            )?;
-            if !valid_event_ids.is_empty() {
-                let placeholders = repeat_vars(valid_event_ids.len());
-                tx.execute(
-                    &format!(
-                        "UPDATE client_notification_events
-                         SET status = 'pending', updated_at = ?1
-                         WHERE status = 'batched' AND id IN ({placeholders})"
-                    ),
-                    params_from_iter(
-                        std::iter::once(now.to_rfc3339()).chain(valid_event_ids.iter().cloned()),
-                    ),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("requeue valid digest events failed: {error}"))
-                })?;
-                tx.execute(
-                    &format!(
-                        "DELETE FROM notification_delivery_items
-                         WHERE batch_id = ?1 AND event_id IN ({placeholders})"
-                    ),
-                    params_from_iter(
-                        std::iter::once(batch_id.to_string())
-                            .chain(valid_event_ids.iter().cloned()),
-                    ),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("release valid digest items failed: {error}"))
-                })?;
-            }
-            if !stale_event_ids.is_empty() {
-                let placeholders = repeat_vars(stale_event_ids.len());
-                tx.execute(
-                    &format!(
-                        "UPDATE client_notification_events
-                         SET status = 'cancelled_recovered',
-                             suppression_reason = 'client recovered before delivery', updated_at = ?1
-                         WHERE id IN ({placeholders})"
-                    ),
-                    params_from_iter(
-                        std::iter::once(now.to_rfc3339()).chain(stale_event_ids.iter().cloned()),
-                    ),
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("cancel recovered notification events failed: {error}"))
-                })?;
-            }
-            tx.commit().map_err(|error| {
-                AppError::Internal(format!(
-                    "commit recovered batch cancellation failed: {error}"
-                ))
-            })?;
-            return Ok(false);
-        }
-
-        tx.commit().map_err(|error| {
-            AppError::Internal(format!(
-                "commit notification batch validation failed: {error}"
-            ))
-        })?;
-        Ok(true)
+        let ready =
+            check_notification_presence_tx(&tx, batch_id, worker_id, &self.presence, policy, now)?;
+        tx.commit()?;
+        Ok(ready)
     }
 
     pub async fn mark_client_notification_batch_sent(
@@ -6043,14 +5992,21 @@ impl AppStore {
         batch_id: &str,
         attempt_id: &str,
         worker_id: &str,
+        policy: &ClientNotificationPolicy,
         now: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let conn = self.conn.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
                 AppError::Internal(format!("begin notification attempt start failed: {error}"))
             })?;
+        // A heartbeat may have arrived since validation, e.g. while
+        // checking the Bark circuit. Recheck before charging the request.
+        if !check_notification_presence_tx(&tx, batch_id, worker_id, &self.presence, policy, now)? {
+            tx.commit()?;
+            return Ok(false);
+        }
         let changed = tx
             .execute(
                 "UPDATE notification_delivery_attempts
@@ -6098,7 +6054,7 @@ impl AppStore {
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit notification attempt start failed: {error}"))
         })?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn defer_client_notification_batch_without_attempt(
@@ -15806,24 +15762,33 @@ impl AppStore {
                                WHERE e.installation_id = i.id
                                  AND (
                                      (e.kind = 'client_registered' AND e.status = 'awaiting_setup')
-                                     OR (e.kind = 'client_offline' AND e.status = 'pending')
-                                     OR (e.kind = 'client_offline' AND e.status = 'batched' AND EXISTS (
+                                     OR (e.kind = 'client_offline'
+                                       AND (i.last_seen_at >= ?2 OR e.occurred_at >= ?3)
+                                       AND (e.status = 'pending' OR (e.status = 'batched' AND EXISTS (
                                          SELECT 1
                                          FROM notification_delivery_items bi
                                          INNER JOIN notification_deliveries b ON b.id = bi.batch_id
                                          WHERE bi.event_id = e.id
                                            AND b.status IN ('pending', 'claimed', 'retry', 'blocked_config')
-                                     ))
+                                     ))))
                                  )
                            )",
                     )
                     .map_err(|e| {
                         AppError::Internal(format!("prepare expired installations failed: {e}"))
                     })?;
+                // At most one cooldown beyond normal removal or a late cleanup report.
+                let grace = now - Duration::seconds(cleanup_notification_policy.cooldown_secs);
                 let rows = stmt
-                    .query_map(params![installation_retention_cutoff], |row| {
-                        row.get::<_, String>(0)
-                    })
+                    .query_map(
+                        params![
+                            installation_retention_cutoff,
+                            (grace - Duration::seconds(config.client_installation_retention_secs))
+                                .to_rfc3339(),
+                            grace.to_rfc3339()
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
                     .map_err(|e| {
                         AppError::Internal(format!("query expired installations failed: {e}"))
                     })?;
@@ -22677,11 +22642,11 @@ fn expire_stale_registration_notification_events_tx(
 fn load_pending_notification_events(
     conn: &Connection,
     now: DateTime<Utc>,
-    offline_cutoff: DateTime<Utc>,
     lane: NotificationLane,
+    offline_ready: bool,
 ) -> Result<Vec<PendingClientNotificationEvent>, AppError> {
     let occurred_cutoff = match lane {
-        NotificationLane::Offline => offline_cutoff,
+        NotificationLane::Offline => now,
         NotificationLane::Registration => now - Duration::seconds(5),
     };
     let mut statement = conn
@@ -22692,14 +22657,20 @@ fn load_pending_notification_events(
                                AND i.owner_email IS NOT NULL
                                AND TRIM(i.owner_email) != ''
                          THEN LOWER(i.owner_email) ELSE NULL END,
-                    ict.subdomain
+                    ict.subdomain, e.not_before
              FROM client_notification_events e
              LEFT JOIN installations i ON i.id = e.installation_id
              LEFT JOIN installation_client_tunnels ict
                ON ict.installation_id = e.installation_id AND ict.enabled = 1
              LEFT JOIN installation_setup_completions isc ON isc.event_id = e.id
              WHERE e.status = 'pending' AND e.not_before <= ?1
-               AND {} AND (e.occurred_at <= ?2 OR isc.source = 'legacy_fallback')
+               AND {} AND (e.occurred_at <= ?2 OR (e.kind='client_registered' AND isc.source='legacy_fallback'))
+               AND (?3 OR e.kind != 'client_offline')
+               AND NOT (e.kind='client_offline' AND EXISTS (
+                   SELECT 1 FROM installation_notification_state ns
+                   WHERE ns.installation_id=e.installation_id AND ns.presence_state='recovering'
+                     AND ns.offline_episode=e.episode
+               ))
              ORDER BY CASE WHEN e.kind = 'client_registration_overflow' THEN 0 ELSE 1 END,
                       e.occurred_at, e.id
              LIMIT 1000",
@@ -22712,7 +22683,11 @@ fn load_pending_notification_events(
         })?;
     let rows = statement
         .query_map(
-            params![now.to_rfc3339(), occurred_cutoff.to_rfc3339()],
+            params![
+                now.to_rfc3339(),
+                occurred_cutoff.to_rfc3339(),
+                offline_ready
+            ],
             |row| {
                 let snapshot_json = row.get::<_, String>(4)?;
                 let snapshot = serde_json::from_str(&snapshot_json).map_err(|error| {
@@ -22727,6 +22702,7 @@ fn load_pending_notification_events(
                     kind: row.get(1)?,
                     installation_id: row.get(2)?,
                     occurred_at: parse_dt_sql(&row.get::<_, String>(3)?)?,
+                    not_before: parse_dt_sql(&row.get::<_, String>(7)?)?,
                     snapshot,
                     verified_owner_email: row.get(5)?,
                     tunnel_subdomain: row.get(6)?,
@@ -22744,7 +22720,10 @@ fn load_pending_notification_events(
 fn notification_event_recipients(
     event: &PendingClientNotificationEvent,
 ) -> Vec<ClientNotificationRecipient> {
-    if !matches!(event.kind.as_str(), "client_registered" | "client_offline") {
+    if !matches!(
+        event.kind.as_str(),
+        "client_registered" | "client_offline" | "client_recovered"
+    ) {
         return Vec::new();
     }
     event
@@ -22763,57 +22742,60 @@ fn notification_event_recipients(
 
 fn load_incident_clients(
     conn: &Connection,
-    event_kind: Option<&str>,
-    window_start: &str,
-    owner_recipient: Option<&str>,
+    lane: NotificationLane,
+    window_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    recipient: &str,
     dashboard_url: &str,
-) -> Result<Vec<DigestEmailClient>, AppError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT e.installation_id, ict.subdomain, e.snapshot_json
-             FROM client_notification_events e
-             LEFT JOIN installations i ON i.id = e.installation_id
-             LEFT JOIN installation_client_tunnels ict
-               ON ict.installation_id = e.installation_id AND ict.enabled = 1
-             WHERE e.occurred_at >= ?1
-               AND e.occurred_at >= COALESCE(
-                   (SELECT enabled_since FROM client_notification_runtime WHERE id = 1), ?1
-               )
-               AND e.status IN ('pending', 'batched')
-               AND (?2 IS NULL OR e.kind = ?2)
-               AND (
-                   ?3 IS NULL OR (
-                       i.owner_verified_at IS NOT NULL
-                       AND i.owner_email IS NOT NULL
-                       AND TRIM(i.owner_email) != ''
-                       AND LOWER(i.owner_email) = LOWER(?3)
-                   )
-               )
-             GROUP BY e.installation_id
-             ORDER BY MAX(e.occurred_at) DESC
-             LIMIT 100",
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("prepare incident client list failed: {error}"))
-        })?;
-    let rows = statement
-        .query_map(params![window_start, event_kind, owner_recipient], |row| {
-            let installation_id = row.get::<_, String>(0)?;
-            let subdomain = row.get::<_, Option<String>>(1)?;
-            Ok(DigestEmailClient {
-                login_methods: serde_json::from_str(&row.get::<_, String>(2)?)
-                    .ok()
-                    .as_ref()
-                    .and_then(setup_login_methods),
-                installation_id,
-                client_url: notification_client_url(dashboard_url, subdomain.as_deref()),
-            })
-        })
-        .map_err(|error| {
-            AppError::Internal(format!("query incident client list failed: {error}"))
-        })?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| AppError::Internal(format!("read incident client list failed: {error}")))
+) -> Result<(i64, Vec<DigestEmailClient>), AppError> {
+    let clock = match lane {
+        NotificationLane::Offline => "e.not_before",
+        NotificationLane::Registration => "e.occurred_at",
+    };
+    // Count the same distinct installations as the list, before its display limit.
+    let mut statement = conn.prepare(&format!(
+        "SELECT e.installation_id, ict.subdomain, e.snapshot_json, COUNT(*) OVER ()
+         FROM client_notification_events e
+         JOIN installations i ON i.id=e.installation_id
+         LEFT JOIN installation_client_tunnels ict
+           ON ict.installation_id=e.installation_id AND ict.enabled=1
+         WHERE {clock} BETWEEN ?1 AND ?4 AND e.kind=?2
+           AND e.occurred_at >= COALESCE(
+               (SELECT enabled_since FROM client_notification_runtime WHERE id=1), ''
+           )
+           AND e.status IN ('pending', 'batched')
+           AND i.owner_verified_at IS NOT NULL AND LOWER(i.owner_email)=LOWER(?3)
+           AND NOT (e.kind='client_offline' AND EXISTS (
+               SELECT 1 FROM installation_notification_state ns
+               WHERE ns.installation_id=e.installation_id AND
+                   (ns.offline_episode!=e.episode OR ns.presence_state!='offline')
+           ))
+         GROUP BY e.installation_id ORDER BY MAX({clock}) DESC LIMIT 100"
+    ))?;
+    let mut count = 0;
+    let clients = statement
+        .query_map(
+            params![
+                window_start.to_rfc3339(),
+                lane.storm_event_kind(),
+                recipient,
+                now.to_rfc3339()
+            ],
+            |row| {
+                count = row.get(3)?;
+                let subdomain = row.get::<_, Option<String>>(1)?;
+                Ok(DigestEmailClient {
+                    login_methods: serde_json::from_str(&row.get::<_, String>(2)?)
+                        .ok()
+                        .as_ref()
+                        .and_then(setup_login_methods),
+                    installation_id: row.get(0)?,
+                    client_url: notification_client_url(dashboard_url, subdomain.as_deref()),
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((count, clients))
 }
 
 fn notification_snapshot_string(snapshot: &serde_json::Value, key: &str) -> Option<String> {
@@ -22841,10 +22823,43 @@ fn notification_client_url(dashboard_url: &str, subdomain: Option<&str>) -> Opti
     Some(format!("{}://{subdomain}.{host}{port}/", url.scheme()))
 }
 
+fn client_notification_deadline(
+    conn: &Connection,
+    installation_id: &str,
+    retention_secs: i64,
+    now: DateTime<Utc>,
+) -> Result<Option<ClientDeadline>, AppError> {
+    // Match the dashboard card: a listing expires even if a lease protects
+    // the installation. A protected, unlisted machine has no removal date.
+    let (last_seen, listed, protected) = conn.query_row(
+        "SELECT i.last_seen_at, COALESCE(l.state!='unlisted',0),
+                EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=i.id)
+         FROM installations i LEFT JOIN online_client_listings l ON l.installation_id=i.id
+         WHERE i.id=?1",
+        params![installation_id],
+        |r| {
+            Ok((
+                parse_dt_sql(&r.get::<_, String>(0)?)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
+    Ok(if listed {
+        let at = last_seen + Duration::seconds(retention_secs);
+        (at > now).then_some(ClientDeadline::Unlist(at))
+    } else {
+        automatic_client_cleanup_at(last_seen, protected, retention_secs)
+            .filter(|t| *t > now)
+            .map(ClientDeadline::Remove)
+    })
+}
+
 fn render_client_notification_batch(
+    conn: &Connection,
     events: &[PendingClientNotificationEvent],
     incident: bool,
-    dashboard_url: &str,
+    template: &NotificationTemplateContext,
     now: DateTime<Utc>,
 ) -> Result<crate::notifications::RenderedNotificationEmail, AppError> {
     let Some(first) = events.first() else {
@@ -22852,6 +22867,56 @@ fn render_client_notification_batch(
             "cannot render an empty notification batch".into(),
         ));
     };
+    let dashboard_url = template.dashboard_url.as_str();
+    if matches!(first.kind.as_str(), "client_offline" | "client_recovered") {
+        let deadline = if first.kind == "client_offline" && events.len() == 1 {
+            client_notification_deadline(
+                conn,
+                &first.installation_id,
+                template.retention_secs,
+                now,
+            )?
+        } else {
+            None
+        };
+        let clients: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let subdomain = event
+                    .tunnel_subdomain
+                    .clone()
+                    .or_else(|| notification_snapshot_string(&event.snapshot, "tunnelSubdomain"));
+                let time = |key: &str| {
+                    event
+                        .snapshot
+                        .get(key)?
+                        .as_str()?
+                        .parse::<DateTime<Utc>>()
+                        .ok()
+                };
+                ClientStatusData {
+                    installation_id: event.installation_id.clone(),
+                    version: notification_snapshot_string(&event.snapshot, "appVersion"),
+                    client_url: notification_client_url(
+                        dashboard_url,
+                        subdomain
+                            .as_deref()
+                            .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+                    ),
+                    tunnel_subdomain: subdomain,
+                    last_heartbeat_at: time("lastHeartbeatAt"),
+                    recovered_at: (event.kind == "client_recovered")
+                        .then(|| time("recoveredAt").unwrap_or(event.occurred_at)),
+                    deadline,
+                }
+            })
+            .collect();
+        return Ok(render_client_status_email(
+            &clients,
+            incident,
+            dashboard_url,
+        ));
+    }
     if events
         .iter()
         .any(|event| event.kind == "client_registration_overflow")
@@ -22920,34 +22985,13 @@ fn render_client_notification_batch(
                 client_url,
                 dashboard_url: dashboard_url.to_string(),
             })),
-            "client_offline" => Ok(render_offline_email(&OfflineEmailData {
-                installation_id: first.installation_id.clone(),
-                tunnel_subdomain: tunnel_subdomain.map(str::to_string),
-                owner_email: first.verified_owner_email.clone(),
-                version: notification_snapshot_string(&first.snapshot, "appVersion"),
-                client_url,
-                last_heartbeat_at: notification_snapshot_string(&first.snapshot, "lastHeartbeatAt")
-                    .unwrap_or_else(|| first.occurred_at.to_rfc3339()),
-                offline_since: notification_snapshot_string(&first.snapshot, "offlineSince")
-                    .unwrap_or_else(|| first.occurred_at.to_rfc3339()),
-                dashboard_url: dashboard_url.to_string(),
-            })),
             kind => Err(AppError::Internal(format!(
                 "unsupported client notification event kind: {kind}"
             ))),
         };
     }
-    let all_registered = events.iter().all(|event| event.kind == "client_registered");
-    let all_offline = events.iter().all(|event| event.kind == "client_offline");
-    let event_label = if all_registered {
-        "registrations"
-    } else if all_offline {
-        "offline clients"
-    } else {
-        "lifecycle events"
-    };
     Ok(render_digest_email(&DigestEmailData {
-        event_label: event_label.to_string(),
+        event_label: "registrations".into(),
         incident,
         clients: events
             .iter()
@@ -23008,61 +23052,109 @@ fn cancel_notification_batch_tx(
     Ok(())
 }
 
+fn check_notification_presence_tx(
+    conn: &Connection,
+    batch_id: &str,
+    worker_id: &str,
+    presence: &presence::Presence,
+    policy: &ClientNotificationPolicy,
+    now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let mut stale = Vec::new();
+    let mut offline = false;
+    let mut recovering = false;
+    let mut owner_changed = false;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.kind, ns.presence_state, i.id IS NULL
+             FROM notification_delivery_items bi
+             JOIN notification_deliveries d ON d.id=bi.batch_id
+             JOIN client_notification_events e ON e.id=bi.event_id
+             LEFT JOIN installations i ON i.id=e.installation_id AND i.lifecycle='active'
+               AND i.owner_verified_at IS NOT NULL AND LOWER(i.owner_email)=LOWER(d.recipient)
+             LEFT JOIN installation_notification_state ns
+               ON ns.installation_id=e.installation_id AND ns.offline_episode=e.episode
+             WHERE bi.batch_id=?1 AND e.kind IN ('client_offline','client_recovered')",
+        )?;
+        let rows = stmt.query_map(params![batch_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, kind, state, revoked) = row?;
+            owner_changed |= revoked;
+            match (kind.as_str(), state.as_deref()) {
+                ("client_recovered", Some("online")) => (),
+                ("client_offline", Some("offline")) => offline = true,
+                ("client_offline", Some("recovering")) => recovering = true,
+                _ => stale.push(id),
+            }
+        }
+    }
+    if owner_changed {
+        cancel_notification_batch_tx(
+            conn,
+            batch_id,
+            worker_id,
+            "suppressed_recipient_removed",
+            "recipient authorization removed",
+            now,
+        )?;
+        requeue_notification_batch_events_tx(conn, batch_id, now)?;
+        return Ok(false);
+    }
+    if !stale.is_empty() {
+        let reason = "client presence changed before delivery";
+        cancel_notification_batch_tx(
+            conn,
+            batch_id,
+            worker_id,
+            "cancelled_recovered",
+            reason,
+            now,
+        )?;
+        for id in stale {
+            conn.execute(
+                "UPDATE client_notification_events SET status='cancelled_recovered',
+                     suppression_reason=?2, updated_at=?3 WHERE id=?1 AND status='batched'",
+                params![id, reason, now.to_rfc3339()],
+            )?;
+        }
+        // Keep the cancelled items for audit. Only valid items need a new body.
+        requeue_notification_batch_events_tx(conn, batch_id, now)?;
+        return Ok(false);
+    }
+    if recovering
+        || (offline
+            && !presence.offline_notifications_ready(conn, now, policy.offline_alert_secs)?)
+    {
+        cancel_notification_batch_tx(
+            conn,
+            batch_id,
+            worker_id,
+            "retry",
+            "waiting for stable heartbeats",
+            now,
+        )?;
+        conn.execute(
+            "UPDATE notification_deliveries SET next_attempt_at=?2 WHERE id=?1",
+            params![batch_id, (now + Duration::seconds(30)).to_rfc3339()],
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn requeue_notification_batch_events_tx(
     conn: &Connection,
     batch_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    let event_ids = {
-        let mut statement = conn
-            .prepare(
-                "SELECT DISTINCT event_id FROM notification_delivery_items WHERE batch_id = ?1",
-            )
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "prepare notification recipient requeue failed: {error}"
-                ))
-            })?;
-        let rows = statement
-            .query_map(params![batch_id], |row| row.get::<_, String>(0))
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "query notification recipient requeue failed: {error}"
-                ))
-            })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
-            AppError::Internal(format!(
-                "read notification recipient requeue failed: {error}"
-            ))
-        })?
-    };
-    if event_ids.is_empty() {
-        return Ok(());
-    }
-    conn.execute(
-        "DELETE FROM notification_delivery_items WHERE batch_id = ?1",
-        params![batch_id],
-    )
-    .map_err(|error| {
-        AppError::Internal(format!(
-            "release notification recipient batch items failed: {error}"
-        ))
-    })?;
-    let placeholders = repeat_vars(event_ids.len());
-    conn.execute(
-        &format!(
-            "UPDATE client_notification_events
-             SET status = 'pending', not_before = ?1, suppression_reason = NULL, updated_at = ?1
-             WHERE status = 'batched' AND id IN ({placeholders})"
-        ),
-        params_from_iter(std::iter::once(now.to_rfc3339()).chain(event_ids)),
-    )
-    .map_err(|error| {
-        AppError::Internal(format!(
-            "requeue notification events for current owner failed: {error}"
-        ))
-    })?;
-    Ok(())
+    crate::telegram::bind::release_delivery_events_for_retry(conn, batch_id, &now.to_rfc3339())
 }
 
 async fn remove_stale_route_snapshots(
@@ -23283,6 +23375,121 @@ fn cleanup_client_notification_queue_tx(
     Ok((deleted_batches, deleted_events))
 }
 
+// A reservation alone proves nothing. An abandoned started attempt, unlike
+// an explicit rejection or a failed request, may already have reached the owner.
+const PROVIDER_RESULT_UNKNOWN: &str = "delivery worker disappeared after provider call started";
+
+fn enqueue_client_recovery_tx(
+    conn: &Connection,
+    state: &ClientPresenceScanRow,
+    first_heartbeat: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    // Only an earlier episode with a recovery event can owe a notice. A newer
+    // recovery settles every earlier outage, even if its own outage was short.
+    // Only this episode's queued recovery can still pass delivery validation.
+    conn.execute(
+        "WITH history AS (
+             SELECT n.episode, n.kind, n.status, EXISTS (
+                 SELECT 1 FROM notification_delivery_items bi
+                 JOIN notification_deliveries d ON d.id=bi.batch_id
+                 WHERE bi.event_id=n.id AND (d.status='sent' OR EXISTS (
+                     SELECT 1 FROM notification_delivery_attempts a WHERE a.delivery_id=d.id
+                       AND (a.status='started' OR (a.status='failed' AND a.error_message=?8))
+                 ))
+             ) AS notified
+             FROM client_notification_events n
+             WHERE n.installation_id=?3 AND n.episode<=?4
+               AND n.kind IN ('client_offline','client_recovered')
+         ), last_recovery AS (
+             SELECT COALESCE(MAX(episode), -1) AS episode FROM history
+             WHERE kind='client_recovered'
+               AND (notified OR (episode=?4 AND status IN ('pending','batched')))
+         )
+         INSERT OR IGNORE INTO client_notification_events (
+            id, dedupe_key, kind, installation_id, episode, status, occurred_at, not_before,
+            snapshot_json, created_at, updated_at
+         )
+         SELECT ?1, ?2, 'client_recovered', e.installation_id, e.episode, 'pending', ?5, ?5,
+                json_set(e.snapshot_json, '$.recoveredAt', ?6, '$.tunnelSubdomain',
+                    COALESCE(NULLIF(?7,''),json_extract(e.snapshot_json,'$.tunnelSubdomain'))), ?5, ?5
+         FROM client_notification_events e
+         WHERE e.installation_id=?3 AND e.episode=?4 AND e.kind='client_offline'
+           AND EXISTS (
+               SELECT 1 FROM history o
+               WHERE o.kind='client_offline' AND o.notified
+                 AND o.episode > (SELECT episode FROM last_recovery)
+                 AND (o.episode=?4 OR EXISTS (
+                     SELECT 1 FROM history r
+                     WHERE r.kind='client_recovered' AND r.episode=o.episode
+                 ))
+           )
+         LIMIT 1",
+        params![Uuid::new_v4().to_string(),
+            format!("recovered:{}:{}",state.installation_id,state.offline_episode),
+            state.installation_id,state.offline_episode,now.to_rfc3339(),first_heartbeat.to_rfc3339(),
+            state.tunnel_subdomain,PROVIDER_RESULT_UNKNOWN],
+    )?;
+    Ok(())
+}
+
+const OFFLINE_NOTIFICATION_DELAY_SECS: i64 = 600;
+
+fn offline_notification_status(intentional: bool, enabled: bool) -> &'static str {
+    if intentional {
+        "suppressed_intentional"
+    } else if enabled {
+        "pending"
+    } else {
+        "suppressed_disabled"
+    }
+}
+
+fn insert_offline_notification_tx(
+    conn: &Connection,
+    installation_id: &str,
+    episode: i64,
+    status: &str,
+    snapshot: serde_json::Value,
+    now: DateTime<Utc>,
+    effective_heartbeat: DateTime<Utc>,
+    last_queued: Option<DateTime<Utc>>,
+    cooldown_secs: i64,
+) -> Result<(), AppError> {
+    let due = now
+        .max(effective_heartbeat + Duration::seconds(OFFLINE_NOTIFICATION_DELAY_SECS))
+        .max(last_queued.map_or(now, |last| last + Duration::seconds(cooldown_secs)));
+    let reason = match status {
+        "suppressed_disabled" => Some("notifications disabled"),
+        "suppressed_intentional" => Some("client stopped on purpose"),
+        _ => None,
+    };
+    conn.execute(
+        "UPDATE client_notification_events SET status='cancelled_recovered',
+                suppression_reason='client went offline again', updated_at=?3
+         WHERE installation_id=?1 AND episode<?2 AND kind='client_recovered' AND status='pending'",
+        params![installation_id, episode, now.to_rfc3339()],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO client_notification_events (
+            id, dedupe_key, kind, installation_id, episode, status,
+            occurred_at, not_before, snapshot_json, suppression_reason, created_at, updated_at
+         ) VALUES (?1, ?2, 'client_offline', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?6, ?6)",
+        params![
+            Uuid::new_v4().to_string(),
+            format!("offline:{installation_id}:{episode}"),
+            installation_id,
+            episode,
+            status,
+            now.to_rfc3339(),
+            due.to_rfc3339(),
+            snapshot.to_string(),
+            reason
+        ],
+    )?;
+    Ok(())
+}
+
 fn materialize_offline_events_before_cleanup_tx(
     conn: &Connection,
     presence: &presence::Presence,
@@ -23291,35 +23498,40 @@ fn materialize_offline_events_before_cleanup_tx(
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let stale_cutoff = now - Duration::seconds(stale_secs);
-    let allow_new_episode = presence.floor(conn, now)? < stale_cutoff;
+    let floor = presence.floor(conn, now)?;
     let candidates = {
         let mut statement = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT ns.installation_id, ns.presence_state, ns.offline_episode,
                         ns.last_heartbeat_at, i.platform, i.app_version,
                         i.owner_email, i.owner_verified_at, i.country_code,
-                        i.created_at, ict.subdomain, ns.last_offline_event_at
+                        i.created_at, ict.subdomain, ns.last_offline_event_at, {}
                  FROM installation_notification_state ns
                  INNER JOIN installations i ON i.id = ns.installation_id
                  LEFT JOIN installation_client_tunnels ict
                    ON ict.installation_id = ns.installation_id
                  WHERE ns.monitoring_enabled = 1
-                   AND ns.last_heartbeat_at < ?1
+                   AND ns.last_heartbeat_at < ?2
                    AND i.client_activated_at IS NOT NULL
-                   AND (ns.presence_state = 'recovering' OR (ns.presence_state = 'online' AND ?2))",
-            )
+                   AND (ns.presence_state = 'recovering' OR (ns.presence_state = 'online' AND ?3))",
+                process_operations::INTENTIONAL_STOP_SQL
+            ))
             .map_err(|error| {
                 AppError::Internal(format!("prepare cleanup offline events failed: {error}"))
             })?;
         let rows = statement
             .query_map(
-                params![stale_cutoff.to_rfc3339(), allow_new_episode],
+                params![
+                    (now - Duration::seconds(process_operations::RESTART_WINDOW_SECS)).to_rfc3339(),
+                    stale_cutoff.to_rfc3339(),
+                    floor < stale_cutoff
+                ],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
+                        parse_dt_sql(&row.get::<_, String>(3)?)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, Option<String>>(6)?,
@@ -23327,7 +23539,11 @@ fn materialize_offline_events_before_cleanup_tx(
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, Option<String>>(10)?,
-                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(11)?
+                            .as_deref()
+                            .map(parse_dt_sql)
+                            .transpose()?,
+                        row.get::<_, bool>(12)?,
                     ))
                 },
             )
@@ -23364,6 +23580,7 @@ fn materialize_offline_events_before_cleanup_tx(
         created_at,
         tunnel_subdomain,
         last_offline_event_at,
+        intentional_stop,
     ) in candidates
     {
         if presence_state == "recovering" {
@@ -23379,30 +23596,20 @@ fn materialize_offline_events_before_cleanup_tx(
             continue;
         }
         let episode = previous_episode.saturating_add(1);
-        let cooldown_elapsed = last_offline_event_at
-            .as_deref()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| now - value.with_timezone(&Utc) >= Duration::seconds(cooldown_secs.max(1)))
-            .unwrap_or(true);
-        let should_notify = notifications_enabled && cooldown_elapsed;
         conn.execute(
             "UPDATE installation_notification_state
              SET presence_state = 'offline', offline_since = ?2,
                  offline_candidate_since = NULL, recovery_candidate_since = NULL,
-                 offline_episode = ?3, last_offline_event_at = CASE WHEN ?4 = 1 THEN ?2 ELSE last_offline_event_at END,
+                 offline_episode = ?3,
                  updated_at = ?2
              WHERE installation_id = ?1 AND presence_state = 'online'",
-            params![
-                installation_id,
-                timestamp,
-                episode,
-                i64::from(should_notify)
-            ],
+            params![installation_id, timestamp, episode,],
         )
         .map_err(|error| {
             AppError::Internal(format!("materialize cleanup offline state failed: {error}"))
         })?;
-        if let Some(last_heartbeat_at) = last_heartbeat_at.as_deref() {
+        let last_seen_timestamp = last_heartbeat_at.to_rfc3339();
+        if !intentional_stop {
             let verified_owner_email = owner_verified_at
                 .as_ref()
                 .and_then(|_| owner_email.as_deref());
@@ -23411,7 +23618,7 @@ fn materialize_offline_events_before_cleanup_tx(
                 &installation_id,
                 verified_owner_email,
                 episode,
-                last_heartbeat_at,
+                &last_seen_timestamp,
                 &now,
             )?;
         }
@@ -23420,20 +23627,17 @@ fn materialize_offline_events_before_cleanup_tx(
             &installation_id,
             episode,
             "firing",
-            "cleanup_timeout",
+            if intentional_stop {
+                INTENTIONAL_STOP_REASON
+            } else {
+                "cleanup_timeout"
+            },
             &platform,
             &app_version,
             tunnel_subdomain.as_deref(),
-            last_heartbeat_at.as_deref(),
+            Some(&last_seen_timestamp),
             now,
         )?;
-        let status = if should_notify {
-            "pending"
-        } else if notifications_enabled {
-            "suppressed_cooldown"
-        } else {
-            "suppressed_disabled"
-        };
         let snapshot = serde_json::json!({
             "installationId": installation_id,
             "platform": platform,
@@ -23446,32 +23650,17 @@ fn materialize_offline_events_before_cleanup_tx(
             "lastHeartbeatAt": last_heartbeat_at,
             "offlineSince": now,
         });
-        conn.execute(
-            "INSERT OR IGNORE INTO client_notification_events (
-                id, dedupe_key, kind, installation_id, episode, status,
-                occurred_at, not_before, snapshot_json, suppression_reason,
-                created_at, updated_at
-             ) VALUES (?1, ?2, 'client_offline', ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?6, ?6)",
-            params![
-                Uuid::new_v4().to_string(),
-                format!("offline:{installation_id}:{episode}"),
-                installation_id,
-                episode,
-                status,
-                timestamp,
-                snapshot.to_string(),
-                if !notifications_enabled {
-                    Some("notifications disabled")
-                } else if !cooldown_elapsed {
-                    Some("client notification cooldown")
-                } else {
-                    None
-                },
-            ],
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("insert cleanup offline event failed: {error}"))
-        })?;
+        insert_offline_notification_tx(
+            conn,
+            &installation_id,
+            episode,
+            offline_notification_status(intentional_stop, notifications_enabled),
+            snapshot,
+            now,
+            last_heartbeat_at.max(floor),
+            last_offline_event_at,
+            cooldown_secs,
+        )?;
     }
     Ok(())
 }
@@ -35216,6 +35405,7 @@ pub(crate) mod tests {
 
     fn notification_template() -> NotificationTemplateContext {
         NotificationTemplateContext {
+            retention_secs: 21600,
             dashboard_url: "https://router.example.com".into(),
             sender: Some("Router <router@example.com>".into()),
             reply_to: Some("support@example.com".into()),
@@ -36278,6 +36468,17 @@ pub(crate) mod tests {
             params![installation_id, value.to_rfc3339()],
         )
         .expect("update installation last_seen_at");
+    }
+
+    pub(crate) async fn heartbeat_at(store: &AppStore, id: &str, now: DateTime<Utc>) {
+        let conn = store.conn.lock().await;
+        let installation = get_installation(&conn, id).unwrap().unwrap();
+        record_installation_heartbeat_presence(&conn, &installation, now, None).unwrap();
+        conn.execute(
+            "UPDATE installations SET last_seen_at=?2 WHERE id=?1",
+            params![id, now.to_rfc3339()],
+        )
+        .unwrap();
     }
 
     async fn set_installation_heartbeat(
@@ -52870,8 +53071,8 @@ pub(crate) mod tests {
                     [],
                     |row| row.get(0),
                 )
-                .expect("read cooldown-suppressed notification");
-            assert_eq!(second_notification_status, "suppressed_cooldown");
+                .expect("read second pending offline notification");
+            assert_eq!(second_notification_status, "pending");
             let operator_signal_count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM operator_alert_signal_outbox
@@ -53602,6 +53803,7 @@ pub(crate) mod tests {
             insert_test_notification_event(&conn, "config-cap-event", "client_registered", now);
         }
         let invalid_template = NotificationTemplateContext {
+            retention_secs: 21600,
             dashboard_url: "https://router.example.com".into(),
             sender: None,
             reply_to: None,
@@ -54597,6 +54799,7 @@ pub(crate) mod tests {
                 &second.id,
                 &second.attempt_id,
                 "worker",
+                &notification_policy(&config),
                 retry_at + Duration::seconds(2),
             )
             .await
@@ -54747,6 +54950,7 @@ pub(crate) mod tests {
                 &batch.id,
                 &batch.attempt_id,
                 "telegram-worker",
+                &policy,
                 delivery_at,
             )
             .await
@@ -54958,7 +55162,7 @@ pub(crate) mod tests {
             text.starts_with('\u{1f534}'),
             "an offline alert reads red: {text}"
         );
-        assert!(text.contains("<b>CLIENT OFFLINE</b>"));
+        assert!(text.contains("<b>Client 已离线：") && text.contains(" / Client offline: "));
 
         let conn = store.conn.lock().await;
         // Replay protection is per channel, so the item carries it too.
@@ -56965,7 +57169,7 @@ pub(crate) mod tests {
             .expect("read owner privacy bodies");
         assert_eq!(bodies.len(), 1);
         for (_, body) in &bodies {
-            assert!(body.contains("new-owner@example.com"));
+            assert!(!body.contains("new-owner@example.com"));
             assert!(!body.contains("old-owner@example.com"));
         }
         drop(conn);
@@ -56997,7 +57201,7 @@ pub(crate) mod tests {
                 "EXPLAIN QUERY PLAN
                  SELECT COUNT(DISTINCT installation_id)
                  FROM client_notification_events
-                 WHERE status = 'pending' AND occurred_at >= '2026-01-01T00:00:00Z'
+                 WHERE status = 'pending' AND not_before BETWEEN '2026-01-01T00:00:00Z' AND '2026-01-01T00:05:00Z'
                    AND kind = 'client_offline'",
             )
             .expect("prepare notification storm query plan")
@@ -57008,7 +57212,7 @@ pub(crate) mod tests {
         assert!(
             storm_plan
                 .iter()
-                .any(|detail| detail.contains("idx_client_notification_events_storm"))
+                .any(|detail| detail.contains("idx_client_notification_events_lane_pending"))
         );
 
         let global_cap_plan = conn

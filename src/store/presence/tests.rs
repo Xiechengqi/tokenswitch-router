@@ -1,5 +1,7 @@
 use super::*;
-use crate::notifications::{ClientNotificationPolicy, NotificationTemplateContext};
+use crate::notifications::{
+    ClientNotificationClaim, ClientNotificationPolicy, NotificationTemplateContext,
+};
 use crate::store::{
     get_installation, materialize_offline_events_before_cleanup_tx,
     record_installation_heartbeat_presence, tests::test_config,
@@ -324,5 +326,175 @@ async fn cleanup_checks_even_before_the_first_scan_and_shares_the_floor() {
             ).unwrap();
             assert_eq!(events, 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn both_offline_paths_use_the_floor_and_preserve_a_later_queue_deadline() {
+    for cleanup in [false, true] {
+        for cooldown in [false, true] {
+            let f = Fixture::new().await;
+            let now = at(30, 0);
+            f.heartbeat("one", at(9, 20)).await;
+            *f.evidence.lock().unwrap() = Evidence {
+                entry_end: at(26, 0).timestamp(),
+                ..Default::default()
+            };
+            if cooldown {
+                f.store
+                    .conn
+                    .lock()
+                    .await
+                    .execute(
+                        "UPDATE installation_notification_state SET last_offline_event_at=?1",
+                        params![at(20, 0).to_rfc3339()],
+                    )
+                    .unwrap();
+            }
+            if cleanup {
+                let conn = f.store.conn.lock().await;
+                materialize_offline_events_before_cleanup_tx(
+                    &conn,
+                    &f.store.presence,
+                    180,
+                    1800,
+                    now,
+                )
+                .unwrap();
+            } else {
+                assert_eq!(f.scan(now).await, 1);
+            }
+            let c = f.store.conn.lock().await;
+            let (status,due): (String,String) = c.query_row("SELECT status,not_before FROM client_notification_events WHERE kind='client_offline'",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(status, "pending");
+            assert_eq!(
+                due,
+                if cooldown { at(50, 0) } else { at(36, 0) }.to_rfc3339()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_platform_pause_after_confirmation_blocks_batching_and_the_last_pre_send_check() {
+    for database in [false, true] {
+        let f = Fixture::new().await;
+        let mut config = test_config("presence-delivery");
+        config.resend_from = Some("router@example.com".into());
+        config.resend_api_key = Some("re_test".into());
+        let template = NotificationTemplateContext::from_config(&config);
+        f.store
+            .sync_client_notification_runtime(&f.policy, &template, at(8, 0))
+            .await
+            .unwrap();
+        let batch = async |now| {
+            f.store
+                .aggregate_client_notification_batches(&f.policy, &template, now)
+                .await
+                .unwrap()
+                .batches_created
+        };
+        let claim = async |now| {
+            let ClientNotificationClaim::Batch(b) = f
+                .store
+                .claim_client_notification_batch("worker", now, 90)
+                .await
+                .unwrap()
+            else {
+                panic!("expected due offline delivery")
+            };
+            b
+        };
+        f.heartbeat("one", at(9, 0)).await;
+        f.heartbeat("two", at(11, 0)).await;
+        assert_eq!(f.scan(at(14, 0)).await, 2);
+        assert_eq!(batch(at(20, 0)).await, 1);
+        let b = claim(at(20, 0)).await;
+        assert!(
+            f.store
+                .validate_client_notification_batch(&b.id, "worker", &f.policy, at(20, 0))
+                .await
+                .unwrap()
+        );
+        *f.evidence.lock().unwrap() = if database {
+            Evidence {
+                database_stuck: true,
+                ..Default::default()
+            }
+        } else {
+            entry(true, at(20, 1).timestamp())
+        };
+        assert!(
+            !f.store
+                .start_client_notification_attempt(
+                    &b.id,
+                    &b.attempt_id,
+                    "worker",
+                    &f.policy,
+                    at(20, 1)
+                )
+                .await
+                .unwrap()
+        );
+        let retry = claim(at(20, 31)).await;
+        assert!(
+            !f.store
+                .validate_client_notification_batch(&retry.id, "worker", &f.policy, at(20, 31))
+                .await
+                .unwrap()
+        );
+        assert_eq!(batch(at(22, 0)).await, 0);
+        *f.evidence.lock().unwrap() = if database {
+            Evidence {
+                database_end: at(22, 10).timestamp(),
+                ..Default::default()
+            }
+        } else {
+            entry(false, at(22, 10).timestamp())
+        };
+        let retry = claim(at(22, 10)).await;
+        assert!(
+            !f.store
+                .validate_client_notification_batch(&retry.id, "worker", &f.policy, at(22, 10))
+                .await
+                .unwrap()
+        );
+        assert_eq!(batch(at(25, 9)).await, 0);
+        {
+            let c = f.store.conn.lock().await;
+            let (attempts, next): (i64, String) = c
+                .query_row(
+                    "SELECT attempts,next_attempt_at FROM notification_deliveries WHERE id=?1",
+                    params![b.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(attempts, 0);
+            assert_eq!(next, at(22, 40).to_rfc3339());
+            let cancelled: i64 = c.query_row("SELECT COUNT(*) FROM notification_delivery_attempts WHERE status='cancelled' AND started_at IS NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(cancelled, 3);
+        }
+        let retry = claim(at(25, 10)).await;
+        assert_eq!(retry.id, b.id);
+        assert!(
+            f.store
+                .validate_client_notification_batch(&retry.id, "worker", &f.policy, at(25, 10))
+                .await
+                .unwrap()
+        );
+        assert!(
+            f.store
+                .start_client_notification_attempt(
+                    &retry.id,
+                    &retry.attempt_id,
+                    "worker",
+                    &f.policy,
+                    at(25, 10)
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(batch(at(25, 10)).await, 1);
+        assert_eq!(batch(at(25, 15)).await, 0);
     }
 }

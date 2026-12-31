@@ -378,34 +378,24 @@ pub(crate) fn release_delivery_events_for_retry(
     delivery_id: &str,
     now: &str,
 ) -> Result<(), AppError> {
+    // Release only work we can rebuild. Keep cancelled items attached for
+    // audit, and leave the original event deadline intact on every fallback.
     let event_ids = {
-        let mut statement = conn
-            .prepare("SELECT event_id FROM notification_delivery_items WHERE batch_id = ?1")
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "prepare notification fallback events failed: {error}"
-                ))
-            })?;
-        let rows = statement
-            .query_map(params![delivery_id], |row| row.get::<_, String>(0))
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "query notification fallback events failed: {error}"
-                ))
-            })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
-            AppError::Internal(format!("read notification fallback events failed: {error}"))
-        })?
+        let mut statement = conn.prepare(
+            "DELETE FROM notification_delivery_items AS bi
+             WHERE batch_id=?1
+               AND EXISTS (SELECT 1 FROM client_notification_events e
+                           WHERE e.id=bi.event_id AND e.status='batched')
+               AND NOT EXISTS (SELECT 1 FROM notification_deliveries d
+                               WHERE d.id=?1 AND d.status='sent')
+               AND NOT EXISTS (SELECT 1 FROM notification_delivery_attempts a
+                               WHERE a.delivery_id=?1 AND a.status='started')
+             RETURNING event_id",
+        )?;
+        statement
+            .query_map(params![delivery_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
     };
-    conn.execute(
-        "DELETE FROM notification_delivery_items WHERE batch_id = ?1",
-        params![delivery_id],
-    )
-    .map_err(|error| {
-        AppError::Internal(format!(
-            "release notification fallback items failed: {error}"
-        ))
-    })?;
     for event_id in event_ids {
         let delivered_or_active = conn
             .query_row(

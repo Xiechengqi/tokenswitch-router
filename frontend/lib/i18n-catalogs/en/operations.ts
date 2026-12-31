@@ -231,6 +231,7 @@ export default {
  "notifications.operatorTarget": "Operator channel",
  "notifications.pageSummary": "{count} records · {page} / {pages}",
  "notifications.recipient": "Recipient",
+ "notifications.recovered": "Client back online",
  "notifications.registered": "Client registered",
  "notifications.registrationOverflow": "Registration summary",
  "notifications.requeue": "Retry dead-letter delivery",
