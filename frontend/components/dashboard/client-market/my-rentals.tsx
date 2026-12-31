@@ -202,12 +202,14 @@ function RentalCard({
   const trial = inTrial(lease);
   const trialOnly = trial && lease.afterTrial === "end";
   const paused = lease.contractStatus === "suspended";
+  const consoleDown = active && !paused && lease.consoleUnreachable;
   const outage = active && !paused && lease.outage?.startedAt != null ? lease.outage : null;
   const date = (sec: number | null | undefined) =>
     sec ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(sec * 1000)) : "";
   const status = lease.releasedAt != null
     ? t(lease.activatedAt ? "lease.ended" : "workspace.failed")
     : paused ? t("lease.unavailable")
+    : consoleDown ? t(lease.paidStarted ? "clientMarket.outage.consolePaid" : "clientMarket.outage.console")
     : outage ? t(trial ? "clientMarket.outage.trial" : outage.continuousSeconds >= 3600 ? "clientMarket.outage.down" : "clientMarket.outage.recent", {
       duration: outageDuration(outage.continuousSeconds, locale),
     })
@@ -226,7 +228,7 @@ function RentalCard({
             ? t("clientMarket.mine.status.trial", { duration: trialDuration(lease.trialSecondsRemaining ?? 0, locale) })
             : t("clientMarket.mine.status.active");
   const change = leaseChangeText(lease.change, locale, t, "buyer", lease.outage?.exitFree);
-  const tone = change || outage || idleNotice || reclaimAt || leaving || (active && ((!ready && !move.blocked) || disconnected)) ? "attention" : starting ? "pending" : "good";
+  const tone = change || consoleDown || outage || idleNotice || reclaimAt || leaving || (active && ((!ready && !move.blocked) || disconnected)) ? "attention" : starting ? "pending" : "good";
   // The status line already shows the trial time left and that a rental is ending.
   const leaseTerm = clientLeaseTerm(lease);
   const term = leaseTerm?.labelKey === "clientMarket.term.trial" || leaseTerm?.labelKey === "clientMarket.term.ending"
@@ -283,11 +285,12 @@ function RentalCard({
           {status}
         </p>}
       </div>
+      {consoleDown && trial && <p className="text-xs text-amber-800">{t("clientMarket.outage.trialPaused")}</p>}
       {change ? (
         <p role="status" className="min-w-0 text-xs leading-5 text-amber-800">{change}</p>
       ) : outage && lease.paidStarted && !reclaimAt && (
         <p className="min-w-0 text-xs leading-5 text-amber-800">
-          {outage.exitFree ? t("clientMarket.outage.free") : t("clientMarket.outage.wait", {
+          {outage.exitFree ? t("clientMarket.outage.free") : t(consoleDown ? "clientMarket.outage.waitExit" : "clientMarket.outage.wait", {
             duration: outageDuration(outage.waitSeconds, locale, true),
           })}
         </p>

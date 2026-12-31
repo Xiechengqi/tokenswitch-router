@@ -93,14 +93,19 @@ pub(super) fn mark_tx(
         }
     };
     if should_mark(evidence) {
-        c.execute(
-            "INSERT OR IGNORE INTO online_client_events(lease_id,event_key,kind,recorded_at)
-             SELECT id,'entry_down:'||?2,'entry_down',?3 FROM online_client_leases
-             WHERE id=?1 AND state='active' AND activated_at<=?3 AND released_at IS NULL AND cutoff_at IS NULL",
-            params![lease, now/300, now],
-        ).market()?;
+        record_tx(c, lease, now)?;
     }
     Ok(true)
+}
+
+pub(super) fn record_tx(c: &Connection, lease: &str, now: i64) -> Result<(), AppError> {
+    c.execute(
+        "INSERT OR IGNORE INTO online_client_events(lease_id,event_key,kind,recorded_at)
+         SELECT id,'entry_down:'||?2,'entry_down',?3 FROM online_client_leases
+         WHERE id=?1 AND state='active' AND activated_at<=?3 AND released_at IS NULL AND cutoff_at IS NULL",
+        params![lease, now/300, now],
+    ).market()?;
+    Ok(())
 }
 
 #[cfg(test)]

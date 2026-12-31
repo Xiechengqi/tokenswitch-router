@@ -55,6 +55,9 @@ export type OnlineListing = {
   /** Public URL of that subdomain, present when `physicalHost` is true. */
   hostUrl?: string | null;
   lastError: string | null;
+  consoleUnreachable?: boolean;
+  /** First confirmed failure, visible to the seller only. */
+  consoleUnreachableSince?: number | null;
   attempts: number | null;
   healthy: boolean;
   occupied: boolean;
@@ -94,7 +97,7 @@ export type OnlineListingSyncStatus = {
 
 export type ListingBlocker =
   | "already_listed" | "listing_changed" | "owner_unverified" | "inactive" | "upgrade_required"
-  | "offline" | "share_in_use" | "workspace_busy" | "control_unavailable"
+  | "offline" | "share_in_use" | "workspace_busy" | "control_unavailable" | "console_unreachable"
   | "egress_unverified" | "hardware_unavailable" | "provider_verification"
   | "email_verification" | "provider_paused" | "provider_conflict";
 
@@ -170,6 +173,7 @@ export type ClientPriceChange = {
 export type ClientReclaimEstimate = { rateBps: number; capUnits: string; payableUnits: string };
 
 export type OnlineLease = {
+  consoleUnreachable?: boolean;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   outage?: ClientLeaseOutage | null;
   change?: ClientLeaseChange | null;
@@ -358,6 +362,7 @@ export type OnlineQuote = {
 };
 
 const workspaceErrorMessages = new Map<string, MessageKey>([
+  ["CLIENT_CONSOLE_UNREACHABLE", "clientMarket.checkout.consoleUnavailable"],
   ["CLIENT_RENT_QUOTE_EXPIRED", "lease.quoteStale"],
   ["CLIENT_FREE_ALLOWANCE_EXHAUSTED", "lease.freeAllowanceExhausted"],
   ["CLIENT_TRIAL_ONLY_LIMIT", "clientMarket.checkout.trialOnlyLimit"],
