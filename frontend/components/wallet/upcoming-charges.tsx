@@ -3,7 +3,6 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { ArrowUpRight } from "lucide-react";
-import { useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { upcomingStatus } from "@/lib/wallet-view";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -50,13 +49,12 @@ export function SpendWarning({ amount }: { amount: bigint }) {
 
 export function WalletUpcomingCharges({ plan, onTopup }: { plan: UpcomingCharges | null; onTopup: (shortfallUnits: string) => void }) {
   const { t, locale } = useLocaleText();
-  const { wallet } = useMarketWalletBalance();
   const [expanded, setExpanded] = React.useState(false);
   useHashScroll(WALLET_UPCOMING_ID, !!plan);
   if (!plan) return null;
 
   const { items, firstShortfallMs } = plan;
-  const status = upcomingStatus(firstShortfallMs, !!wallet?.financeHold && !wallet.financeHold.earningsOnly);
+  const status = upcomingStatus(firstShortfallMs);
   const money = (units: string) => formatUnitsCentsUp(units, "$", locale);
   return (
     <section id={WALLET_UPCOMING_ID} aria-labelledby="upcoming-title" className="grid min-w-0 scroll-mt-20 gap-3 rounded-2xl border border-border bg-card p-5 shadow-md sm:p-6">

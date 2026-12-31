@@ -298,7 +298,7 @@ fn observe_tx(c: &Connection, h: &Head, reason: &str, ts: i64) -> Result<()> {
     let policy = rule(reason);
     let prior = last.map(|(_, state)| state);
     let mut state = prior.clone().unwrap_or_default();
-    // Busy, offline, finance review, etc. interrupt the timer, but are
+    // Busy, offline, etc. interrupt the timer, but are
     // neither a recovery nor permission to send a second stopped notice.
     // A recovery must hold as well, or an unstable account sends pairs of
     // stopped and resumed notices all day.
@@ -340,7 +340,7 @@ fn observe_tx(c: &Connection, h: &Head, reason: &str, ts: i64) -> Result<()> {
         if let Some(kind) = event {
             let all = reason == "suspended"
                 && matches!(
-                    supply::pause(c, &h.seller, &h.share, true)?,
+                    supply::pause(c, &h.seller, &h.share)?,
                     Some(supply::Pause::Seller)
                 );
             crate::market_notifications::enqueue_user_notification_tx(
@@ -428,10 +428,7 @@ pub(crate) async fn live(state: &ServerState, seller: &str, payload: &Value) -> 
     Ok(payload["reason"] == reason
         && (reason != "suspended"
             || payload["allShares"]
-                == matches!(
-                    supply::pause(&c, seller, id, true)?,
-                    Some(supply::Pause::Seller)
-                )))
+                == matches!(supply::pause(&c, seller, id)?, Some(supply::Pause::Seller))))
 }
 
 #[cfg(test)]
@@ -481,10 +478,8 @@ mod tests {
         let c = crate::test_support::database().unwrap();
         crate::market_reconcile::case_tx(&c, "journal_unsealed", "journal", "j", &time(T).unwrap())
             .unwrap();
-        let ready = supply::seller_finance_ready(&c, "s").unwrap();
-        let review = supply::pause(&c, "s", "x", ready).unwrap().unwrap();
-        assert_eq!(review.reason(), "finance_review");
-        observe_tx(&c, &listing(), review.reason(), T).unwrap();
+        assert!(supply::pause(&c, "s", "x").unwrap().is_none());
+        observe_tx(&c, &listing(), "ready", T).unwrap();
         observe_tx(&c, &listing(), "ready", T + MINUTE).unwrap();
         assert!(notices(&c).is_empty());
         c.execute(
@@ -492,14 +487,14 @@ mod tests {
             [],
         )
         .unwrap();
-        let manual = supply::pause(&c, "s", "x", true).unwrap().unwrap();
+        let manual = supply::pause(&c, "s", "x").unwrap().unwrap();
         assert_eq!((manual.reason(), manual.scope()), ("suspended", "share"));
         c.execute(
             "INSERT INTO token_market_blocks VALUES('seller','s','private note')",
             [],
         )
         .unwrap();
-        let seller = supply::pause(&c, "s", "x", true).unwrap().unwrap();
+        let seller = supply::pause(&c, "s", "x").unwrap().unwrap();
         assert_eq!(seller.scope(), "seller");
         observe_tx(&c, &listing(), seller.reason(), T + 2 * MINUTE).unwrap();
         let events = notices(&c);

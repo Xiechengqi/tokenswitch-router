@@ -127,10 +127,6 @@ pub(super) fn quote_tx(
         ));
     }
     require_new_topups_open_tx(tx)?;
-    crate::market_reconcile::ensure_finance_scopes_safe_tx(
-        tx,
-        &[crate::market_reconcile::FinanceScope::User(user_id)],
-    )?;
     let channel = topup_channel_tx(tx, &input.channel_id, owner)?;
     validate_method(&channel, input.token_id.as_deref())?;
     let policy = crate::market_wallet_policy::policy_tx(tx)?;

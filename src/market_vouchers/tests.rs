@@ -2157,6 +2157,41 @@ fn the_buyer_allowance_matches_what_an_order_may_take() {
 }
 
 #[test]
+fn reviews_still_block_buying_listing_and_redeeming_vouchers() {
+    use crate::market_reconcile::{case_tx, is_finance_hold};
+    for code in ["wallet_projection_mismatch", "journal_unsealed"] {
+        let (c, seller, buyer) = fixture(10_000);
+        let listed = listing(&c, &seller, &issue(&c, &seller, 100));
+        let card = issue(&c, &seller, 100);
+        let before = balance(&c, &seller);
+        case_tx(&c, code, "test", &buyer.user_id, AT).unwrap();
+        let order = transaction(&c, |tx| {
+            orders::buy(
+                tx,
+                &buyer,
+                &resolvers(OWNER),
+                &listed,
+                1,
+                1,
+                unit(tx, &listed),
+                "192.0.2.7",
+                AT,
+            )
+        });
+        assert!(is_finance_hold(&order.unwrap_err()));
+        case_tx(&c, code, "test", &seller.user_id, AT).unwrap();
+        let list =
+            listings::list_cards(&c, vault(), &seller, std::slice::from_ref(&card), 5_000, AT);
+        assert!(is_finance_hold(&list.unwrap_err()));
+        assert!(is_finance_hold(
+            &redeem_own(&c, &seller, &card, AT).unwrap_err()
+        ));
+        assert_eq!(state(&c, &card), "held");
+        assert_eq!(balance(&c, &seller), before);
+    }
+}
+
+#[test]
 fn checkout_distinguishes_own_hold_without_exposing_a_seller_hold() {
     let (c, seller, buyer) = fixture(10_000);
     let item = listing(&c, &seller, &issue(&c, &seller, 100));

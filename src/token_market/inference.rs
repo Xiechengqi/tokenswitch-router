@@ -2280,6 +2280,57 @@ pub(crate) mod tests {
     use super::*;
     use crate::token_market::tests as fixtures;
 
+    pub(in crate::token_market) fn paid_dispatch(
+        state: &ServerState,
+        c: &Connection,
+        raw: &str,
+        a: &Attempt,
+        deadline: i64,
+    ) -> Dispatch {
+        let b = principal(c, &state.store.token_market_keys, raw, &hash(raw))
+            .unwrap()
+            .unwrap();
+        let binding = &a.offer.binding;
+        Dispatch {
+            api: Api::Responses,
+            stream: false,
+            window: a.offer.window,
+            attempt: a.id.clone(),
+            share: a.offer.share.clone(),
+            installation: binding.installation.clone(),
+            email: binding.email.clone(),
+            buyer: b.uid.clone(),
+            buyer_email: b.email.clone(),
+            principal: b,
+            origin: ClientMetadata {
+                ip: None,
+                country_code: None,
+            },
+            slow: false,
+            sent: Arc::default(),
+            context: crate::ingress_context::TokenMarketContext {
+                execution_version: Some(3),
+                admission: binding.admission.clone(),
+                order_id: a.order.clone(),
+                buyer_scope: "test".into(),
+                model: a.model.clone(),
+                provider_id: binding.provider.clone(),
+                provider_type: binding.provider_type.clone(),
+                app: binding.api.app().into(),
+                pool: a.offer.pool.clone(),
+                config_revision: binding.revision,
+                grant_revision: binding.grant_revision,
+                expires_at_ms: a.offer.window.deadline(deadline).min(
+                    binding
+                        .admission
+                        .as_ref()
+                        .and_then(|a| a.valid_until)
+                        .unwrap_or(i64::MAX),
+                ),
+            },
+        }
+    }
+
     fn market_state() -> ServerState {
         use crate::proxy::tests::{proxy_test_config, proxy_test_state};
         proxy_test_state(&proxy_test_config("market-key"), Arc::default())

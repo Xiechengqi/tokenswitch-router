@@ -213,12 +213,11 @@ fn project(
             });
         }
     }
-    let provider_safe = holds.safe(Provider("d.provider_user_id"));
     let waiting_reason = renewal::waiting_reason_sql("d.id");
     let subs = rows(
         c,
         &format!(
-            "SELECT d.*,h.subdomain,o.*, ({safe} AND {provider_safe}),
+            "SELECT d.*,h.subdomain,o.*,
               CASE WHEN d.status='renewing' THEN
                 ({waiting_reason})='balance'
                 AND NOT EXISTS(SELECT 1 FROM share_daily_lots WHERE subscription_id=d.id AND {OPEN_LOT})
@@ -235,15 +234,14 @@ fn project(
                 sub_row(r)?,
                 r.get::<_, Option<String>>(36)?,
                 offer_at(r, 37)?,
-                r.get::<_, bool>(55)?,
-                r.get::<_, Option<bool>>(56)?.unwrap_or(false),
+                r.get::<_, Option<bool>>(55)?.unwrap_or(false),
             ))
         },
     )?;
     let mut daily = Vec::new();
     let mut waiting = committed;
     let mut unconfirmed = None;
-    for (s, subdomain, o, allowed, paused) in subs {
+    for (s, subdomain, o, paused) in subs {
         let at = renewal::end_ms(&s);
         if s.status == "active" && at <= ts {
             continue;
@@ -272,9 +270,6 @@ fn project(
             item.deadline_ms = Some(at);
             item.amount_units = Some(units(amount));
             list.push(item);
-            continue;
-        }
-        if !allowed {
             continue;
         }
         let confirm = renewal::consent_refusal(&s, &o, &content).is_some();
@@ -386,14 +381,6 @@ const SHORT: &str = "share_daily_renewal_short";
 
 /// Every period ends at UTC midnight. A batch key contains each |subscription:period|.
 pub(super) fn short_buyers(c: &Connection, ts: i64) -> Result<Vec<String>> {
-    use crate::market_reconcile::{ensure_finance_scopes_safe_tx, is_finance_hold};
-    if let Err(error) = ensure_finance_scopes_safe_tx(c, &[]) {
-        return if is_finance_hold(&error) {
-            Ok(Vec::new())
-        } else {
-            Err(error)
-        };
-    }
     rows(
         c,
         "SELECT DISTINCT s.buyer_user_id FROM share_daily_subscriptions s
@@ -421,14 +408,12 @@ pub(super) fn remind(c: &Connection, buyer: &str, ts: i64) -> Result<()> {
             continue;
         }
         let part = format!("{}:{}|", s.id, s.seq);
-        if renewal::finance_held(c, s)?
-            || exists(
-                c,
-                "SELECT EXISTS(SELECT 1 FROM market_notification_outbox
+        if exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM market_notification_outbox
              WHERE recipient_user_id=?1 AND event_kind=?2 AND instr(dedupe_key,?3)>0)",
-                params![buyer, SHORT, format!("|{part}")],
-            )?
-        {
+            params![buyer, SHORT, format!("|{part}")],
+        )? {
             continue;
         }
         key.push_str(&part);
@@ -467,7 +452,8 @@ pub(crate) fn filter_fit_tx(c: &Connection, buyer: &str, p: &mut Value) -> Resul
     Ok(())
 }
 
-/// Recheck before each channel, including retries after a top-up or a hold.
+/// Recheck before each channel. Keep historical notices readable without
+/// sending obsolete advice to wait for reconciliation.
 pub(crate) fn current_tx(
     c: &Connection,
     buyer: &str,
@@ -485,12 +471,11 @@ pub(crate) fn current_tx(
     if s.buyer != buyer || p["periodSeq"] != s.seq {
         return Ok(false);
     }
-    let held = renewal::finance_held(c, &s)?;
     let paused = kind == "share_daily_paused";
     if paused {
         let reason = renewal::waiting_reason(c, &s)?;
         if reason.as_deref() != p["reason"].as_str()
-            || held != (p["reason"] == "finance_hold")
+            || p["reason"] == "finance_hold"
             || open_lot(c, id)?.is_some()
             || s.deadline.is_some_and(|end| end <= ts)
         {
@@ -502,7 +487,7 @@ pub(crate) fn current_tx(
     } else if s.status != "active"
         || p["atMs"] != renewal::end_ms(&s)
         || renewal::end_ms(&s) <= ts
-        || held != (p["financeHold"] == true)
+        || p["financeHold"] == true
         || (kind == "share_daily_renewal" && {
             let current = content_notices::current(c, &s, ts)?;
             let changes = current.changes(false);
@@ -536,14 +521,11 @@ pub(crate) fn current_tx(
     if kind == SHORT {
         let key = p["notificationEventKey"].as_str().unwrap_or_default();
         for d in plan.daily.iter().filter(|d| d.at == due.at && !d.covered()) {
-            if key.contains(&format!("|{}:{}|", d.sub.id, d.sub.seq))
-                && !renewal::finance_held(c, &d.sub)?
-            {
+            if key.contains(&format!("|{}:{}|", d.sub.id, d.sub.seq)) {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
-    Ok(p["amountUnits"] == units(due.amount)
-        && (held || (p["shortfallUnits"] == "0") == due.covered()))
+    Ok(p["amountUnits"] == units(due.amount) && (p["shortfallUnits"] == "0") == due.covered())
 }

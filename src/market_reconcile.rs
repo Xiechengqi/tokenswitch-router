@@ -370,7 +370,7 @@ pub(crate) fn finance_hold_error() -> AppError {
     AppError::Coded {
             status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
             code: FINANCE_HOLD_CODE,
-            message: "Payments are paused while we check the records. Your balance is unchanged. No top-up is needed.".into(),
+            message: "This step is paused while we check the records. Your balance is unchanged and API calls keep working.".into(),
             details: serde_json::json!({}),
         }
 }
@@ -1491,6 +1491,14 @@ pub(crate) fn audit_finance_tx(conn: &Connection, now: &str) -> Result<usize, Ap
 }
 
 #[cfg(test)]
+pub(crate) fn account_and_global_codes() -> impl Iterator<Item = &'static str> {
+    ACCOUNT_RULES
+        .iter()
+        .map(|rule| rule.0)
+        .chain(GLOBAL_CODES.iter().copied())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::TransactionBehavior;
@@ -1585,6 +1593,25 @@ mod tests {
         assert!(
             critical_case_still_failed_tx(&c, "client_cover_orphan_journal", "journal", &j.id)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn review_error_keeps_its_code_and_explains_api_availability() {
+        let AppError::Coded {
+            status,
+            code,
+            message,
+            ..
+        } = finance_hold_error()
+        else {
+            panic!("missing review code")
+        };
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "MARKET_FINANCE_HOLD");
+        assert_eq!(
+            message,
+            "This step is paused while we check the records. Your balance is unchanged and API calls keep working."
         );
     }
 

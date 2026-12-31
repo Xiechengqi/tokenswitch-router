@@ -299,16 +299,6 @@ pub(super) fn credit_block(
     ).map_err(db_error("check PerPay receipt reuse"))? {
         return Err(conflict());
     }
-    if let Err(e) = crate::market_reconcile::ensure_finance_scopes_safe_tx(
-        c,
-        &[crate::market_reconcile::FinanceScope::User(&o.user)],
-    ) {
-        return if preview && crate::market_reconcile::is_finance_hold(&e) {
-            Ok(Some("frozen"))
-        } else {
-            Err(e)
-        };
-    }
     if let Some(why) =
         crate::market_risk::assess_settlement_tx(c, &o.id, &o.channel, gross, time, !preview)?
     {

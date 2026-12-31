@@ -109,11 +109,10 @@ Router 每分钟检查临期核验，只提醒由 `Listing::covers` 确认挂售
 
 ### 停止接单与恢复通知
 
-卖家在挂售页查看每个 Share 的接单状态。`GET /v1/token-market/me/supply` 用以下 `reason` 区分平台侧的三种暂停。不会向卖家返回站长填写的备注。
+卖家在挂售页查看每个 Share 的接单状态。`GET /v1/token-market/me/supply` 用以下 `reason` 区分平台侧的两种暂停。不会向卖家返回站长填写的备注。
 
 | 原因 | 挂售页说明 |
 | --- | --- |
-| `finance_review` | 平台正在核对账目。页面中性显示，核对完自动恢复，卖家无需操作。 |
 | `usage_rejected` | 上报用量越界，该单未向买家收费。若可核实对应卖家、Share 和订单，`usageRejected` 提供审计时间 `atMs`、模型 `model`、上报输出 `output` 和该单上限 `outputCap`，后两项为十进制字符串。 |
 | `suspended` | 站长手动暂停。`blockScope` 为 `share` 时影响这个 Share，为 `seller` 时影响卖家的全部 Share。旧响应没有范围时只提示已暂停。 |
 
@@ -125,11 +124,11 @@ Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合
 | 连续 5 分钟 | `account_refused`：上游以登录失效或封号连续拒绝两单，或 Client 上报账号认证失败。额度用尽不算 |
 | 连续 10 分钟 | `provider_unavailable`、`model_denied`、`reconfirm`、`no_selected_offer`、`model_mismatch`、`catalog_required`、`binding_missing`、`inactive`、`verification_expired`、`verification_revoked`、`source_mismatch`、`identity_conflict`、`seller_identity`、`upgrade_required`、累计额度用尽的 `grant_limit` |
 | 连续 30 分钟 | 健康检查未通过 `health` |
-| 不通知 | 未挂售、卖家主动下架、离线、平台对账、停市、等待时段、并发已满、冷却、同步、账号额度或周期额度用尽、上游限流、出租中、免费及只给自己用的 Share。离线沿用 Client 通知。 |
+| 不通知 | 未挂售、卖家主动下架、离线、停市、等待时段、并发已满、冷却、同步、账号额度或周期额度用尽、上游限流、出租中、免费及只给自己用的 Share。离线沿用 Client 通知。 |
 
 首次观察时，仅对最近 24 小时有成功订单或新确认的挂售、已观察到可接单的挂售以及上线后新发生的自动结束事件启用提醒。Router 在 `token_market_audit` 中记录 `listing_state` 变化，计时和通知进度随通知一起提交。通过 `listing_notice_cursor` 接续读取 `listing_ended`，即使 Client 已移除授权也能识别。重启后沿用原进度。
 
-同一次停止发送一条 `token_listing_stopped`。从等待核对或健康检查变成需要卖家处理时最多追加一次。停止期间挂售到期或失效，再追加一次，因为这时只有重新挂售才有用。只有已发过停止通知，且至少一个挂售模型重新可接单并保持 10 分钟，才发一次 `token_listing_resumed`；中途并发已满仍算可接单，不足 10 分钟又停止的算同一次停止，不再重复通知。两种通知均可在通知设置中关闭。`account_refused` 要等试用的一单成功才开始算恢复。通知中心、邮件和 Telegram 直达 `/token-market/?view=selling&share=…`。各渠道发送前重新核对当前 Share、原因、范围和状态序号，失效的消息标记过期。
+同一次停止发送一条 `token_listing_stopped`。从等待健康检查变成需要卖家处理时最多追加一次。停止期间挂售到期或失效，再追加一次，因为这时只有重新挂售才有用。只有已发过停止通知，且至少一个挂售模型重新可接单并保持 10 分钟，才发一次 `token_listing_resumed`；中途并发已满仍算可接单，不足 10 分钟又停止的算同一次停止，不再重复通知。两种通知均可在通知设置中关闭。`account_refused` 要等试用的一单成功才开始算恢复。通知中心、邮件和 Telegram 直达 `/token-market/?view=selling&share=…`。各渠道发送前重新核对当前 Share、原因、范围和状态序号，失效的消息标记过期。
 
 ### 按时段挂售
 
@@ -448,6 +447,10 @@ Owner 在链路页展开「全站调度」时读取 `GET /v1/admin/token-market/
 
 每美元 8,640,000 钱包单位。普通订单准入要求至少 864,000 可用单位，每笔暂占同样金额。按请求开始时冻结的价目、长上下文规则、百万分比系数和服务费结算。缓存读写从总输入拆出，避免重复收费。金额按整数计算，小于一个单位的尾差按买家累计，服务费按卖家和费率累计。短收不留欠款。
 
+买家、卖家或全站正在核对账目时，挂售继续接单，付费调用在建单、换卖家重试和发送前许可时都可继续，照常扣款。站长关闭市场、暂停新单（`new_orders_paused`）和手动暂停买家或卖家（`token_market_blocks`）仍然有效。收入到账和退款仍按原范围检查，核对结束后由 `Task::Credit` 自动重试到期的待到账订单。
+
+买家账户付款受限或全站核对时不开放免费试用。余额不足的试用用户收到 402 `token_market_balance_low`，不创建试用订单。核对中的卖家仍可接付费单，不提供免费试用。
+
 试用额度、在途数、卖家当日上限和订单插入共用一个 `IMMEDIATE` 写事务。买家已用加在途的未缓存输入估价小于 864,000 单位才接新单，同时最多 2 笔在执行。回答结束就让出执行名额，执行中加等待用量的订单合计最多 6 笔。交付时若已读到用量，按冻结价目上调这笔的预留。最后一笔可超过额度，超出部分仍免费。试用不另限输出。
 
 `trial_value_units` 为空表示普通单。试用单按下表计算原价，成功用实测，主动停止沿用停止费上限，失败或未确认用量为零。查询和重放中的 `trialValueUnits` 是原价的整数字符串。应收、实付和服务费均为零。保留原有订单外键，写一条 `purpose='trial'`、金额 1 单位、剩余 0、状态 `released` 的占位记录。无需钱包账户，不冻结、不写分录、不推进尾差、不产生待到账、退款或申诉。重放、超时和重启恢复沿用同一订单与证据。启动核验和离线审计都要核对占位、零资金变动、结算记录和重算原价。
@@ -535,7 +538,7 @@ SELECT
  (SELECT count(*) FROM (SELECT * FROM token_market_daily_rebuilt EXCEPT SELECT * FROM token_market_daily)) AS missing;
 ```
 
-发现差异时暂停新单，保存一致性快照。先逐单核对冻结、原始计价和钱包凭证。若仅展示层异常，在隔离副本上从 `token_market_daily_rebuilt` 重建汇总并复核。修复展示不能重放订单、付款或退款。
+发现差异时由站长手动暂停新单，保存一致性快照。先逐单核对冻结、原始计价和钱包凭证。若仅展示层异常，在隔离副本上从 `token_market_daily_rebuilt` 重建汇总并复核。修复展示不能重放订单、付款或退款。
 
 ### 离线独立复算
 

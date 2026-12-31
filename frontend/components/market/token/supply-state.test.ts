@@ -185,10 +185,12 @@ test("only small listings show today's market-wide missed requests", () => {
   assert.equal(busyHint(zh, { ...listing(2), authorized: false }), undefined);
 });
 
-test("finance review stays neutral and usage rejection explains the unpaid order in both languages", () => {
+test("review is no longer a listing state and usage rejection still explains the unpaid order", () => {
   assert.equal(supplyState(zh, "finance_review").tone, "idle");
-  assert.match(supplyState(zh, "finance_review").fix!, /你不用操作/);
-  assert.match(supplyState(en, "finance_review").fix!, /automatically/);
+  for (const w of [zh, en]) {
+    assert.equal(supplyState(w, "finance_review").label, "finance_review");
+    assert.equal(listingMessage(w, "finance_review"), undefined);
+  }
   assert.match(supplyState(zh, "usage_rejected").fix!, /该单未向买家收费/);
   assert.match(supplyState(en, "usage_rejected").fix!, /not charged/);
   for (const w of [zh, en]) {

@@ -379,7 +379,7 @@ export function Selling({
   const mine = all.filter(isListed);
   const stuck = mine.filter((g) => {
     const s = lead(g);
-    return !["model_mismatch", "finance_review", "health"].includes(s.reason) && !!supplyState(w, s.reason, s).fix;
+    return !["model_mismatch", "health"].includes(s.reason) && !!supplyState(w, s.reason, s).fix;
   });
   const totals = earnings.data?.summary;
   const hasShares = !!all.length || !!Object.keys(feed?.schedules ?? {}).length;
@@ -781,8 +781,8 @@ function Limits({
         </p>
       ) : (
         <>
-          {["finance_review", "usage_rejected", "suspended"].includes(s.reason) && (
-            <Alert status={s.reason === "finance_review" ? "default" : "warning"}>
+          {["usage_rejected", "suspended"].includes(s.reason) && (
+            <Alert status="warning">
               {supplyState(w, s.reason, s).fix}
               <UsageEvidence s={s} />
             </Alert>
