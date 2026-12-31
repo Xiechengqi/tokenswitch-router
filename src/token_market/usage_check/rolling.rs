@@ -137,7 +137,8 @@ struct Rates {
     write: f64,
     output: f64,
 }
-/// Without an official price, the usual proportions between the four kinds.
+/// Without an official price: $1 per million input Tokens in the usual proportions,
+/// so that a Share can add up models with and without one.
 const USUAL: Rates = Rates {
     fresh: 1.,
     read: 0.1,
@@ -734,6 +735,39 @@ mod tests {
             found(&traffic(100_000, usage(50_000, 250_000), 490, false), None),
             Some(1.)
         );
+    }
+
+    #[test]
+    fn a_model_without_a_price_is_on_the_scale_of_one_that_has_it() {
+        use crate::model_pricing::{ContextTier, ModelPrice, RateSet, ServiceTier};
+        let price = ModelPrice {
+            price_key: "k".into(),
+            display_name: "K".into(),
+            long_context_threshold: None,
+            long_context_inclusive: false,
+            supports_cache_breakdown: true,
+            rates: [(
+                (ServiceTier::Standard, ContextTier::Base),
+                RateSet {
+                    input_micros_per_1m: 2_000_000,
+                    output_micros_per_1m: 10_000_000,
+                    cache_read_micros_per_1m: 200_000,
+                    cache_write_5m_micros_per_1m: 2_500_000,
+                    cache_write_1h_micros_per_1m: None,
+                },
+            )]
+            .into(),
+        };
+        let usage = ValueTokens {
+            fresh_input: 300_000,
+            output: 500,
+            ..Default::default()
+        };
+        let v = traffic(100_000, usage, 490, false);
+        let official = Rates::official(&price).unwrap();
+        let (known, _) = v.cost(&official, None, true, false);
+        let (usual, _) = v.cost(&USUAL, None, true, false);
+        assert!((1.9..2.1).contains(&(known / usual)), "{known} {usual}");
     }
 
     #[test]
