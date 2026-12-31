@@ -1345,8 +1345,17 @@ async fn only_the_newest_finished_check_tells_whether_an_epoch_met_a_limit() {
     assert!(limited(f.epoch.clone()).await);
     assert!(!limited("another-epoch".into()).await);
     // A check that is still running does not hide the last answer.
-    f.claim(1).await;
+    let claim = f.claim(1).await;
     assert!(limited(f.epoch.clone()).await);
+    let slot = f.start + 1800;
+    let mut timeout = health_result("failed", slot + 10);
+    timeout.source = format!("tokenswitch-router-cycle:utc-{slot}");
+    timeout.status_code = None;
+    f.store
+        .finish_share_model_health_slot("health-share", slot, &claim, timeout)
+        .await
+        .unwrap();
+    assert!(!limited(f.epoch.clone()).await);
     f.push(2, "success").await;
     assert!(!limited(f.epoch.clone()).await);
 }
