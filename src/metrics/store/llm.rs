@@ -16,7 +16,8 @@ pub(super) mod cache;
 mod group;
 use group::{Group, ranking};
 
-pub(in crate::metrics) const COMPLETIONS: &str = "
+pub(in crate::metrics) const COMPLETIONS: &str = concat!(
+    "
     SELECT timestamp, actual_model, requested_model, share_id, subdomain, gateway_id,
            service_time, service_reason, service_ok, coverage, limitation, latency_ms,
            CASE WHEN stream_started AND stream_completed AND ttft_ms>0 THEN ttft_ms END,
@@ -24,9 +25,12 @@ pub(in crate::metrics) const COMPLETIONS: &str = "
            CASE WHEN cache_usage_observed=1 THEN cache_read_tokens END, substituted,
            CASE WHEN attempt_group IS NOT NULL AND attempt_number>1 THEN
               NOT EXISTS (SELECT 1 FROM llm_request_metrics b WHERE b.attempt_group=a.attempt_group
-                         AND b.attempt_number>a.attempt_number) ELSE 0 END
+                         AND b.attempt_number>a.attempt_number) ELSE 0 END, ",
+    include_str!("../llm_long_reply.sql"),
+    "
     FROM llm_analytics a
-    WHERE service_time>=?1 AND service_time<?2 ORDER BY service_time";
+    WHERE service_time>=?1 AND service_time<?2 ORDER BY service_time"
+);
 
 const STARTS_ONLY: &str = "
     SELECT timestamp, actual_model, requested_model, share_id, subdomain, gateway_id
@@ -161,7 +165,7 @@ fn group<'a>(groups: &'a mut HashMap<String, Group>, key: &str) -> &'a mut Group
     groups.get_mut(key).unwrap()
 }
 
-fn check_deadline(deadline: Instant) -> rusqlite::Result<()> {
+pub(in crate::metrics) fn check_deadline(deadline: Instant) -> rusqlite::Result<()> {
     if Instant::now() >= deadline {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
@@ -171,12 +175,30 @@ fn check_deadline(deadline: Instant) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub(super) struct Filter {
+    pub share: Option<String>,
+    pub model: Option<String>,
+}
+
+#[cfg(test)]
 pub(in crate::metrics) fn scan(
     conn: &Connection,
     start: i64,
     end: i64,
     step: i64,
     deadline: Instant,
+) -> rusqlite::Result<Window> {
+    scan_filtered(conn, start, end, step, deadline, &Filter::default())
+}
+
+fn scan_filtered(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+    step: i64,
+    deadline: Instant,
+    filter: &Filter,
 ) -> rusqlite::Result<Window> {
     let read = conn.unchecked_transaction()?;
     let first = start.div_euclid(step) * step;
@@ -195,6 +217,7 @@ pub(in crate::metrics) fn scan(
     let mut unserved = Unserved::default();
     let mut outcomes = Outcomes::default();
     let (mut cached, mut cache_input) = (0, 0);
+    let (mut long_replies, mut held_replies) = (0, 0);
 
     for (sql, completed) in [(COMPLETIONS, true), (STARTS_ONLY, false)] {
         check_deadline(deadline)?;
@@ -207,6 +230,14 @@ pub(in crate::metrics) fn scan(
             let model = actual.or(requested).unwrap_or("-");
             let id = r.get_ref(3)?.as_str_or_null()?.unwrap_or_default();
             let name = r.get_ref(4)?.as_str_or_null()?.filter(|s| !s.is_empty());
+            if filter.model.as_deref().is_some_and(|m| m != model)
+                || filter
+                    .share
+                    .as_deref()
+                    .is_some_and(|s| s != id && Some(s) != name)
+            {
+                continue;
+            }
             let gateway = r.get_ref(5)?.as_str_or_null()?;
             let share = if completed {
                 id
@@ -239,6 +270,13 @@ pub(in crate::metrics) fn scan(
                 continue;
             }
             let row = Observation::read(r)?;
+            // Raw TTFT and output count, independent of streaming/usage coverage.
+            if row.ok == Some(true)
+                && let Some(held) = r.get::<_, Option<bool>>(19)?
+            {
+                long_replies += 1;
+                held_replies += u64::from(held);
+            }
             all.observe(&row);
             buckets[bucket(row.at)].observe(&row);
             m.observe(&row);
@@ -312,6 +350,9 @@ pub(in crate::metrics) fn scan(
     let snapshot = LlmMetricsSnapshot {
         service: p.service,
         targets: None,
+        held: None,
+        long_replies,
+        held_replies,
         usage: p.usage,
         rpm: p.rpm,
         tpm: p.tpm,

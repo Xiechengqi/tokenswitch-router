@@ -691,6 +691,21 @@ pub const KINDS: &[NoticeKind] = &[
         Some("重启那台机器上的 tokenswitch-client。还不行，就看它的日志。"),
     ),
     attention(
+        crate::metrics::llm_held::KIND,
+        5 * 60,
+        LLM,
+        "Replies arrive all at once",
+        "回复攒到最后才一起出现",
+        "Long replies on a Share arrive all at once.",
+        "有份 Share 的长回复攒到最后才一起出现。",
+        Some(
+            "See if other Shares have it too. If they do, it is probably the upstream, so use another supplier for now. If only this one does, check that Client.",
+        ),
+        Some(
+            "看看别的 Share 是不是也这样。都这样，多半是上游的问题，可以先换别的供应商。只有这一份，就检查那台 Client。",
+        ),
+    ),
+    attention(
         "llm_target_failing",
         5 * 60,
         LLM,
@@ -1550,6 +1565,7 @@ mod tests {
             "proxy_downstream_stall",
             "llm_error_rate",
             "llm_target_failing",
+            "llm_replies_held",
             "token_model_unavailable",
             "platform_email_failing",
             "llm_rate_limit",

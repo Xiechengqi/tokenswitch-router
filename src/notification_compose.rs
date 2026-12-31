@@ -8,6 +8,7 @@
 
 use crate::client_clock::KIND as CLIENT_ENTRY;
 use crate::entry_health::PEER_KIND;
+use crate::metrics::llm_held::KIND as HELD;
 use crate::notification_kinds::{self, NoticeLevel};
 
 pub const BRAND: &str = "TokenSwitch Router";
@@ -181,6 +182,23 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
         "platform_email_failing" => {
             copy.summary_zh = "Resend 已重新接收平台邮件。".into();
             copy.summary_en = "Resend is accepting platform email again.".into();
+            return;
+        }
+        HELD => {
+            let share = alert_name(&facts["share"]).or_else(|| alert_name(&trigger["share"]));
+            (copy.summary_zh, copy.summary_en) = match (share, facts["reason"].as_str()) {
+                (Some(share), Some("condition_cleared")) => (
+                    format!("Share {share} 的长回复又能边写边出现了。"),
+                    format!("Long replies on Share {share} are streaming again."),
+                ),
+                (Some(share), Some("no_long_replies")) => (
+                    format!("Share {share} 已经 24 小时没有长回复，不确定是否恢复。"),
+                    format!(
+                        "Share {share} has had no long replies for 24 hours, so we can't tell if it's fixed."
+                    ),
+                ),
+                _ => ("告警已关闭。".into(), "The alert has closed.".into()),
+            };
             return;
         }
         "llm_target_failing" => {
@@ -517,6 +535,7 @@ pub fn alert_copy(kind: &str, title: &str, state: &str, facts: &serde_json::Valu
     if matches!(
         kind,
         "platform_email_failing"
+            | HELD
             | CLIENT_ENTRY
             | crate::entry_health::KIND
             | PEER_KIND
@@ -586,6 +605,36 @@ fn append_worst(copy: &mut AlertCopy, worst: &serde_json::Value, failed: u64) {
     copy.summary_en.push_str(&format!(
         " The most affected was {en}, with {n} failures in {total} requests."
     ));
+}
+
+fn held_summary(
+    copy: &mut AlertCopy,
+    facts: &serde_json::Value,
+    entry: &notification_kinds::NoticeKind,
+) {
+    let (Some(share), Some(model), Some(long), Some(held)) = (
+        alert_name(&facts["share"]),
+        alert_name(&facts["models"][0]),
+        facts["long"].as_u64().filter(|&n| n >= 5),
+        facts["held"].as_u64(),
+    ) else {
+        copy.summary_zh = entry.copy.summary_zh.into();
+        copy.summary_en = entry.copy.summary_en.into();
+        return;
+    };
+    copy.summary_zh = format!(
+        "Share {share} 最近 10 分钟有 {long} 条长回复，其中 {held} 条攒到最后才一起出现，多为 {model}。用的人要等整段写完才看到字，写得很久的还可能超时。"
+    );
+    copy.summary_en = format!(
+        "On Share {share}, {held} of {long} long replies in the last 10 minutes arrived all at once, mostly from {model}. People see nothing until the whole reply is done, and very long replies may time out."
+    );
+    if let Some(n) = facts["otherShares"].as_u64().filter(|&n| n > 0) {
+        let verb = if n == 1 { "Share has" } else { "Shares have" };
+        copy.summary_zh
+            .push_str(&format!("另有 {n} 份 Share 也这样。"));
+        copy.summary_en
+            .push_str(&format!(" {n} other {verb} the same problem."));
+    }
 }
 
 fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
@@ -1007,6 +1056,10 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
         && let Some(name) = facts["name"].as_str()
     {
         task_summary(&mut copy, name, resolved);
+    } else if kind == HELD
+        && let Some(entry) = entry
+    {
+        held_summary(&mut copy, facts, entry);
     } else if kind == "llm_target_failing" {
         target_summary(&mut copy, facts);
     } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
@@ -1313,7 +1366,9 @@ impl ComposedNotice {
         Self {
             level,
             kind: kind.to_string(),
-            state: if matches!(kind, PEER_KIND | CLIENT_ENTRY) && facts["reason"] == "watch_removed"
+            state: if (matches!(kind, PEER_KIND | CLIENT_ENTRY)
+                && facts["reason"] == "watch_removed")
+                || (kind == HELD && state == "resolved" && facts["reason"] != "condition_cleared")
             {
                 String::new()
             } else {
@@ -1329,6 +1384,7 @@ impl ComposedNotice {
                 || matches!(
                     kind,
                     "llm_target_failing"
+                        | HELD
                         | CLIENT_ENTRY
                         | "token_model_unavailable"
                         | "platform_email_failing"
@@ -2482,6 +2538,66 @@ mod tests {
                 .summary_zh
                 .ends_with("失败分布在多个 Share 或模型。")
         );
+    }
+
+    #[test]
+    fn held_reply_warnings_use_only_safe_names_and_never_call_inactivity_a_fix() {
+        let kind = "llm_replies_held";
+        assert_eq!(
+            notification_kinds::alert_level(kind, "critical"),
+            NoticeLevel::Attention
+        );
+        let mut facts =
+            json!({"share":"one","models":["m","other"],"long":5,"held":4,"otherShares":1});
+        let open = run_notice(kind, "firing", facts.clone());
+        assert_eq!(open.title_zh, "回复攒到最后才一起出现");
+        assert_eq!(open.title_en, "Replies arrive all at once");
+        assert_eq!(
+            open.summary_zh,
+            "Share one 最近 10 分钟有 5 条长回复，其中 4 条攒到最后才一起出现，多为 m。用的人要等整段写完才看到字，写得很久的还可能超时。另有 1 份 Share 也这样。"
+        );
+        assert_eq!(
+            open.summary_en,
+            "On Share one, 4 of 5 long replies in the last 10 minutes arrived all at once, mostly from m. People see nothing until the whole reply is done, and very long replies may time out. 1 other Share has the same problem."
+        );
+        assert_eq!(
+            open.action_zh.as_deref(),
+            Some(
+                "看看别的 Share 是不是也这样。都这样，多半是上游的问题，可以先换别的供应商。只有这一份，就检查那台 Client。"
+            )
+        );
+        assert_eq!(
+            open.action_en.as_deref(),
+            Some(
+                "See if other Shares have it too. If they do, it is probably the upstream, so use another supplier for now. If only this one does, check that Client."
+            )
+        );
+        assert!(open.facts.is_empty());
+        facts["otherShares"] = 2.into();
+        let bell = alert_copy(kind, "", "firing", &facts);
+        assert!(
+            bell.summary_en
+                .contains("2 other Shares have the same problem. See if")
+        );
+        assert!(bell.summary_zh.contains("另有 2 份 Share 也这样。看看"));
+        facts["models"] = json!(["sk-secret"]);
+        for state in ["firing", "resolved"] {
+            let fallback = run_notice(kind, state, facts.clone());
+            for text in [fallback.summary_en, fallback.summary_zh] {
+                assert!(
+                    !text.is_empty() && !text.contains(['{', '}']) && !text.contains("sk-secret")
+                );
+            }
+        }
+        let idle = run_notice(
+            kind,
+            "resolved",
+            json!({"trigger":facts,"reason":"no_long_replies"}),
+        );
+        assert!(idle.action_en.is_none() && idle.action_zh.is_none());
+        assert!(!idle.telegram_plain().contains("已恢复"));
+        assert!(!idle.bark_title().contains("已恢复"));
+        assert!(!idle.summary_en.contains("streaming again"));
     }
 
     #[test]

@@ -2751,6 +2751,8 @@ export type UsageCoverage = {
 };
 
 export type LlmMetricsSnapshot = {
+  longReplies?: number;
+  heldReplies?: number;
   service?: LlmServiceWindow;
   usage?: UsageCoverage;
   rpm: number;

@@ -3,11 +3,18 @@
 import { Card } from "@heroui/react";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import type { LlmMetricsSnapshot } from "@/lib/types";
 import { compactNumber, fixed } from "@/lib/utils";
 import { type ChartSeries, chartShowsDate, formatChartTime, polylineSegments } from "./metrics-utils";
 
 const WIDTH = 600;
 const HEIGHT = 192;
+
+export function HeldRepliesNote({ longReplies: long, heldReplies: held, t }:
+  Pick<LlmMetricsSnapshot, "longReplies" | "heldReplies"> & Pick<ReturnType<typeof useLocaleText>, "t">) {
+  if (long == null || held == null || held < 5 || held > long || held * 5 < long) return null;
+  return <p className="text-xs text-amber-700">{t("metrics.llm.heldReplies", { long, held })}</p>;
+}
 
 export type ChartState =
   | "loading"
@@ -57,6 +64,7 @@ export function ResourceTrendChart({
   unit,
   state = "ready",
   hint,
+  children,
 }: {
   title: string;
   series: ChartSeries[];
@@ -67,6 +75,7 @@ export function ResourceTrendChart({
   unit?: string;
   state?: ChartState;
   hint?: string;
+  children?: React.ReactNode;
 }) {
   const { locale, t } = useLocaleText();
   const [hover, setHover] = React.useState<number | null>(null);
@@ -250,6 +259,7 @@ export function ResourceTrendChart({
             <TimeAxis timestamps={timestamps} range={range} locale={locale} inset="pl-12" />
           </>
         )}
+        {children}
       </Card.Content>
     </Card>
   );

@@ -378,11 +378,22 @@ impl MetricsStore {
         range_secs: i64,
         end: Option<i64>,
     ) -> Result<super::models::LlmMetricsSnapshot, AppError> {
+        self.llm_snapshot_filtered(range_secs, end, None, None)
+            .await
+    }
+
+    pub async fn llm_snapshot_filtered(
+        &self,
+        range_secs: i64,
+        end: Option<i64>,
+        share: Option<String>,
+        model: Option<String>,
+    ) -> Result<super::models::LlmMetricsSnapshot, AppError> {
         if !(1..=MAX_RANGE).contains(&range_secs) {
             return Err(AppError::BadRequest("invalid metrics range".into()));
         }
         Ok(self
-            .llm_window(range_secs, end, None)
+            .filtered_window(range_secs, end, None, llm::Filter { share, model })
             .await?
             .snapshot
             .clone())
@@ -1545,6 +1556,9 @@ fn load_events(
             if kind == crate::client_clock::KIND && facts["reason"] == "watch_removed" {
                 details["reason"] = "watch_removed".into();
             }
+            if kind == super::llm_held::KIND && facts["reason"] == "no_long_replies" {
+                details["reason"] = "no_long_replies".into();
+            }
             Ok(MetricEvent {
                 id: None,
                 timestamp: r.get(3)?,
@@ -1587,6 +1601,7 @@ fn load_events(
 
 #[cfg(test)]
 mod tests {
+    mod held_alerts;
     mod legacy;
     mod llm_equivalence;
     mod target_alerts;
