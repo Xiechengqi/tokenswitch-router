@@ -20,7 +20,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.match(keep!.keep, /9\.00/);
     const raise = editPrice(item, 1200, true, now, locale, t)!;
     assert.equal(raise.proposal?.effectiveAt, end);
-    assert.match(raise.hint, zh ? /租户要先同意/ : /agree/);
+    assert.match(raise.hint, zh ? /租客要先同意/ : /agree/);
     assert.match(raise.hint, /12\.00/);
     assert.equal(editPrice(item, 1200, true, now + 1, locale, t)?.proposal?.effectiveAt, followingMonthAt);
     const lower = editPrice(item, 600, true, end - 1, locale, t)!;
@@ -47,7 +47,7 @@ for (const locale of ["zh-CN", "en"] as const) {
         priceLine(role, 900, { ...increase, priceMinor, agreedAt }, locale, t);
       assert.equal(priceLine(role, 900, null, locale, t), "");
       assert.match(line(1200, null), /12\.00/);
-      assert.match(line(1200, null), role === "seller" ? (zh ? /等租户同意/ : /Waiting/) : /9\.00/);
+      assert.match(line(1200, null), role === "seller" ? (zh ? /等租客同意/ : /Waiting/) : /9\.00/);
       assert.match(line(1200, now), zh ? /已同意/ : /Agreed/);
       assert.match(line(600, null), zh ? /自动生效/ : /automatically/);
     }

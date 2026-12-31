@@ -101,7 +101,7 @@ export const accountMarketMessagesZh: Record<keyof typeof accountMarketMessagesE
   "account.market.col.client": "Client",
   "account.market.col.host": "Host",
   "account.market.col.provider": "供应商",
-  "account.market.col.renter": "租户",
+  "account.market.col.renter": "租客",
   "account.market.col.status": "状态",
   "account.market.col.price": "价格",
   "account.market.col.term": "续费 / 到期",

@@ -131,7 +131,7 @@ export const clientTerminationMessagesZh: Record<keyof typeof clientTerminationM
   "clientTermination.respondBy": "答复截止 {time}",
   "clientTermination.workspaceUnavailable": "暂时无法获取退租待办，请重试确认是否有待处理事项。",
   "clientTermination.actingAs": "处理身份",
-  "clientTermination.role.buyer": "原租户",
+  "clientTermination.role.buyer": "原租客",
   "clientTermination.role.provider": "Host Provider",
   "clientTermination.role.owner": "Router owner",
   "clientTermination.awardPreview": "额外退回用户 {returned}，Provider 保留 {award}。余额退回仍须确认清理成功。",

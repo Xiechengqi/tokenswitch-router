@@ -108,7 +108,7 @@ export default {
  "lease.hold.captured": "开通冻结款已计入本期支付",
  "lease.hold.released": "开通冻结款已解冻",
  "lease.locked": "租期内此操作已锁定。",
- "lease.migrationHelp": "此租约的本机控制台和网页终端仍按旧版权限运行。请由卖家在机器上更新 Client，也可退租后再更新。租期内更新时，Router 确认当前工作区后会开放租户升级。",
+ "lease.migrationHelp": "此租约的本机控制台和网页终端仍按旧版权限运行。请由卖家在机器上更新 Client，也可退租后再更新。租期内更新时，Router 确认当前工作区后会开放租客升级。",
  "lease.mismatch": "Client 状态与上架项不符，请检查后重试。",
  "lease.offerChanged": "报价或租约状态已变化，请刷新查看当前条款。",
  "lease.periodEnd": "本期账期到 {time}",

@@ -155,7 +155,7 @@ try {
   assert.equal(saved.status(), 200);
   assert.equal((await refreshed.json()).language, "en");
   await fromAccount.getByRole("button", { name: /^(Sign out|登出|ログアウト)$/i }).click();
-  await fromAccount.getByRole("heading", { name: /Sign in to the workspace|登录租户工作区/ }).waitFor();
+  await fromAccount.getByRole("heading", { name: /Sign in to the workspace|登录租客工作区/ }).waitFor();
   await fromAccount.close();
   await account.close();
   console.log("PASS workspace access and independent window sign-out from the buyer's market rental record");
