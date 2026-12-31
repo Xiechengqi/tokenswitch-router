@@ -471,7 +471,7 @@ export default {
  "clientRentals.egress": "Egress",
  "clientRentals.egressDiffers": "The Client's network has changed since the last egress check; the Router re-checks within an hour.",
  "clientRentals.error": "Client rentals could not be loaded.",
- "clientRentals.financialHelp": "USD ledger amounts. Net spent is rent charged minus completed returns; pending returns aren't credited yet. Compensation comes out of rent, not on top.",
+ "clientRentals.financialHelp": "USD ledger amounts. Net spent is rent charged minus completed returns, seller compensation and dispute refunds; pending returns aren't credited yet. Compensation comes out of rent, not on top.",
  "clientRentals.followup": "Service ended; cleanup or settlement still needs follow-up.",
  "clientRentals.history": "Rental history",
  "clientRentals.historyEmpty": "No past Client rentals.",

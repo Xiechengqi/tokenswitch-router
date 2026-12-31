@@ -6264,6 +6264,7 @@ export type MessageKey =
   | "rentalAudit.renewal"
   | "rentalAudit.renewal.automatic"
   | "rentalAudit.renewal.manual"
+  | "rentalAudit.refundedUnits"
   | "rentalAudit.returnedUnits"
   | "rentalAudit.search"
   | "rentalAudit.searchHint"

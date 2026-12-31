@@ -183,6 +183,7 @@ export default {
  "rentalAudit.renewal": "续费策略",
  "rentalAudit.renewal.automatic": "自动续费",
  "rentalAudit.renewal.manual": "手动／周期到期结束",
+ "rentalAudit.refundedUnits": "卖家补偿与争议退款",
  "rentalAudit.returnedUnits": "已退回平台余额",
  "rentalAudit.search": "搜索租用记录",
  "rentalAudit.searchHint": "子域名／编号前缀，完整 IP 或邮箱",

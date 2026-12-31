@@ -289,6 +289,23 @@ fn stopped_paid_rentals_keep_pending_returns_in_history_without_double_counting_
 }
 
 #[test]
+fn net_spending_leaves_out_what_an_early_reclaim_paid_back() {
+    let conn = crate::client_market_termination::paid_reclaim();
+    let list = page(&conn, "buyer", "history", 1);
+    let money = &list["items"][0]["money"];
+    let cents = |n| {
+        crate::market_wallet::units_from_minor(n)
+            .unwrap()
+            .to_string()
+    };
+    // $100 paid, half the month used, 10% compensated.
+    assert_eq!(money["chargedUnits"], cents(10_000));
+    assert_eq!(money["returnedUnits"], cents(5_000));
+    assert_eq!(money["refundedUnits"], cents(1_000));
+    assert_eq!(money["netUnits"], cents(4_000));
+}
+
+#[test]
 fn personal_query_validation_and_exact_net_amounts() {
     for q in [
         json!({"view":"all"}),
@@ -302,11 +319,16 @@ fn personal_query_validation_and_exact_net_amounts() {
     assert!(serde_json::from_value::<PersonalQuery>(json!({"buyer":"stranger"})).is_err());
     let record = buyer_record(
         &json!({"money":{"chargedUnits":"432000","returnedUnits":"345600",
-        "unfulfilledUnits":"0","serviceUnits":"43200","compensationUnits":"43200"}}),
+        "unfulfilledUnits":"0","serviceUnits":"43200","compensationUnits":"43200","refundedUnits":"21600"}}),
     )
     .unwrap();
-    assert_eq!(record["money"]["netUnits"], "86400");
-    assert!(buyer_record(&json!({"money":{"chargedUnits":"0","returnedUnits":"1"}})).is_err());
+    assert_eq!(record["money"]["netUnits"], "64800");
+    for wrong in [
+        json!({"chargedUnits":"0","returnedUnits":"1","refundedUnits":"0"}),
+        json!({"chargedUnits":"2","returnedUnits":"1","refundedUnits":"2"}),
+    ] {
+        assert!(buyer_record(&json!({"money":wrong})).is_err());
+    }
 }
 
 #[test]

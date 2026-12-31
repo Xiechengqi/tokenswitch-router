@@ -183,6 +183,7 @@ export default {
  "rentalAudit.renewal": "Renewal policy",
  "rentalAudit.renewal.automatic": "Automatic",
  "rentalAudit.renewal.manual": "Manual / ends at period expiry",
+ "rentalAudit.refundedUnits": "Seller compensation and dispute refunds",
  "rentalAudit.returnedUnits": "Returned to platform balance",
  "rentalAudit.search": "Search rentals",
  "rentalAudit.searchHint": "Subdomain / ID prefix, exact IP or email",
