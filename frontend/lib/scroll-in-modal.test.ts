@@ -3,22 +3,42 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { scrollInModalBody } from "./scroll-in-modal";
 
-test("aligns the heading with the modal body without scrolling the dialog", () => {
+function mockModal({ height = 400, offsetHeight = 400, headingTop = 250 } = {}) {
   const dialog = { scrollTop: 17 };
   const body = {
     parentElement: dialog,
     scrollTop: 40,
-    getBoundingClientRect: () => ({ top: 100 }),
+    offsetHeight,
+    getBoundingClientRect: () => ({ top: 100, height }),
   };
   const heading = {
     parentElement: body,
     closest: (selector: string) => selector === ".modal__body" ? body : null,
-    getBoundingClientRect: () => ({ top: 250 }),
+    getBoundingClientRect: () => ({ top: headingTop }),
   };
+  return { dialog, body, heading: heading as unknown as Element };
+}
 
-  scrollInModalBody(heading as unknown as Element);
+test("aligns the heading with the modal body without scrolling the dialog", () => {
+  const { dialog, body, heading } = mockModal();
+  scrollInModalBody(heading);
   assert.equal(body.scrollTop, 40 + (250 - 100));
   assert.equal(dialog.scrollTop, 17);
+});
+
+test("scrolls by the unscaled distance during a 1.05x modal entrance", () => {
+  const { dialog, body, heading } = mockModal({ height: 400 * 1.05, headingTop: 100 + 800 * 1.05 });
+  scrollInModalBody(heading);
+  assert.ok(Math.abs(body.scrollTop - (40 + 800)) < 1e-6);
+  assert.equal(dialog.scrollTop, 17);
+});
+
+test("uses scale 1 when either body height is zero", () => {
+  for (const dimensions of [{ height: 0 }, { offsetHeight: 0 }, { height: 0, offsetHeight: 0 }]) {
+    const { body, heading } = mockModal(dimensions);
+    scrollInModalBody(heading);
+    assert.equal(body.scrollTop, 40 + (250 - 100));
+  }
 });
 
 test("does nothing when the heading has no modal body", () => {
