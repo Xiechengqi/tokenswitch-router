@@ -9,6 +9,7 @@ use crate::db::{
     Connection, DatabaseHealthHandle, DatabaseHealthSnapshot, DatabaseSyncHandle,
     OptionalExtension, Row, TransactionBehavior, params, params_from_iter,
 };
+use crate::share_daily::concurrency::Admission as ShareAdmission;
 use base64::Engine;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -10081,17 +10082,10 @@ impl AppStore {
         app_type: Option<&str>,
         verified: Option<(&str, &str, &mut bool, bool)>,
         shared: bool,
-    ) -> Result<
-        KeyLookup<(
-            bool,
-            Option<i64>,
-            Option<crate::share_daily::concurrency::Grant>,
-        )>,
-        AppError,
-    > {
+    ) -> Result<KeyLookup<(bool, Option<i64>, ShareAdmission)>, AppError> {
         let email = normalize_email(user_email)?;
         let Some(app_type) = app_type else {
-            return Ok(Ok((false, None, None)));
+            return Ok(Ok((false, None, ShareAdmission::Immediate)));
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
@@ -10117,12 +10111,12 @@ impl AppStore {
             // A limit added during upload or failover must also stop wallet purchases.
             *has_daily_limit |= current.has_daily_limit;
         }
-        let (access, scope, grant) =
+        let (access, scope, admission) =
             inspect_share_access(&conn, &email, share_id, &app_type, shared)?;
         Ok(Ok((
             matches!(access, ModelRouteTargetAccess::Eligible { .. }),
             scope,
-            grant,
+            admission,
         )))
     }
 
@@ -33891,14 +33885,7 @@ fn inspect_share_access(
     share_id: &str,
     app_type: &str,
     shared: bool,
-) -> Result<
-    (
-        ModelRouteTargetAccess,
-        Option<i64>,
-        Option<crate::share_daily::concurrency::Grant>,
-    ),
-    AppError,
-> {
+) -> Result<(ModelRouteTargetAccess, Option<i64>, ShareAdmission), AppError> {
     let record = conn
         .query_row(
             "SELECT COALESCE(subdomain, ''), owner_email, COALESCE(user_grants_json, '{}'),
@@ -33932,12 +33919,18 @@ fn inspect_share_access(
         .optional()
         .map_err(|e| AppError::Internal(format!("inspect model route target failed: {e}")))?;
     let (record, scope) = record.unzip();
-    let grant = record
+    let admission = record
         .as_ref()
         .filter(|_| shared)
-        .and_then(|r| crate::share_daily::concurrency::shared_grant(&r.user_grants, email));
+        .map_or(ShareAdmission::Immediate, |r| {
+            crate::share_daily::concurrency::admission(&r.user_grants, email)
+        });
     let access = classify_model_route_target(record, email, app_type);
-    Ok((unless_rented(conn, access, share_id, email)?, scope, grant))
+    Ok((
+        unless_rented(conn, access, share_id, email)?,
+        scope,
+        admission,
+    ))
 }
 
 /// An account that is rented out as a whole serves nobody but its renter and
