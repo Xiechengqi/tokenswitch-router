@@ -232,6 +232,7 @@ export default {
  "market.platformCoverHelp": "The platform covers refunds for its downtime. Your earnings stay the same.",
  "market.usage.billed": "Billed at about {times}× the use: sellers report high usage",
  "market.usage.both": "High reported input and output",
+ "market.usage.cheap": "Mostly cheap cache reads: it adds less than 5% to the cost.",
  "market.usage.covers": "{quota} of quota covers about {amount} of use: the seller reports high usage ({model})",
  "market.usage.coversLittle": "{quota} of quota covers less than $0.01 of use: the seller reports high usage ({model})",
  "market.usage.hidden": "About {percent}% of output over 7 days is unseen, mostly reasoning",

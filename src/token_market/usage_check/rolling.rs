@@ -480,12 +480,12 @@ pub(crate) fn public(
     model: Option<&str>,
     seller: Option<&str>,
 ) -> Result<Option<Value>> {
-    let row=c.query_row("SELECT model,hidden,input_high,output_high,ratio FROM usage_comparisons
+    let row=c.query_row("SELECT model,hidden,input_high,output_high,ratio,burn FROM usage_comparisons
         WHERE market=?1 AND source=?2 AND (?3 IS NULL OR listed_model=?3) AND (?4 IS NULL OR seller=?4)
         ORDER BY episode IS NOT NULL DESC,burn DESC,ratio DESC,hidden DESC LIMIT 1",
         params![market,source,model,seller],|r| Ok(json!({"model":r.get::<_,String>(0)?,
             "hidden":r.get::<_,Option<f64>>(1)?,"inputHigh":r.get::<_,bool>(2)?,
-            "outputHigh":r.get::<_,bool>(3)?,"ratio":r.get::<_,Option<f64>>(4)?}))).optional()?;
+            "outputHigh":r.get::<_,bool>(3)?,"ratio":r.get::<_,Option<f64>>(4)?,"burn":r.get::<_,Option<f64>>(5)?}))).optional()?;
     Ok(row)
 }
 

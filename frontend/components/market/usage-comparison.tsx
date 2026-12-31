@@ -13,6 +13,8 @@ export type UsageComparison = {
   inputHigh: boolean;
   outputHigh: boolean;
   ratio: number | null;
+  /** What the finding does to the cost. Missing from an older Router. */
+  burn?: number | null;
 };
 
 export function UsageLine({ input, output, estimate }: {
@@ -90,11 +92,14 @@ export function UsageTrend({ value, showModel, pooled }: {
   const text = high
     ? value.ratio == null ? label : t(pooled ? "market.usage.pooledHigh" : "market.usage.high", { label, ratio: value.ratio.toLocaleString(locale, { maximumFractionDigits: 1 }) })
     : t(pooled ? "market.usage.pooledHidden" : "market.usage.hidden", { percent: Math.round(value.hidden! * 100) });
+  // Mostly cheap cache reads: many Tokens, hardly any money.
+  const cheap = high && value.burn != null && value.burn < 1.05;
   const detail = showModel ? modelName(value.model) + " · " + text : text;
   return (
     <span title={detail} className={"col-span-full mt-1 block min-w-0 max-w-full truncate text-xs tabular-nums " +
-      (high ? "rounded-md bg-slate-100 px-2 py-1 font-medium text-amber-800" : "text-slate-600")}>
+      (high ? "rounded-md bg-slate-100 px-2 py-1 font-medium " + (cheap ? "text-slate-600" : "text-amber-800") : "text-slate-600")}>
       {text}{showModel && <span> · {modelName(value.model)}</span>}
+      {cheap ? <span className="block font-normal">{t("market.usage.cheap")}</span> : null}
     </span>
   );
 }

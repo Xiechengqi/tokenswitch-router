@@ -3710,6 +3710,7 @@ export type MessageKey =
   | "market.platformCoverHelp"
   | "market.usage.billed"
   | "market.usage.both"
+  | "market.usage.cheap"
   | "market.usage.covers"
   | "market.usage.coversLittle"
   | "market.usage.hidden"

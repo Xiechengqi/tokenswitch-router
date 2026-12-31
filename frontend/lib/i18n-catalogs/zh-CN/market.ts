@@ -232,6 +232,7 @@ export default {
  "market.platformCoverHelp": "平台停机造成的退款由平台承担，不从你的收入里扣。",
  "market.usage.billed": "大约按 {times} 倍计费：卖家报的用量偏高",
  "market.usage.both": "输入和输出偏高",
+ "market.usage.cheap": "多出的大多是便宜的缓存，费用只多不到 5%。",
  "market.usage.covers": "{quota} 额度大约只够 {amount} 的用量：卖家报的用量偏高（{model}）",
  "market.usage.coversLittle": "{quota} 额度只够不到 $0.01 的用量：卖家报的用量偏高（{model}）",
  "market.usage.hidden": "近七天的输出里约 {percent}% 看不见，多为思考",
