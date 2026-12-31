@@ -158,6 +158,13 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "chat_reply" {
+        let installation = field(&item.payload, "installationId")
+            .filter(|id| super::share_account::safe_id(id))?;
+        url.set_path("/");
+        url.query_pairs_mut().append_pair("chat", installation);
+        return Some(url.into());
+    }
     if super::share_access::is_notice(item) {
         url.domain()?;
         if matches!(
@@ -638,6 +645,16 @@ pub(super) fn password_notice(item: &Claimed, dashboard: &str) -> market_copy::N
     }
 }
 
+pub(super) fn chat_email(notice: market_copy::Notice) -> (String, String, String) {
+    let footer = "聊天室是公开的，不要发密码、Key 或付款信息。 / This chat is public. Do not send passwords, keys or payment details.";
+    let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
+    (
+        format!("TokenSwitch: {}", notice.title),
+        layout(&notice, footer),
+        text,
+    )
+}
+
 pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String) {
     if item.event_kind == "owner_alert" {
         return super::owner_alert::render(item, dashboard);
@@ -649,6 +666,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         return (notice.title, html, text);
     }
     if let Some(notice) = market_copy::notice(item, dashboard) {
+        if item.event_kind == "chat_reply" {
+            return chat_email(notice);
+        }
         let footer = "请登录 TokenSwitch 查看最新详情。请勿分享登录验证码或付款凭证。 / Sign in to TokenSwitch for the latest details. Never share sign-in codes or payment credentials.";
         let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
         return (

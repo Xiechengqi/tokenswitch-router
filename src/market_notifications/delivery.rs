@@ -19,6 +19,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
+        "chat_reply" => Some("chat_reply"),
         "client_console_down" => Some("client_console_down"),
         "share_account_failed" => Some("share_account_failed"),
         "owner_alert" => Some("owner_alert"),
@@ -324,6 +325,7 @@ fn prepare_in_tx(
         .or_else(|| envelope.get("accountShares"))
         .or_else(|| envelope.get("consoleClients"))
         .or_else(|| envelope.get("accessShares"))
+        .or_else(|| envelope.get("chatReplies"))
     {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
@@ -547,7 +549,13 @@ pub(super) fn finish_attempt_tx(
             (
                 status,
                 None,
-                Some(crate::notifications::sanitize_delivery_error(&e.message)),
+                // Provider diagnostics can echo the request, including a public
+                // chat preview. Keep the retry decision without the response body.
+                Some(if a.envelope.get("chatReplies").is_some() {
+                    "chat reply delivery failed".into()
+                } else {
+                    crate::notifications::sanitize_delivery_error(&e.message)
+                }),
                 next.to_rfc3339(),
             )
         }
@@ -787,7 +795,20 @@ pub(super) async fn deliver(
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
+            let mut chat = None;
             let current = live.and_then(|ok| {
+                if purpose == "chat_reply" {
+                    let Some(reply) = chat_reply::current_tx(&conn, item, &time)? else {
+                        return Ok(false);
+                    };
+                    if recipient_tx(&conn, item)? != recipient {
+                        return Ok(false);
+                    }
+                    reply.identify(&mut envelope);
+                    content.payload["count"] = json!(reply.count);
+                    chat = Some(reply);
+                    return Ok(true);
+                }
                 if let Some(alerts) = owner_alerts {
                     return owner_alert::refresh_tx(
                         &conn,
@@ -902,6 +923,13 @@ pub(super) async fn deliver(
                             .unwrap_or_else(|| Prepared::Done("superseded".into()))
                     }),
                 Ok(true) => {
+                    if let Some(at) = chat.as_ref().and_then(|reply| reply.defer) {
+                        return Err(failure(
+                            "chat reply waiting for previous delivery",
+                            true,
+                            Some(at),
+                        ));
+                    }
                     crate::share_daily::plan_advice::recheck(
                         &conn,
                         &item.recipient_user_id,
@@ -909,7 +937,23 @@ pub(super) async fn deliver(
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .map_err(|e| failure(&e.to_string(), true, None))?;
-                    if channel == "email" {
+                    if let Some(reply) = chat {
+                        // The preview belongs to the outgoing envelope only. Neither
+                        // the bell payload nor the semantic key receives message text.
+                        let mut notice = market_copy::notice(&content, &dashboard)
+                            .ok_or_else(|| failure("invalid chat reply notice", false, None))?;
+                        notice.intro = reply.preview;
+                        if channel == "email" {
+                            let (subject, html, text) = super::email::chat_email(notice);
+                            envelope["subject"] = subject.into();
+                            envelope["html"] = html.into();
+                            envelope["text"] = text.into();
+                        } else {
+                            envelope["text"] = notice.text(false).into();
+                            envelope["button"] = notice.cta.into();
+                            envelope["url"] = json!(notice.url);
+                        }
+                    } else if channel == "email" {
                         let (subject, html, text) = super::render_email(&content, &dashboard);
                         envelope["subject"] = subject.into();
                         envelope["html"] = html.into();
@@ -958,8 +1002,10 @@ pub(super) async fn deliver(
         };
         let a = match prepared {
             Prepared::Done(status)
-                if matches!(purpose, "client_console_down" | "share_access")
-                    && status == "superseded" =>
+                if matches!(
+                    purpose,
+                    "client_console_down" | "share_access" | "chat_reply"
+                ) && status == "superseded" =>
             {
                 // finish_tx preserves a sibling's successful receipt.
                 return Ok(status);

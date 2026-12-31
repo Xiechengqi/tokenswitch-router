@@ -59,6 +59,6 @@
   {
     "id": "requests",
     "bell": true,
-    "kinds": ["market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched"]
+    "kinds": ["market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched", "chat_reply"]
   }
 ]

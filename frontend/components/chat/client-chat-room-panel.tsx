@@ -11,6 +11,7 @@ import {
   mergeMessages,
   upsertAnonymousVisit,
 } from "@/components/chat/client-chat-helpers";
+import { AccountNotice } from "@/components/market/account-notice";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -194,10 +195,12 @@ function MessageBubble({
 
 export function ClientChatRoomPanel({
   room,
+  fromLink,
   onRoomUpdate,
   onRoomsRefresh,
 }: {
   room: ClientChatRoom;
+  fromLink: boolean;
   onRoomUpdate: (room: ClientChatRoom) => void;
   onRoomsRefresh: () => void;
 }) {
@@ -508,7 +511,9 @@ export function ClientChatRoomPanel({
       </ScrollShadow>
       <div className="shrink-0 border-t border-slate-200 bg-slate-50/70 px-3 py-2">
         {error ? <p className="mb-1.5 break-words text-xs text-red-600">{error}</p> : null}
-        {(room.status === "archived" && !room.canPost) || (room.readOnly && session?.authenticated) ? (
+        {fromLink && !session?.authenticated ? (
+          <AccountNotice signIn="chat" />
+        ) : (room.status === "archived" && !room.canPost) || (room.readOnly && session?.authenticated) ? (
           <p className="py-1.5 text-center text-xs text-slate-500">{t("chat.archivedReadOnly")}</p>
         ) : !session?.authenticated ? (
           <div className="grid gap-1.5">

@@ -34,6 +34,7 @@ pub(crate) fn allow_resend_webhook_ip(ip: std::net::IpAddr) -> bool {
     tracking::allow_webhook_ip(ip)
 }
 
+pub(crate) mod chat_reply;
 mod client;
 mod client_console;
 mod delivery;
@@ -144,6 +145,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         mandatory: true,
         subject_en: "New orders stopped, authorization removal needs attention",
         subject_zh: "Token 市场已停止接单，授权移除需处理",
+    },
+    NotificationKind {
+        kind: "chat_reply",
+        mandatory: false,
+        subject_en: "Chat replies",
+        subject_zh: "聊天室回复",
     },
     NotificationKind {
         kind: "market_access_requested",
@@ -901,6 +908,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind NOT IN ('email_check','owner_alert')
+               AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
                AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
@@ -941,6 +949,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind NOT IN ('email_check','owner_alert')
+               AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
                AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)",
@@ -980,6 +989,7 @@ async fn mark_read(
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = ?2
              WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind NOT IN ('email_check','owner_alert')
+                   AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
                    AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded')",
             params![session.user_id, time],
         )
@@ -988,6 +998,7 @@ async fn mark_read(
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?3)
              WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')
+                   AND (event_kind!='chat_reply' OR (json_extract(payload_json,'$.merged') IS NULL AND coalesce(json_extract(payload_json,'$.count'),1)>0))
                    AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
             params![id, session.user_id, time],
         )

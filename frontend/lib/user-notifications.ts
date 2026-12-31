@@ -106,6 +106,7 @@ export function notificationTypeKey(kind: string): MessageKey {
 
 /** Password notices are stored as "service", but are not about a rental. */
 export function notificationCategoryKey(item: UserNotification): MessageKey {
+  if (item.eventKind === "chat_reply") return "notificationCenter.kind.chat_reply";
   if (item.objectKind === "share_access") return "notificationCenter.category.shareAccess";
   return `notificationCenter.category.${item.eventKind === "login_password_changed" ? "security" : item.category}`;
 }
@@ -245,6 +246,17 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
         : null;
     return { title: copy[notificationKindKey(eventKind)], summary };
   }
+  if (eventKind === "chat_reply") {
+    const { name, clientLabel, count } = payload;
+    if (typeof name !== "string" || !name.trim() || /[@\p{Cc}]/u.test(name)
+      || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return null;
+    const client = typeof clientLabel === "string" && !/[@\p{Cc}]|:\/\//u.test(clientLabel) ? clientLabel.trim() : "";
+    const copy = messages[locale.startsWith("zh") ? "zh-CN" : "en"];
+    const title = client
+      ? copy[count === 1 ? "notificationCenter.chatReply.one" : "notificationCenter.chatReply.many"]
+      : copy[count === 1 ? "notificationCenter.chatReply.oneUnnamed" : "notificationCenter.chatReply.manyUnnamed"];
+    return { title: interpolate(title, { name, client, n: count }), summary: null };
+  }
   if (eventKind === "client_console_down" || eventKind === "client_console_back") {
     const { clients } = payload;
     if (!Array.isArray(clients) || !clients.length) return null;
@@ -306,6 +318,12 @@ function clientDrawerHref(id: string) {
 }
 
 export function clientNotificationActions(item: UserNotification): { label: MessageKey; href: string }[] | null {
+  if (item.eventKind === "chat_reply") {
+    const id = item.payload.installationId;
+    const href = typeof id === "string" && id.trim() && !/[@\p{Cc}]/u.test(id)
+      ? "/?chat=" + encodeURIComponent(id) : "/";
+    return [{ label: "notificationCenter.chatReply.view", href }];
+  }
   if (item.eventKind === "client_console_down" || item.eventKind === "client_console_back") {
     const { clients } = item.payload;
     return Array.isArray(clients) && clients.length === 1

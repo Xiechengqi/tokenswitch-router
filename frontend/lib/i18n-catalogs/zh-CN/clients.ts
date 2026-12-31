@@ -168,6 +168,7 @@ export default {
  "chat.hideDetails": "收起",
  "chat.linkCopied": "聊天链接已复制",
  "chat.loadOlder": "加载更早消息",
+ "chat.replySignIn": "请用提问时的账号登录，才能把回复标为已读。",
  "chat.loginHint": "登录后即可参与讨论并发送消息。",
  "chat.loginToSend": "登录后发送消息",
  "chat.markAllRead": "全部已读",

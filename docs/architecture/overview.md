@@ -411,6 +411,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 业务事务先在同一 libSQL 事务内写入 `client_chat_system_outbox`,后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
 
+当前房主发言时，Router 用保存点将 `chat_reply` 写入 `market_notification_outbox`，按收件人和 `chat_room` 合并，只通知近 30 天在本房间有未删除发言、账号正常且邮箱已验证的最近 50 人，归档申诉房间只通知房主快照所对应的申诉对方。铃铛立即显示，邮件和 Telegram 等 2 分钟后逐渠道核对房主、已读进度和可见回复并现取摘要，同一房间持续未读时两次外发至少间隔 1 小时。
+
 通知服务每分钟按 Client 和供应商账号检查近期使用或挂售的 Share，两个不同半小时格出现登录或凭据错误且其后没有成功，再等 10 分钟才通知主人。同一台 Client 的失效账号合并写入 `market_notification_outbox`，投递前再次核对，限流、额度不足和模型不存在都不会触发。
 
 Client 有心跳但控制台打不开时，通知服务复用市场的判断，满 12 分钟后按主人合并写入 `market_notification_outbox`，每个渠道发送前再核对，平台故障、计划维护和主动停机期间不发。每台 Client 每次故障只提醒一次，最近 5 分钟至少 5 次成功且没有确定失败才记恢复，再次故障距上次提醒至少 6 小时才发。
