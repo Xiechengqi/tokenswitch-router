@@ -3,6 +3,7 @@ use crate::alerting::models::{AlertTransition, MetricsSample};
 use crate::metrics::{build_alert_conditions, llm_targets};
 use crate::notification_compose::alert_copy;
 use serde_json::json;
+use std::time::Instant;
 
 const MODEL: &str = "gpt-6.3-astra";
 
@@ -10,6 +11,20 @@ fn database() -> Connection {
     let c = test_connection();
     init_metrics_db(&c).unwrap();
     c
+}
+
+async fn site(dir: &TestDirectory) -> (AlertStore, Connection) {
+    let path = dir.path().join("metrics.db");
+    let store = AlertStore::new(path.clone());
+    store.init().await.unwrap();
+    (store, MetricsStore::new(path, 7).open().unwrap())
+}
+
+fn observed(c: &Connection, end: i64) -> LlmMetricsSnapshot {
+    let deadline = Instant::now() + llm_targets::TIMEOUT;
+    let mut snapshot = load_llm_snapshot(c, 300, end).unwrap();
+    snapshot.targets = Some(llm_targets::sample(c, end, deadline).unwrap());
+    snapshot
 }
 
 fn record(c: &Connection, share: &str, at: i64, reason: &str, count: usize) {
@@ -23,7 +38,7 @@ fn record_model(c: &Connection, share: &str, model: &str, at: i64, reason: &str,
             "INSERT INTO llm_request_metrics
         (timestamp,service_ended_at,route_type,share_id,subdomain,actual_model,requested_model,
          status,terminal_outcome,failure_code,gateway_id,error_kind)
-        VALUES (1,?1,'gateway',NULLIF('id-'||?2,'id-'),?2,?3,'alias',?4,?4,?4,
+        VALUES (1,?1,'gateway',NULLIF('id-'||?2,'id-'),?2,'alias',?3,?4,?4,?4,
             'private@example.test','private provider message')",
         )
         .unwrap();
@@ -153,8 +168,7 @@ async fn share_rankings_unserved_and_both_alerts_group_the_same_requests() {
 #[tokio::test]
 async fn three_named_and_two_unnamed_failures_open_one_alert_and_an_unnamed_success_settles_it() {
     let dir = TestDirectory::new().unwrap();
-    let store = AlertStore::new(dir.path().join("alerts.db"));
-    let c = database();
+    let (store, c) = site(&dir).await;
     record(&c, "healthy", 930, "success", 500);
     record(&c, "night--node", 810, "timeout", 3);
     record(&c, "night--node", 910, "timeout", 2);
@@ -177,9 +191,9 @@ async fn three_named_and_two_unnamed_failures_open_one_alert_and_an_unnamed_succ
         "llm_target_failing:share:night--node"
     );
     for t in (1030..1330).step_by(30) {
-        assert!(tick(&store, t, &snapshot(&c, t)).await.is_empty());
+        assert!(tick(&store, t, &observed(&c, t)).await.is_empty());
     }
-    let closed = tick(&store, 1330, &snapshot(&c, 1330)).await;
+    let closed = tick(&store, 1330, &observed(&c, 1330)).await;
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].incident_id, opened[0].incident_id);
     assert_eq!(closed[0].transition, "resolved");
@@ -357,7 +371,7 @@ fn ranking_is_bounded_and_only_uses_public_group_fields() {
     assert_eq!(rows.failing.len(), 6);
     assert_eq!(rows.failing["share-1"]["failed"], 5);
     assert_eq!(rows.failing["share-6"]["failed"], 10);
-    c.execute("UPDATE llm_request_metrics SET actual_model=subdomain, subdomain='one' WHERE share_id IS NOT NULL", []).unwrap();
+    c.execute("UPDATE llm_request_metrics SET requested_model=subdomain, subdomain='one' WHERE share_id IS NOT NULL", []).unwrap();
     let combined = llm_targets::load(&c, 1000).unwrap();
     let facts = &combined.failing["one"];
     assert_eq!(facts["failed"], 45);
@@ -366,7 +380,7 @@ fn ranking_is_bounded_and_only_uses_public_group_fields() {
     assert_eq!(facts["targets"][0]["failed"], 10);
     assert_eq!(facts["targets"][4]["failed"], 6);
     assert!(!facts.to_string().contains("private"));
-    c.execute("UPDATE llm_request_metrics SET actual_model='sk-private', subdomain='private@example.test'", []).unwrap();
+    c.execute("UPDATE llm_request_metrics SET requested_model='sk-private', subdomain='private@example.test'", []).unwrap();
     let hidden = llm_targets::load(&c, 1000).unwrap();
     assert!(!json!(hidden.worst).to_string().contains("private"));
     assert!(hidden.failing.is_empty());
@@ -412,8 +426,7 @@ async fn an_open_target_keeps_updating_during_a_site_wide_incident() {
 #[tokio::test]
 async fn one_warning_survives_traffic_dilution_and_requires_five_observed_minutes() {
     let dir = TestDirectory::new().unwrap();
-    let store = AlertStore::new(dir.path().join("alerts.db"));
-    let c = database();
+    let (store, c) = site(&dir).await;
     record(&c, "studio-pro", 810, "success", 370);
     record(&c, "night-pro", 800, "upstream_auth", 15);
     record(&c, "night-pro", 900, "upstream_error", 15);
@@ -439,10 +452,12 @@ async fn one_warning_survives_traffic_dilution_and_requires_five_observed_minute
     assert_eq!(active.details["targetCount"], 3);
     assert_eq!(active.severity, "warning");
 
-    let empty = snapshot(&c, 1600);
+    // Only the original model was named when the incident opened.
+    record(&c, "night-pro", 1320, "success", 1);
+    let ready = observed(&c, 1600);
     for start in [1330, 1645] {
         for now in (start..start + 300).step_by(30) {
-            assert!(tick(&store, now, &empty).await.is_empty());
+            assert!(tick(&store, now, &ready).await.is_empty());
         }
         assert_eq!(
             current().await.unwrap().unwrap().details["recoveryMinutes"],
@@ -450,7 +465,7 @@ async fn one_warning_survives_traffic_dilution_and_requires_five_observed_minute
         );
         if start == 1330 {
             let broken = MetricsStore::new(dir.path().to_owned(), 7);
-            let mut missing = empty.clone();
+            let mut missing = ready.clone();
             missing.targets = broken.llm_targets(1630).await.ok();
             assert!(tick(&store, 1630, &missing).await.is_empty());
             assert_eq!(
@@ -459,13 +474,13 @@ async fn one_warning_survives_traffic_dilution_and_requires_five_observed_minute
             );
         }
     }
-    let closed = tick(&store, 1945, &empty).await;
+    let closed = tick(&store, 1945, &ready).await;
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].transition, "resolved");
     assert_eq!(&closed[0].incident_id, id);
     assert_eq!(closed[0].details["trigger"], opened[0].details);
-    assert_eq!(closed[0].details["allSucceeded"], false);
-    assert!(tick(&store, 1960, &empty).await.is_empty());
+    assert_eq!(closed[0].details["allSucceeded"], true);
+    assert!(tick(&store, 1960, &ready).await.is_empty());
     assert_eq!(store.list_incidents(10, false).await.unwrap().len(), 1);
 }
 
@@ -493,8 +508,7 @@ fn both_target_queries_search_the_service_time_index() {
 #[tokio::test]
 async fn shares_fire_and_recover_independently_and_actions_use_incident_ids() {
     let dir = TestDirectory::new().unwrap();
-    let store = AlertStore::new(dir.path().join("alerts.db"));
-    let c = database();
+    let (store, c) = site(&dir).await;
     record(&c, "healthy", 930, "success", 500);
     record(&c, "healthy", 1200, "success", 500);
     record(&c, "a", 810, "timeout", 4);
@@ -540,9 +554,9 @@ async fn shares_fire_and_recover_independently_and_actions_use_incident_ids() {
 
     record(&c, "a", 1070, "success", 1);
     for t in (1080..1380).step_by(30) {
-        assert!(tick(&store, t, &snapshot(&c, t)).await.is_empty());
+        assert!(tick(&store, t, &observed(&c, t)).await.is_empty());
     }
-    let closed = tick(&store, 1380, &snapshot(&c, 1380)).await;
+    let closed = tick(&store, 1380, &observed(&c, 1380)).await;
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].incident_id, first.incident_id);
     assert_eq!(closed[0].transition, "resolved");
@@ -557,8 +571,7 @@ async fn shares_fire_and_recover_independently_and_actions_use_incident_ids() {
 #[tokio::test]
 async fn ranking_never_evicts_an_open_share_and_the_waiting_share_fills_a_free_slot() {
     let dir = TestDirectory::new().unwrap();
-    let store = AlertStore::new(dir.path().join("alerts.db"));
-    let c = database();
+    let (store, c) = site(&dir).await;
     record(&c, "healthy", 910, "success", 1000);
     for n in 1..=6 {
         let share = format!("s{n}");
@@ -595,7 +608,7 @@ async fn ranking_never_evicts_an_open_share_and_the_waiting_share_fills_a_free_s
     );
 
     record(&c, "s6", 1321, "success", 1);
-    let remaining = snapshot(&c, 1330);
+    let remaining = observed(&c, 1330);
     for t in (1330..1630).step_by(30) {
         assert!(tick(&store, t, &remaining).await.is_empty());
     }
@@ -690,16 +703,235 @@ async fn success_requires_each_named_model_after_the_trigger_even_in_a_success_o
     record_model(&c, "a", "one", 1050, "success", 1);
     record_model(&c, "a", "two", 1000, "success", 1);
     record_model(&c, "b", "two", 1060, "success", 1);
+    use crate::metrics::llm_held::Recovery;
     let partial = metrics.llm_targets(1300).await.unwrap();
-    assert!(!partial.succeeded_after(&trigger, 1000));
+    assert!(matches!(
+        partial.recovery("a", 1000, 1300),
+        Some(Recovery::Waiting)
+    ));
+    let idle = metrics.llm_targets(87401).await.unwrap();
+    assert!(matches!(
+        idle.recovery("a", 1000, 87400),
+        Some(Recovery::Inactive)
+    ));
     record_model(&c, "a", "two", 1350, "success", 1);
-    let complete = metrics.llm_targets(1400).await.unwrap();
-    assert!(complete.succeeded_after(&trigger, 1000));
-    assert!(
-        !metrics
-            .llm_targets(2000)
-            .await
-            .unwrap()
-            .succeeded_after(&trigger, 1000)
+    for end in [1400, 2000] {
+        let complete = metrics.llm_targets(end).await.unwrap();
+        assert!(matches!(
+            complete.recovery("a", 1000, end),
+            Some(Recovery::Verifying)
+        ));
+    }
+}
+
+#[test]
+fn substitutions_and_failures_share_the_requested_model_in_both_alerts() {
+    let c = database();
+    record_model(&c, "one", "A", 810, "timeout", 4);
+    record_model(&c, "one", "A", 910, "timeout", 1);
+    c.execute("UPDATE llm_request_metrics SET actual_model=NULL", [])
+        .unwrap();
+    let failures = llm_targets::load(&c, 1000).unwrap();
+    assert_eq!(failures.failing["one"]["targets"][0]["model"], "A");
+    record_model(&c, "one", "A", 820, "success", 100);
+    c.execute(
+        "UPDATE llm_request_metrics SET actual_model='B' WHERE status='success'",
+        [],
+    )
+    .unwrap();
+    let mixed = llm_targets::load(&c, 1000).unwrap();
+    assert!(mixed.failing.is_empty());
+    assert_eq!(
+        mixed.worst,
+        vec![json!({"share":"one","model":"A","failed":5,"eligible":105,"reason":"timeout"})]
     );
+    assert_eq!(
+        load_llm_top(&c, 0, 1000, "requests", 10).unwrap()[0].key,
+        "B"
+    );
+}
+
+async fn open_targets(dir: &TestDirectory, models: &[&str]) -> (AlertStore, Connection, String) {
+    let (alerts, c) = site(dir).await;
+    for model in models {
+        record_model(&c, "one", model, 500, "timeout", 4);
+        record_model(&c, "one", model, 620, "timeout", 1);
+    }
+    assert!(tick(&alerts, 970, &observed(&c, 970)).await.is_empty());
+    let opened = tick(&alerts, 1000, &observed(&c, 1000)).await;
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].details["targetCount"], models.len());
+    (alerts, c, opened[0].incident_id.clone())
+}
+
+#[tokio::test]
+async fn only_eligible_post_trigger_completions_count_and_restart_does_not_notify_again() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, id) = open_targets(&dir, &[MODEL]).await;
+    record(&c, "one", 1000, "success", 1);
+    record(&c, "one", 1100, "upstream_limit", 1);
+    record(&c, "one", 1200, "policy_rejected", 1);
+    record(&c, "one", 1300, "cancelled", 1);
+    assert!(tick(&alerts, 1600, &observed(&c, 1601)).await.is_empty());
+    let alerts = AlertStore::new(dir.path().join("metrics.db"));
+    for now in [1000 + 3 * 3600, 1000 + 86400 - 1] {
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+        let current = alerts.incident(id.clone()).await.unwrap().unwrap();
+        assert_eq!(current.details["evaluation"], "awaiting_traffic");
+        assert!(current.details["recoveryMinutes"].is_null());
+    }
+    assert_eq!(alerts.pending_in_app_events().await.unwrap().len(), 1);
+    let closed = tick(&alerts, 87400, &observed(&c, 87401)).await;
+    assert_eq!(closed[0].details["reason"], "no_requests");
+    assert_eq!(closed[0].details["allSucceeded"], false);
+    assert!(tick(&alerts, 87430, &observed(&c, 87431)).await.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_uses_the_latest_success_or_three_of_five_and_resets_on_timeout() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, id) = open_targets(&dir, &[MODEL]).await;
+    let current = || alerts.incident(id.clone());
+    // Separate from the firing window. Background successes avoid a site-wide alert.
+    record(&c, "busy", 2000, "success", 200);
+    record(&c, "busy", 2200, "success", 200);
+    record(&c, "one", 2000, "timeout", 4);
+    record(&c, "one", 2001, "success", 1);
+    assert!(tick(&alerts, 2010, &observed(&c, 2011)).await.is_empty());
+    assert_eq!(
+        current().await.unwrap().unwrap().details["recoveryMinutes"],
+        5
+    );
+    record(&c, "one", 2015, "success", 1);
+    record(&c, "one", 2016, "timeout", 1);
+    assert!(tick(&alerts, 2040, &observed(&c, 2041)).await.is_empty());
+    assert_eq!(
+        current().await.unwrap().unwrap().details["evaluation"],
+        "awaiting_traffic"
+    );
+    record(&c, "one", 2045, "success", 1);
+    record(&c, "one", 2046, "timeout", 1);
+    record(&c, "one", 2047, "upstream_limit", 4);
+    for now in (2070..2370).step_by(30) {
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+    }
+    assert_eq!(
+        current().await.unwrap().unwrap().details["evaluation"],
+        "recovering"
+    );
+    let mut missing = observed(&c, 2371);
+    missing.targets = llm_targets::sample(&c, 2371, Instant::now()).ok();
+    assert!(tick(&alerts, 2370, &missing).await.is_empty());
+    assert_eq!(
+        current().await.unwrap().unwrap().details["evaluation"],
+        "unavailable"
+    );
+    for now in (2400..2700).step_by(30) {
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+    }
+    let closed = tick(&alerts, 2700, &observed(&c, 2701)).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].details["allSucceeded"], true);
+}
+
+#[tokio::test]
+async fn an_occasional_failure_does_not_restart_five_minutes_on_a_busy_share() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, _) = open_targets(&dir, &[MODEL]).await;
+    record(&c, "busy", 2000, "success", 500);
+    record(&c, "busy", 2200, "success", 500);
+    record(&c, "one", 2000, "timeout", 4);
+    record(&c, "one", 2001, "success", 1);
+    for now in (2010..2310).step_by(30) {
+        if now > 2010 {
+            record(&c, "one", now - 2, "success", 4);
+            record(&c, "one", now - 1, "timeout", 1);
+        }
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+    }
+    let closed = tick(&alerts, 2310, &observed(&c, 2311)).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].details["allSucceeded"], true);
+    assert!(
+        alert_copy("llm_target_failing", "", "resolved", &closed[0].details)
+            .summary_zh
+            .contains("已有请求成功")
+    );
+}
+
+#[tokio::test]
+async fn inactivity_is_per_named_model_and_a_rename_cannot_prove_success() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, id) = open_targets(&dir, &["a", "b"]).await;
+    record_model(&c, "one", "a", 1500, "success", 1);
+    record_model(&c, "one", "b", 1700, "timeout", 1);
+    record_model(&c, "one", "b", 87300, "success", 1);
+    c.execute(
+        "UPDATE llm_request_metrics SET subdomain='renamed' WHERE service_ended_at=87300",
+        [],
+    )
+    .unwrap();
+    // A is healthy under its original name. B has not been served since 1700.
+    record_model(&c, "one", "a", 87500, "success", 1);
+    for now in [1600, 1600 + 3600, 87400, 88099] {
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+        assert_eq!(
+            alerts.incident(id.clone()).await.unwrap().unwrap().details["evaluation"],
+            "awaiting_traffic"
+        );
+    }
+    let closed = tick(&alerts, 88100, &observed(&c, 88101)).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].details["reason"], "no_requests");
+    let event = MetricsStore::new(dir.path().join("metrics.db"), 7)
+        .events(1, true)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(event.details["reason"], "no_requests");
+    let copy = event.copy.unwrap();
+    assert!(
+        copy.summary_zh
+            .contains("等 2 个模型里，有的已经 24 小时没有请求")
+    );
+    assert!(copy.summary_en.contains("At least one of the 2 models"));
+    assert!(!copy.summary_zh.contains("已有请求成功") && !copy.summary_en.contains("successful"));
+}
+
+#[tokio::test]
+async fn legacy_incident_without_opening_facts_keeps_the_old_timer() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, _) = open_targets(&dir, &[MODEL]).await;
+    c.execute(
+        "UPDATE alert_transitions SET details_json='{}' WHERE transition='firing'",
+        [],
+    )
+    .unwrap();
+    for now in (2000..2300).step_by(30) {
+        assert!(tick(&alerts, now, &observed(&c, now + 1)).await.is_empty());
+    }
+    let closed = tick(&alerts, 2300, &observed(&c, 2301)).await;
+    assert_eq!(closed[0].details["reason"], "condition_cleared");
+    assert_eq!(closed[0].details["allSucceeded"], false);
+}
+
+#[test]
+fn recovery_seeks_the_completion_index_in_reverse_without_sorting() {
+    let c = database();
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", llm_targets::RECENT))
+        .unwrap()
+        .query_map(params![400, 1000, 200, r#"["one"]"#], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" ");
+    assert!(
+        plan.contains("idx_llm_service_time") && !plan.contains("SCAN llm_request_metrics"),
+        "{plan}"
+    );
+    assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{plan}");
 }

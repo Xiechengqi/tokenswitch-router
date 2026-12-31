@@ -977,6 +977,9 @@ fn responses_request_model<'a>(
         {
             return None;
         }
+        if let Some(model) = context.inspected_model.get() {
+            return model.clone();
+        }
         let config = &state.config.proxy_stream;
         let decoded = context
             .decoded(
@@ -1180,6 +1183,7 @@ struct ShareLlmProxyMetricsGuard {
     count_service: bool,
     subdomain: String,
     app_type: Option<String>,
+    requested_model: Option<String>,
     status: u16,
     error_kind: Option<String>,
     gateway_id: Option<String>,
@@ -1368,7 +1372,7 @@ impl Drop for ShareLlmProxyMetricsGuard {
             subdomain: Some(self.subdomain.clone()),
             app_type: self.app_type.clone(),
             provider: None,
-            requested_model: None,
+            requested_model: self.requested_model.take(),
             actual_model: None,
             status: if success {
                 "success".into()
@@ -1419,6 +1423,7 @@ fn share_llm_proxy_metrics_guard(
         count_service: false,
         subdomain: route.subdomain.clone(),
         app_type,
+        requested_model: None,
         gateway_id,
         attempt: None,
         started_at: chrono::Utc::now().timestamp(),
@@ -1432,6 +1437,41 @@ fn share_llm_proxy_metrics_guard(
 }
 
 impl ShareLlmProxyMetricsGuard {
+    fn capture_model(
+        &mut self,
+        stream_model: Option<&str>,
+        context: &BodyContext,
+        headers: &HeaderMap,
+        body: &Bytes,
+        path: &str,
+    ) {
+        use std::borrow::Cow;
+
+        if !self.metrics.enabled() {
+            return;
+        }
+        // A previous miss is final, including a Responses request with no stream model.
+        let model = if let Some(name) = stream_model {
+            Some(Cow::Borrowed(name))
+        } else if let Some(inspected) = context.inspected_model.get() {
+            inspected.as_deref().map(Cow::Borrowed)
+        } else if self.app_type.as_deref() == Some("gemini") {
+            extract_user_model_request_model("gemini", path, &[]).map(Cow::Owned)
+        } else if self.app_type.is_some()
+            && ProxyStreamProtocol::from_path(path) != Some(ProxyStreamProtocol::OpenAiResponses)
+        {
+            context
+                .available_body(body, headers)
+                .and_then(crate::proxy_request_body::metric_model)
+                .map(Cow::Owned)
+        } else {
+            None
+        };
+        self.requested_model = model
+            .filter(|name| crate::metrics::alert_label(name).is_some())
+            .map(Cow::into_owned);
+    }
+
     fn response_headers(&mut self, status: StatusCode, headers: &HeaderMap) {
         self.status = status.as_u16();
         self.error_kind = llm_error_kind(status, headers);
@@ -2738,7 +2778,7 @@ async fn gateway_proxy_handler_inner(
             Ok(decoded) => decoded,
             Err(error) => return body_context.error_response(&error, false),
         };
-        let model = extract_user_model_request_model(&request_app, &forwarded_path, &decoded);
+        let model = policy_model(&body_context, &request_app, &forwarded_path, &decoded);
         if let Some(blocked) = crate::request_moderation::hook::check(
             &state.request_moderation,
             crate::request_moderation::hook::Ingested {
@@ -2752,7 +2792,7 @@ async fn gateway_proxy_handler_inner(
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok()),
                 body: &decoded,
-                model: model.as_deref(),
+                model,
                 user_id: None,
                 gateway_id: Some(gateway.id.as_str()),
                 share_id: Some(share_id.as_str()),
@@ -2779,12 +2819,12 @@ async fn gateway_proxy_handler_inner(
             Err(error) => return body_context.error_response(&error, false),
         };
         if let Some(requested_model) =
-            extract_user_model_request_model(&request_app, &forwarded_path, &decoded)
+            policy_model(&body_context, &request_app, &forwarded_path, &decoded)
             && state
                 .store
-                .is_requested_model_blocked(&share_id, &request_app, &requested_model)
+                .is_requested_model_blocked(&share_id, &request_app, requested_model)
         {
-            return requested_model_blocked_response(&request_app, &requested_model);
+            return requested_model_blocked_response(&request_app, requested_model);
         }
     }
 
@@ -2995,6 +3035,15 @@ async fn gateway_proxy_handler_inner(
         &forwarded_path,
     )
     .await;
+    if let Some(guard) = &mut gateway_metric {
+        guard.capture_model(
+            stream_model.as_deref(),
+            &body_context,
+            &parts.headers,
+            &body_bytes,
+            &forwarded_path,
+        );
+    }
     let upstream = match send_proxy_upstream_request(
         builder.body(reqwest::Body::from(body_bytes)),
         Duration::from_secs(state.config.proxy_stream.response_header_timeout_secs),
@@ -3556,6 +3605,8 @@ struct DispatchProgress {
 #[derive(Clone)]
 struct ModelRouteDispatch {
     answer: Arc<RouteAnswer>,
+    // The unified handler already extracted the requested model before choosing a Share.
+    metric_model: Option<Arc<str>>,
     ordered_at: Instant,
     /// A token count can succeed while answers hang, so it neither claims the
     /// trial of a silent Share nor proves that it answers again.
@@ -4168,6 +4219,15 @@ async fn execute_resolved_model_route(
     let mut previous_forward = false;
     let mut overload: Option<overloaded::Retry> = None;
     let counts_tokens = is_token_count_path(parts.uri.path());
+    let metric_model = if state.metrics.enabled()
+        && is_text_metric_request(&parts.method, parts.uri.path())
+        && ProxyStreamProtocol::from_path(parts.uri.path())
+            != Some(ProxyStreamProtocol::OpenAiResponses)
+    {
+        crate::metrics::alert_label(requested_model).map(Arc::<str>::from)
+    } else {
+        None
+    };
     let cooldown = |id: &str| {
         state
             .store
@@ -4537,6 +4597,7 @@ async fn execute_resolved_model_route(
         let answer = RouteAnswer::new(&state.store, &attempt_resolution, session);
         attempt_parts.extensions.insert(ModelRouteDispatch {
             answer: answer.clone(),
+            metric_model: metric_model.clone(),
             ordered_at,
             counts_tokens,
             track_stop: streaming && app_type != "gemini" && body_bytes.len() < LARGE_BODY,
@@ -5191,6 +5252,18 @@ async fn authenticate_user_model_request(
         )),
         Err(error) => Err(error.into_response()),
     }
+}
+
+fn policy_model<'a>(
+    context: &'a BodyContext,
+    app: &str,
+    path: &str,
+    decoded: &[u8],
+) -> Option<&'a str> {
+    context
+        .inspected_model
+        .get_or_init(|| extract_user_model_request_model(app, path, decoded))
+        .as_deref()
 }
 
 pub(crate) fn extract_user_model_request_model(
@@ -6285,10 +6358,10 @@ async fn check_model_block(
             inspect_proxy_request_body(state, context, &parts.headers, &raw, path, "model_block")
                 .await
                 .map_err(|e| context.error_response(&e, false))?;
-        if let Some(model) = extract_user_model_request_model(&app, path, &decoded)
-            && state.store.is_requested_model_blocked(share, &app, &model)
+        if let Some(model) = policy_model(context, &app, path, &decoded)
+            && state.store.is_requested_model_blocked(share, &app, model)
         {
-            return Err(requested_model_blocked_response(&app, &model));
+            return Err(requested_model_blocked_response(&app, model));
         }
         *body = Body::from(raw);
     }
@@ -7256,7 +7329,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             Ok(bytes) => bytes,
             Err(error) => return body_context.error_response(&error, false),
         };
-        let model = extract_user_model_request_model(&app_type, &path, &decoded);
+        let model = policy_model(&body_context, &app_type, &path, &decoded);
         let ingress = if is_image_generation_submit_path(&path)
             || matches!(
                 path.trim_start_matches('/'),
@@ -7279,7 +7352,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok()),
                 body: &decoded,
-                model: model.as_deref(),
+                model,
                 user_id: api_user_id.as_deref(),
                 gateway_id: None,
                 share_id: route.share_id.as_deref(),
@@ -7989,6 +8062,15 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else {
         responses_request_model(&state, &body_context, &parts.headers, &body, &path).await
     };
+    if let Some(guard) = &mut share_llm_metrics_guard {
+        guard.capture_model(
+            stream_model.as_deref(),
+            &body_context,
+            &parts.headers,
+            &body,
+            &path,
+        );
+    }
     if let Some(stream) = text_stream {
         let _ = stream.model.set(stream_model.clone());
     }
@@ -8125,10 +8207,15 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             return axum::Extension(reorder).into_response();
         }
         share_llm_metrics_guard = share_metrics();
-        if dispatch.progress.started.get().is_some()
-            && let Some(guard) = share_llm_metrics_guard.as_mut()
-        {
-            guard.attempt = Some((dispatch.group.clone(), dispatch.number));
+        if let Some(guard) = &mut share_llm_metrics_guard {
+            guard.requested_model = stream_model
+                .as_deref()
+                .and_then(crate::metrics::alert_label)
+                .or(dispatch.metric_model.as_deref())
+                .map(str::to_owned);
+            if dispatch.progress.started.get().is_some() {
+                guard.attempt = Some((dispatch.group.clone(), dispatch.number));
+            }
         }
     }
     body_context.stage("tunnel_send", live_request_id.as_deref());

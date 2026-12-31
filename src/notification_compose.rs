@@ -206,17 +206,23 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
             let (Some(share), Some(model), Some(count)) = (
                 alert_name(&first["share"]),
                 alert_name(&first["model"]),
-                trigger["targetCount"].as_u64(),
+                trigger["targetCount"].as_u64().filter(|&n| n > 0),
             ) else {
                 copy.summary_zh = "不再看到连续失败。".into();
                 copy.summary_en = "We no longer see repeated failures.".into();
                 return;
             };
+            let inactive = facts["reason"] == "no_requests";
             let succeeded = facts["allSucceeded"] == true;
             if count == 1 {
                 let zh = format!("Share {share} 的 {model}");
                 let en = format!("{model} on Share {share}");
-                if succeeded {
+                if inactive {
+                    copy.summary_zh = format!("{zh} 已经 24 小时没有请求，不确定是否修好。");
+                    copy.summary_en = format!(
+                        "{en} has had no requests for 24 hours, so we can't tell if it's fixed."
+                    );
+                } else if succeeded {
                     copy.summary_zh = format!("{zh} 已有请求成功。");
                     copy.summary_en = format!("{en} has had a successful request.");
                 } else {
@@ -231,7 +237,12 @@ fn recovery_summary(copy: &mut AlertCopy, kind: &str, facts: &serde_json::Value)
                 let count = count.min(5);
                 let zh = format!("Share {share} 的 {model} 等 {count} 个模型");
                 let en = format!("{count} models on Share {share}, including {model},");
-                if succeeded {
+                if inactive {
+                    copy.summary_zh = format!("{zh}里，有的已经 24 小时没有请求，不确定是否修好。");
+                    copy.summary_en = format!(
+                        "At least one of the {en} has had no requests for 24 hours, so we can't tell if they're fixed."
+                    );
+                } else if succeeded {
                     copy.summary_zh = format!("{zh}均已有请求成功。");
                     copy.summary_en = format!("{en} have each had a successful request.");
                 } else {
@@ -1368,6 +1379,7 @@ impl ComposedNotice {
             kind: kind.to_string(),
             state: if (matches!(kind, PEER_KIND | CLIENT_ENTRY)
                 && facts["reason"] == "watch_removed")
+                || (kind == "llm_target_failing" && facts["reason"] == "no_requests")
                 || (kind == HELD && state == "resolved" && facts["reason"] != "condition_cleared")
             {
                 String::new()
@@ -2709,6 +2721,46 @@ mod tests {
         assert!(outgoing.telegram_plain().contains(&copy.summary_zh));
         assert!(outgoing.bark_body().contains(&copy.summary_zh));
         assert!(outgoing.facts.is_empty());
+    }
+
+    #[test]
+    fn inactive_models_close_without_a_recovery_claim_in_either_language() {
+        let kind = "llm_target_failing";
+        for (count, zh, en) in [
+            (
+                1,
+                "Share X 的 M 已经 24 小时没有请求，不确定是否修好。",
+                "M on Share X has had no requests for 24 hours, so we can't tell if it's fixed.",
+            ),
+            (
+                2,
+                "Share X 的 M 等 2 个模型里，有的已经 24 小时没有请求，不确定是否修好。",
+                "At least one of the 2 models on Share X, including M, has had no requests for 24 hours, so we can't tell if they're fixed.",
+            ),
+        ] {
+            let facts = json!({"reason":"no_requests","trigger":{
+                "targetCount":count,"targets":[{"share":"X","model":"M"}]
+            }});
+            let notice = resolved_notice(kind, facts);
+            assert_eq!(notice.summary_zh, zh);
+            assert_eq!(notice.summary_en, en);
+            assert!(!notice.telegram_plain().contains("已恢复"));
+            assert!(!notice.bark_title().contains("已恢复"));
+            assert!(
+                !notice.summary_zh.contains("已有请求成功")
+                    && !notice.summary_en.contains("successful")
+            );
+        }
+        for trigger in [
+            json!({}),
+            json!({"targetCount":1,"targets":[{"share":"X"}]}),
+            json!({"targetCount":1,"targets":[{"share":"","model":"M"}]}),
+            json!({"targets":[{"share":"X","model":"M"}]}),
+        ] {
+            let notice = resolved_notice(kind, json!({"reason":"no_requests","trigger":trigger}));
+            assert_eq!(notice.summary_zh, "不再看到连续失败。");
+            assert_eq!(notice.summary_en, "We no longer see repeated failures.");
+        }
     }
 
     #[test]

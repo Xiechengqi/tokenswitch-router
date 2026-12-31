@@ -77,6 +77,15 @@ impl StoredIncident {
     fn close_rule(&self) -> Rule<'_> {
         settled::rule(&self.scope, &self.kind, &self.entity_kind, &self.details)
     }
+
+    fn named_targets(&self) -> bool {
+        self.kind == "llm_target_failing"
+            && self
+                .trigger
+                .as_ref()
+                .and_then(|facts| facts["targets"].as_array())
+                .is_some_and(|rows| !rows.is_empty())
+    }
 }
 
 impl From<StoredIncident> for AlertIncident {
@@ -413,20 +422,31 @@ impl AlertStore {
                     update_evaluation_tx(&tx, &incident, Some("unavailable"), None)?;
                     continue;
                 }
-                if incident.kind == HELD {
+                if incident.kind == HELD || incident.named_targets() {
                     let evidence = service.as_ref()
                         .and_then(|s| s.snapshot.as_ref())
-                        .and_then(|s| s.held.as_ref())
-                        .and_then(|h| h.recovery(incident.entity_id.as_deref()?, incident.started_at, now));
+                        .and_then(|s| {
+                            let share = incident.entity_id.as_deref()?;
+                            if incident.kind == HELD {
+                                s.held.as_ref()?.recovery(share, incident.started_at, now)
+                            } else {
+                                s.targets.as_ref()?.recovery(share, incident.started_at, now)
+                            }
+                        });
                     match evidence {
                         Some(Recovery::Verifying) => {}
                         Some(Recovery::Inactive) => {
+                            let (message, details) = if incident.kind == HELD {
+                                ("No long replies for 24 hours",
+                                 serde_json::json!({"reason":"no_long_replies","share":incident.entity_id}))
+                            } else {
+                                ("No eligible requests for 24 hours",
+                                 serde_json::json!({"reason":"no_requests","allSucceeded":false}))
+                            };
                             if let Some(t) = resolve_incident_tx(
-                                &tx, &incident, None, "No long replies for 24 hours",
-                                serde_json::json!({"reason":"no_long_replies","share":incident.entity_id}),
-                                now, &delivery_policy,
+                                &tx, &incident, None, message, details, now, &delivery_policy,
                             )? {
-                                *occupied.get_mut(HELD).unwrap() -= 1;
+                                *occupied.get_mut(&incident.kind).unwrap() -= 1;
                                 transitions.push(t);
                             }
                             continue;
@@ -495,16 +515,8 @@ impl AlertStore {
                     details["name"] = incident.details["name"].clone();
                 }
                 if incident.kind == "llm_target_failing" {
-                    let targets = service
-                        .as_ref()
-                        .and_then(|s| s.snapshot.as_ref())
-                        .and_then(|s| s.targets.as_ref());
-                    details["allSucceeded"] = incident
-                        .trigger
-                        .as_ref()
-                        .zip(targets)
-                        .is_some_and(|(trigger, t)| t.succeeded_after(trigger, incident.started_at))
-                        .into();
+                    // Named incidents only reach the timer after verifying every model.
+                    details["allSucceeded"] = incident.named_targets().into();
                 }
                 let mut message = "Condition returned to normal";
                 if incident.kind == CLIENT_ENTRY {
