@@ -3,7 +3,7 @@ import test from "node:test";
 import { messages } from "./i18n-all";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { canMarkNotificationRead, clientLeaseActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
@@ -972,5 +972,44 @@ test("upstream account service bells use the first current Share and count accou
     assert.equal(localizedNotice(group, "en")?.title, failed ? "3 accounts need a new sign-in" : "3 accounts work again");
     assert.equal(notificationHref({ ...entry, payload: {} }), "/");
     assert.equal(localizedNotice({ ...entry, payload: { accounts: [{ name: "private@example.test" }] } }, "en"), null);
+  }
+});
+
+test("owner console bells name the Client once and link to its drawer or My Clients", () => {
+  for (const eventKind of ["client_console_down", "client_console_back"] as const) {
+    const down = eventKind === "client_console_down";
+    const client = { installationId: "alpha/b&c", clientLabel: "hempro" };
+    const single: UserNotification = { ...item, eventKind, category: "client", objectKind: "client_console",
+      objectId: client.installationId, payload: { clients: [client], href: "https://untrusted.test" } };
+    const group = { ...single, payload: { clients: [client, client, client] } };
+    assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+    assert.equal(notificationCategoryKey(single), "notificationCenter.category.client");
+    assert.equal(notificationHref(single), "/?focusKind=client&focusId=alpha%2Fb%26c&drawerKind=client&drawerId=alpha%2Fb%26c");
+    assert.equal(notificationHref(group), "/?tab=mine&view=client");
+    for (const locale of ["zh-CN", "en"] as const) {
+      const zh = locale === "zh-CN";
+      for (const key of [notificationKindKey(eventKind), notificationTypeKey(eventKind)]) {
+        assert.equal(messages[locale][key], zh ? (down ? "Client 控制台打不开" : "Client 控制台已恢复")
+          : (down ? "Client console unreachable" : "Client console is back"));
+      }
+      const copy = localizedNotice(single, locale)!;
+      assert.equal(copy.title, zh ? (down ? "Client 控制台打不开：hempro" : "Client 控制台已恢复：hempro")
+        : (down ? "Client console unreachable: hempro" : "Client console is back: hempro"));
+      assert.equal(copy.summary, down ? (zh ? "有心跳但控制台打不开。请在那台机器上重启 tokenswitch-client。"
+        : "It still sends heartbeats. Restart tokenswitch-client on that machine.") : null);
+      assert.equal(localizedNotice(group, locale)?.title, zh ? (down ? "3 台 Client 控制台打不开" : "3 台 Client 控制台已恢复")
+        : (down ? "3 Client consoles unreachable" : "3 Client consoles are back"));
+      for (const entry of [single, group]) {
+        const actions = clientNotificationActions(entry)!;
+        assert.equal(actions.length, 1);
+        assert.equal(actions[0].href, notificationHref(entry));
+        assert.equal(messages[locale][actions[0].label], entry === single ? (zh ? "查看这台 Client" : "View this Client")
+          : (zh ? "查看我的 Client" : "View my Clients"));
+      }
+      assert.equal([copy.title, copy.summary].join("").split("hempro").length, 2);
+    }
+    for (const clientLabel of ["person@example.test", "192.0.2.1", ""]) {
+      assert.equal(localizedNotice({ ...single, payload: { clients: [{ clientLabel }] } }, "en"), null);
+    }
   }
 });

@@ -609,3 +609,39 @@ test("unavailable account cards and notifications show the action but no private
     assert.doesNotMatch(other.detail, /已自动按量继续|打开按量继续|started automatically|Turn on pay-as-you-go/);
   }
 });
+
+test("the bell has one outage explanation for each role, direction and grouping, even on old notices", () => {
+  for (const w of [zh, en]) {
+    for (const role of ["buyer", "provider"]) {
+      for (const kind of ["share_daily_down", "share_daily_back"]) {
+        const single = { role, share: "Ocean", affectedBuyers: 3, downMs: HOUR,
+          reason: role === "buyer" ? "quota" : "quota_blocked", outageResetMs: 123, overflowLimitUsd: 3 };
+        const at = () => "23:24";
+        const local = outageMessage(kind, single, w, at)!;
+        const snapshot = { title: "Router", summary: local.detail };
+        for (const copy of [snapshot, { title: "Old", summary: null }, null]) {
+          const one = outageMessage(kind, single, w, at, copy)!;
+          assert.deepEqual(one, local);
+          assert.ok(one.detail.length > 0);
+          assert.equal(one.detail.split(local.detail).length, 2);
+          if (kind === "share_daily_down") assert.equal(one.detail.split("23:24").length, 2);
+        }
+        const items = [single, { ...single, share: "Birch" }];
+        const group = { role, items };
+        const summary = "Ocean, Birch. " + local.detail;
+        const grouped = outageMessage(kind, group, w, at, { title: "Two", summary })!;
+        assert.deepEqual(grouped, { title: "Two", detail: summary });
+        const legacy = outageMessage(kind, group, w, at, { title: "Two", summary: null })!;
+        assert.ok(legacy.detail.includes("Ocean") && legacy.detail.includes("Birch"));
+        assert.equal(legacy.detail.split(local.detail).length, 2);
+      }
+    }
+  }
+});
+
+test("a buyer sees the account outage remedy once", () => {
+  const payload = { share: "Ocean", role: "buyer", reason: "account", overflowLimitUsd: 0 };
+  const detail = "你的 Key 和设置没问题。打开按量继续，程序不停。停用期间按时长自动退款，当天结束后结算。";
+  const notice = outageMessage("share_daily_down", payload, zh, String, { title: "Ocean", summary: detail });
+  assert.deepEqual(notice, { title: "Ocean：卖家的账号暂时不可用", detail });
+});

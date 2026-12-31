@@ -43,6 +43,9 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "client_console_down" {
+        return Ok(client_console::current_tx(conn, item, time, None)?.is_some());
+    }
     if item.event_kind == "share_account_failed" {
         return Ok(share_account::current_tx(conn, item, time)?.is_some());
     }

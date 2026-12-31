@@ -368,7 +368,7 @@ pub(super) fn clear_process_operations_on_heartbeat_tx(
 
 /// SQL for the presence scan: the Client stopped on purpose, so going offline
 /// is expected. `?1` is the start of the restart window.
-pub(super) const INTENTIONAL_STOP_SQL: &str = "(EXISTS(
+pub(crate) const INTENTIONAL_STOP_SQL: &str = "(EXISTS(
     SELECT 1 FROM client_lifecycle_operations lo WHERE lo.installation_id = ns.installation_id
     AND lo.accepted_at>=unixepoch()-900
 ) OR EXISTS(
