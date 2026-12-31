@@ -8,6 +8,7 @@ import {
   authFetch,
   readAuthState,
   requestEmailCode,
+  sessionStatus,
   syncLoginRequests,
   updateLoginPassword,
   verifyEmailCode,
@@ -215,14 +216,110 @@ test("an expired bearer never falls back to the browser cookie after a failed re
   await withAuthEnvironment(async setState => {
     setState({ ...initial, expiresAt: "2000-01-01T00:00:00Z" });
     const calls: string[] = [];
+    let status = 503;
     globalThis.fetch = async input => {
       calls.push(String(input));
-      return new Response(null, { status: 503 });
+      return new Response(null, { status });
     };
-    assert.equal((await authFetch("/private", { method: "POST" })).status, 401);
+    assert.equal((await authFetch("/private", { method: "POST" })).status, 503);
     assert.deepEqual(calls, ["/v1/auth/session/refresh"]);
+    status = 401;
+    assert.equal((await authFetch("/private", { method: "POST" })).status, 401);
+    assert.deepEqual(calls, ["/v1/auth/session/refresh", "/v1/auth/session/refresh"]);
   });
 });
+
+const me = "/v1/auth/session/me";
+const renew = "/v1/auth/session/refresh";
+const expired = { ...initial, expiresAt: "2000-01-01T00:00:00Z" };
+const rotated = {
+  accessToken: "renewed", refreshToken: "replacement",
+  expiresAt: initial.expiresAt, refreshExpiresAt: "2099-02-01T00:00:00Z",
+};
+const signedIn = { authenticated: true, isAdmin: false, user: { id: "a", email: initial.email } };
+const guest = { authenticated: false, isAdmin: false };
+
+for (const endpoint of [renew, me]) {
+  for (const failure of [503, 429, "offline", "timeout"]) {
+    test(`${endpoint} ${failure} preserves the login for a successful retry`, async ctx => {
+      await withAuthEnvironment(async setState => {
+        const original = endpoint === renew ? expired : initial;
+        setState(original);
+        const deadlines: number[] = [];
+        let timeout: AbortController;
+        let aborted = false;
+        ctx.mock.method(AbortSignal, "timeout", (ms: number) => {
+          deadlines.push(ms);
+          timeout = new AbortController();
+          return timeout.signal;
+        });
+        const calls: string[] = [];
+        globalThis.fetch = async (url, init) => {
+          calls.push(String(url));
+          if (url === renew) assert.deepEqual(JSON.parse(String(init?.body)), { refreshToken: original.refreshToken });
+          if (calls.length === 1) {
+            if (failure === "offline") throw new TypeError("offline");
+            if (failure === "timeout") {
+              timeout.abort(new DOMException("timeout", "TimeoutError"));
+              aborted = !!init?.signal?.aborted;
+              init?.signal?.throwIfAborted();
+            }
+            return new Response(null, { status: Number(failure) });
+          }
+          if (url === renew) return Response.json(rotated);
+          assert.equal(new Headers(init?.headers).get("authorization"),
+            "Bearer " + (endpoint === renew ? rotated.accessToken : original.accessToken));
+          return Response.json(signedIn);
+        };
+        await assert.rejects(sessionStatus());
+        assert.equal(aborted, failure === "timeout");
+        assert.deepEqual(readAuthState(), original);
+        assert.deepEqual(calls, [endpoint]);
+        assert.deepEqual(await sessionStatus(), signedIn);
+        assert.deepEqual(calls, endpoint === renew ? [renew, renew, me] : [me, me]);
+        assert.deepEqual(deadlines, calls.map(() => 10_000));
+        assert.deepEqual(readAuthState(), endpoint === renew ? { ...initial, ...rotated } : initial);
+      });
+    });
+  }
+
+  test(`${endpoint} cannot restore a login replaced during a retry`, async () => {
+    await withAuthEnvironment(async setState => {
+      setState(endpoint === renew ? expired : initial);
+      const other = { ...initial, loginEpoch: "b", email: "b@example.test", accessToken: "b", refreshToken: "b-refresh" };
+      globalThis.fetch = async () => new Response(null, { status: 503 });
+      await assert.rejects(sessionStatus());
+      globalThis.fetch = async () => {
+        setState(other);
+        return Response.json(endpoint === renew ? rotated : signedIn);
+      };
+      await assert.rejects(sessionStatus(), /[Ss]ign-in.*changed/);
+      assert.deepEqual(readAuthState(), other);
+    });
+  });
+}
+
+for (const rejection of ["expired", "401", "anonymous"]) {
+  test(`only a rejected refresh ends the login after ${rejection}`, async () => {
+    await withAuthEnvironment(async setState => {
+      if (rejection === "expired") setState(expired);
+      let status = 503;
+      const calls: string[] = [];
+      globalThis.fetch = async url => {
+        calls.push(String(url));
+        return url === me ? Response.json(guest, { status: rejection === "401" ? 401 : 200 })
+          : new Response(null, { status });
+      };
+      await assert.rejects(sessionStatus());
+      assert.deepEqual(readAuthState(), rejection === "expired" ? expired : initial);
+      status = 401;
+      assert.deepEqual(await sessionStatus(), guest);
+      assert.deepEqual(calls, rejection === "expired" ? [renew, renew] : [me, renew, me, renew]);
+      assert.equal(readAuthState().accessToken, null);
+      assert.equal(readAuthState().refreshToken, null);
+    });
+  });
+}
 
 test("a switch cancels in-flight response bodies, while token rotation keeps them open", async () => {
   await withAuthEnvironment(async setState => {
