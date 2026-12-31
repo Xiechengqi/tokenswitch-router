@@ -104,6 +104,7 @@ try {
   const card = buyer.locator('[id="market-client-' + fixture.installationId + '"]');
   await card.getByRole("button", { name: "Rent", exact: true }).click();
   const quote = buyer.getByRole("dialog");
+  await quote.getByRole("radio", { name: "None yet" }).check();
   await quote.getByRole("checkbox", { name: /seller can read/i }).check();
   await quote.getByRole("button", { name: "Confirm free rental" }).click();
   const rentalAfterCheckout = async page => {
