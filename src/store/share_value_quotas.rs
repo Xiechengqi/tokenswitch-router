@@ -334,6 +334,92 @@ fn visible_window(grant: &ShareUserGrant, now: DateTime<Utc>) -> Option<Expected
     expected_window(grant, now).ok()
 }
 
+pub(crate) struct GrantConsumption {
+    pub used: i128,
+    pub pending: i128,
+    pub synced: i64,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub window_id: String,
+}
+
+/// Both rentals and manual grants read the Client's current bucket. Each
+/// caller decides whether pending reservations delay its notification.
+pub(crate) fn grant_consumption(
+    conn: &Connection,
+    installation: &str,
+    share: &str,
+    email: &str,
+    grant: &ShareUserGrant,
+    synced: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<GrantConsumption>, AppError> {
+    let Some(window) = visible_window(grant, now) else {
+        return Ok(None);
+    };
+    let start = (grant.policy.token_period != ShareTokenPeriod::Lifetime).then_some(window.start);
+    let (used, pending, synced) = if grant.policy.value_quota.is_some() {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM share_value_quota_projections
+             WHERE installation_id=?1 AND share_id=?2 AND email=?3 AND window_id=?4",
+                params![installation, share, email, window.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(status) = raw.and_then(|s| serde_json::from_str::<ValueQuotaStatus>(&s).ok())
+        else {
+            return Ok(None);
+        };
+        if status.metering_status == "blocked" || current_projection(grant, &status, now).is_err() {
+            return Ok(None);
+        }
+        (
+            unsigned_decimal(&status.used_picos)
+                .map_err(|_| AppError::Internal("invalid USD usage".into()))?,
+            unsigned_decimal(&status.pending_risk_picos)
+                .map_err(|_| AppError::Internal("invalid USD reservation".into()))?,
+            status.synced_at_ms,
+        )
+    } else {
+        if grant.policy.token_period == ShareTokenPeriod::AccountReset
+            && grant.usage_quota.is_none_or(|q| {
+                q.period != grant.policy.token_period
+                    || q.window_starts_at_ms != start
+                    || q.window_ends_at_ms != window.end
+            })
+        {
+            return Ok(None);
+        }
+        let synced = match DateTime::parse_from_rfc3339(synced) {
+            Ok(t) => t,
+            Err(_) if grant.manager == crate::models::ShareGrantManager::Manual => return Ok(None),
+            Err(_) => {
+                return Err(AppError::Internal(
+                    "stored Share Market timestamp is invalid".into(),
+                ));
+            }
+        };
+        (
+            // The Client's current bucket includes the owner's correction. Don't reapply usageRebase.
+            i128::from(grant_usage_tokens(
+                grant,
+                start.and_then(DateTime::from_timestamp_millis).as_ref(),
+            )),
+            0,
+            synced.timestamp_millis(),
+        )
+    };
+    Ok(Some(GrantConsumption {
+        used,
+        pending,
+        synced,
+        start,
+        end: window.end,
+        window_id: window.id,
+    }))
+}
+
 pub(crate) fn current_projection(
     grant: &ShareUserGrant,
     status: &ValueQuotaStatus,

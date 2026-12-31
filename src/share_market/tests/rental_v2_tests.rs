@@ -129,6 +129,19 @@ async fn billing_month_skip_trial_and_pack_settlement_are_isolated_and_idempoten
             .unwrap(),
         1
     );
+    let unchanged: i64 = c
+        .query_row(
+            "SELECT count(*) FROM market_notification_outbox m JOIN share_rental_alerts a
+         ON a.subscription_id=m.object_id AND a.kind=m.event_kind
+         WHERE m.recipient_user_id=?1 AND m.object_kind='share_subscription' AND m.object_id=?2
+           AND m.event_kind='share_quota_exhausted'
+           AND m.dedupe_key=?2||':'||a.window_id||':'||a.kind
+           AND m.payload_json->>'subscriptionId'=?2 AND m.payload_json->>'share'=?3",
+            params![buyer.user_id, id, s.subdomain],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unchanged, 1);
     assert_eq!(
         rentals::summary(&c, &s, true, now).unwrap()["state"],
         "exhausted"

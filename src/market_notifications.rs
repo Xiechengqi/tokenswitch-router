@@ -50,6 +50,7 @@ mod safety;
 #[cfg(test)]
 mod safety_tests;
 mod seller;
+mod share_access;
 mod share_account;
 mod topup;
 mod tracking;
@@ -534,6 +535,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "钱包余额即将不足",
     },
     NotificationKind {
+        kind: "share_access_granted",
+        mandatory: false,
+        subject_en: "Share access granted",
+        subject_zh: "Share 使用权限已开通",
+    },
+    NotificationKind {
+        kind: "share_access_ended",
+        mandatory: false,
+        subject_en: "Share access ended",
+        subject_zh: "Share 使用权限已结束",
+    },
+    NotificationKind {
         kind: "share_quota_low",
         mandatory: false,
         subject_en: "Less than 20% of the Share allowance remains",
@@ -859,7 +872,8 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
         .map(|id| {
             conn.query_row(
                 "SELECT created_at FROM market_notification_outbox
-                 WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')",
+                 WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')
+                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
                 params![id, user_id],
                 |row| row.get::<_, String>(0),
             )
@@ -874,7 +888,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind NOT IN ('email_check','owner_alert')
-               AND (event_kind NOT IN ('share_account_failed','client_console_down') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+               AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
@@ -914,7 +928,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind NOT IN ('email_check','owner_alert')
-               AND (event_kind NOT IN ('share_account_failed','client_console_down') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+               AND ((object_kind!='share_access' AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)",
             params![user_id],
@@ -952,14 +966,16 @@ async fn mark_read(
     if id == "all" {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = ?2
-             WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind NOT IN ('email_check','owner_alert')",
+             WHERE recipient_user_id = ?1 AND read_at IS NULL AND event_kind NOT IN ('email_check','owner_alert')
+                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded')",
             params![session.user_id, time],
         )
         .map_err(db_error("mark notifications read"))?;
     } else {
         conn.execute(
             "UPDATE market_notification_outbox SET read_at = COALESCE(read_at, ?3)
-             WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')",
+             WHERE id = ?1 AND recipient_user_id = ?2 AND event_kind NOT IN ('email_check','owner_alert')
+                   AND (object_kind!='share_access' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)",
             params![id, session.user_id, time],
         )
         .map_err(db_error("mark notification read"))?;
@@ -1137,7 +1153,7 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
         }
         let row = conn
             .query_row(
-                "SELECT recipient_user_id, event_kind, payload_json, attempts, dedupe_key, created_at, object_id
+                "SELECT recipient_user_id, event_kind, payload_json, attempts, dedupe_key, created_at, object_id, object_kind
                  FROM market_notification_outbox WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1149,14 +1165,19 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
             .map_err(db_error("read claimed notification"))?;
-        let mut payload: Value = serde_json::from_str(&row.2).unwrap_or_else(|_| json!({}));
+        let mut payload = serde_json::from_str::<Value>(&row.2)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
         payload["notificationEventKey"] = json!(row.4);
         payload["notificationTime"] = json!(row.5);
         payload["notificationObjectId"] = json!(row.6);
+        payload["notificationObjectKind"] = json!(row.7);
         claimed.push(Claimed {
             id,
             recipient_user_id: row.0,
@@ -2235,10 +2256,7 @@ fn render(item: &Claimed, dashboard: &str) -> (String, String) {
         Some(amount) => format!("{amount}{status}"),
         None => status.trim_start_matches(" · ").to_string(),
     };
-    if matches!(
-        item.event_kind.as_str(),
-        "share_quota_low" | "share_quota_exhausted"
-    ) {
+    if share_access::is_rental_quota(item) {
         let name = item.payload["share"].as_str().unwrap_or("Share");
         let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
         return (
@@ -2474,6 +2492,7 @@ pub async fn run_service(
     reminders.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accounts = share_account::Monitor::default();
     let mut consoles = client_console::Monitor::default();
+    let mut access = share_access::Monitor::default();
     let mut digests = tokio::time::interval(Duration::from_secs(60));
     digests.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2492,6 +2511,9 @@ pub async fn run_service(
                 }
                 if consoles.tick(&conn, Utc::now(), client_console::excluded_owner(&state.config)).is_err() {
                     tracing::warn!("Client console notice check deferred");
+                }
+                if access.tick(&conn, Utc::now()).is_err() {
+                    tracing::warn!("Share access notice check deferred");
                 }
             }
             _ = reminders.tick() => {

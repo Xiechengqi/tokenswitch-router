@@ -5,6 +5,7 @@ import { formatMinorUsd, formatWalletUnits, suggestedTokenTopupUnits, walletTopu
 import { authFetch } from "@/lib/auth";
 import { parseJson } from "@/lib/api";
 import { interpolate, messages, type MessageKey } from "@/lib/i18n";
+import { formatTokenAmount, formatTokenMillions } from "./token-units";
 import { faceLabel, money } from "./voucher-text";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
@@ -103,6 +104,7 @@ export function notificationTypeKey(kind: string): MessageKey {
 
 /** Password notices are stored as "service", but are not about a rental. */
 export function notificationCategoryKey(item: UserNotification): MessageKey {
+  if (item.objectKind === "share_access") return "notificationCenter.category.shareAccess";
   return `notificationCenter.category.${item.eventKind === "login_password_changed" ? "security" : item.category}`;
 }
 
@@ -149,8 +151,70 @@ export function isChannelNotice({ eventKind }: UserNotification) {
   return eventKind === "email_unreachable" || eventKind === "telegram_unreachable";
 }
 
+type AccessShare = Record<string, unknown>;
+
+function grantAmount(s: AccessShare, field: "limit" | "used", locale: string) {
+  const value = s[field];
+  if (typeof value !== "string" || !/^(0|[1-9]\d{0,38})$/.test(value)) return "";
+  if (s.unit === "tokens") {
+    const n = Number(value);
+    if (!Number.isSafeInteger(n)) return value + " tokens";
+    return (field === "limit" ? formatTokenMillions : formatTokenAmount)(n, locale) + " tokens";
+  }
+  if (s.unit !== "picos") return "";
+  // Keep exact limits. Cut usage at cents before any floating-point conversion.
+  const digits = value.padStart(13, "0");
+  const fraction = field === "used" ? digits.slice(-12, -10) : digits.slice(-12).replace(/0+$/, "");
+  return "$" + digits.slice(0, -12) + (fraction ? "." + fraction : "");
+}
+
+function shareAccessNotice({ eventKind, payload }: UserNotification, locale: string, at: (ms: number) => string) {
+  const { shares } = payload;
+  if (!Array.isArray(shares) || !shares.length || !shares.every(s => s && typeof s === "object" && !Array.isArray(s))) return null;
+  const zh = locale.startsWith("zh");
+  const copy = messages[zh ? "zh-CN" : "en"];
+  const name = (s: AccessShare) => typeof s.name === "string" && /^[a-zA-Z0-9-]{1,63}$/.test(s.name) ? s.name : "Share";
+  const date = (ms: unknown) => typeof ms === "number" && Number.isFinite(new Date(ms).getTime()) ? at(ms) : "";
+  const first = shares[0];
+  const group = shares.length > 1;
+  const values = { share: name(first), count: shares.length };
+  if (eventKind === "share_access_granted") {
+    const title = interpolate(copy[group ? "notificationCenter.access.grantedGroup" : "notificationCenter.access.granted"], values);
+    const intro = copy[group ? "notificationCenter.access.groupBody" : "notificationCenter.access.grantBody"];
+    const rows = shares.map((s: AccessShare) => {
+      const limit = grantAmount(s, "limit", locale);
+      const period = typeof s.period === "string" ? copy[`notificationCenter.access.period.${s.period}` as MessageKey] : "";
+      const time = date(s.expiresAtMs);
+      const details = [
+        limit && period && interpolate(copy["notificationCenter.access.allowance"], { limit, period }),
+        time && interpolate(copy["notificationCenter.access.valid"], { time }),
+      ].filter(Boolean).join(zh ? "" : " ");
+      return group ? name(s) + (details ? (zh ? "。" : ". ") + details : "") : details;
+    });
+    return { title, summary: [intro, ...rows].filter(Boolean).join(group ? "\n" : zh ? "" : " ") };
+  }
+  if (eventKind === "share_access_ended") {
+    const key = group ? "notificationCenter.access.endedGroup" : first.expired === true ? "notificationCenter.access.expired" : "notificationCenter.access.ended";
+    const intro = copy[group || first.expired === true ? "notificationCenter.access.expiryBody" : "notificationCenter.access.endBody"];
+    const rows = group ? shares.map((s: AccessShare) => interpolate(
+      copy[s.expired === true ? "notificationCenter.access.expiredRow" : "notificationCenter.access.offRow"], { share: name(s) })) : [];
+    return { title: interpolate(copy[key], values), summary: [intro, ...rows].join("\n") };
+  }
+  const low = eventKind === "share_quota_low";
+  if (group || (!low && eventKind !== "share_quota_exhausted")) return null;
+  const used = grantAmount(first, "used", locale);
+  const limit = grantAmount(first, "limit", locale);
+  const time = date(first.resetsAtMs);
+  if (!limit || (low && !used)) return null;
+  const body = low ? (time ? "notificationCenter.access.lowBody" : "notificationCenter.access.lowTotal")
+    : (time ? "notificationCenter.access.fullBody" : "notificationCenter.access.fullTotal");
+  return { title: interpolate(copy[low ? "notificationCenter.access.low" : "notificationCenter.access.full"], values),
+    summary: interpolate(copy[body], { used, limit, time }) };
+}
+
 /** The Router renders notices from the same snapshot as Telegram. */
-export function localizedNotice(item: UserNotification, locale: string) {
+export function localizedNotice(item: UserNotification, locale: string, at = (ms: number) => new Date(ms).toLocaleString(locale)) {
+  if (item.objectKind === "share_access") return shareAccessNotice(item, locale, at);
   const { eventKind, category, payload } = item;
   if (isChannelNotice(item)) {
     const copy = messages[locale.startsWith("zh") ? "zh-CN" : "en"];
@@ -285,8 +349,20 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
   return { href: `/share-market/?${params}`, zh: "查看并购买", en: "View and buy" };
 }
 
+export function shareAccessActionKey(item: UserNotification): MessageKey {
+  if (item.objectKind !== "share_access") return "notificationCenter.view";
+  if (item.eventKind === "share_access_ended") return "notificationCenter.access.dashboard";
+  return item.eventKind === "share_access_granted" ? "notificationCenter.access.open" : "notificationCenter.access.usage";
+}
+
 /** Only open market alerts can supply a dashboard path. Never follow a payload URL. */
 export function notificationHref(item: UserNotification): string {
+  if (item.objectKind === "share_access") {
+    const { shares } = item.payload;
+    const id = Array.isArray(shares) && shares.length === 1 && shares[0]?.id;
+    return item.eventKind !== "share_access_ended" && typeof id === "string" && /^[!-~]+$/.test(id) && !id.includes("@")
+      ? "/?focusKind=share&focusId=" + encodeURIComponent(id) : "/?tab=mine";
+  }
   if (item.eventKind === "share_account_failed" || item.eventKind === "share_account_ok") {
     const { accounts } = item.payload;
     const id = Array.isArray(accounts) && accounts[0]?.shares?.[0]?.id;
