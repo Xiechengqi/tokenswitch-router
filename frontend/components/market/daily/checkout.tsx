@@ -220,7 +220,7 @@ export function Buy({ item, tool = "", trialUsd, wanted, initialStart, initialDa
       )}
     >
       <BurnNote item={item} dailyUsd={amount} sorting />
-      <UsageTrend value={item.usageComparison} showModel />
+      <UsageTrend value={item.usageComparison} showModel wrap />
       <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
       <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
       <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />

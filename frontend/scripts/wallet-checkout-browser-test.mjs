@@ -607,6 +607,55 @@ try {
   availableUnits = "0";
   assert.equal(topupCreates, 2);
 
+  // Reopen the same direct order on the checkout page and in the wallet dialog.
+  // Only the title and payment total should quote the full $50.
+  for (const [locale, width, fee, hint, receipt] of [
+    ["en", 1360, 250, "$47.50 reaches your balance after confirmation.", "Credited $47.50 after a $2.50 fee."],
+    ["zh-CN", 390, 250, "确认后到账 US$47.50。", "已入账 $47.50，已扣维护费 $2.50。"],
+    ["zh-CN", 1360, 0, "确认后到账 US$50.00。", "$50.00 已存入你的钱包。"],
+  ]) {
+    const tab = await page.context().newPage();
+    await tab.setViewportSize({ width, height: 900 });
+    await tab.addInitScript(lang => localStorage.setItem("tokenswitch_router_locale_v1", lang), locale);
+    const order = {
+      id: "direct-50", channelId: "channel-1", orderMode: "direct", paymentTokenId: "tron-usdt",
+      amountMinor: 5000, creditAmountMinor: 5000 - fee, platformFeeMinor: fee, platformFeeRateBps: fee ? 500 : 0,
+      policyVersion, status: "pending", checkoutUrl: null, buyerAbandonedAt: null,
+      createdAt: new Date().toISOString(), buyerView: view("awaiting_payment"),
+    };
+    await tab.route("**/v1/market-wallet/topups", route => route.fulfill({ json: { items: [order], nextCursor: null } }));
+    await tab.route("**/v1/market-wallet/topups/direct-50", route => route.fulfill({ json: order }));
+    await tab.route("**/v1/market-wallet/topups/direct-50/payment-instructions", route => {
+      const pending = order.status === "pending";
+      return route.fulfill({ json: {
+        gatewayStatus: pending ? "pending" : "paid", canPay: pending, canCancel: false,
+        chain: "tron", chainName: "TRON", tokenId: order.paymentTokenId, tokenSymbol: "USDT",
+        payableAmount: pending ? "50.00" : null, payAddress: pending ? "mock-address" : null,
+        fiatAmountMinor: 5000, expiresAt: order.buyerView.payUntil, serverNow: new Date().toISOString(),
+      } });
+    });
+    const zh = locale === "zh-CN";
+    const checkPending = async root => {
+      await root.getByRole("heading", { name: zh ? "充值 US$50.00" : "Top up $50.00", exact: true }).waitFor();
+      await root.getByText(hint, { exact: true }).waitFor();
+      await root.getByText(zh ? "实付总额" : "Payment total", { exact: true }).waitFor();
+      assert.equal(await root.locator("dl dt").count(), fee ? 3 : 1);
+      assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `checkout overflow at ${width}px`);
+    };
+    const url = `${baseUrl}/wallet-checkout/?topup=${order.id}`;
+    await tab.goto(url);
+    await checkPending(tab.getByRole("main"));
+    await tab.goto(`${baseUrl}/account/wallet/`);
+    await tab.locator("form[data-topup-channel]").getByRole("button", { name: zh ? "继续支付" : "Continue paying", exact: true }).click();
+    const dialog = tab.getByRole("dialog");
+    await checkPending(dialog);
+    Object.assign(order, { status: "credited", buyerView: view("credited") });
+    await dialog.getByText(receipt, { exact: true }).waitFor();
+    await tab.goto(url);
+    await tab.getByText(receipt, { exact: true }).waitFor();
+    await tab.close();
+  }
+
   for (const retired of ["payments", "billing"]) {
     const response = await fetch(baseUrl + "/account/" + retired + "/");
     assert.equal(response.status, 404, "retired " + retired + " page must not return");
@@ -873,6 +922,16 @@ try {
   await trialPanel.getByRole("button", { name: "Refresh", exact: true }).click();
   await page.waitForFunction(() => document.querySelector('input[aria-label="Default Share trial (hours)"]')?.value === "6");
   await openSettings("wallet_general");
+  for (const [rate, example] of [
+    ["5", "A customer who pays $100.00 gets $95.00; the fee is $5.00."],
+    ["0", "A customer who pays $100.00 gets $100.00; the fee is $0.00."],
+    ["12.34", "A customer who pays $100.00 gets $87.66; the fee is $12.34."],
+    ["100", "At 100% nobody can top up."],
+  ]) {
+    await feeInput.fill(rate);
+    await policyPanel.getByText(example, { exact: true }).waitFor();
+  }
+  assert.equal(policyWrites, 0, "previewing maintenance fees never saves the policy");
   await feeInput.fill("5.25");
   await page.getByRole("tab", { name: "Payment channels" }).click();
   await page.getByRole("tab", { name: "Basic settings" }).click();

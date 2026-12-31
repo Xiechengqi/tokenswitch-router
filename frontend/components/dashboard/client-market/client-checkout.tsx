@@ -202,6 +202,9 @@ export function useClientCheckout({
     quoteRequest.current = request;
     const current = latest ? await getOnlineListing(listing.installationId, request.signal, auth) : listing;
     if (!isCurrent() || request.signal.aborted) return;
+    if (current?.consoleUnreachable && current.availability === "unavailable") {
+      throw new Error(t("clientMarket.checkout.consoleUnavailable"));
+    }
     if (!current || !onlineListingRentable(current)) throw new OfferUnavailable(t("lease.gone"));
     const requestedAt = performance.now();
     const next = await onlineRequest<OnlineQuote>(`installations/${encodeURIComponent(current.installationId)}/quote`, "POST", {
@@ -281,6 +284,12 @@ export function useClientCheckout({
       if (!isCurrent()) return;
       if (!hasDefiniteRejection(cause)) throw cause;
       remember(null);
+      if (cause instanceof ApiError && cause.code === "CLIENT_CONSOLE_UNREACHABLE") {
+        reset();
+        toast.warning(onlineMarketError(cause, t));
+        onOfferChanged?.();
+        return;
+      }
       if (cause instanceof ApiError && cause.status === 409 && !cause.code?.startsWith("CLIENT_TRIAL")) {
         setAck(false);
         try {

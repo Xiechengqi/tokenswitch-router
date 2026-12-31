@@ -346,7 +346,7 @@ export function ClientHardware({ listing }: { listing: Pick<OnlineListing, "hard
 type ClientReliabilityData = Pick<
   OnlineListing,
   "onlineRate24h" | "observedMinutes24h" | "observationCoverage24h" | "registeredAt" | "onlineRate30d" | "observedMinutes30d" | "observedDays30d" |
-  "observedAt" | "healthy" | "availability" | "rentalRecord"
+  "observedAt" | "healthy" | "availability" | "consoleUnreachable" | "rentalRecord"
 >;
 
 /**
@@ -357,7 +357,8 @@ type ClientReliabilityData = Pick<
 export function ClientReliability({ listing, inline = false, offer = false }: { listing: ClientReliabilityData; inline?: boolean; offer?: boolean }) {
   const { t, locale } = useLocaleText();
   const { monthly, rate, sufficient } = shopReliability(listing);
-  const probeStatus = listing.availability === "offline" ? "online.offline" : listing.healthy ? "clientMarket.shop.reachable" : null;
+  const probeStatus = listing.availability === "offline" ? "online.offline"
+    : listing.healthy && !listing.consoleUnreachable && listing.availability !== "unavailable" ? "clientMarket.shop.reachable" : null;
   const percentage = rate == null ? null : new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }).format(rate / 100);
   const pair = inline
     ? "grid grid-cols-[auto_auto] items-baseline justify-start gap-x-2"
@@ -513,6 +514,9 @@ export function ClientOfferAction({ listing, authenticated, busy, onRent, descri
   const { t } = useLocaleText();
   const action = onlineListingBuyerAction(listing, authenticated);
   const reason = authenticated ? listing.buyerBlockReason : undefined;
+  if (listing.consoleUnreachable && listing.availability === "unavailable") {
+    return <span className="text-xs font-medium leading-5 text-amber-800">{t("clientMarket.shop.consoleUnavailable")}</span>;
+  }
   if (action === "unavailable" || reason === "approval_pending" || reason === "access_denied") {
     const label = reason === "approval_pending" ? "clientMarket.shop.approvalPending"
       : reason === "access_denied" ? "clientMarket.shop.accessDenied"

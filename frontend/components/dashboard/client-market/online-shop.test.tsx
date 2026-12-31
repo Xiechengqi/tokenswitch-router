@@ -6,6 +6,59 @@ import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { blockedAiServices, hasAiReach, matchesAiReach, type ClientAiReach } from "@/lib/client-ai-reach";
 import { interpolate, messages } from "@/lib/i18n-all";
 import { ClientAiReachStatus } from "./client-ai-reach";
+import { ApiError } from "@/lib/api";
+import { listingBlocker, onlineMarketError, type OnlineListing } from "@/lib/online-client-market";
+import { onlineListingCatalogVisible, sortShopListings } from "./host-utils";
+import { ClientOfferAction, ClientReliability } from "./online-shop";
+
+test("an unreachable console shows a public explanation instead of Online and cannot be rented", () => {
+  const down: OnlineListing = {
+    installationId: "down", label: "test", providerId: null, revision: 1, state: "listed", owned: false,
+    cyclePriceMinor: 0, freeDays: null, trialHours: 0, country: null, egressIp: null, egressDiffers: false,
+    clientUrl: null, lastError: null, attempts: null, occupied: false, observedAt: 100,
+    onlineRate24h: 100, observedMinutes24h: 1440, observationCoverage24h: 100,
+    healthy: false, availability: "unavailable", consoleUnreachable: true,
+  };
+  const render = (listing: OnlineListing) => renderToStaticMarkup(<LocaleProvider>
+    <ClientReliability listing={listing} offer />
+    <ClientOfferAction listing={listing} authenticated busy={false} onRent={() => {}} />
+  </LocaleProvider>);
+  assert.equal(onlineListingCatalogVisible(down), false);
+  const up = { ...down, installationId: "up", cyclePriceMinor: 100, availability: "available" as const, healthy: true, consoleUnreachable: undefined };
+  for (const sort of ["price", "age", "stability"] as const) {
+    assert.deepEqual(sortShopListings([down, up], sort), [up, down]);
+  }
+  for (const healthy of [false, true]) {
+    const html = render({ ...down, healthy });
+    assert.match(html, /console.*rentable again/i);
+    assert.doesNotMatch(html, />Online<|<button|tokenswitch-client/);
+  }
+  const legacy = render({ ...down, consoleUnreachable: undefined });
+  assert.doesNotMatch(legacy, /console|<button/i);
+  assert.match(legacy, new RegExp(messages.en["online.unavailable"]));
+});
+
+test("console messages distinguish buyers, sellers, tenants and first-time listings in both languages", () => {
+  const checks = { ownerVerified: true, activated: true, capable: true, shareClear: true, unlisted: true };
+  const old = { checks, ready: true, online: true, paidReady: true, hardware: true, workspace: true, egress: true };
+  assert.equal(listingBlocker(old), null);
+  assert.equal(listingBlocker({ ...old, ready: false, blocker: "console_unreachable" }), "console_unreachable");
+  const error = new ApiError(409, "supply changed", "CLIENT_CONSOLE_UNREACHABLE");
+  const checkout = readFileSync(new URL("./client-checkout.tsx", import.meta.url), "utf8");
+  assert.match(checkout, /cause\.code === "CLIENT_CONSOLE_UNREACHABLE"[\s\S]*?toast\.warning\(onlineMarketError\(cause, t\)\)/);
+  assert.equal(onlineMarketError(new ApiError(409, "changed"), key => key), "lease.offerChanged");
+  for (const locale of ["zh-CN", "en"] as const) {
+    const m = messages[locale];
+    const zh = locale === "zh-CN";
+    assert.match(m["clientMarket.shop.consoleUnavailable"], zh ? /控制台.*自动可租/ : /console.*rentable again/i);
+    assert.doesNotMatch(m["clientMarket.shop.consoleUnavailable"], /tokenswitch-client|心跳|heartbeat/i);
+    for (const key of ["clientMarket.seller.consoleUnavailable", "clientMarket.listing.blocker.console_unreachable"] as const) {
+      assert.match(m[key], zh ? /控制台.*重启.*tokenswitch-client.*日志/ : /console.*restart.*tokenswitch-client.*logs/i);
+    }
+    assert.match(m["clientMarket.outage.consolePaid"], zh ? /控制台.*不可用的小时不收费/ : /console.*unavailable hours/i);
+    assert.match(onlineMarketError(error, key => m[key]), zh ? /控制台.*没有扣款/ : /console.*weren't charged/i);
+  }
+});
 
 const ok = { state: "ok", checkedAt: 1_790_000_000 } as const;
 const blocked = { state: "blocked", checkedAt: 1_790_003_600 } as const;

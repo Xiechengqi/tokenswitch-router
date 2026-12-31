@@ -5,12 +5,23 @@ import { ApiError } from "./api";
 import type { MessageKey, MessageValues } from "./i18n";
 import { messages } from "./i18n-all";
 import { perpayStatus } from "./perpay-review";
-import { reversalForm, topupReversalText } from "./topup-reversal";
+import { reversalForm, topupCreditedText, topupReversalText } from "./topup-reversal";
 
 function translator(locale: "zh-CN" | "en") {
   return (key: MessageKey, values: MessageValues = {}) =>
     messages[locale][key].replace(/\{(\w+)\}/g, (_, name) => String(values[name]));
 }
+
+test("a confirmed top-up shows the wallet credit and only mentions a fee when charged", () => {
+  const order = { amountMinor: 5000, creditAmountMinor: 4750, platformFeeMinor: 250 };
+  const free = { ...order, creditAmountMinor: 5000, platformFeeMinor: 0 };
+  const zh = translator("zh-CN");
+  const en = translator("en");
+  assert.equal(topupCreditedText(order, zh), "已入账 $47.50，已扣维护费 $2.50。");
+  assert.equal(topupCreditedText(order, en), "Credited $47.50 after a $2.50 fee.");
+  assert.equal(topupCreditedText(free, zh), "$50.00 已存入你的钱包。");
+  assert.equal(topupCreditedText(free, en), "$50.00 is now in your wallet.");
+});
 
 test("all cashiers use the actual debit, even if the wallet was empty", () => {
   const order = { amountMinor: 1000, creditAmountMinor: 950, reversedMinor: 1000, reversedCreditMinor: 950 };
