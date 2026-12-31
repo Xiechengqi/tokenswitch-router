@@ -2398,9 +2398,8 @@ async fn dashboard(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let session = resolve_router_session(&state, &headers).await?;
-    if headers.contains_key(header::AUTHORIZATION)
-        || extract_router_access_cookie(&headers, state.config.use_localhost).is_some()
-    {
+    // Only explicit Authorization needs a 401 for renewal. A stale cookie is anonymous.
+    if headers.contains_key(header::AUTHORIZATION) {
         require_dashboard_session_email(session.as_ref().map(|a| a.email.clone()))?;
     }
     let viewer_key = dashboard_viewer_cache_key(session.as_ref());
@@ -6735,12 +6734,49 @@ mod tests {
         assert!(error.to_string().contains("response exceeds"));
     }
 
-    #[test]
-    fn dashboard_session_policy_accepts_valid_session() {
-        let viewer_email = require_dashboard_session_email(Some("owner@example.com".into()))
-            .expect("valid dashboard session should resolve");
+    fn dashboard_cookie(cookie: &str) -> HeaderMap {
+        let value = format!("{ROUTER_LOCAL_ACCESS_COOKIE}={cookie}");
+        HeaderMap::from_iter([(header::COOKIE, value.parse().unwrap())])
+    }
 
-        assert_eq!(viewer_email, "owner@example.com");
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_keeps_owner_and_guest_snapshots_separate_after_revocation() {
+        let (_dir, state) = llm_metrics_state().await;
+        let store = &state.store;
+        crate::store::tests::insert_installation(store, "client").await;
+        crate::store::tests::insert_share(store, "client", "s", "demo", "active").await;
+        let set_owner = "UPDATE users SET email_normalized='owner@example.com' WHERE id='visitor'";
+        store.conn.lock().await.execute(set_owner, []).unwrap();
+        let (cookie, _) = store.issue_browser_cookie("visitor", None).await.unwrap();
+        let requester = "reader@example.test";
+        state
+            .recent_traffic
+            .record("s".into(), None, None, None, Some(requester.into()))
+            .await;
+
+        let check = async |cookie: &str, owner: bool| {
+            let response = dashboard(State(state.clone()), dashboard_cookie(cookie))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(json["shares"][0]["canManage"], owner);
+            assert_eq!(body.contains(requester), owner);
+            assert_eq!(
+                json["recentRequestEvents"][0]["userEmail"],
+                if owner { requester } else { "r***r@example.test" }
+            );
+        };
+        check("browser_missing", false).await;
+        assert!(state.dashboard_cache.get("anonymous").is_some());
+        check(&cookie, true).await;
+        store.revoke_session_by_access_token("visitor").await.unwrap();
+        check(&cookie, false).await;
     }
 
     #[test]
@@ -6760,12 +6796,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dashboard_session_policy_rejects_invalid_or_expired_credentials() {
-        let error = require_dashboard_session_email(None)
-            .expect_err("present but invalid dashboard credentials must be rejected");
-
-        assert_eq!(error.into_response().status(), StatusCode::UNAUTHORIZED);
+    #[tokio::test]
+    async fn dashboard_rejects_invalid_or_malformed_authorization_with_stale_cookie() {
+        let (_dir, state) = llm_metrics_state().await;
+        for authorization in ["Bearer expired", "malformed"] {
+            let mut headers = dashboard_cookie("browser_missing");
+            headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+            let error = dashboard(State(state.clone()), headers).await.unwrap_err();
+            assert_eq!(error.into_response().status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[test]
