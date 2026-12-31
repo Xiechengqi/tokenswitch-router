@@ -1,48 +1,22 @@
 "use client";
 
 import Image from "next/image";
-import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PresenceStats } from "@/components/dashboard/presence-footer";
+import { useBarHeight } from "@/components/layout/app-bars";
 import { CurrencyChoice, LanguageChoice, RegionSwitcher } from "@/components/layout/preference-controls";
 
 const LINK = "rounded-sm transition-colors hover:text-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary";
 
-/** Bottom-pinned page chrome reads this to sit above the footer. */
-const FOOTER_HEIGHT_VAR = "--app-footer-h";
-
 /**
- * Publishes the footer's rendered height as `--app-footer-h`, so other
- * sticky bars (the Settings save bar) clear it even when it wraps on phones.
- */
-function useFooterHeightVar(ref: React.RefObject<HTMLElement | null>) {
-  React.useEffect(() => {
-    const node = ref.current;
-    if (!node) return;
-    const root = document.documentElement;
-    const publish = () => root.style.setProperty(FOOTER_HEIGHT_VAR, `${node.offsetHeight}px`);
-    publish();
-    const observer = new ResizeObserver(publish);
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty(FOOTER_HEIGHT_VAR);
-    };
-  }, [ref]);
-}
-
-/**
- * Site footer, pinned to the bottom of the viewport like the top bar is to
- * the top: brand, live presence and links on the left, the site preferences
- * on the right. Region, language and currency live here so visitors who are
- * not signed in can reach them too.
+ * The footer stays in the page flow on phones. Visitors can still reach
+ * region, language and currency here without signing in.
  */
 export function AppFooter({ showPresence }: { showPresence: boolean }) {
   const { t } = useLocaleText();
-  const ref = React.useRef<HTMLElement>(null);
-  useFooterHeightVar(ref);
+  const ref = useBarHeight("--app-footer-h");
   return (
-    <footer ref={ref} className="sticky bottom-0 z-30 mt-auto bg-background/85 backdrop-blur-md">
+    <footer ref={ref} className="mt-auto bg-background/85 backdrop-blur-md lg:sticky lg:bottom-0 lg:z-30 max-lg:pb-[env(safe-area-inset-bottom)] max-lg:[&_a]:inline-flex max-lg:[&_a]:items-center max-lg:[&_:is(a,button)]:min-h-11 max-lg:[&_:is(a,button)]:min-w-11">
       <div className="mx-auto flex w-[calc(100%-2rem)] max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
           <a

@@ -15,6 +15,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ACCOUNT_NAV_ITEMS, pendingBadgeLabel } from "@/components/dashboard/account-nav-items";
 import type { NotificationsBell as NotificationsBellComponent } from "@/components/dashboard/notifications-bell";
 import { AppFooter } from "@/components/layout/app-footer";
+import { topbarPosition, useBarHeight } from "@/components/layout/app-bars";
 import { NavbarWalletBalance } from "@/components/layout/navbar-wallet-balance";
 import { LanguageToggle } from "@/components/layout/preference-controls";
 import { MarketWalletBalanceProvider } from "@/components/market/market-wallet-balance-provider";
@@ -38,6 +39,7 @@ import {
 import { useMarketAccessInboxSummary } from "@/lib/use-market-access-inbox-summary";
 import { cn } from "@/lib/utils";
 import { lazyModule } from "@/components/common/lazy-module";
+import "./app-shell.css";
 
 type AccountsDialogProps = React.ComponentProps<typeof AccountsDialogComponent>;
 type LoginDialogProps = React.ComponentProps<typeof LoginDialogComponent>;
@@ -93,7 +95,7 @@ function DashboardNav({ active, authed }: { active: DashboardShellActive; authed
             href={item.href}
             aria-current={selected ? "page" : undefined}
             className={cn(
-              "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm transition-colors active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary",
+              "inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm transition-colors active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary",
               selected
                 ? "font-semibold text-foreground"
                 : "font-medium text-slate-500 hover:text-slate-700",
@@ -320,6 +322,7 @@ function AccountMenu({
 }
 
 function Topbar({ active }: { active: DashboardShellActive }) {
+  const headerRef = useBarHeight("--app-header-h");
   const { session, loading, passwordSettingsOpen } = useAuth();
   const { t } = useLocaleText();
   const controls = useBrowserAccounts(!loading);
@@ -417,12 +420,12 @@ function Topbar({ active }: { active: DashboardShellActive }) {
         the true center on xl. Below xl the tabs take their own scrolling row.
         Region, language and currency live in the footer (and the avatar menu).
       */}
-      <div className="sticky top-0 z-40 bg-background/85 backdrop-blur-md">
-        <header className="mx-auto w-[calc(100%-2rem)] max-w-7xl py-3.5">
-        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+      <div ref={headerRef} className={cn("sticky z-40 bg-background/85 backdrop-blur-md", topbarPosition(showDashboardNav))}>
+        <header className={cn("mx-auto w-[calc(100%-2rem)] max-w-7xl", showDashboardNav ? "app-header-tabs pt-3 pb-2 xl:py-3.5" : "py-3.5")}>
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-4 sm:gap-x-3 xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
           <Link
             href="/"
-            className="flex h-11 min-w-0 items-center gap-2 justify-self-start rounded-md pr-1 active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+            className="flex h-11 min-w-11 items-center gap-2 justify-self-start rounded-md pr-1 active:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
             aria-label="TokenSwitch"
           >
             <Image src="/router-logo.svg" alt="" width={32} height={32} className="h-8 w-8 shrink-0" priority />
@@ -436,6 +439,7 @@ function Topbar({ active }: { active: DashboardShellActive }) {
           ) : null}
 
           <div className="col-start-2 row-start-1 flex min-w-0 flex-nowrap items-center justify-end gap-0.5 justify-self-end sm:gap-1.5 xl:col-start-3">
+            {showDashboardNav ? <div id="client-chat-slot" className="contents" /> : null}
             {authed ? <LazyNotificationsBell key={session?.user?.id || displayEmail} /> : null}
             <NavbarWalletBalance />
             {authed ? (
@@ -480,6 +484,14 @@ function Topbar({ active }: { active: DashboardShellActive }) {
 /** Admin consoles are operator tools: they keep the footer but skip the presence heartbeat. */
 const ADMIN_PAGES: readonly DashboardShellActive[] = ["settings", "operations", "metrics"];
 
+// A sticky row can stay above the viewport even after native focus scrolling.
+// Capture on the shell so the chat button portalled into the row is included.
+function revealHeader({ target }: React.FocusEvent) {
+  if (target.matches(":focus-visible") && target.closest(".app-header-tabs") && target.getBoundingClientRect().top < 0) {
+    window.scrollTo(0, 0);
+  }
+}
+
 export function AppShell({
   active,
   children,
@@ -499,13 +511,13 @@ export function AppShell({
         >
           {t("common.skipToContent")}
         </a>
-        <div className="flex min-h-dvh min-w-0 flex-col">
+        <div className="flex min-h-dvh min-w-0 flex-col" onFocusCapture={revealHeader}>
           <Topbar active={active} />
           <div
             key={login}
             id="main-content"
             tabIndex={-1}
-            className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5"
+            className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5 [--console-dock-inset:env(safe-area-inset-bottom,0px)] lg:[--console-dock-inset:80px]"
           >
             <LazyShareRentalReminders />
             {children}

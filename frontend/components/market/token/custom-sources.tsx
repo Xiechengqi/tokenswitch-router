@@ -95,7 +95,7 @@ export function CustomSources({
   return (
     <section aria-labelledby="tm-custom" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 id="tm-custom" className={heading + " scroll-mt-20"}>
+        <h3 id="tm-custom" className={heading}>
           {w("自定义来源", "Custom sources")}
           {count ? <span className="ml-1.5 tabular-nums text-slate-400">{count}</span> : null}
         </h3>

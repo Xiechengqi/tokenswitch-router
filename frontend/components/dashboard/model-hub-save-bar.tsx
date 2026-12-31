@@ -62,7 +62,7 @@ export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protoco
   const bar = React.useRef<HTMLElement>(null);
   useBottomBarHeightVar(bar);
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--app-footer-h,0px)+0.75rem)] z-30 flex justify-center px-4">
+    <div className="pointer-events-none app-bottom-bar fixed inset-x-0 lg:bottom-[calc(var(--app-footer-h,0px)+0.75rem)] z-30 flex justify-center px-4">
       <section ref={bar} aria-label={t("gateway.save.title", { count: edits.length })}
         className="pointer-events-auto w-full max-w-3xl overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xl">
         {conflict ? <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">

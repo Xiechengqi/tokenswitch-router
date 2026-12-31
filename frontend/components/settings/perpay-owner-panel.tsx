@@ -320,7 +320,7 @@ function OwnerPanel() {
     return t("perpay.owner.done");
   });
   const label = (value: PerpayMode) => t(("perpay.owner." + value) as Parameters<typeof t>[0]);
-  return <section id="perpay" className="min-w-0 scroll-mt-16 rounded-lg border border-border">
+  return <section id="perpay" className="min-w-0 rounded-lg border border-border">
     <header className={row + " px-4 py-2 sm:px-5"}>
       <h3>
         <button type="button" className="flex h-9 items-center gap-2 rounded-md px-1 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"

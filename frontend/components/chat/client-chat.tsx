@@ -3,10 +3,12 @@
 import { Badge } from "@heroui/react";
 import { Loader2, MessageCircle } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import {
   CLOSED_POLL_MS,
   CHAT_REMINDERS_MUTED_KEY,
   LIST_POLL_MS,
+  chatButtonPosition,
   clearRecentChatLocalCache,
   readAnonymousVisits,
   sortRooms,
@@ -290,19 +292,23 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
   return (
     <ClientChatContext.Provider value={context}>
       {children}
+      <ChatButtons
+        open={open}
+        opening={opening}
+        totalUnread={totalUnread}
+        showUnreadReminders={showUnreadReminders}
+        onClick={handleFabClick}
+      />
       {open ? (
         <LazyClientChatDock
-          open={open}
           opening={opening}
           rooms={rooms}
           totalUnread={totalUnread}
-          showUnreadReminders={showUnreadReminders}
           remindersMuted={remindersMuted}
           selectedRoom={selectedRoom}
           listLoading={listLoading}
           markingAllRead={markingAllRead}
           error={error}
-          onFabClick={handleFabClick}
           onSelectRoom={(room) => void openClientChat(room.installationId)}
           onOpenInstallation={(installationId) => void openClientChat(installationId)}
           onRoomChange={setSelectedRoom}
@@ -314,19 +320,13 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
           onClose={close}
           onRemoveRecent={(room) => void removeFromRecent(room)}
         />
-      ) : (
-        <ChatClosedButton
-          opening={opening}
-          totalUnread={totalUnread}
-          showUnreadReminders={showUnreadReminders}
-          onClick={handleFabClick}
-        />
-      )}
+      ) : null}
     </ClientChatContext.Provider>
   );
 }
 
-function ChatClosedButton({ opening, totalUnread, showUnreadReminders, onClick }: {
+function ChatButtons({ open, opening, totalUnread, showUnreadReminders, onClick }: {
+  open: boolean;
   opening: boolean;
   totalUnread: number;
   showUnreadReminders: boolean;
@@ -335,27 +335,63 @@ function ChatClosedButton({ opening, totalUnread, showUnreadReminders, onClick }
   const { t } = useLocaleText();
   const { dockVisible } = useClientConsole();
   const dockBottom = dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + 12 : 80;
-  const button = (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={t("chat.open")}
-      className="flex h-11 w-11 items-center justify-center rounded-full border border-white/60 bg-white/85 text-slate-600 shadow-lg backdrop-blur-md transition hover:border-primary/30 hover:text-primary"
-    >
-      {opening ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <MessageCircle className="h-[18px] w-[18px]" />}
-    </button>
-  );
+  const [slot, setSlot] = React.useState<HTMLElement | null>(null);
+  const header = React.useRef<HTMLButtonElement>(null);
+  const floating = React.useRef<HTMLButtonElement>(null);
+  const restoreFocus = React.useRef(false);
+
+  React.useLayoutEffect(() => { setSlot(document.getElementById("client-chat-slot")); }, []);
+  React.useEffect(() => {
+    if (open || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    // The viewport may have crossed lg while the panel was open.
+    const button = header.current?.getClientRects().length ? header.current : floating.current;
+    button?.focus();
+  }, [open]);
+
+  if (open) return null;
+
+  const unread = showUnreadReminders && totalUnread > 0;
+  const unreadLabel = t("chat.unread", { count: totalUnread });
+  const count = totalUnread > 99 ? "99+" : totalUnread;
+  function trigger(place: "header" | "floating") {
+    const mobile = place === "header";
+    const button = (
+      <button
+        ref={mobile ? header : floating}
+        type="button"
+        onClick={() => { restoreFocus.current = true; onClick(); }}
+        aria-label={t("chat.open")}
+        aria-describedby={mobile && unread ? "header-chat-unread" : undefined}
+        className={mobile
+          ? "inline-flex size-11 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+          : "flex h-11 w-11 items-center justify-center rounded-full border border-white/60 bg-white/85 text-slate-600 shadow-lg backdrop-blur-md transition hover:border-primary/30 hover:text-primary"}
+      >
+        {opening ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <MessageCircle className="h-[18px] w-[18px]" />}
+      </button>
+    );
+    return (
+      <div className={chatButtonPosition(place)} data-client-chat-dock
+        style={mobile ? undefined : { bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }}>
+        {!unread ? button : mobile ? (
+          <Badge.Anchor>
+            {button}
+            <Badge id="header-chat-unread" color="danger" size="sm" aria-label={unreadLabel} className="pointer-events-none top-1 right-1">{count}</Badge>
+          </Badge.Anchor>
+        ) : (
+          <Badge color="danger" aria-label={unreadLabel}>
+            <Badge.Anchor>{button}</Badge.Anchor>
+            <Badge.Label>{count}</Badge.Label>
+          </Badge>
+        )}
+      </div>
+    );
+  }
   return (
-    <div className="fixed right-5 z-40" style={{ bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }} data-client-chat-dock>
-      {showUnreadReminders && totalUnread > 0 ? (
-        <Badge color="danger" aria-label={t("chat.unread", { count: totalUnread })}>
-          <Badge.Anchor>{button}</Badge.Anchor>
-          <Badge.Label>{totalUnread > 99 ? "99+" : totalUnread}</Badge.Label>
-        </Badge>
-      ) : (
-        button
-      )}
-    </div>
+    <>
+      {slot && createPortal(trigger("header"), slot)}
+      {trigger("floating")}
+    </>
   );
 }
 

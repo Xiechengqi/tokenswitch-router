@@ -8,6 +8,10 @@ export const LIST_POLL_MS = 20_000;
 export const CLOSED_POLL_MS = 30_000;
 export const MAX_BODY_LENGTH = 1_000;
 
+export function chatButtonPosition(place: "header" | "floating") {
+  return place === "header" ? "flex size-11 shrink-0 lg:hidden" : "fixed right-5 z-40 hidden lg:block";
+}
+
 export type AnonymousVisit = { installationId: string; lastReadSeq: number; lastOpenedAt: string };
 export type LocalChatMessage = ClientChatMessage & {
   __pending?: boolean;

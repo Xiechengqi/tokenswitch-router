@@ -11,9 +11,8 @@ import { DASHBOARD_CLIENTS_PATH, isClientMarketRoute, isClientsRoute } from "@/l
 
 export const MAX_CONSOLE_WINDOWS = 5;
 export const CONSOLE_DOCK_HEIGHT = 56;
-/** Keep the dock above the dashboard presence footer (~72px tall). */
-export const CONSOLE_DOCK_BOTTOM_INSET = 80;
-export const CONSOLE_DOCK_RESERVED_HEIGHT = CONSOLE_DOCK_BOTTOM_INSET + CONSOLE_DOCK_HEIGHT;
+/** The desktop chat button and panel keep their original clearance. */
+export const CONSOLE_DOCK_RESERVED_HEIGHT = 80 + CONSOLE_DOCK_HEIGHT;
 export const CONSOLE_BASE_Z_INDEX = 45;
 const SESSION_STORAGE_KEY = "tokenswitch_router_console_windows_v3";
 const LEGACY_SESSION_STORAGE_KEYS = [
@@ -127,7 +126,7 @@ function createWindow(payload: OpenPayload, index: number, zIndex: number): Cons
     title: payload.title,
     state: payload.tenant && window.innerWidth < 640 ? "maximized" : "normal",
     zIndex,
-    normalRect: (payload.kind??inferConsoleWindowKind(payload.url))==="terminal"?center(workArea(CONSOLE_DOCK_RESERVED_HEIGHT)):defaultRect(index),
+    normalRect: (payload.kind??inferConsoleWindowKind(payload.url))==="terminal"?center(workArea(CONSOLE_DOCK_HEIGHT)):defaultRect(index),
     activated: true,
     reloadKey: 0,
   };

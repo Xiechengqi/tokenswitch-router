@@ -1,7 +1,7 @@
 "use client";
 
-import { Badge, Button, Tooltip } from "@heroui/react";
-import { Bell, BellOff, Loader2, MessageCircle, X } from "lucide-react";
+import { Button, Tooltip } from "@heroui/react";
+import { Bell, BellOff, Loader2, X } from "lucide-react";
 import * as React from "react";
 import {
   findDashboardClient,
@@ -26,17 +26,14 @@ function useChatDockBottom() {
 }
 
 export function ClientChatDock({
-  open,
   opening,
   rooms,
   totalUnread,
-  showUnreadReminders,
   remindersMuted,
   selectedRoom,
   listLoading,
   markingAllRead,
   error,
-  onFabClick,
   onSelectRoom,
   onOpenInstallation,
   onRoomChange,
@@ -48,17 +45,14 @@ export function ClientChatDock({
   onClose,
   onRemoveRecent,
 }: {
-  open: boolean;
   opening: boolean;
   rooms: ClientChatRoom[];
   totalUnread: number;
-  showUnreadReminders: boolean;
   remindersMuted: boolean;
   selectedRoom: ClientChatRoom | null;
   listLoading: boolean;
   markingAllRead: boolean;
   error: string | null;
-  onFabClick: () => void;
   onSelectRoom: (room: ClientChatRoom) => void;
   onOpenInstallation: (installationId: string) => void;
   onRoomChange: (room: ClientChatRoom) => void;
@@ -74,15 +68,14 @@ export function ClientChatDock({
   const { data, stale } = useDashboardData();
   const dockBottom = useChatDockBottom();
   const panelRef = React.useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = React.useRef<HTMLElement | null>(null);
   // A snapshot kept from an earlier Clients visit would show frozen status.
   const selectedClient = selectedRoom && !stale
     ? findDashboardClient(data?.clients, selectedRoom.installationId)
     : undefined;
 
   React.useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const previous = document.activeElement;
+    panelRef.current?.focus({ preventScroll: true });
     const handlePointer = (event: PointerEvent) => {
       if (!(event.target instanceof Element) || panelRef.current?.contains(event.target)) return;
       if (event.target.closest("[role='dialog']") || event.target.closest("[data-rac]")) return;
@@ -97,47 +90,19 @@ export function ClientChatDock({
     return () => {
       document.removeEventListener("pointerdown", handlePointer);
       document.removeEventListener("keydown", handleKey);
-      previousFocusRef.current?.focus?.();
-      previousFocusRef.current = null;
+      if (previous instanceof HTMLElement && previous !== document.body) previous.focus();
     };
-  }, [onClose, onMinimize, open]);
-
-  const dockStyle = { bottom: dockBottom };
-
-  if (!open) {
-    const button = (
-      <button
-        type="button"
-        onClick={onFabClick}
-        aria-label={t("chat.open")}
-        className="flex h-11 w-11 items-center justify-center rounded-full border border-white/60 bg-white/85 text-slate-600 shadow-lg backdrop-blur-md transition hover:border-primary/30 hover:text-primary"
-      >
-        {opening ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <MessageCircle className="h-[18px] w-[18px]" />}
-      </button>
-    );
-    return (
-      // On narrow screens a page's own bottom bar pushes the button up, off its actions.
-      <div className="fixed right-5 z-40" style={{ bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }} data-client-chat-dock>
-        {showUnreadReminders && totalUnread > 0 ? (
-          <Badge color="danger" aria-label={t("chat.unread", { count: totalUnread })}>
-            <Badge.Anchor>{button}</Badge.Anchor>
-            <Badge.Label>{totalUnread > 99 ? "99+" : totalUnread}</Badge.Label>
-          </Badge>
-        ) : (
-          button
-        )}
-      </div>
-    );
-  }
+  }, [onClose, onMinimize]);
 
   return (
     <div
       ref={panelRef}
       role="dialog"
+      tabIndex={-1}
       aria-modal="true"
       aria-labelledby="client-chat-title"
-      className="fixed right-5 z-40 flex h-[min(640px,calc(100vh-6rem))] w-[min(420px,calc(100vw-2rem))] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-2xl"
-      style={dockStyle}
+      className="fixed right-2 bottom-0 left-2 z-[60] flex h-[min(640px,calc(100dvh-72px))] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl focus-visible:outline-offset-[-2px] lg:right-5 lg:bottom-[var(--chat-bottom)] lg:left-auto lg:z-40 lg:h-[min(640px,calc(100vh-6rem))] lg:w-[min(420px,calc(100vw-2rem))] lg:pb-0"
+      style={{ "--chat-bottom": `${dockBottom}px` } as React.CSSProperties}
       data-client-chat-dock
     >
       {selectedRoom ? (
