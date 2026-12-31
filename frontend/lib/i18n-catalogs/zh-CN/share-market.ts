@@ -963,6 +963,7 @@ export default {
  "shareRent.topup.balanceLine": "可用余额 {balance} · 还差 {missing}",
  "shareRent.topup.funded": "余额已到账，可以继续租用",
  "shareRent.topup.note": "支付页面会在新标签页打开，付款后回到这里即可继续",
+ "shareRent.topup.noteHere": "付款后留在这里，到账会自动更新。",
  "shareRent.topup.purpose": "租用车位 #{position} 还差 {missing}",
  "shareRent.topup.title": "充值余额",
  "shareRent.topup.waiting": "等待到账，到账后自动刷新",

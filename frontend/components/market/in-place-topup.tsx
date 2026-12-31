@@ -1,9 +1,8 @@
 "use client";
 
 /*
- * Top up without leaving the current task. The payment page opens in a new
- * tab; this panel keeps watching the balance and reports back once it covers
- * what the task needs. It never continues the task by itself.
+ * Top up without leaving the current task. This panel watches the balance
+ * whether payment opens here or in a new tab. It never continues the task by itself.
  */
 
 import * as React from "react";
@@ -187,14 +186,14 @@ export function InPlaceTopup({
           onOrderCreated={(order) => { setOrdered(true); addOrder(order); }}
           onReload={reload}
           onNavigate={rememberErrand}
-          renderProgress={(state, enough) => state === "arrived" ? needMinor && (
+          renderProgress={(state, enough, opensTab) => state === "arrived" ? needMinor && (
             <p role="status" className="text-xs leading-5 text-amber-800">
               {t(enough ? "shareRent.topup.arrivedOnce" : "shareRent.topup.arrivedShort", { missing })}
             </p>
           ) : (
             <p role="status" className="flex items-center gap-2 text-xs leading-5 text-muted-foreground">
               {state === "waiting" ? <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
-              {t(state === "waiting" ? "shareRent.topup.waiting" : "shareRent.topup.note")}
+              {t(state === "waiting" ? "shareRent.topup.waiting" : opensTab ? "shareRent.topup.note" : "shareRent.topup.noteHere")}
             </p>
           )}
         />

@@ -194,7 +194,8 @@ export function SellerWorkspace({
 
   const cardGrid = installationId ? "grid min-w-0 grid-cols-1 gap-3" : ONLINE_CLIENT_CARD_GRID_CLASS;
   const scoped = items.filter((item) => item.state !== "released" && (!installationId || item.listingId === installationId));
-  const attention = (item: OnlineSellerItem) => item.hostSyncPending || item.reclaimEffectiveAt != null || ATTENTION_STATES.has(item.state);
+  const attention = (item: OnlineSellerItem) => item.hostSyncPending || item.reclaimEffectiveAt != null ||
+    ATTENTION_STATES.has(item.state) || !!item.listingId && listingById.get(item.listingId)?.lastError === "console_unreachable";
   const shown = scoped.filter((item) => matchesClientSellerItem(item, search));
   const visibleAttention = shown.filter(attention);
   const visibleListed = shown.filter((item) => !attention(item) && !sellerItemRented(item));
@@ -319,6 +320,7 @@ export function SellerWorkspace({
 
   const renderCard = (item: OnlineSellerItem) => {
     const listing = item.listingId ? listingById.get(item.listingId) : undefined;
+    const consoleDown = listing?.lastError === "console_unreachable";
     const rented = sellerItemRented(item);
     const change = leaseChangeText(item.change, locale, t, "seller");
     const pendingPrice = item.priceChange;
@@ -347,7 +349,7 @@ export function SellerWorkspace({
           <>
             <span>{item.tenantEmail ? t("clientMarket.shop.tenantLine", { email: item.tenantEmail }) : t("clientMarket.shop.rentedOut")}</span>
             {change && <span role="status" className="min-w-0 text-amber-800">{change}</span>}
-            {item.interrupted && <span className="min-w-0 text-amber-800">
+            {item.interrupted && !consoleDown && <span className="min-w-0 text-amber-800">
               {t(item.cyclePriceMinor && !item.trialSecondsRemaining ? "clientMarket.outage.seller" : "clientMarket.outage.sellerFree")}
             </span>}
             <ViolationBadge count={item.violations30d} />
@@ -436,7 +438,14 @@ export function SellerWorkspace({
         )}
         extra={(
           <>
-            {attention(item) && listing?.lastError && listing.observedAt != null ? (
+            {consoleDown ? (
+              <p className="text-xs leading-5 text-amber-800">
+                {listing.consoleUnreachableSince != null && (
+                  <span className="block">{t("clientMarket.seller.consoleSince", { time: date(listing.consoleUnreachableSince) })}</span>
+                )}
+                {t(rented && listing.healthy ? "clientMarket.seller.consolePlatform" : "clientMarket.seller.consoleUnavailable")}
+              </p>
+            ) : attention(item) && listing?.lastError && listing.observedAt != null ? (
               <p className="text-xs text-muted-foreground">
                 {t("online.probe")} · {date(listing.observedAt)} · {t(probeKey(listing.lastError))}
                 {listing.attempts != null && ` · ${t("metrics.shareControl.attempts", { count: listing.attempts })}`}

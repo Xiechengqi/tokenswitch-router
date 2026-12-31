@@ -241,7 +241,7 @@ export function WalletTopupForm({
   onReload: () => Promise<void>;
   /** Called before a link leaves for the voucher market, e.g. to close a dialog. */
   onNavigate?: () => void;
-  renderProgress?: (state: ReturnType<typeof topupProgress>["state"], enough: boolean) => React.ReactNode;
+  renderProgress?: (state: ReturnType<typeof topupProgress>["state"], enough: boolean, opensTab: boolean) => React.ReactNode;
   /** Off where a voucher redeem block (with its own buy link) sits next to the form. */
   voucherLink?: boolean;
 }) {
@@ -944,7 +944,9 @@ export function WalletTopupForm({
         </Link>
       ) : null}
     </form>
-    {wallet.canTopup && renderProgress?.(refreshingBalance ? "waiting" : progress, !!plan?.enough)}
+    {wallet.canTopup && renderProgress?.(
+      refreshingBalance ? "waiting" : progress, !!plan?.enough, !!selectedChannel && !directChannel && !binanceChannel,
+    )}
     {/* Outside the form: React events bubble through portals, and the
         cashier's own claim form must not submit this one. */}
     <BinancePayCashierDialog cashier={cashier} onClose={closeCashier} onOrderChange={cashierOrderChanged} />

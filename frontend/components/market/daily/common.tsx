@@ -198,17 +198,17 @@ export function Discount({ rate, burn }: { rate: number; burn?: Burn }) {
   );
 }
 
-export function Who({ offered, tag, children }: { offered: Offered; tag?: React.ReactNode; children?: React.ReactNode }) {
+export function Who({ offered, tag, compact, children }: { offered: Offered; compact?: boolean; tag?: React.ReactNode; children?: React.ReactNode }) {
   const w = useWords();
   return (
-    <div className="flex min-w-0 items-center gap-3">
-      <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white">
+    <div className={cn("flex min-w-0 items-center gap-3", compact && "gap-2")}>
+      <span aria-hidden className={cn("grid size-9 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white", compact && "max-md:size-7")}>
         <ShareProviderLogo provider={{ providerIdentity: offered.providerIdentity ?? undefined, providerName: offered.providerType }} size={20} />
       </span>
       <div className="min-w-0">
         <p className="flex min-w-0 flex-wrap items-center gap-x-2">
-          <strong className="min-w-0 break-words text-sm font-semibold text-slate-900">{planName(offered, w)}</strong>
-          <VerificationBadge value={offered.source?.verification} />
+          <strong className={cn("min-w-0 break-words text-sm font-semibold text-slate-900", compact && "wrap-anywhere max-md:text-xs")}>{planName(offered, w)}</strong>
+          {!compact && <VerificationBadge value={offered.source?.verification} />}
           {tag}
         </p>
         <div className={cn(sub, children ? "[overflow-wrap:anywhere]" : "truncate")}>{children ?? offered.shareName}</div>
