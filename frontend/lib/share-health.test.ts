@@ -13,6 +13,7 @@ import {
 import { messages, type MessageKey } from "./i18n-all";
 import { modelHealthPresentation } from "./share-health";
 import { modelHealthTone, modelHealthTitle } from "@/components/dashboard/share-dashboard-utils";
+import { ClientProvidersPanel, ShareProvidersPanel } from "@/components/dashboard/share-providers-panel";
 import { marketProviderStatusView } from "@/components/dashboard/share-market/market-utils";
 import type { ShareMarketAppCapability, ShareMarketListing, ShareModelHealthStatus, ShareView } from "./types";
 
@@ -75,6 +76,99 @@ test("a deferred check explains both the latest attempt and a prior confirmed ou
   assert.match(html, /Last confirmed failure · Client tunnel recheck timed out/);
   assert.match(html, /Router database busy/);
   assert.doesNotMatch(html, /Consecutive failures/);
+});
+
+test("current quota blocks and ordinary limits keep separate reasons", () => {
+  const blocked = status({ reasonCode: "quota_blocked" });
+  assert.match(modelHealthPresentation(blocked, "zh-CN", now).title, /供应商额度耗尽/);
+  assert.match(modelHealthPresentation(blocked, "en", now).title, /Provider quota exhausted/);
+  assert.match(modelHealthPresentation(blocked, "en", now).className, /amber/);
+  assert.match(modelHealthPresentation(status(), "zh-CN", now).title, /上游限流/);
+});
+
+function creditShare(current: ShareModelHealthStatus, lastRequestAtMs?: number) {
+  return {
+    appType: "codex", modelHealthStatus: current,
+    appRuntimes: { codex: {
+      quotaBlocked: true, quota: { blockedReason: "credits_used_up" },
+      health: { healthy: false, lastStatusCode: 429, lastRequestAtMs },
+      modelProbe: { healthFingerprint: "current" },
+    } },
+  } as unknown as ShareView;
+}
+
+test("stale health expires even with a stored credit refusal", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = creditShare(status({ reasonCode: "quota_blocked", staleAt: now / 1000 }), now - 1000);
+  assert.equal(modelHealthTone(share, undefined, "zh-CN").label, "模型健康检查已过期");
+});
+
+test("unknown health keeps its original presentation despite a credit refusal", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = creditShare(status({ state: "unknown", reasonCode: "awaiting_probe" }), now - 1000);
+  assert.equal(modelHealthTone(share, "codex", "zh-CN").label, "模型健康尚未验证");
+});
+
+test("a successful live check supersedes an older or undated credit refusal", (t) => {
+  t.mock.method(Date, "now", () => now);
+  for (const at of [now - 2000, now - 1000, undefined]) {
+    const share = creditShare(status({ reasonCode: "quota_blocked" }), at);
+    share.liveModelHealthStatus = status({ state: "healthy", source: "server_manual", statusCode: 200, reasonCode: "probe_succeeded" });
+    assert.equal(modelHealthTone(share, undefined, "zh-CN").label, "模型检查正常");
+    assert.match(modelHealthTitle(share, "codex", "en"), /HTTP 200/);
+  }
+});
+
+test("a credit refusal after a successful check still shows spent credits", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = creditShare(status({ state: "healthy", statusCode: 200, reasonCode: "probe_succeeded" }), now);
+  assert.equal(modelHealthTone(share, undefined, "zh-CN").label, "额度用完");
+  assert.equal(modelHealthTone(share, "codex", "en").label, "Credits used up");
+});
+
+function bundledShare(): ShareView {
+  const provider = { name: "test", bundleId: "both" };
+  return {
+    ...creditShare(status({ reasonCode: "quota_blocked" }), now),
+    appType: "claude", support: { claude: true, codex: true }, bindings: { claude: "a", codex: "b" },
+    appProviders: {
+      claude: [{ ...provider, app: "claude", id: "a" }],
+      codex: [{ ...provider, app: "codex", id: "b" }],
+    },
+  };
+}
+
+test("a bundled provider shows the Codex refusal even when Claude has no check", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = bundledShare();
+  const html = renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(ShareProvidersPanel, { share }),
+  }));
+  assert.match(html, /Credits used up/);
+  assert.doesNotMatch(html, /Model health not verified/);
+
+  const claude = { ...share, appProviders: { claude: share.appProviders!.claude }, appRuntimes: {}, modelHealthStatus: undefined };
+  const codex = { ...share, appProviders: { codex: share.appProviders!.codex } };
+  const panel = () => renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(ClientProvidersPanel, { shares: [claude, codex] }),
+  }));
+  assert.match(panel(), /Credits used up/);
+  codex.bindings = { codex: "other" };
+  assert.doesNotMatch(panel(), /Credits used up|Provider quota exhausted/);
+});
+
+test("without a credit refusal the bundled panel keeps the Share's overall health", (t) => {
+  t.mock.method(Date, "now", () => now);
+  const share = bundledShare();
+  share.appRuntimes = {};
+  for (const current of [status(), status({ reasonCode: "quota_blocked" })]) {
+    share.modelHealthStatus = current;
+    const html = renderToStaticMarkup(createElement(LocaleProvider, {
+      children: createElement(ShareProvidersPanel, { share }),
+    }));
+    assert.ok(html.includes(modelHealthPresentation(current, "en", now).title));
+    assert.doesNotMatch(html, /Credits used up/);
+  }
 });
 
 test("authoritative health uses amber/red/green/gray and expires without a new response", () => {

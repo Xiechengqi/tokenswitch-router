@@ -54,8 +54,9 @@ export function modelHealthPresentation(
   const warming = state === "degraded" && status?.reasonCode === "request_warming";
   const requestVerified = state === "healthy" && status?.reasonCode === "request_verified";
   const warmCount = warming ? `${Math.min(status?.recentResults?.length ?? 0, 3)}/3` : "";
-  const shownLabel = warming ? copy["dashboard.modelHealth.requestWarming"] : label;
-  const detailLabel = state === "unknown"
+  const quota = state !== "unknown" && status?.reasonCode === "quota_blocked";
+  const shownLabel = quota ? copy["availability.quota"] : warming ? copy["dashboard.modelHealth.requestWarming"] : label;
+  const detailLabel = quota ? shownLabel : state === "unknown"
     ? status?.reasonCode === "awaiting_probe" && !stale ? copy["dashboard.modelHealth.awaiting"] : label
     : [manual ? copy[manualFailed ? "dashboard.modelHealth.manualFailed" : "dashboard.modelHealth.manual"] : "", slow ? copy["dashboard.modelHealth.slow"] : "",
         recovering ? copy["dashboard.modelHealth.recoveringShort"] : "",
@@ -75,5 +76,5 @@ export function modelHealthPresentation(
     Number.isSafeInteger(status?.latencyMs) && Number(status?.latencyMs) >= 0
       ? `${(Number(status?.latencyMs) / 1000).toFixed(2)}s` : "",
   ].filter(Boolean).join(" · ");
-  return { className: tones[state], state: state as keyof typeof tones, label: shownLabel, title, detailLabel };
+  return { className: quota ? tones.degraded : tones[state], state: state as keyof typeof tones, label: shownLabel, title, detailLabel };
 }

@@ -3658,7 +3658,8 @@ pub struct ShareSupport {
     pub gemini: bool,
 }
 
-/// Optional per-grant display data. Never contributes to expiry or scheduling.
+/// Only a confirmed reset can estimate recovery after credits run out.
+/// Other boundaries are display-only. None control expiry, routing or probe cadence.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BuddyCreditBoundaryKind {

@@ -1013,7 +1013,7 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
                 COALESCE(evidence_rank, CASE
                 WHEN service_reason = 'pending' THEN 0 WHEN service_reason = 'unknown' THEN 1
                 WHEN usage_state IS NOT NULL AND route_type = 'direct' THEN 3 ELSE 2 END) AS rank
-            FROM llm_service_observations_v3 WHERE request_id = ?2
+            FROM llm_service_observations_v4 WHERE request_id = ?2
         ), precedence AS MATERIALIZED (
             SELECT ((?32 >= 2), (?32 > 0), ?20, ?32) >=
                    ((rank >= 2), (rank > 0), service_revision, rank) AS incoming_wins,
@@ -2621,7 +2621,7 @@ mod tests {
             insert_llm_request_metric(&conn, &m).unwrap();
             let reason: String = conn
                 .query_row(
-                    "SELECT service_reason FROM llm_service_observations_v3 WHERE request_id=?1",
+                    "SELECT service_reason FROM llm_service_observations_v4 WHERE request_id=?1",
                     [id],
                     |r| r.get(0),
                 )

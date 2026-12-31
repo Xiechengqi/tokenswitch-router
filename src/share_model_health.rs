@@ -1443,6 +1443,18 @@ mod tests {
     }
 
     #[test]
+    fn next_months_credit_reset_does_not_skip_half_hour_checks() {
+        let slot = DateTime::parse_from_rfc3339("2026-12-31T01:00:00Z")
+            .unwrap()
+            .timestamp();
+        let runtime = crate::account_credits::spent(slot * 1000).codex.unwrap();
+        for start in [slot, slot + SLOT_SECONDS] {
+            let end = limit_end(&runtime, start).unwrap();
+            assert!(!waits_for_limit(end, start));
+        }
+    }
+
+    #[test]
     fn a_known_limit_moves_the_check_to_its_end() {
         let slot = 1_787_529_600;
         let end = |availability: &str, until: &str, now: i64| {

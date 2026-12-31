@@ -405,7 +405,13 @@ fn account_quota(
     ]
     .into_iter()
     .flatten()
-    .max_by_key(|q| q.queried_at)
+    // A simultaneous copy can lack the request evidence and the reset.
+    .max_by_key(|q| {
+        (
+            q.queried_at,
+            q.blocked_reason.as_deref() == Some(crate::account_credits::REASON),
+        )
+    })
     .cloned();
     let auth_failed = !blocked
         && !bound.is_some_and(|p| !p.enabled)

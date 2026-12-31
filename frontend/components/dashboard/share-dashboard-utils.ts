@@ -5,7 +5,7 @@ import { buddyAccountQuota } from "@/lib/buddy-quota-summary";
 
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { messages, type AppLocale, type MessageKey } from "@/lib/i18n";
+import { interpolate, messages, type AppLocale, type MessageKey } from "@/lib/i18n";
 import type {
   DashboardClient,
   HealthCheckEntry,
@@ -18,7 +18,7 @@ import type {
   ShareView,
 } from "@/lib/types";
 import { compactTokens, formatDateTime } from "@/lib/utils";
-import { modelHealthPresentation, shareAccountHealthPresentation } from "@/lib/share-health";
+import { modelHealthPresentation, modelHealthState, shareAccountHealthPresentation } from "@/lib/share-health";
 
 export function modelHealthCheckedAt(
   entry: Pick<ModelHealthSummary, "checkedAt" | "lastCheckedAt">,
@@ -737,7 +737,7 @@ export function relevantModelHealthEntries(
   );
 }
 
-export function modelHealthFailureReason(entries: ModelHealthSummary[]) {
+export function modelHealthFailureReason(entries: ModelHealthSummary[], locale: AppLocale = "en") {
   const failed = entries
     .filter(
       (entry) =>
@@ -756,7 +756,7 @@ export function modelHealthFailureReason(entries: ModelHealthSummary[]) {
     message.includes("rate limited") ||
     message.includes("usage limit")
   )
-    return "Rate Limited";
+    return locale === "zh-CN" ? messages[locale]["dashboard.modelHealth.rateLimited"] : "Rate Limited";
   if (
     code === 401 ||
     message.includes("auth rejected (401)") ||
@@ -1055,6 +1055,8 @@ export function shareAppProviderRuntime(
     accountEmail: provider.accountEmail,
     subscriptionLevel: provider.subscriptionLevel,
     apiUrl: provider.apiUrl,
+    quotaBlocked: provider.quotaBlocked,
+    health: provider.health,
     quota: provider.quota,
     models: provider.models,
     modelPolicyScope: provider.modelPolicyScope,
@@ -1503,9 +1505,38 @@ export function modelHealthTone(
   share: ShareView,
   key?: "claude" | "codex" | "gemini",
   locale: AppLocale = "en",
+  provider?: ShareAppProvider,
 ) {
-  if (share.liveModelHealthStatus || share.modelHealthStatus) {
-    const status = share.liveModelHealthStatus || share.modelHealthStatus!;
+  const status = share.liveModelHealthStatus || share.modelHealthStatus;
+  const surface = key || provider?.app || status?.appType || share.appType;
+  if (surface === "claude" || surface === "codex" || surface === "gemini") {
+    const id = boundProviderIdForApp(share, surface);
+    const bound = provider ?? share.appProviders?.[surface]?.find(p => p.id === id);
+    const runtime = !provider || provider.id === id ? share.appRuntimes?.[surface] : undefined;
+    const credits = [runtime, bound].find(r => {
+      if (!r?.quotaBlocked || r.quota?.blockedReason !== "credits_used_up") return false;
+      if (!status) return true;
+      const { state, stale } = modelHealthState(status);
+      if (stale || state === "unknown") return false;
+      return state !== "healthy" || (r.health?.lastRequestAtMs ?? 0) > Number(status.checkedAt) * 1000;
+    });
+    if (credits) {
+      const copy = messages[locale];
+      const label = copy["dashboard.modelHealth.creditsUsedUp"];
+      const reset = Date.parse(credits.quota?.blockedUntil ?? "");
+      const title = reset > Date.now()
+        ? interpolate(copy["dashboard.modelHealth.creditsReset"], { time: formatDateTime(reset, locale) })
+        : copy["dashboard.modelHealth.creditsRefill"];
+      return {
+        label, title, detailLabel: `${label}\n${title}`, state: "degraded" as const, creditsUsedUp: true,
+        className: "border-amber-200 bg-amber-50 text-amber-700",
+      };
+    }
+    if (provider && status?.reasonCode === "quota_blocked" && (provider.id !== id || status.appType !== surface)) {
+      return modelHealthPresentation(undefined, locale);
+    }
+  }
+  if (status) {
     const app = key || (status.appType === "claude" || status.appType === "codex" || status.appType === "gemini"
       ? status.appType : undefined);
     const fingerprint = app ? share.appRuntimes?.[app]?.modelProbe?.healthFingerprint : undefined;
@@ -1526,7 +1557,7 @@ export function modelHealthTone(
   if (entries.some((entry) => isAppLevelQuotaBlockedModelHealth(entry, key))) {
     return {
       className: "border-red-200 bg-red-50 text-red-700",
-      label: modelHealthFailureReason(entries),
+      label: modelHealthFailureReason(entries, locale),
     };
   }
   const results = entries.flatMap((entry) =>
@@ -1547,7 +1578,7 @@ export function modelHealthTone(
   if (allModelsFailed) {
     return {
       className: "border-red-200 bg-red-50 text-red-700",
-      label: modelHealthFailureReason(entries),
+      label: modelHealthFailureReason(entries, locale),
     };
   }
   if (failures > 0) {
@@ -1567,9 +1598,9 @@ export function modelHealthTitle(
   key?: "claude" | "codex" | "gemini",
   locale: AppLocale = "en",
 ) {
-  if (share.liveModelHealthStatus || share.modelHealthStatus || !key) {
-    const tone = modelHealthTone(share, key, locale);
-    return "title" in tone ? tone.title : tone.label;
+  const tone = modelHealthTone(share, key, locale);
+  if (share.liveModelHealthStatus || share.modelHealthStatus || !key || "creditsUsedUp" in tone) {
+    return "title" in tone && tone.title ? tone.title : tone.label;
   }
   const entries = relevantModelHealthEntries(share, key);
   if (!entries.length) return modelHealthPresentation(undefined, locale).title;

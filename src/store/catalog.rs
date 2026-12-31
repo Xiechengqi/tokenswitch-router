@@ -242,7 +242,7 @@ impl AppStore {
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
-                        parse_app_runtimes(row.get(3)?)?,
+                        parse_request_runtimes(row.get(3)?)?,
                         row.get::<_, u64>(4)?,
                     ))
                 },

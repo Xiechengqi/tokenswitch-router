@@ -75,7 +75,7 @@ export function ShareProviderStatusPanel({
       >
         {view.modelsLine}
       </span>
-      {view.healthLabel ? <span className="min-w-0 truncate text-[10px] font-medium" title={view.panelTitle}>{view.healthLabel}</span> : null}
+      {view.healthLabel ? <span className="min-w-0 whitespace-pre-line break-words text-[10px] font-medium" title={view.panelTitle}>{view.healthLabel}</span> : null}
     </Tag>
   );
 }

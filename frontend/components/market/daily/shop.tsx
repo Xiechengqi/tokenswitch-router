@@ -52,7 +52,7 @@ export function whyNot(item: Item, wanted: number, w: Words, at: (ms: number) =>
     case "remainder":
       return w(`买完只剩 $${left - wanted}，别人买不了`, `It would leave $${left - wanted}, too little to sell`);
     default:
-      return shareReason(item.blockedReason, w, item.outageResetMs ? at(item.outageResetMs) : undefined);
+      return shareReason(item.blockedReason, w, item.outageResetMs ? at(item.outageResetMs) : undefined, item.creditsUsedUp);
   }
 }
 
@@ -412,7 +412,7 @@ export function Shop({
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
                     {item.shareName}<SellerNamed source={item.source} /> · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w, item.burnMilli)}
-                    {!item.access || item.subscriptionId ? <> · {whyNot(item, wanted, w, clock.at)}</> : null}
+                    {!item.access || item.subscriptionId ? <> · <span className={item.creditsUsedUp ? "text-amber-800" : undefined}>{whyNot(item, wanted, w, clock.at)}</span></> : null}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
                     {item.blockedReason !== "quota_blocked" && <LimitLine source={item} />}

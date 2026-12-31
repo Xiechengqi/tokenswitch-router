@@ -93,6 +93,7 @@ export type DailyAccess =
 
 /** One row of the shop. */
 export type Item = Offered & {
+  creditsUsedUp?: boolean;
   webSearchPricePicos?: string | null;
   sellerRecord?: SellerRecord;
   allowSevenDays: boolean;
@@ -388,6 +389,7 @@ export type Candidate = Offered & {
   /** The same question for renting all of it out. */
   wholeBlockedReason: string | null;
   currentIssue: string | null;
+  creditsUsedUp?: boolean;
   ending?: Ending | null;
   pricedModels: string[];
 };

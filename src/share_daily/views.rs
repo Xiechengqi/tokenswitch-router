@@ -325,6 +325,9 @@ pub(crate) fn catalog(
             "own": own,
             "subscriptionId": subscription,
         });
+        if shown.limits.credits_used_up && blocked.as_deref() == Some("quota_blocked") {
+            item["creditsUsedUp"] = json!(true);
+        }
         if let Some(access) = access {
             item["access"] = json!(access);
         }
@@ -924,6 +927,9 @@ pub(super) fn candidate(
         installation: share.installation,
         models: shown.models,
     };
+    if shown.limits.credits_used_up && candidate.view["currentIssue"] == "quota_blocked" {
+        candidate.view["creditsUsedUp"] = json!(true);
+    }
     if let Some(source) = shown.source {
         candidate.view["source"] = source;
     }

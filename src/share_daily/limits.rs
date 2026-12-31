@@ -5,6 +5,7 @@ use crate::{models::ShareUpstreamQuota, share_market::daily};
 #[derive(Default)]
 pub(super) struct Limits {
     pub official: Value,
+    pub credits_used_up: bool,
     // A hard block can have an explicit end even without a usable percentage.
     pub reset: Option<i64>,
     // An elapsed reset must not turn into an unknown wait while the Client syncs.
@@ -137,6 +138,11 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
         expired: until.is_some_and(|at| at <= ts),
         ..Default::default()
     };
+    // A credit pack's resets_at can be an expiry or an estimate.
+    if blocked && q.blocked_reason.as_deref() == Some(crate::account_credits::REASON) {
+        result.credits_used_up = true;
+        return result;
+    }
     let observed = q
         .queried_at
         .filter(|at| q.status == "ok" && (ts - 2 * HOUR_MS..=ts).contains(at));

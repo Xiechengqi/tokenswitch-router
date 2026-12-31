@@ -9,6 +9,23 @@ import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, typ
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
+
+test("the shop names spent credits only when the listing says so", () => {
+  assert.equal(shareReason("quota_blocked", zh, "01:00", true), "账号的额度用完了，01:00 重置");
+  assert.equal(shareReason("quota_blocked", en, "01:00", true), "The account has no credits left. They reset at 01:00");
+  assert.equal(shareReason("quota_blocked", zh, undefined, true), "账号的额度用完了，暂时不能买");
+  assert.equal(shareReason("quota_blocked", en, undefined, true), "The account has no credits left, so this cannot be bought right now");
+  assert.equal(shareReason("quota_blocked", zh, "01:00"), "账号的官方限额用完，01:00 重置");
+  assert.equal(shareReason("share_offline", en, undefined, true), "Offline right now");
+});
+
+test("a seller sees how credits recover without a purchase warning", () => {
+  assert.equal(shareReason("quota_blocked", zh, undefined, true, "seller"), "账号的额度用完了，补充额度后会自动恢复");
+  assert.equal(shareReason("quota_blocked", en, undefined, true, "seller"), "The account has no credits left. It recovers on its own once credits are added");
+  assert.equal(shareReason("quota_blocked", zh, "01:00", true, "seller"), "账号的额度用完了，01:00 重置");
+  assert.equal(shareReason("quota_blocked", zh, undefined, false, "seller"), "账号的官方限额用完，等上游重置");
+});
+
 const active = { kind: "paid", status: "active", outage: true, outageSinceMs: 0, outageReason: "offline" } as Subscription;
 
 const reserved = { ...active, status: "pending", periodDays: 30, pending: {

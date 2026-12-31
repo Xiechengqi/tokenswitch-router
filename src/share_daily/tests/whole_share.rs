@@ -239,6 +239,44 @@ fn the_whole_share_renter_is_notified_of_a_real_outage() {
 }
 
 #[test]
+fn spent_credits_open_a_whole_rental_outage_without_a_full_official_window() {
+    let (c, _, id) = rented();
+    let apps = crate::account_credits::spent(T);
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1 WHERE share_id='pro'",
+        params![serde_json::to_string(&apps).unwrap()],
+    )
+    .unwrap();
+    outage::evaluate(&c, "pro", T + 1).unwrap();
+    assert_eq!(
+        outage::current(&c, "pro").unwrap().unwrap().1,
+        "quota_blocked"
+    );
+
+    let window = whole::Window {
+        name: "seven_day".into(),
+        used_milli: 1000,
+        resets_at_ms: Some(T + DAY_MS),
+    };
+    report(&c, &id, 0.0, vec![window], T + 2);
+    outage::evaluate(&c, "pro", T + 2).unwrap();
+    assert!(outage::current(&c, "pro").unwrap().is_none());
+}
+
+#[test]
+fn a_client_quota_block_still_exempts_a_whole_rental_without_window_data() {
+    let (c, _, _) = rented();
+    let apps = json!({"codex":{"app":"codex","kind":"official","quotaBlocked":true}});
+    c.execute(
+        "UPDATE shares SET app_runtimes_json=?1 WHERE share_id='pro'",
+        params![apps.to_string()],
+    )
+    .unwrap();
+    outage::evaluate(&c, "pro", T + 1).unwrap();
+    assert!(outage::current(&c, "pro").unwrap().is_none());
+}
+
+#[test]
 fn only_lost_time_is_refunded_and_the_providers_limit_is_not_lost_time() {
     let (c, _, id) = rented();
     let day = day_of(T) + 1;

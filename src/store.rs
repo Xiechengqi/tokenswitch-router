@@ -16802,7 +16802,7 @@ impl AppStore {
                     .get(&share_id)
                     .cloned()
                     .unwrap_or_default();
-                let raw_app_runtimes = parse_app_runtimes(row.get(13)?)?;
+                let raw_app_runtimes = parse_request_runtimes(row.get(13)?)?;
                 let available_app_runtimes = filter_app_runtimes_by_quota(
                     filter_app_runtimes_by_model_health(
                         raw_app_runtimes.clone(),
@@ -18107,7 +18107,13 @@ impl AppStore {
             .map_err(|e| {
                 AppError::Internal(format!("begin share runtime snapshot tx failed: {e}"))
             })?;
-        let stored_apps = stored_provider_presentation(&tx, &snapshot.share_id)?;
+        let mut stored_apps = stored_provider_presentation(&tx, &snapshot.share_id)?;
+        crate::account_credits::forget_cached(&mut stored_apps);
+        crate::account_credits::apply(
+            &mut snapshot.app_runtimes,
+            &mut snapshot.app_providers,
+            observed_at.timestamp_millis(),
+        );
         model_filters::reconcile_runtime(&tx, &mut snapshot, &stored_apps)?;
         crate::gemini_ingress::reconcile_runtime(&mut snapshot, &stored_apps);
         let app_runtimes_json = serde_json::to_string(&snapshot.app_runtimes)
@@ -19846,6 +19852,7 @@ fn upsert_share_tx(
                 .map_err(|e| AppError::Internal(format!("serialize share bindings failed: {e}")))?,
         )
     };
+    crate::account_credits::apply(&mut share.app_runtimes, &mut share.app_providers, now_ms);
     let app_runtimes_json = serde_json::to_string(&share.app_runtimes)
         .map_err(|e| AppError::Internal(format!("serialize app runtimes failed: {e}")))?;
     let app_providers_json = serde_json::to_string(&share.app_providers)
@@ -27145,6 +27152,12 @@ fn parse_upstream_provider(
     })
 }
 
+fn parse_request_runtimes(value: Option<String>) -> Result<ShareAppRuntimes, crate::db::Error> {
+    let mut runtimes = parse_app_runtimes(value)?;
+    crate::account_credits::for_requests(&mut runtimes);
+    Ok(runtimes)
+}
+
 fn parse_app_runtimes(value: Option<String>) -> Result<ShareAppRuntimes, crate::db::Error> {
     let Some(value) = value else {
         return Ok(ShareAppRuntimes::default());
@@ -28301,6 +28314,41 @@ fn model_health_error_is_quota_block(error: Option<&str>) -> bool {
 #[cfg(test)]
 mod quota_runtime_filter_tests {
     use super::*;
+
+    #[test]
+    fn inferred_credits_do_not_filter_gateway_apps_or_suppress_catalogs() {
+        let now = Utc::now();
+        for (available, kept) in [(Some(false), false), (None, true)] {
+            let mut runtime = crate::account_credits::sample(now.timestamp_millis());
+            runtime.available = available;
+            let mut apps = ShareAppRuntimes {
+                codex: Some(runtime),
+                ..Default::default()
+            };
+            let keeps_app = |apps: &ShareAppRuntimes| {
+                let json = Some(serde_json::to_string(apps).unwrap());
+                let request = parse_request_runtimes(json).unwrap();
+                let runtime = request.codex.as_ref().unwrap();
+                assert_eq!(runtime.available, available);
+                assert_ne!(runtime.quota_blocked, Some(true));
+                assert!(
+                    quota_blocked_capacity_availability("codex", Some(runtime), &[], now).is_none()
+                );
+                let filtered =
+                    filter_app_runtimes_by_model_health(request, &Default::default(), now);
+                filter_app_runtimes_by_quota(filtered, now).codex.is_some()
+            };
+            let before = keeps_app(&apps);
+            assert_eq!(before, kept);
+            crate::account_credits::apply(
+                &mut apps,
+                &mut Default::default(),
+                now.timestamp_millis(),
+            );
+            assert_eq!(apps.codex.as_ref().unwrap().quota_blocked, Some(true));
+            assert_eq!(keeps_app(&apps), before);
+        }
+    }
 
     fn provider_with_quota(blocked_until: Option<String>) -> ShareUpstreamProvider {
         ShareUpstreamProvider {
@@ -48934,6 +48982,101 @@ pub(crate) mod tests {
                 serde_json::from_value(invalid).unwrap();
             assert!(!summary.is_valid(), "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn credit_exhaustion_is_recomputed_on_share_sync_and_runtime_refresh() {
+        let (store, _) = setup_store("credit-packs").await;
+        insert_installation(&store, "install").await;
+        let now = Utc::now();
+        let mut share = test_share_descriptor("credits", "credits");
+        let runtime = crate::account_credits::sample(now.timestamp_millis());
+        share.app_providers.codex.push(ShareAppProvider {
+            id: share.bindings["codex"].clone(),
+            app: "codex".into(),
+            name: "test".into(),
+            enabled: true,
+            is_current: true,
+            provider_type: runtime.provider_type.clone(),
+            quota: runtime.quota.clone(),
+            health: runtime.health.clone(),
+            quota_blocked: Some(false),
+            available: runtime.available,
+            ..Default::default()
+        });
+        share.app_runtimes.codex = Some(runtime);
+        let check = |conn: &Connection, expected: bool, available: bool| {
+            let (r, p) = conn.query_row(
+                "SELECT app_runtimes_json,app_providers_json FROM shares WHERE share_id='credits'", [],
+                |row| Ok((parse_app_runtimes(row.get(0)?)?, parse_app_providers(row.get(1)?)?))
+            ).unwrap();
+            let r = r.codex.unwrap();
+            let p = &p.codex[0];
+            assert_eq!(r.quota_blocked, Some(expected));
+            assert_eq!(p.quota_blocked, Some(expected));
+            assert_eq!(r.available, Some(available));
+            assert_eq!(p.available, Some(available));
+        };
+        let snapshot = |share: &ShareDescriptor| {
+            serde_json::from_value::<ShareRuntimeSnapshotResponse>(
+            serde_json::json!({"shareId":share.share_id,"queriedAt":now.timestamp(),"support":share.support,
+                "appRuntimes":share.app_runtimes,"appProviders":share.app_providers})
+        ).unwrap()
+        };
+        let original = snapshot(&share);
+        {
+            let c = store.conn.lock().await;
+            upsert_share_tx(&c, "install", share.clone()).unwrap();
+            check(&c, true, false);
+            share
+                .app_runtimes
+                .codex
+                .as_mut()
+                .unwrap()
+                .quota
+                .as_mut()
+                .unwrap()
+                .tiers[1]
+                .used = Some(100.0);
+            share.app_providers.codex[0].quota.as_mut().unwrap().tiers[1].used = Some(100.0);
+            upsert_share_tx(&c, "install", share).unwrap();
+            check(&c, false, false);
+        }
+        store
+            .record_share_runtime_snapshot(original.clone())
+            .await
+            .unwrap();
+        check(&*store.conn.lock().await, true, false);
+        let mut success = original;
+        let runtime = success.app_runtimes.codex.as_mut().unwrap();
+        runtime.available = Some(true);
+        let r = runtime.health.as_mut().unwrap();
+        r.healthy = true;
+        r.last_status_code = Some(200);
+        success.app_providers.codex[0].health = Some(r.clone());
+        success.app_providers.codex[0].available = Some(true);
+        let mut sparse = success.clone();
+        sparse.app_providers.codex.clear();
+        store.record_share_runtime_snapshot(sparse).await.unwrap();
+        {
+            let c = store.conn.lock().await;
+            let blocked = crate::share_market::daily::share_tx(&c, "credits")
+                .unwrap()
+                .unwrap()
+                .quota_blocked;
+            assert!(!blocked);
+            let providers = stored_provider_presentation(&c, "credits").unwrap();
+            let cached = &providers.codex[0];
+            assert_eq!(cached.available, Some(false));
+            assert_eq!(cached.health.as_ref().unwrap().last_status_code, Some(429));
+            let quota = cached.quota.as_ref().unwrap();
+            assert_eq!(quota.tiers.len(), 2);
+            assert_eq!(quota.tiers[1].used, Some(375.0));
+            assert!(quota.blocked_reason.is_none());
+            assert!(quota.blocked_until.is_none());
+        }
+        store.record_share_runtime_snapshot(success).await.unwrap();
+        check(&*store.conn.lock().await, false, true);
     }
 
     #[tokio::test]

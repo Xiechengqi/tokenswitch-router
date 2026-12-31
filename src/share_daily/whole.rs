@@ -457,7 +457,13 @@ pub(super) fn limit_reached(c: &Connection, share: &str, reason: &str, ts: i64) 
                 window.used_milli >= FULL_MILLI && window.resets_at_ms.is_none_or(|at| at > ts)
             })
         });
-    Ok(reason == "quota_blocked" || full)
+    if full || reason != "quota_blocked" {
+        return Ok(full);
+    }
+    // Only a Client-reported block can stand in for a full official window.
+    let credits_used_up = crate::share_market::daily::share_tx(c, share)?
+        .is_some_and(|s| limits::view(&s, ts).credits_used_up);
+    Ok(!credits_used_up)
 }
 
 /// Private use remains an immediate exit, as does a smaller whole-account plan.
