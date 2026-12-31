@@ -17,6 +17,7 @@ mod no_response;
 mod overloaded;
 mod own_limit;
 pub(crate) mod quota;
+mod repeated_waits;
 mod request_body;
 mod responses;
 mod restart;

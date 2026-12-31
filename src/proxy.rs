@@ -10,6 +10,7 @@ mod overflow;
 mod overloaded;
 mod recovery;
 mod refusals;
+mod repeated_wait;
 pub(crate) use refusals::Language;
 pub(crate) mod responses_trace;
 mod responses_ws;
@@ -1548,6 +1549,7 @@ pub struct ProxyRegistry {
     pub(crate) image_previews: Arc<image_previews::Sessions>,
     web_registry: web_capacity::Registry,
     request_body_budget: Arc<BodyBudget>,
+    repeated_wait: repeated_wait::Registry,
     routes: Arc<RwLock<HashMap<String, LogicalRoute>>>,
     pending_routes: RwLock<HashMap<String, PendingRouteEntry>>,
     health_probe_failures: Mutex<HashMap<String, Instant>>,
@@ -3223,6 +3225,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         return responses_ws::probe_response(Some(verified.actor.user_id));
     }
     let principal = verified.actor.clone();
+    long_answer::authenticated(&parts, &verified.hash);
     parts.extensions.insert(verified);
 
     // Agent detection (plan §4): after authentication, before any routing.
@@ -3245,6 +3248,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         mode != crate::agent_detect::policy::DetectionMode::Off,
     );
     state.store.agent_detect.record(&detection);
+    long_answer::skip_freehand(&parts, detection.agent);
     // Carry the same detection into the selected Share for display.
     parts
         .extensions
@@ -4901,8 +4905,8 @@ async fn execute_resolved_model_route(
         let restart = tokio::time::Instant::now();
         let back = parts.extensions.get::<recovery::Waited>().is_none()
             && state.wait_for_shares(returning).await;
-        if let Some(stream) = text_stream {
-            stream.exclude(restart.elapsed());
+        if let Some(wait) = long_answer::wait(&parts) {
+            wait.exclude(restart.elapsed());
         }
         // Still gone: fall through to the buyer's pay-as-you-go. A Share that
         // is only full never leads to a purchase.
@@ -6065,7 +6069,10 @@ async fn authenticate_share(
         capture.skip = !is_llm_inference_request(&parts.method, path);
     }
     match access {
-        Ok((true, scope, grant)) => Ok((principal, scope, grant)),
+        Ok((true, scope, grant)) => {
+            long_answer::authenticated(parts, &hash);
+            Ok((principal, scope, grant))
+        }
         Ok((false, _, _)) => {
             // A rented-out account goes on to the refusal below, which names
             // the rental only to people who may know about this Share.
@@ -6279,6 +6286,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
 ) -> Response {
     let (mut parts, mut body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
+    long_answer::skip_freehand(&parts, display_agent);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
     let model_route_dispatch = parts.extensions.get::<ModelRouteDispatch>().cloned();
     let method = parts.method.clone();

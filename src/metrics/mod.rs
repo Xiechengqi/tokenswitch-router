@@ -166,6 +166,7 @@ pub struct MetricsRegistry {
     share_request_manual_release_total: AtomicU64,
     proxy_request_body_timeout_total: AtomicU64,
     proxy_response_header_timeout_total: AtomicU64,
+    proxy_repeated_wait_stopped_total: AtomicU64,
     proxy_downstream_stall_timeout_total: AtomicU64,
     proxy_request_hard_timeout_total: AtomicU64,
     proxy_stream_semantic_terminal_total: AtomicU64,
@@ -243,6 +244,7 @@ impl MetricsRegistry {
             share_request_manual_release_total: AtomicU64::new(0),
             proxy_request_body_timeout_total: AtomicU64::new(0),
             proxy_response_header_timeout_total: AtomicU64::new(0),
+            proxy_repeated_wait_stopped_total: AtomicU64::new(0),
             proxy_downstream_stall_timeout_total: AtomicU64::new(0),
             proxy_request_hard_timeout_total: AtomicU64::new(0),
             proxy_stream_semantic_terminal_total: AtomicU64::new(0),
@@ -755,6 +757,18 @@ impl MetricsRegistry {
     pub fn record_proxy_response_header_timeout(&self) {
         self.proxy_response_header_timeout_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_repeated_wait_stop(&self) -> u64 {
+        self.proxy_repeated_wait_stopped_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repeated_wait_stops_for_tests(&self) -> u64 {
+        self.proxy_repeated_wait_stopped_total
+            .load(Ordering::Relaxed)
     }
 
     pub fn record_proxy_downstream_stall_timeout(&self) {
