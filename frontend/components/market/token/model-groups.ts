@@ -1,6 +1,7 @@
 import type { Model, Words } from "./common";
 import { actual } from "../actual-price";
-import { actualCost, estimate100M } from "./pricing";
+import { actualCost } from "./pricing";
+import { usageEstimate, type UsageView } from "./usage-view";
 
 export const requestText = (w: Words, n: number) =>
   n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
@@ -27,7 +28,7 @@ const order: OfferStatus[] = ["ready", "busy", "offline", "paused", "unpriced"];
 const latency = (m: Model) => m.speed?.firstMsP50 ?? Infinity;
 
 /** Sort by the offer shown on each card. This never changes request routing. */
-export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "default"): ModelGroup[] {
+export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "default", view: UsageView = { use: "coding" }): ModelGroup[] {
   const groups = new Map<string, Model[]>();
   for (const row of rows) groups.set(row.model, [...(groups.get(row.model) ?? []), row]);
   const rank = (m: Model) => order.indexOf(offerStatus(m, open));
@@ -41,7 +42,7 @@ export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "def
   if (sort === "default") return cards;
   const value = (m: Model) => {
     if (sort === "first") return latency(m);
-    return m.price ? actual(estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.costUsd ?? Infinity, m.burnMilli) : Infinity;
+    return actual(usageEstimate(m, view)?.costUsd ?? Infinity, m.burnMilli);
   };
   return cards.map((card) => ({ card, value: value(card.offers[0]) }))
     .sort((a, b) => a.value - b.value)

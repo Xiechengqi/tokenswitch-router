@@ -12,7 +12,7 @@ import { ApiError, parseJson } from "@/lib/api";
 import type { ShareUserPolicy } from "@/lib/types";
 import type { OfferStatus } from "./model-groups";
 export { modelName, requestText } from "./model-groups";
-import { officialPriceText, priceError, rate, type EstimateMix, type OfficialChange } from "./pricing";
+import { officialPriceText, priceError, rate, type EstimateMixes, type OfficialChange } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
 import { lowRunwayText } from "./spend-copy";
 import { maskKey } from "./setup";
@@ -78,7 +78,7 @@ export type Model = {
   supplier: string;
   coefficientPpm: number;
   price: Price | null;
-  estimateMix?: EstimateMix | null;
+  estimateMixes?: EstimateMixes;
   speed?: { firstMsP50: number; firstMsP90: number; tokensPerSecP50: number | null; samples: number } | null;
   available: number;
   busy: number;

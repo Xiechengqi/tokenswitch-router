@@ -61,6 +61,7 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/token-market/me/spend", get(spend::me))
         .route("/v1/token-market/me/plan-advice", get(spend::plan_advice))
+        .route("/v1/token-market/me/usage-mix", get(estimates::mine))
         .route("/v1/token-market/me/try", post(experience))
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))
@@ -218,11 +219,12 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
                     .map(|x| (x.ready + x.busy) as f64 / x.samples as f64)
             })
             .collect();
-        let mix = terms
+        let mixes = terms
             .as_ref()
-            .and_then(|terms| estimates.get(&p.model, terms, ts));
+            .map(|terms| estimates.get(&p.model, terms, ts))
+            .unwrap_or_default();
         let search = view.offers.iter().find_map(|o| o.search);
-        rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
+        rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Model } from "./common";
 import { modelGroups, offerStatus, readyPercent } from "./model-groups";
+import type { UsageView } from "./usage-view";
 
 const offer = (supplier: string, model: string, ppm: number, rest: Partial<Model> = {}) =>
   ({
@@ -90,6 +91,26 @@ test("lowest price compares 100M estimates across models, including sub-cent dif
   assert.deepEqual(modelGroups(rows, true, "price").map((g) => g.model), ["lower", "higher", "unpriced"]);
 });
 
+test("lowest price goes by the chosen usage and leaves the leading supplier alone", () => {
+  const price = (input: string, cacheRead: string) => ({
+    rates: { "standard/base": { input, output: "1000000", cacheRead, cacheWrite5m: null, cacheWrite1h: null } },
+    longContextThreshold: null, longContextInclusive: false,
+  });
+  const rows = [
+    offer("a", "cheap-input", 1_000_000, { price: price("200000", "100000") }),
+    offer("a", "cheap-cache", 1_000_000, { price: price("2000000", "10000") }),
+    offer("b", "cheap-cache", 1_000_001, { price: price("1", "1") }),
+  ];
+  const own = { use: "mine" as const, mine: { asOfMs: 1, orders: 20, base: { freshInput: 100_000_000, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, output: 0 }, long: { freshInput: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, output: 0 } } };
+  const order = (sort: "price" | "default", view: UsageView) => modelGroups(rows, true, sort, view).map((g) => g.model + g.offers[0].supplier);
+  assert.deepEqual(order("price", { use: "coding" }), ["cheap-cachea", "cheap-inputa"]);
+  assert.deepEqual(order("price", { use: "calls" }), ["cheap-inputa", "cheap-cachea"]);
+  assert.deepEqual(order("price", own), ["cheap-inputa", "cheap-cachea"]);
+  for (const view of [{ use: "coding" }, { use: "calls" }, own] as const) {
+    assert.deepEqual(order("default", view), ["cheap-inputa", "cheap-cachea"]);
+  }
+});
+
 test("the card and drawer rank suppliers by discounted output price", () => {
   const dear = offer("dear", "same", 100_000);
   const cheap = offer("cheap", "same", 200_000);
@@ -105,6 +126,6 @@ test("a supplier whose sellers all report high usage goes by its actual price", 
   const one = (list: Model[]) => modelGroups(list, true, "price").find((g) => g.model === "one")!.offers.map((m) => m.supplier).join("");
   assert.equal(one(rows), "ba");
   assert.equal(one(rows.map((m) => ({ ...m, burnMilli: null }))), "ab");
-  const cards = modelGroups([rows[0], rows[2]].map((m) => ({ ...m, estimateMix: null }) as Model), true, "price");
+  const cards = modelGroups([rows[0], rows[2]].map((m) => ({ ...m, estimateMixes: { coding: null, calls: null } }) as Model), true, "price");
   assert.deepEqual(cards.map((g) => g.model), ["two", "one"]);
 });

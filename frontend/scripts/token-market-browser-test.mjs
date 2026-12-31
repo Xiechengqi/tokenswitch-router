@@ -123,6 +123,7 @@ try {
   let changed;
   let configured;
   let ledger = false;
+  let ownUsage;
   const market = {
     enabled: true,
     open: true,
@@ -164,14 +165,17 @@ try {
       longContextThreshold: model === "gpt-6.1-other" ? 272000 : null,
       longContextInclusive: false,
     },
-    estimateMix:
-      model === "gpt-6.1-other"
-        ? {
-            asOfMs: Date.now(),
-            base: { ...noWrites, freshInput: 1_000_000, cacheRead: 78_000_000, output: 1_000_000 },
-            long: { ...noWrites, freshInput: 1_000_000, cacheRead: 18_000_000, output: 1_000_000 },
-          }
-        : null,
+    estimateMixes: {
+      coding:
+        model === "gpt-6.1-other"
+          ? {
+              asOfMs: Date.now(),
+              base: { ...noWrites, freshInput: 1_000_000, cacheRead: 78_000_000, output: 1_000_000 },
+              long: { ...noWrites, freshInput: 1_000_000, cacheRead: 18_000_000, output: 1_000_000 },
+            }
+          : null,
+      calls: null,
+    },
     sampleMinutes: 1440,
     readyMinutes: 720,
     availableMinutes: 1440,
@@ -210,6 +214,8 @@ try {
           offer("codex_oauth", "gpt-6.1-other", 100_000),
         ],
       });
+    if (pathname === "/v1/token-market/me/usage-mix")
+      return ownUsage ? json({ mix: ownUsage }) : route.fulfill({ status: 500, json: { error: "busy" } });
     if (pathname === "/v1/admin/token-market/settings") {
       if (route.request().method() === "PUT") {
         configured = route.request().postDataJSON();
@@ -1483,6 +1489,23 @@ try {
   assert.equal(await fixture.getByRole("img").locator(":scope > span").count(), 24);
   await fixture.getByText("—", { exact: true }).waitFor();
   await fixture.getByText("$1.62", { exact: true }).waitFor();
+  // The usage switches every estimate. Without an answer about the buyer's own usage, two remain.
+  const uses = page.getByRole("group", { name: "估价按", exact: true });
+  assert.deepEqual(await uses.getByRole("button").allInnerTexts(), ["写代码", "程序调用"]);
+  await uses.getByRole("button", { name: "程序调用" }).click();
+  await fixture.getByText("$24.00", { exact: true }).waitFor();
+  await fixture.getByText("$240.00", { exact: false }).waitFor();
+  await fixture.getByText("程序调用", { exact: true }).waitFor();
+  await button("fixture").click();
+  await dialog.locator("details").filter({ hasText: "每 1 亿 Token 估价 · 程序调用 · $24.00" }).waitFor();
+  await dialog.getByRole("button", { name: "分享", exact: true }).click();
+  await page.waitForFunction(() => /\$24\.00 \/ 1 亿 Token · 程序调用\n.*use=calls/.test(window.copiedKey));
+  await dialog.getByRole("button", { name: "换成写代码约 $1.62" }).click();
+  await dialog.getByRole("button", { name: "换成程序调用约 $24.00" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await fixture.getByText("$1.62", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("tokenswitch_token_market_use:buyer")), "coding");
   // Only the offer a request would use. The rest is one line.
   await fixture.getByText("1 折", { exact: true }).waitFor();
   await fixture.getByText(/^另有 1 家/).waitFor();

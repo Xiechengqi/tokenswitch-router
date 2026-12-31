@@ -39,6 +39,7 @@ import { actualCost } from "./pricing";
 import { BurnNote } from "../usage-comparison";
 import { firstToken, outputRate } from "./speed";
 import { Recovery } from "./trial";
+import { usageHint, usageName, type Use, type UsageView } from "./usage-view";
 
 export function Models({
   data,
@@ -49,6 +50,8 @@ export function Models({
   spend,
   warnLow,
   user,
+  usage,
+  chooseUse,
   openKeys,
 }: {
   data?: Catalog;
@@ -61,6 +64,9 @@ export function Models({
   warnLow: boolean;
   /** Undefined for a visitor. */
   user?: string;
+  /** Every estimate on the page stands for this usage. */
+  usage: UsageView;
+  chooseUse: (use: Use) => void;
   openKeys: (offer: Model) => void;
 }) {
   const w = useWords();
@@ -134,7 +140,7 @@ export function Models({
     const text = [m.model, modelName(m.model), providerName(m.supplier, w), m.supplier].join(" ").toLowerCase();
     return terms.every((term) => text.includes(term));
   });
-  const groups = modelGroups(rows, data.open, sort);
+  const groups = modelGroups(rows, data.open, sort, usage);
   const ready = groups.filter((g) => g.status === "ready");
   const rest = groups.filter((g) => g.status !== "ready");
   const split = ready.length > 0 && rest.length > 0;
@@ -149,6 +155,7 @@ export function Models({
         <ModelCard
           key={group.model}
           group={group}
+          usage={usage}
           searchable={group.offers.some((m) => selectedApi ? m.searchPicos : (m.endpoints ?? [m]).some((v) => v.searchPicos))}
           others={(everything.find((g) => g.model === group.model)?.offers ?? []).filter(
             (m) => m.supplier !== group.offers[0].supplier,
@@ -227,6 +234,30 @@ export function Models({
         </button>
         <MyAlerts market="token" alerts={alerts} />
         <MarketRefreshButton busy={busy} onRefresh={refresh} />
+        {data.models.length ? (
+          <div className="order-3 flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1">
+            <div className="flex min-w-0 max-w-full items-center gap-2">
+              <span id="tm-usage" className="shrink-0 text-xs text-slate-600">
+                {w("估价按", "Estimate for")}
+              </span>
+              <div role="group" aria-labelledby="tm-usage" className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                {(["coding", "calls", ...(usage.mine ? ["mine"] : [])] as Use[]).map((use) => (
+                  <button
+                    key={use}
+                    type="button"
+                    className={tab(use === usage.use)}
+                    aria-pressed={use === usage.use}
+                    title={usageHint({ ...usage, use }, w)}
+                    onClick={() => chooseUse(use)}
+                  >
+                    {usageName(use, w)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className={muted}>{usageHint(usage, w)}</p>
+          </div>
+        ) : null}
       </div>
       {!groups.length ? (
         <Empty>
@@ -306,6 +337,8 @@ export function Models({
             )
           }
           group={selected}
+          usage={usage}
+          chooseUse={chooseUse}
           supplier={selection.id.split("/")[0]}
           initialApi={selectedApi || undefined}
           choose={(m) => selection.select(idOf(m))}
@@ -333,12 +366,12 @@ export function Models({
 }
 
 /** The offer a request would use. The drawer compares the rest. */
-function ModelCard({ group, searchable, others, choose, remind }: { group: ModelGroup; searchable: boolean; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
+function ModelCard({ group, usage, searchable, others, choose, remind }: { group: ModelGroup; usage: UsageView; searchable: boolean; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
   const w = useWords();
   const { t } = useLocaleText();
   const names = useStatusNames();
   const [lead] = group.offers;
-  const total = estimates(lead);
+  const total = estimates(lead, usage);
   const base = lead.price?.rates["standard/base"];
   const from = others.filter(m => m.price).reduce<Model | undefined>((best, m) => !best || actualCost(m) < actualCost(best) ? m : best, undefined);
   return (
@@ -386,8 +419,11 @@ function ModelCard({ group, searchable, others, choose, remind }: { group: Model
                 {total.list}
               </s>
             ) : null}
-            <span className="ml-auto self-center text-xs text-slate-600">
-              {w("每 1 亿 Token 估价", "est. per 100M")}
+            {/* Beside the price this breaks in two lines, together as high as the price. */}
+            <span className="grow basis-[4.75rem] self-center text-right text-xs leading-[14px] text-slate-600">
+              <span className="inline-block whitespace-nowrap">{w("每 1 亿 Token", "est. per 100M")}</span>
+              <span className="sr-only"> · </span>{" "}
+              <span className="inline-block whitespace-nowrap font-medium">{usageName(usage.use, w)}</span>
             </span>
           </div>
           <p className={"flex flex-wrap gap-x-3 tabular-nums " + muted}>

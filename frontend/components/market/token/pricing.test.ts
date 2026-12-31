@@ -3,7 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import type { Price, Rates } from "./common";
 import {
-  allowsOffer, discountText, editDiscount, estimate100M, listPriceText, officialPriceText, priceBadge, priceError, rate, scopeTags, sellerPrice,
+  allowsOffer, basketOf, discountText, editDiscount, estimate100M as estimate, listPriceText, officialPriceText, priceBadge, priceError, rate, scopeTags, sellerPrice,
+  type EstimateMix,
 } from "./pricing";
 
 const zh = (value: string) => value;
@@ -96,6 +97,8 @@ const tariff = (standard: Rates, extended?: Rates): Price => ({
   longContextThreshold: extended ? 272_000 : null,
   longContextInclusive: false,
 });
+const coding = basketOf({ freshInput: 1_700_000, cacheRead: 98_000_000, output: 300_000 });
+const estimate100M = (price: Price, ppm: number, mix?: EstimateMix | null) => estimate(price, ppm, mix, coding);
 const empty = { freshInput: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, output: 0 };
 const history = {
   asOfMs: 1_800_000_000_000,

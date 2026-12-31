@@ -16,6 +16,7 @@ import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
 import { spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
+import { pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
 import type { KeyAccess, KeyDialog as KeyDialogComponent, Keys as KeysComponent, ModelConnection as ModelConnectionComponent } from "./keys";
 import type { Manage as ManageComponent } from "./manage";
 import type { Orders as OrdersComponent } from "./orders";
@@ -158,6 +159,16 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const low = spendBlocksRequests(spend);
   const warn = spendShowsBalanceWarning(spend);
   const user = authed ? session?.user?.id : undefined;
+  // Without an answer the two public usages still work.
+  const mine = useData<{ mix: OwnMix | null }>(authed && view === "catalog" ? "me/usage-mix" : null, version).data?.mix;
+  const [linkedUse, setLinkedUse] = React.useState(() => params.get("use"));
+  const [savedUse, setSavedUse] = React.useState(() => readUse(() => window.localStorage, user));
+  const chooseUse = (use: Use) => {
+    setLinkedUse(null);
+    setSavedUse(use);
+    saveUse(() => window.localStorage, user, use);
+    replaceCurrentSearch((query) => query.delete("use"));
+  };
   const { progress, finish } = useFirstCall({
     user,
     low: !!low,
@@ -215,6 +226,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           // The guide says the same, with the way to fix it.
           warnLow={warn && !guided}
           user={user}
+          usage={{ use: pickUse(linkedUse, savedUse, !!mine), mine }}
+          chooseUse={chooseUse}
           openKeys={connect}
         />
       ) : view === "keys" && data ? (

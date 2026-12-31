@@ -5,7 +5,7 @@
 ## 页面行为
 
 - 三张卡按用法命名，整张卡链接到对应市场：
-  - 「偶尔用，或给程序调用」→ `/token-market/`
+  - 「偶尔用，或给程序调用」→ `/token-market/?use=calls`，打开就是[程序调用的估价](../architecture/token-market.md#买家与接口)
   - 「每天都用 AI 写代码」→ `/share-market/`
   - 「已有订阅，想要一台固定的机器」→ `/client-market/`
 - 三张卡下方的「有闲置账号或机器？挂出来卖」随指引收起。按量卖 Token、按天卖额度、出租 Client 分别进入 `/token-market/?view=selling`、`/share-market/?view=selling`、`/client-market/?view=selling`。

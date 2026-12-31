@@ -100,15 +100,16 @@ export function rate(s: string | null | undefined, ppm: number, netBps = 10000) 
 
 const fields = ["freshInput", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWriteUnknown", "output"] as const;
 export type Field = typeof fields[number];
-type Usage = Record<Field, number>;
-export type EstimateMix = { asOfMs: number; base: Usage; long: Usage };
+export type Usage = Record<Field, number>;
+type Basket = { base: Usage; long: Usage };
+export type EstimateMix = Basket & { asOfMs: number };
+/** One basket for each usage, or null without enough orders. */
+export type EstimateMixes = { coding: EstimateMix | null; calls: EstimateMix | null };
 
 const TOKENS = 100_000_000;
 const empty: Usage = { freshInput: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, output: 0 };
-const defaults = {
-  base: { ...empty, freshInput: 1_700_000, cacheRead: 98_000_000, output: 300_000 },
-  long: empty,
-};
+/** 100M tokens, all at the standard tier. */
+export const basketOf = (usage: Partial<Usage>): Basket => ({ base: { ...empty, ...usage }, long: empty });
 
 export function tariff(rates: Rates, field: Field) {
   if (field === "freshInput") return rates.input;
@@ -126,7 +127,7 @@ function displayCost(cost: bigint, decimals: 2 | 4) {
   return usd((cost + step / 2n) / step, decimals);
 }
 
-function quote(price: Price, ppm: number, usage: typeof defaults) {
+function quote(price: Price, ppm: number, usage: Basket) {
   const items: { tier: "base" | "long"; field: Field; tokens: number; amount: string; exact: string }[] = [];
   let total = 0n;
   let counted = 0;
@@ -163,13 +164,13 @@ function quote(price: Price, ppm: number, usage: typeof defaults) {
 }
 
 /** Use one model-wide distribution with each supplier's current rates. */
-export function estimate100M(price: Price, ppm: number, mix?: EstimateMix | null) {
+export function estimate100M(price: Price, ppm: number, mix: EstimateMix | null | undefined, assumed: Basket | null) {
   if (mix && Number.isSafeInteger(mix.asOfMs) && mix.asOfMs > 0) {
     const recent = quote(price, ppm, mix);
     if (recent) return { ...recent, asOfMs: mix.asOfMs };
   }
   // Never treat usage with a missing tariff as free. Show the default only if fully priced.
-  const fallback = quote(price, ppm, defaults);
+  const fallback = assumed && quote(price, ppm, assumed);
   return fallback && { ...fallback, asOfMs: null };
 }
 

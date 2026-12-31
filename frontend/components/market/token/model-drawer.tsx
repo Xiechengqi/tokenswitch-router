@@ -29,15 +29,17 @@ import {
   type Model,
   type Price,
   type Spend,
+  type Words,
 } from "./common";
 import { apiNames } from "./endpoints";
 import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
-import { estimate100M, priceBadge } from "./pricing";
+import { priceBadge } from "./pricing";
 import { firstToken, outputRate, seconds } from "./speed";
 import { searchRate } from "./search";
 import { marketSearchText } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
+import { offerHref, otherUses, ownSource, usageEstimate, usageName, type Use, type UsageView } from "./usage-view";
 
 export const idOf = (m: Model) => m.supplier + "/" + m.model;
 
@@ -65,12 +67,12 @@ export function Discount({ ppm, burn }: { ppm: number; burn?: Burn }) {
 }
 
 /** Estimated cost of 100M tokens now, and at list price when that is higher. */
-export function estimates(m: Model) {
+export function estimates(m: Model, usage: UsageView) {
   if (!m.price?.rates["standard/base"]) return undefined;
-  const now = estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.total;
+  const now = usageEstimate(m, usage)?.total;
   return {
     now,
-    list: now && m.coefficientPpm < 1_000_000 ? estimate100M(m.price, 1_000_000, m.estimateMix)?.total : undefined,
+    list: now && m.coefficientPpm < 1_000_000 ? usageEstimate(m, usage, 1_000_000)?.total : undefined,
   };
 }
 
@@ -90,8 +92,6 @@ function longLabel(price: Price) {
   if (n == null) return "";
   return (price.longContextInclusive ? "≥" : ">") + (n % 1000 ? n.toLocaleString() : n / 1000 + "K");
 }
-
-type EstimateProps = { price: Price; ppm: number; mix: Model["estimateMix"] };
 
 export function CopyId({ id }: { id: string }) {
   const w = useWords();
@@ -237,15 +237,25 @@ function Speed({ speed }: Pick<Model, "speed">) {
   );
 }
 
-function EstimateDetails({ price, ppm, mix }: EstimateProps) {
+/** What the figures assume when there are not enough orders to go by. */
+function assumption(use: Use, writes: boolean, w: Words) {
+  if (use === "calls")
+    return w("假设不走缓存，95% 是输入，5% 是输出。", " Assumes no caching, with 95% input and 5% output.");
+  return writes
+    ? w("假设约 93% 是缓存读取，6% 是缓存写入。", " Assumes about 93% cache reads and 6% cache writes.")
+    : w("假设 98% 是缓存读取，没有缓存写入。", " Assumes 98% cache reads and no cache writes.");
+}
+
+function EstimateDetails({ m, price, usage }: { m: Model; price: Price; usage: UsageView }) {
   const w = useWords();
-  const estimate = estimate100M(price, ppm, mix);
+  const estimate = usageEstimate(m, usage);
+  const name = usageName(usage.use, w);
   if (!estimate) {
     return (
       <p className={"px-3 py-3 " + muted}>
         {w(
-          "计费单价不完整，暂无法估算每 1 亿 Token 的费用。",
-          "Some rates needed for the 100M token estimate are unavailable.",
+          `计费单价不完整，暂无法按「${name}」估算每 1 亿 Token 的费用。`,
+          `Some rates needed for the 100M token estimate (${name}) are unavailable.`,
         )}
       </p>
     );
@@ -259,11 +269,13 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
     cacheWriteUnknown: w("缓存写入（时长未知）", "Cache write (unknown TTL)"),
     output: w("输出", "Output"),
   };
-  const source = asOfMs ? w("近 7 天真实用量", "Last 7 days of usage") : w("默认估算", "Default estimate");
+  const own = usage.use === "mine" ? usage.mine : null;
+  const source = own ? ownSource(w, own.orders)
+    : asOfMs ? w("近 7 天真实用量", "Last 7 days of usage") : w("默认估算", "Default estimate");
   return (
     <DetailDisclosure
       icon={Calculator}
-      title={w("每 1 亿 Token 估价", "100M token estimate") + " · " + estimate.total}
+      title={w("每 1 亿 Token 估价", "100M token estimate") + " · " + name + " · " + estimate.total}
       hint={[
         source,
         w("输入缓存命中率 ", "Input cache hit rate ") + hitRate,
@@ -272,8 +284,8 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
     >
       {asOfMs ? (
         <p className={muted}>
-          {w("长上下文 Token 占比 ", "Long-context token share ") + longShare}
-          {" · " + w("统计至 ", "Through ") + date(asOfMs)}
+          {own ? null : w("长上下文 Token 占比 ", "Long-context token share ") + longShare + " · "}
+          {w("统计至 ", "Through ") + date(asOfMs)}
         </p>
       ) : null}
       <table className="w-full table-fixed text-left text-xs leading-6 tabular-nums text-slate-700 max-[360px]:text-[11px]">
@@ -288,7 +300,7 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
           const rows = items.filter((item) => item.tier === tier);
           return rows.length ? (
             <tbody key={tier}>
-              {asOfMs ? (
+              {asOfMs && !own ? (
                 <tr>
                   <th scope="rowgroup" colSpan={3} className="border-t border-slate-200 font-medium text-slate-900">
                     {tier === "base" ? w("常规", "Standard") : w("长上下文 ", "Long context ") + longLabel(price)}
@@ -311,15 +323,20 @@ function EstimateDetails({ price, ppm, mix }: EstimateProps) {
         })}
       </table>
       <p className={"mt-1 " + muted}>
-        {asOfMs
+        {own
           ? w(
-              "按该模型所有供应商的用量分布，以当前供应商的折后价重算。",
-              "Usage across all suppliers of this model is repriced at this supplier’s current rates.",
+              "你在所有模型上的用量分布，以当前供应商的常规档折后价重算。",
+              "Your usage across all models is repriced at this supplier’s standard rates after discount.",
             )
-          : w(
-              "暂无可用的历史样本，按常规档折后价估算，假设无缓存写入。",
-              "No usable history yet. Assumes standard rates after discount and no cache writes.",
-            )}
+          : asOfMs
+            ? w(
+                "这种用法在该模型所有供应商的用量分布，以当前供应商的折后价重算。",
+                "This kind of usage across all suppliers of this model is repriced at this supplier’s current rates.",
+              )
+            : w(
+                "暂无可用的历史样本，按常规档折后价估算。",
+                "No usable history yet, so standard rates after discount apply.",
+              ) + assumption(usage.use, items.some((item) => item.field.startsWith("cacheWrite")), w)}
         {items.some((item) => item.field === "cacheWriteUnknown")
           ? w(
               "写入时长未知时按所在档最高写入单价估算。",
@@ -340,6 +357,8 @@ type Pane = "price" | "connect" | "try";
 /** One model, with its suppliers side by side. The list stays behind it. */
 export function ModelDrawer({
   group,
+  usage,
+  chooseUse,
   supplier,
   initialApi,
   alertSlot,
@@ -356,6 +375,8 @@ export function ModelDrawer({
   openKeys,
 }: {
   group: ModelGroup;
+  usage: UsageView;
+  chooseUse: (use: Use) => void;
   supplier: string;
   initialApi?: Api;
   alertSlot?: React.ReactNode;
@@ -380,14 +401,15 @@ export function ModelDrawer({
   const [prompt, setPrompt] = React.useState("");
   const [running, setRunning] = React.useState(false);
   const offer = group.offers.find((m) => m.supplier === supplier) ?? group.offers[0];
-  const price = estimates(offer)?.now;
-  const sharePrice = price ? price + w(" / 1 亿 Token", " per 100M tokens") : offer.price ? priceBadge(offer.coefficientPpm, w) : names.unpriced;
+  const price = estimates(offer, usage)?.now;
+  const sharePrice = price ? price + w(" / 1 亿 Token", " per 100M tokens") + " · " + usageName(usage.use, w) : offer.price ? priceBadge(offer.coefficientPpm, w) : names.unpriced;
   const endpoints = offer.endpoints ?? [offer];
   // Stay on the chosen API while its supply comes and goes.
   const m = { ...(endpoints.find((v) => v.api === api) ?? offer), endpoints };
   React.useEffect(() => {
     if (m.api && m.api !== api) setApi(m.api);
   }, [m.api, api]);
+  const others = otherUses(m, usage);
   const show = (next: Pane) => {
     if (next === "try") setTried(true);
     setPane(next);
@@ -431,7 +453,7 @@ export function ModelDrawer({
             </Drawer.Heading>
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
               <CopyId id={group.model} />
-              <ShareButton href={"/token-market/?" + new URLSearchParams({ offer: idOf(offer) })} text={modelName(group.model) + " · " + sharePrice} />
+              <ShareButton href={offerHref(idOf(offer), usage.use)} text={modelName(group.model) + " · " + sharePrice} />
               {m.supplier === "router_verified" ? <VerificationBadge model={m.model} /> : null}
               {alertSlot}
             </div>
@@ -439,7 +461,7 @@ export function ModelDrawer({
           <Drawer.Body className="!m-0 grid min-w-0 auto-rows-max grid-cols-1 content-start gap-5 px-4 pb-6 pt-1 text-sm sm:px-6">
             <SellerRequestNotice />
             <section aria-label={w("供应商", "Suppliers")} className="grid min-w-0 gap-1.5">
-              <div className={"grid gap-x-2 px-3 " + COLUMNS}>
+              <div className={"grid items-end gap-x-2 px-3 " + COLUMNS}>
                 <h4 className={heading}>
                   {w("供应商", "Suppliers")}
                   {group.offers.length > 1 ? (
@@ -447,7 +469,10 @@ export function ModelDrawer({
                   ) : null}
                 </h4>
                 <span className="text-right text-xs text-slate-500">{w("折扣", "Discount")}</span>
-                <span className="text-right text-xs text-slate-500">{w("每 1 亿 Token", "Per 100M")}</span>
+                <span className="text-right text-xs text-slate-500">
+                  <span className="block">{w("每 1 亿 Token", "Per 100M")}</span>
+                  <span className="block">{usageName(usage.use, w)}</span>
+                </span>
                 <span className="hidden text-right text-xs text-slate-500 sm:block">{w("24h 可用", "24h up")}</span>
                 <span className="hidden text-right text-xs text-slate-500 sm:block">{t("market.token.first")}</span>
               </div>
@@ -457,7 +482,7 @@ export function ModelDrawer({
                   const first = v.api === m.api ? v.speed?.firstMsP50 : null;
                   const on = v.supplier === m.supplier;
                   const status = offerStatus(v, catalog.open);
-                  const total = estimates(v);
+                  const total = estimates(v, usage);
                   return (
                     <button
                       key={v.supplier}
@@ -501,6 +526,21 @@ export function ModelDrawer({
                   );
                 })}
               </div>
+              {others.length ? (
+                <div className={"flex flex-wrap items-center gap-x-3 px-3 " + muted}>
+                  {others.map(({ use, total }, i) => (
+                    <button
+                      // By position, so the focus stays here after a switch.
+                      key={i}
+                      type="button"
+                      className="inline-flex min-h-9 items-center rounded text-left font-medium tabular-nums text-accent underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      onClick={() => chooseUse(use)}
+                    >
+                      {w(`换成${usageName(use, w)}约 ${total}`, `Switch to ${usageName(use, w)}, about ${total}`)}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </section>
             <SegmentedControl<Pane>
               value={pane}
@@ -546,7 +586,7 @@ export function ModelDrawer({
                 </div>
                 <DetailRows>
                   {m.price?.rates["standard/base"] ? (
-                    <EstimateDetails price={m.price} ppm={m.coefficientPpm} mix={m.estimateMix} />
+                    <EstimateDetails m={m} price={m.price} usage={usage} />
                   ) : null}
                   <DetailDisclosure
                     icon={ReceiptText}

@@ -223,6 +223,8 @@ export function MarketGuide() {
     {
       key: "token",
       href: "/token-market/",
+      // Opens with the prices that apply to a program's calls.
+      buy: "?use=calls",
       sell: w("按量卖 Token", "Sell tokens by usage"),
       usage: w("偶尔用，或给程序调用", "Occasional use, or calls from a program"),
       description: w("按用量付费，用多少付多少。", "Pay per use, only for what you use."),
@@ -300,7 +302,7 @@ export function MarketGuide() {
           {cards.map((card) => (
             <Link
               key={card.key}
-              href={card.href}
+              href={card.href + (card.buy ?? "")}
               className={cn(
                 "group flex min-h-36 min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card p-4 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50",
                 cardFocus,
