@@ -27,7 +27,7 @@ import { SellerNamed, SellerNotice } from "./custom-source";
 import { accessMessage, limitWarning, shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
-import { mobileStats, shopReminder } from "./shop-summary";
+import { compactSpeed, mobileStats, shopReminder } from "./shop-summary";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { toolName, toolsFor, toolShelf, worksIn } from "./tools";
@@ -61,7 +61,7 @@ function ToolIcons({ item, narrow }: { item: Item; narrow: boolean }) {
   const tools = toolsFor(item).filter((one) => one.fits);
   if (!tools.length) return null;
   return (
-    <span className={cn("inline-flex shrink-0 items-center gap-0.5", narrow && "max-sm:hidden")}>
+    <span className={cn("mr-1.5 inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap", narrow && "max-xl:hidden")}>
       <span className="sr-only">{w("能用在", "Works in")}</span>
       {tools.slice(0, 3).map(({ key, name }) => (
         <span key={key} role="img" aria-label={name} title={name}><AgentClientLogo client={key} /></span>
@@ -275,6 +275,12 @@ export function Shop({
     <More item={item} wanted={wanted} reset={reset} lowest={lowest(item)} tool={tool} reason={reason}
       trialUsd={reason == null && item.trial ? data!.policy.trialUsdMicros / 1_000_000 : undefined} />
   );
+  const reminderFor = (item: Item) => shopReminder(item, w, {
+    incompatibleTool: item === guest ? mine : undefined,
+    burn: burnNoteText({ item, dailyUsd: wanted }, t),
+    limit: item.blockedReason === "quota_blocked" ? undefined : limitWarning(item.officialLimits, w, clock, undefined, item.outageResetMs),
+    maintenance: maintenanceText(item.maintenance, true, now, clock, t),
+  });
 
   return (
     <div className="grid min-w-0 gap-4">
@@ -440,19 +446,17 @@ export function Shop({
           </div>
           <ul>
             {listed.map((item) => {
-              const reminder = shopReminder(item, w, {
-                burn: burnNoteText({ item, dailyUsd: wanted }, t),
-                limit: limitWarning(item.officialLimits, w, clock, undefined, item.outageResetMs),
-                maintenance: maintenanceText(item.maintenance, true, now, clock, t),
-              });
+              const reminder = reminderFor(item);
+              const speed = compactSpeed(item.speed, w, t);
               const discount = !whole && (actualText(item.rateMilli * 1000, item.burnMilli, w) || discountText(item.rateMilli, w));
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className={ROW}>
                   <div className={GRID}>
                     <div className="flex min-w-0 items-center justify-between gap-2 lg:contents">
                       <OfferName item={item} showVerification />
-                      <span className="flex shrink-0 items-baseline justify-end gap-1 tabular-nums lg:col-start-4 lg:row-start-1">
+                      <span className="flex min-w-0 shrink-0 items-baseline justify-end gap-1 tabular-nums lg:col-start-4 lg:row-start-1">
                         <span className={cn(sub, "lg:sr-only")}>{w("30 天", "30 days")}</span>
+                        {lowest(item) && <span className="hidden truncate text-xs font-medium text-emerald-800 lg:inline lg:max-xl:text-[11px]">{w("最低价", "Lowest")}</span>}
                         <b className="text-lg font-semibold text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
                       </span>
                     </div>
@@ -461,7 +465,6 @@ export function Shop({
                       <span className="flex min-w-0 shrink-0 items-center justify-end gap-1 max-lg:max-w-[45%] lg:col-start-4 lg:row-start-2 lg:max-xl:text-[11px]">
                         {item.allowSevenDays && <span className="shrink-0">{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
                         {discount && <span className={cn("truncate font-medium", item.burnMilli != null ? "text-amber-800" : "text-sky-800")}>{discount}</span>}
-                        {lowest(item) && <span className="hidden shrink-0 font-medium text-emerald-800 lg:inline">{w("最低价", "Lowest")}</span>}
                       </span>
                     </div>
                     <div className="hidden min-w-0 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:block">
@@ -469,14 +472,24 @@ export function Shop({
                     </div>
                     <div className="hidden min-w-0 gap-1 lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:grid">
                       <Uptime days={item.uptimeDays} average={item.uptimeMilli} inline />
-                      <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
+                      {speed && <span className={cn(sub, "truncate tabular-nums xl:hidden")}>{speed}</span>}
+                      <div className={speed ? "hidden xl:contents" : "contents"}>
+                        <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
+                      </div>
                     </div>
                     <div className="flex min-w-0 items-center justify-between gap-2 lg:contents">
-                      <div className={cn(sub, "flex min-w-0 items-center gap-1.5 lg:col-start-1 lg:row-start-2")}>
-                        {item.shareName && <span className={cn("hidden truncate sm:inline", reminder && "max-w-1/4")} title={item.shareName}>{item.shareName}</span>}
-                        {!tool && <ToolIcons item={item} narrow={!!reminder} />}
-                        {details(item)}
-                        {reminder && <Reminder {...reminder} />}
+                      <div className={cn(sub, "flex min-w-0 items-center lg:@container lg:col-start-1 lg:row-start-2")}>
+                        {/* The name yields first. If the icons cannot fit as a group, hide the wrapped line. */}
+                        <span className="flex max-h-5 min-w-0 flex-wrap items-center overflow-hidden">
+                          <span className="hidden h-5 min-w-0 max-w-max flex-1 sm:block">
+                            {item.shareName && <span className={cn("mr-1.5 block truncate", reminder && "max-w-[25cqi]")} title={item.shareName}>{item.shareName}</span>}
+                          </span>
+                          {!tool && <ToolIcons item={item} narrow={!!reminder} />}
+                        </span>
+                        <span className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5">
+                          {details(item)}
+                          {reminder && <Reminder {...reminder} />}
+                        </span>
                       </div>
                       <div className="flex shrink-0 items-center justify-end gap-2 lg:col-start-5 lg:row-span-2 lg:row-start-1">
                         {accountAction(item) ?? (
@@ -511,15 +524,21 @@ export function Shop({
               const byAmount = ["below_minimum", "not_enough", "remainder"].includes(refusal(item, wanted) ?? "");
               const near = byAmount && !whole ? nearest(choices(item), wanted) : undefined;
               const access = !item.own && !item.subscriptionId && item.access;
-              const reason = access ? accessMessage(access, t).text : whyNot(item, wanted, w, clock.at);
+              const request = access && accessMessage(access, t);
+              const reason = request ? request.text : whyNot(item, wanted, w, clock.at);
+              const reminder = item === guest ? reminderFor(item) : null;
+              const hasButton = item.subscriptionId || (!item.own && (request ? request.button : near));
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className={ROW}>
-                  <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto] lg:py-1">
+                  <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_14rem] lg:py-1 lg:[&_button]:justify-self-end">
                     <div className="col-span-full flex min-w-0 items-center gap-2 lg:col-span-1">
                       <OfferName item={item} />
                       {details(item)}
                     </div>
-                    <span title={reason ?? undefined} className={cn(sub, "line-clamp-2 min-w-0 leading-4", item.creditsUsedUp && "text-amber-800")}>{reason}</span>
+                    <div className={cn(sub, "flex min-w-0 items-center gap-x-1.5 leading-4", reminder && hasButton && "max-lg:flex-wrap")}>
+                      <span title={reason ?? undefined} className={cn("line-clamp-2 min-w-0", reminder && "max-lg:line-clamp-1", item.creditsUsedUp && "text-amber-800")}>{reason}</span>
+                      {reminder && <span className="flex min-w-0 max-w-full shrink-0"><Reminder {...reminder} /></span>}
+                    </div>
                     {accountAction(item) ?? (access ? (
                       <BuyerAccess actionOnly access={access} targetKind="share_daily_offer" targetId={item.id} refresh={refresh} />
                     ) : near ? (
