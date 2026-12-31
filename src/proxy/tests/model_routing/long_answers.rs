@@ -275,9 +275,9 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
             "/v1/responses",
             120,
             "en-US",
-            "queue-0 didn't respond within 2 minutes",
+            "No answer after 330 seconds.",
         ),
-        ("/v1/messages", 75, "zh-CN", "queue-0 等了 75 秒没有回应"),
+        ("/v1/messages", 75, "zh-CN", "等了330秒，没有收到回答。"),
         (
             "/v1beta/models/m:streamGenerateContent",
             30,
@@ -287,6 +287,21 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
     ] {
         f.state.config.proxy_stream.response_header_timeout_secs = seconds;
         let call = f.at_target(0, direct(&f, path, lang, true)).await;
+        if path != "/v1beta/models/m:streamGenerateContent" {
+            advance(91).await;
+            let r = call.await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+            advance(240).await;
+            let frame = stream_answers::after_comments(r.into_body().into_data_stream()).await;
+            let error = stream_answers::failure(&frame, path);
+            assert_eq!(error["code"], "share_response_timeout");
+            let msg = error["message"].as_str().unwrap();
+            assert!(msg.contains(text) && msg.contains("/share-market/?view=mine"));
+            assert_eq!(msg.contains("may still use quota"), lang != "zh-CN");
+            assert_eq!(msg.contains("可能已经产生用量"), lang != "en-US");
+            continue;
+        }
         advance(seconds + 1).await;
         let r = call.await;
         assert_eq!(r.status(), 504);
@@ -316,12 +331,17 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
     let first = f.at_target(0, f.stream_call(0, None)).await;
     advance(31).await;
     let second = f.at_target(1, first).await;
-    advance(31).await;
+    advance(60).await;
     let r = second.await;
-    assert_eq!(r.status(), 504);
-    let v: Value = serde_json::from_slice(&bytes(r).await).unwrap();
+    assert_eq!(r.status(), 200);
+    advance(240).await;
+    let frame = stream_answers::after_comments(r.into_body().into_data_stream()).await;
+    let v = stream_answers::failure(&frame, "/v1/responses");
+    assert_eq!(v["code"], "share_response_timeout");
+    assert_eq!(f.quota_attempts().await[1].status_code, Some(504));
     for name in ["queue-0", "queue-1"] {
         let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("30s") && msg.contains("299s"));
         assert!(msg.contains(&format!("{name} no response")));
         assert!(msg.contains(&format!("{name} 没有回应")));
     }
@@ -597,6 +617,12 @@ async fn header_wait_requires_an_inspected_non_streaming_json_text_request() {
                 wait.inspect(state, &context, &parts.headers, &raw, path, "direct")
                     .await;
             }
+            if let Some(stream) = long_answer::stream(&parts) {
+                return stream
+                    .remaining(&state.config.proxy_stream)
+                    .as_secs_f64()
+                    .ceil() as u64;
+            }
             let enabled = long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled);
             model_route_header_timeout(&state.config.proxy_stream, enabled, None).as_secs()
         }
@@ -615,7 +641,11 @@ async fn header_wait_requires_an_inspected_non_streaming_json_text_request() {
         assert_eq!(check(path, "{}".into(), "identity").await, 600, "{path}");
         assert_eq!(
             check(path, r#"{"stream":true}"#.into(), "identity").await,
-            120
+            if path.ends_with(":generateContent") {
+                120
+            } else {
+                330
+            }
         );
     }
     for path in [
@@ -656,7 +686,7 @@ async fn header_wait_requires_an_inspected_non_streaming_json_text_request() {
         assert_eq!(check(path, media.into(), "identity").await, 120);
     }
     assert_eq!(check(path, "broken".into(), "gzip").await, 120);
-    for (body, seconds) in [(r#"{"stream":false}"#, 600), (r#"{"stream":true}"#, 120)] {
+    for (body, seconds) in [(r#"{"stream":false}"#, 600), (r#"{"stream":true}"#, 330)] {
         let encoded = zstd::stream::encode_all(body.as_bytes(), 1).unwrap();
         assert_eq!(check(path, encoded.into(), "zstd").await, seconds);
     }

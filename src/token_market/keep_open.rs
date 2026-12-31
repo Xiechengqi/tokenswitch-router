@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     ServerState,
-    proxy::long_answer,
-    proxy_stream::{ProxyStreamDetector, ProxyStreamProtocol, ResponseFields, stream_error_frame},
+    proxy::long_answer::{self, Comments, sse},
+    proxy_stream::{ProxyStreamProtocol, ResponseFields, stream_error_frame},
     server_state::DashboardSnapshotCache,
 };
 use axum::{
@@ -11,7 +11,9 @@ use axum::{
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, future::BoxFuture};
+#[cfg(test)]
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::time::Instant;
 
@@ -163,7 +165,7 @@ impl Entry {
                         header::HeaderValue::from_static(long_answer::CACHE),
                     );
                     let body = std::mem::replace(response.body_mut(), Body::empty());
-                    *response.body_mut() = sse(protocol, std::future::ready(body), false);
+                    *response.body_mut() = sse(protocol, std::future::ready(body), Comments::Idle);
                 }
                 return Ok(response);
             }
@@ -183,9 +185,10 @@ impl Entry {
                 Body::from(failure(r, api, protocol, &id, &origin, zh, model).await)
             };
             let mut response = match protocol {
-                Some(protocol) => {
-                    long_answer::open_response("text/event-stream", sse(protocol, result, true))
-                }
+                Some(protocol) => long_answer::open_response(
+                    "text/event-stream",
+                    sse(protocol, result, Comments::Now),
+                ),
                 None => long_answer::open_json(async move {
                     to_bytes(result.await, inference::MAX_RESPONSE)
                         .await
@@ -196,48 +199,6 @@ impl Entry {
             Ok(response)
         })
     }
-}
-
-// Downstream of relay and its delivery observer. No channel, no queued ticks.
-// The same pending future is polled before each timer, including before headers.
-fn sse(
-    protocol: ProxyStreamProtocol,
-    result: impl Future<Output = Body> + Send + 'static,
-    early: bool,
-) -> Body {
-    const COMMENT: Bytes = Bytes::from_static(b": keepalive\n\n");
-    let mut next = Instant::now() + long_answer::INTERVAL;
-    Body::from_stream(async_stream::stream! {
-        let chunks = futures_util::stream::once(result).map(Body::into_data_stream).flatten();
-        tokio::pin!(chunks);
-        if early {
-            next = Instant::now() + long_answer::INTERVAL;
-            yield Ok(COMMENT);
-        }
-        let mut detector = Some(ProxyStreamDetector::new(protocol));
-        loop {
-            let item = tokio::select! {
-                biased;
-                item = chunks.next() => item,
-                _ = tokio::time::sleep_until(next), if detector.as_ref().is_some_and(ProxyStreamDetector::between_events) => {
-                    next = Instant::now() + long_answer::INTERVAL;
-                    yield Ok(COMMENT);
-                    continue;
-                }
-            };
-            let Some(chunk) = item else { break };
-            if let Ok(bytes) = &chunk && !bytes.is_empty() {
-                next = Instant::now() + long_answer::INTERVAL;
-                if let Some(d) = &mut detector
-                    && !d.push(bytes).is_ok_and(|o| o.terminal_chunk_end.is_none())
-                {
-                    // After a terminal or an oversized event, only pass through.
-                    detector = None;
-                }
-            }
-            yield chunk;
-        }
-    })
 }
 
 async fn failure(

@@ -54,12 +54,19 @@ pub(super) fn maintained(route: &RouteEntry) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Capacity {
+    MayQueue,
+    RequireFreeSlot,
+}
+
 // A queue entry may only be there to report why it was skipped. Don't reserve
 // a slot or a probe just to find out whether there is a fallback.
 pub(super) fn has_backup<'a>(
     state: &'a ServerState,
     candidates: impl Iterator<Item = (&'a str, &'a str)> + Send + 'a,
     gemini: Option<&'a str>,
+    capacity: Capacity,
 ) -> BoxFuture<'a, bool> {
     Box::pin(async move {
         for (id, subdomain) in candidates {
@@ -80,7 +87,8 @@ pub(super) fn has_backup<'a>(
             {
                 continue;
             }
-            if route.parallel_limit < 0
+            if matches!(capacity, Capacity::MayQueue)
+                || route.parallel_limit < 0
                 || state
                     .proxy
                     .share_requests

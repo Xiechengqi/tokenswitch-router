@@ -249,10 +249,17 @@ async fn preview_names_only_reachable_last_resorts_when_nothing_is_eligible() {
 async fn the_remaining_header_budget_applies_to_every_last_resort() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::BAD_GATEWAY; 6]).await;
     f.state.config.proxy_stream.response_header_timeout_secs = 9;
+    // Leave enough to send the first request, then less than 10s for failover.
+    let lifetime = f.state.config.proxy_stream.max_request_lifetime_secs;
+    f.state.config.proxy_stream.max_request_lifetime_secs = 15;
     for i in 0..6 {
         f.open(i);
     }
-    assert_eq!(f.stream_call(0, None).await.status(), 502);
+    let first = f.primary_headers_gate.write().await;
+    let call = f.at_target(0, f.stream_call(0, None)).await;
+    long_answers::advance(7).await;
+    drop(first);
+    assert_eq!(call.await.status(), 502);
     assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
     let attempts = f.quota_attempts().await;
     assert_eq!(attempts.len(), 6);
@@ -262,6 +269,7 @@ async fn the_remaining_header_budget_applies_to_every_last_resort() {
             .iter()
             .all(|a| a.outcome == "budget_exhausted")
     );
+    f.state.config.proxy_stream.max_request_lifetime_secs = lifetime;
     // Non-streaming requests have the extended failover clock.
     assert_eq!(f.request().await.status(), 502);
     assert_eq!(f.counts(), [2, 1, 1, 1, 1, 1]);

@@ -16,6 +16,7 @@ opt-level = 2
 anyhow = "1"
 aho-corasick = "1"
 argon2 = { version = "0.5", features = ["zeroize"] }
+async-compression = { version = "0.4.44", features = ["tokio", "gzip", "zlib", "zstd", "brotli"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["json", "ws", "http2"] }
@@ -59,7 +60,7 @@ sha2 = "0.10"
 sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"

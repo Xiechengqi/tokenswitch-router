@@ -240,6 +240,11 @@ struct Session {
 impl Session {
     async fn dispatch(&self, mut req: Request) -> Response {
         let context = BodyContext::attach(&mut req, self.peer);
+        // Each turn has its own upload and start budget. No HTTP keep-open
+        // wrapper here: the socket already sends Ping while dispatch waits.
+        if req.extensions().get::<Turn>().is_some() {
+            context.answer_wait.get_or_init(Default::default);
+        }
         let response = if self.unified {
             user_model_proxy_handler_inner(self.state.clone(), self.peer, req).await
         } else {

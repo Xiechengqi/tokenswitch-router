@@ -365,23 +365,27 @@ pub(super) async fn acquire(
         Ok(permit) => return Ok((permit, false)),
         Err(e) => e,
     };
-    if let Some(deadline) = a.ticket.as_ref().map(|t| t.deadline)
-        && let Ok(result) = tokio::select! {
+    if let Some(deadline) = a.ticket.as_ref().map(|t| t.deadline) {
+        let result = tokio::select! {
             biased;
             _ = state.metrics.run_health.drain.stop.cancelled() => return Err(reconnecting_response(None)),
             result = tokio::time::timeout_at(deadline, a.wait(state, route, app, &mut exceeded)) => result,
+        };
+        if let Some(stream) = long_answer::stream(parts) {
+            stream.exclude(a.started.elapsed());
         }
-    {
-        return result.map(|permit| (permit, true)).map_err(|r| {
-            if r.headers()
-                .get("x-share-router-error-reason")
-                .is_some_and(|v| v == "share-not-authorized-for-user")
-            {
-                refusals::tag(r, parts, (share, buyer, email), refusals::Cause::Access)
-            } else {
-                r
-            }
-        });
+        if let Ok(result) = result {
+            return result.map(|permit| (permit, true)).map_err(|r| {
+                if r.headers()
+                    .get("x-share-router-error-reason")
+                    .is_some_and(|v| v == "share-not-authorized-for-user")
+                {
+                    refusals::tag(r, parts, (share, buyer, email), refusals::Cause::Access)
+                } else {
+                    r
+                }
+            });
+        }
     }
     a.missed = true;
     let capture = capture.lock().unwrap_or_else(|e| e.into_inner()).clone();

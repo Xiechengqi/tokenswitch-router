@@ -102,6 +102,37 @@ async fn idle_close_ignores_pongs_and_resets_on_data() {
 }
 
 #[tokio::test]
+async fn slow_turn_receives_only_pings_until_the_answer_at_150_seconds() {
+    for unified in [false, true] {
+        let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+        f.save_rules(1, vec![quota::rule("*", false)]).await;
+        let (mut ws, _) = connect_async(endpoint(&mut f, unified).await)
+            .await
+            .unwrap();
+        let hold = f.primary_headers_gate.write().await;
+        send(
+            &mut ws,
+            json!({"type":"response.create","model":"test","input":"slow"}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while f.counts()[0] == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            ping(&mut ws).await;
+        }
+        drop(hold);
+        assert_eq!(event(&mut ws).await["type"], "response.created");
+        assert_eq!(event(&mut ws).await["type"], "response.completed");
+        assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
 async fn long_generation_keeps_pinging_and_restarts_idle_timer() {
     let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     f.state.config.proxy_stream.responses_ws_idle_timeout_secs = 40;
