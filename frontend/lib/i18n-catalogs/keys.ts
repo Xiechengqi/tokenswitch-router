@@ -5110,6 +5110,7 @@ export type MessageKey =
   | "notifications.operatorTarget"
   | "notifications.pageSummary"
   | "notifications.recipient"
+  | "notifications.recovered"
   | "notifications.registered"
   | "notifications.registrationOverflow"
   | "notifications.requeue"

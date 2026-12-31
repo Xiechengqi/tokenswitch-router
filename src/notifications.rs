@@ -18,6 +18,8 @@ use crate::notification_channels::NotificationChannelId;
 use crate::store::AppStore;
 use crate::telegram::TelegramParseMode;
 
+mod client_status;
+pub(crate) use client_status::{ClientDeadline, ClientStatusData, render_client_status_email};
 pub(crate) mod email_retry;
 
 const DELIVERY_INTERVAL_SECS: u64 = 5;
@@ -25,7 +27,7 @@ const PRESENCE_RECONCILE_INTERVAL_SECS: u64 = 20;
 const CLAIM_LEASE_SECS: i64 = 90;
 const MAX_BATCHES_PER_CYCLE: usize = 25;
 const MAX_DELIVERY_ATTEMPTS: u32 = 12;
-const MAX_DIGEST_CLIENTS: usize = 50;
+pub(crate) const MAX_DIGEST_CLIENTS: usize = 50;
 pub(crate) const BARK_PAYLOAD_VERSION: i64 = 1;
 pub(crate) const BARK_MAX_BODY_BYTES: usize = 3_000;
 const BARK_MAX_PAYLOAD_BYTES: usize = 16 * 1024;
@@ -156,6 +158,7 @@ fn max_safe_offline_alert_secs(config: &Config) -> Option<i64> {
 
 #[derive(Debug, Clone)]
 pub struct NotificationTemplateContext {
+    pub retention_secs: i64,
     pub dashboard_url: String,
     pub sender: Option<String>,
     pub reply_to: Option<String>,
@@ -273,6 +276,7 @@ impl NotificationTemplateContext {
             .is_some_and(|key| !key.trim().is_empty())
             && sender.is_some();
         Self {
+            retention_secs: config.client_installation_retention_secs,
             dashboard_url,
             sender,
             reply_to,
@@ -450,8 +454,9 @@ pub trait ClientNotificationStore: Clone + Send + Sync + 'static {
         batch_id: &str,
         attempt_id: &str,
         worker_id: &str,
+        policy: &ClientNotificationPolicy,
         now: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+    ) -> Result<bool, AppError>;
 
     async fn mark_client_notification_batch_sent(
         &self,
@@ -629,10 +634,13 @@ impl ClientNotificationStore for AppStore {
         batch_id: &str,
         attempt_id: &str,
         worker_id: &str,
+        policy: &ClientNotificationPolicy,
         now: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        AppStore::start_client_notification_attempt(self, batch_id, attempt_id, worker_id, now)
-            .await
+    ) -> Result<bool, AppError> {
+        AppStore::start_client_notification_attempt(
+            self, batch_id, attempt_id, worker_id, policy, now,
+        )
+        .await
     }
 
     async fn mark_client_notification_batch_sent(
@@ -1243,6 +1251,7 @@ pub async fn run_client_notification_service(
     let mut last_policy_warning: Option<String> = None;
     let mut tick_index = 0_u64;
     let started_at = Instant::now();
+    store.begin_notification_observation(Utc::now(), presence_grace);
 
     loop {
         interval.tick().await;
@@ -1387,7 +1396,7 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
             .validate_client_notification_batch(&batch.id, worker_id, policy, Utc::now())
             .await?
         {
-            info!(batch_id = %batch.id, "cancelled stale client notification batch");
+            info!(batch_id = %batch.id, "deferred or cancelled client notification batch");
             continue;
         }
 
@@ -1452,9 +1461,18 @@ async fn run_notification_cycle<S: ClientNotificationStore>(
                 .await?;
             continue;
         }
-        store
-            .start_client_notification_attempt(&batch.id, &batch.attempt_id, worker_id, Utc::now())
-            .await?;
+        if !store
+            .start_client_notification_attempt(
+                &batch.id,
+                &batch.attempt_id,
+                worker_id,
+                policy,
+                Utc::now(),
+            )
+            .await?
+        {
+            continue;
+        }
         match transport.send(&batch).await {
             Ok(provider_message_id) => {
                 store
@@ -2252,6 +2270,7 @@ impl TelegramMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedNotificationEmail {
+    pub action_url: String,
     pub subject: String,
     pub html: String,
     pub text: String,
@@ -2280,18 +2299,6 @@ pub struct RegistrationOverflowEmailData {
     pub count: u64,
     pub window_start: String,
     pub window_end: String,
-    pub dashboard_url: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct OfflineEmailData {
-    pub installation_id: String,
-    pub tunnel_subdomain: Option<String>,
-    pub owner_email: Option<String>,
-    pub version: Option<String>,
-    pub client_url: Option<String>,
-    pub last_heartbeat_at: String,
-    pub offline_since: String,
     pub dashboard_url: String,
 }
 
@@ -2378,6 +2385,7 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
         extra_telegram: "",
     });
     RenderedNotificationEmail {
+        action_url: data.dashboard_url.clone(),
         subject,
         html,
         text,
@@ -2409,48 +2417,7 @@ pub fn render_registration_overflow_email(
         extra_telegram: "",
     });
     RenderedNotificationEmail {
-        subject,
-        html,
-        text,
-        telegram,
-    }
-}
-
-pub fn render_offline_email(data: &OfflineEmailData) -> RenderedNotificationEmail {
-    let id = short_installation_id(&data.installation_id);
-    let subject = format!("Client offline: {id}");
-    let rows = vec![
-        ("Client", id),
-        ("Client URL", display_value(data.client_url.as_deref())),
-        ("Subdomain", display_value(data.tunnel_subdomain.as_deref())),
-        ("Owner", display_value(data.owner_email.as_deref())),
-        ("Version", display_value(data.version.as_deref())),
-        (
-            "Last authenticated heartbeat",
-            display_value(Some(&data.last_heartbeat_at)),
-        ),
-        (
-            "Offline confirmed",
-            display_value(Some(&data.offline_since)),
-        ),
-    ];
-    let (html, text, telegram) = render_email_document(EmailDocument {
-        severity: NotificationSeverity::Critical,
-        title: "Client offline",
-        preheader: "The Router confirmed that a Client is offline.",
-        introduction: "The Router stopped receiving authenticated heartbeats from this Client for the configured confirmation window.",
-        rows: &rows,
-        action_label: "Review Client status",
-        action_url: &data.dashboard_url,
-        dashboard_url: &data.dashboard_url,
-        note: Some(
-            "Check that the Client service is running and can reach the Router. A recovery notification is intentionally not sent; the dashboard reflects recovery after stable heartbeats resume.",
-        ),
-        extra_html: "",
-        extra_text: "",
-        extra_telegram: "",
-    });
-    RenderedNotificationEmail {
+        action_url: data.dashboard_url.clone(),
         subject,
         html,
         text,
@@ -2572,6 +2539,7 @@ pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail 
         extra_telegram: &extra_telegram,
     });
     RenderedNotificationEmail {
+        action_url: data.dashboard_url.clone(),
         subject,
         html,
         text,
@@ -2619,7 +2587,7 @@ fn render_email_document(document: EmailDocument<'_>) -> (String, String, Telegr
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"margin:0;padding:0;background:#f1f5f9;font-family:Arial,sans-serif;color:#172033\"><div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">{preheader}</div><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"background:#f1f5f9\"><tr><td align=\"center\" style=\"padding:24px 12px\"><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:620px;background:#ffffff;border:1px solid #dbe3ee\"><tr><td style=\"padding:20px 28px;border-bottom:1px solid #e2e8f0;font-size:14px;font-weight:700;color:#0f766e\">TokenSwitch Router</td></tr><tr><td style=\"padding:28px\"><h1 style=\"margin:0 0 12px;font-size:24px;line-height:32px;color:#172033\">{title}</h1><p style=\"margin:0 0 20px;font-size:15px;line-height:24px;color:#475569\">{introduction}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{rows_html}</table>{extra_html}{note_html}<p style=\"margin:24px 0 0\"><a href=\"{action_url}\" style=\"display:inline-block;padding:11px 18px;background:#0f766e;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700\">{action_label}</a></p><p style=\"margin:16px 0 0;font-size:12px;line-height:18px;color:#64748b\">Router dashboard: <a href=\"{dashboard_url}\" style=\"color:#0f766e\">{dashboard_url}</a></p></td></tr><tr><td style=\"padding:16px 28px;background:#f8fafc;color:#64748b;font-size:11px;line-height:17px\">This transactional email was sent because this address is the currently verified Owner of the affected Client.</td></tr></table></td></tr></table></body></html>",
         title = html_escape(document.title),
         preheader = html_escape(document.preheader),
-        introduction = html_escape(document.introduction),
+        introduction = html_escape(document.introduction).replace("\n\n", "<br><br>"),
         rows_html = rows_html,
         extra_html = document.extra_html,
         note_html = note_html,
@@ -2673,7 +2641,11 @@ fn render_telegram_document(document: &EmailDocument<'_>) -> TelegramMessage {
     let mut message = format!(
         "{badge} <b>{title}</b>\n\n{introduction}",
         badge = document.severity.badge(),
-        title = escape(&document.title.to_uppercase()),
+        title = if document.title.contains(" / ") {
+            escape(document.title)
+        } else {
+            escape(&document.title.to_uppercase())
+        },
         introduction = escape(document.introduction),
     );
     if !document.rows.is_empty() {
@@ -2767,6 +2739,7 @@ pub(crate) mod tests {
     use chrono::TimeZone;
     use tokio::sync::Mutex;
 
+    mod offline;
     mod recovery;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2842,9 +2815,10 @@ pub(crate) mod tests {
             _batch_id: &str,
             _attempt_id: &str,
             _worker_id: &str,
+            _policy: &ClientNotificationPolicy,
             _now: DateTime<Utc>,
-        ) -> Result<(), AppError> {
-            Ok(())
+        ) -> Result<bool, AppError> {
+            Ok(true)
         }
 
         async fn mark_client_notification_batch_sent(
@@ -3130,6 +3104,7 @@ pub(crate) mod tests {
             ..ClientNotificationSettings::default()
         });
         let template = NotificationTemplateContext {
+            retention_secs: 21600,
             dashboard_url: "https://router.example.com".into(),
             sender: Some("Router <router@example.com>".into()),
             reply_to: None,
@@ -3189,6 +3164,7 @@ pub(crate) mod tests {
             ..ClientNotificationSettings::default()
         });
         let template = NotificationTemplateContext {
+            retention_secs: 21600,
             dashboard_url: "https://router.example.com".into(),
             sender: Some("Router <router@example.com>".into()),
             reply_to: None,
@@ -3242,6 +3218,7 @@ pub(crate) mod tests {
             ..ClientNotificationSettings::default()
         });
         let template = NotificationTemplateContext {
+            retention_secs: 21600,
             dashboard_url: "https://router.example.com".into(),
             sender: Some("Router <router@example.com>".into()),
             reply_to: None,
@@ -3335,16 +3312,18 @@ pub(crate) mod tests {
 
     #[test]
     fn an_offline_telegram_message_leads_with_red_and_is_valid_html() {
-        let email = render_offline_email(&OfflineEmailData {
-            installation_id: "12345678-secret-rest".into(),
-            tunnel_subdomain: Some("client<script>".into()),
-            owner_email: Some("owner@example.com".into()),
-            version: Some("1.2.3".into()),
-            client_url: Some("https://client.example.com/".into()),
-            last_heartbeat_at: "2026-07-15T12:00:00Z".into(),
-            offline_since: "2026-07-15T12:03:00Z".into(),
-            dashboard_url: "https://router.example.com".into(),
-        });
+        let email = render_client_status_email(
+            &[ClientStatusData {
+                installation_id: "12345678-secret-rest".into(),
+                tunnel_subdomain: Some("client<script>".into()),
+                version: Some("1.2.3".into()),
+                client_url: Some("https://client.example.com/".into()),
+                last_heartbeat_at: Some("2026-07-15T12:00:00Z".parse().unwrap()),
+                ..Default::default()
+            }],
+            false,
+            "https://router.example.com",
+        );
         let message = &email.telegram;
 
         assert!(message.parse_mode.is_html());
@@ -3355,19 +3334,21 @@ pub(crate) mod tests {
             "an offline alert has to read as red at a glance: {}",
             message.text
         );
-        assert!(message.text.contains("<b>CLIENT OFFLINE</b>"));
+        assert!(message.text.contains(
+            "<b>Client 已离线：client&lt;script&gt; / Client offline: client&lt;script&gt;</b>"
+        ));
         // The email chrome has no place in a chat.
         assert!(!message.text.contains(EMAIL_TEXT_BRAND_LINE));
         assert!(!message.text.contains(EMAIL_TEXT_FOOTER));
-        // Values stay escaped and the short id rule still holds.
+        // Only the drawer link carries the complete installation id.
         assert!(message.text.contains("client&lt;script&gt;"));
-        assert!(!message.text.contains("12345678-secret-rest"));
-        assert!(message.text.contains("<code>12345678</code>"));
+        assert!(!crate::telegram::strip_html(&message.text).contains("12345678-secret-rest"));
+        assert!(message.text.contains("drawerId=12345678-secret-rest"));
         // URLs are left bare so Telegram linkifies them.
         assert!(
             message
                 .text
-                .contains("\n<b>Client URL</b>  https://client.example.com/")
+                .contains("\n<b>Client 地址 / Client URL</b>  https://client.example.com/")
         );
         assert!(message.text.ends_with(
             "<a href=\"https://router.example.com/account/notifications\">管理通知渠道 / Manage notifications</a>"
@@ -3399,17 +3380,15 @@ pub(crate) mod tests {
                 .starts_with(NotificationSeverity::Success.badge())
         );
 
-        let incident = render_digest_email(&DigestEmailData {
-            event_label: "offline clients".into(),
-            incident: true,
-            clients: vec![DigestEmailClient {
-                login_methods: None,
+        let incident = render_client_status_email(
+            &[ClientStatusData {
                 installation_id: "client-0001".into(),
                 client_url: Some("https://client-0001.example.com/".into()),
+                ..Default::default()
             }],
-            occurred_at: "2026-07-15T12:00:00Z".into(),
-            dashboard_url: "https://router.example.com".into(),
-        });
+            true,
+            "https://router.example.com",
+        );
         assert!(
             incident
                 .telegram
@@ -3420,22 +3399,21 @@ pub(crate) mod tests {
 
     #[test]
     fn a_runaway_digest_stays_sendable_without_splitting_a_tag() {
-        let email = render_digest_email(&DigestEmailData {
-            event_label: "offline clients".into(),
-            incident: true,
-            clients: (0..MAX_DIGEST_CLIENTS)
-                .map(|index| DigestEmailClient {
-                    login_methods: None,
+        let email = render_client_status_email(
+            &(0..MAX_DIGEST_CLIENTS)
+                .map(|index| ClientStatusData {
+                    tunnel_subdomain: Some(format!("client-{index:04}")),
                     installation_id: format!("client-{index:04}"),
                     client_url: Some(format!(
                         "https://client-{index:04}.{}.example.com/",
                         "padding".repeat(12)
                     )),
+                    ..Default::default()
                 })
-                .collect(),
-            occurred_at: "2026-07-15T12:00:00Z".into(),
-            dashboard_url: "https://router.example.com".into(),
-        });
+                .collect::<Vec<_>>(),
+            true,
+            "https://router.example.com",
+        );
         let message = &email.telegram;
         // The Bot API counts the message *after* entity parsing, which is what
         // the renderer budgets against — tags themselves are free.
@@ -3594,42 +3572,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn templates_escape_values_and_never_include_full_installation_id() {
+    fn templates_escape_values_and_only_link_the_full_installation_id() {
         let full_id = "12345678-secret-rest";
-        let email = render_offline_email(&OfflineEmailData {
-            installation_id: full_id.into(),
-            tunnel_subdomain: Some("client<script>".into()),
-            owner_email: Some("owner@example.com".into()),
-            version: Some("1.2.3".into()),
-            client_url: Some("https://client.example.com/".into()),
-            last_heartbeat_at: "2026-07-15T12:00:00Z".into(),
-            offline_since: "2026-07-15T12:03:00Z".into(),
-            dashboard_url: "https://router.example.com".into(),
-        });
+        let email = render_client_status_email(
+            &[ClientStatusData {
+                installation_id: full_id.into(),
+                tunnel_subdomain: Some("client<script>".into()),
+                version: Some("1.2.3".into()),
+                client_url: Some("https://client.example.com/".into()),
+                last_heartbeat_at: Some("2026-07-15T12:00:00Z".parse().unwrap()),
+                ..Default::default()
+            }],
+            false,
+            "https://router.example.com",
+        );
         assert!(email.html.contains("12345678"));
-        assert!(!email.html.contains(full_id));
+        assert!(
+            !email
+                .html
+                .replace(&html_escape(&email.action_url), "")
+                .contains(full_id)
+        );
         assert!(!email.html.contains("<script>"));
         assert!(email.html.contains("client&lt;script&gt;"));
     }
 
     #[test]
     fn digest_template_bounds_client_list_and_reports_remainder() {
-        let email = render_digest_email(&DigestEmailData {
-            event_label: "offline clients".into(),
-            incident: true,
-            clients: (0..55)
-                .map(|index| DigestEmailClient {
-                    login_methods: None,
+        let email = render_client_status_email(
+            &(0..55)
+                .map(|index| ClientStatusData {
+                    tunnel_subdomain: Some(format!("client-{index:04}")),
                     installation_id: format!("client-{index:04}"),
                     client_url: Some(format!("https://client-{index:04}.example.com/")),
+                    ..Default::default()
                 })
-                .collect(),
-            occurred_at: "2026-07-15T12:00:00Z".into(),
-            dashboard_url: "https://router.example.com".into(),
-        });
+                .collect::<Vec<_>>(),
+            true,
+            "https://router.example.com",
+        );
         assert_eq!(email.html.matches("<li").count(), MAX_DIGEST_CLIENTS + 1);
         assert!(email.html.contains("+5 more"));
-        assert!(email.text.contains("https://client-0000.example.com/"));
+        assert!(email.text.contains("https://router.example.com/?focusKind=client&focusId=client-0000&drawerKind=client&drawerId=client-0000"));
         assert!(email.subject.chars().count() <= 150);
     }
 
@@ -3648,6 +3632,11 @@ pub(crate) mod tests {
             dashboard_url: "https://router.example.com/".into(),
         });
 
+        assert_eq!(email.subject, "TokenSwitch Client installed: client");
+        assert!(email.text.starts_with(
+            "TokenSwitch Router\n\nYour Client is installed\n\nOnly sign in to a server you trust."
+        ));
+        assert!(email.text.ends_with(EMAIL_TEXT_FOOTER));
         for body in [&email.html, &email.text] {
             assert!(body.contains("https://client.example.com/"));
             assert!(!body.contains("Web password hint"));

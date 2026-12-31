@@ -233,6 +233,16 @@ pub fn build_send_http_client(user_agent: &str) -> Result<reqwest::Client, reqwe
 }
 
 fn endpoint(token: &str, method: &str) -> String {
+    #[cfg(test)]
+    if method == "sendMessage" && token.starts_with("http://127.0.0.1:") {
+        // Only the loopback capture server used by notification tests.
+        let port = token
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/emails")
+            .parse::<u16>()
+            .unwrap();
+        return format!("http://127.0.0.1:{port}/emails");
+    }
     format!("https://api.telegram.org/bot{token}/{method}")
 }
 

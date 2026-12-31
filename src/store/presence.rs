@@ -1,5 +1,5 @@
 //! Time during which the Router could not observe Client heartbeats.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, TimeZone, Utc};
 
@@ -61,6 +61,7 @@ impl State {
 pub(super) struct Presence {
     read: Box<dyn Fn() -> Evidence + Send + Sync>,
     state: Mutex<State>,
+    notification_grace_until: OnceLock<DateTime<Utc>>,
 }
 
 impl Default for Presence {
@@ -68,11 +69,22 @@ impl Default for Presence {
         Self {
             read: Box::new(Evidence::default),
             state: Mutex::default(),
+            notification_grace_until: OnceLock::new(),
         }
     }
 }
 
 impl AppStore {
+    pub(crate) fn begin_notification_observation(
+        &self,
+        now: DateTime<Utc>,
+        grace: std::time::Duration,
+    ) {
+        self.presence
+            .notification_grace_until
+            .get_or_init(|| now + grace);
+    }
+
     pub(crate) fn with_presence_checks(mut self, metrics: &MetricsRegistry) -> Self {
         let entries = metrics.entry_health.clone();
         let database = metrics.database.clone();
@@ -123,7 +135,23 @@ fn heartbeats(conn: &Connection, since: Option<i64>) -> Result<Option<(i64, i64)
 }
 
 impl Presence {
-    /// Both callers hold the application connection before sampling the probes.
+    /// Already confirmed outages need a fresh chance to reconnect too. The
+    /// startup grace is fixed, while pauses use the current confirmation time.
+    pub(super) fn offline_notifications_ready(
+        &self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        offline_alert_secs: i64,
+    ) -> Result<bool, AppError> {
+        let floor = self.floor(conn, now)?;
+        Ok(self
+            .notification_grace_until
+            .get()
+            .is_none_or(|until| now >= *until)
+            && floor <= now - chrono::Duration::seconds(offline_alert_secs.max(1)))
+    }
+
+    /// Callers hold the application connection before sampling the probes.
     pub(super) fn floor(
         &self,
         conn: &Connection,

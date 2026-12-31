@@ -297,6 +297,7 @@ function eventLabel(kind: string, t: ReturnType<typeof useLocaleText>["t"]) {
   if (kind === "client_registered") return t("notifications.registered");
   if (kind === "client_registration_overflow") return t("notifications.registrationOverflow");
   if (kind === "client_offline") return t("notifications.offline");
+  if (kind === "client_recovered") return t("notifications.recovered");
   if (kind.includes(",")) return t("notifications.mixed");
   return kind;
 }

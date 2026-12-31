@@ -1538,7 +1538,7 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         required: false,
         restart_required: false,
         default: Some("180"),
-        description: "Authenticated heartbeat silence required before a client is confirmed offline (minimum 180 seconds).",
+        description: "Authenticated heartbeat silence required before a client is confirmed offline (minimum 180 seconds). Email, Telegram and Bark go out only after 10 minutes without a heartbeat.",
         placeholder: Some("180"),
         dynamic_group: Some(DynamicGroup::ClientNotifications),
         tier: SettingsTier::Essential,
@@ -1564,7 +1564,7 @@ pub const SETTINGS_FIELDS: &[SettingsField] = &[
         required: false,
         restart_required: false,
         default: Some("1800"),
-        description: "Minimum interval between offline alerts for the same client.",
+        description: "Minimum interval between offline alerts for the same Client. An outage inside the interval is sent when it ends, if the Client is still offline.",
         placeholder: Some("1800"),
         dynamic_group: Some(DynamicGroup::ClientNotifications),
         tier: SettingsTier::Essential,
@@ -5847,6 +5847,19 @@ mod tests {
     fn legacy_client_notification_recipient_settings_are_not_exposed() {
         assert!(field_by_key("TOKENSWITCH_ROUTER_CLIENT_ALERT_EMAILS").is_none());
         assert!(field_by_key("TOKENSWITCH_ROUTER_CLIENT_OFFLINE_NOTIFY_OWNER").is_none());
+    }
+
+    #[test]
+    fn offline_settings_explain_the_delivery_delay_and_deferred_alerts() {
+        let offline = field_by_key("TOKENSWITCH_ROUTER_CLIENT_OFFLINE_ALERT_SECS").unwrap();
+        let cooldown = field_by_key("TOKENSWITCH_ROUTER_CLIENT_ALERT_COOLDOWN_SECS").unwrap();
+        assert!(offline.description.ends_with(
+            "Email, Telegram and Bark go out only after 10 minutes without a heartbeat."
+        ));
+        assert_eq!(
+            cooldown.description,
+            "Minimum interval between offline alerts for the same Client. An outage inside the interval is sent when it ends, if the Client is still offline."
+        );
     }
 
     #[test]
