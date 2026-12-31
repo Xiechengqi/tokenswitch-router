@@ -296,6 +296,11 @@ test("vouchers show the exact credit needed and promise a saved order only with 
   assert.deepEqual(voucherTopup(null, "/client-market/"), { amount: "", keepOrder: false });
 });
 
+test("the wallet makes no order promise even with a return link, while a checkout keeps its order", () => {
+  assert.deepEqual(voucherTopup(1_200, "/token-market/?view=keys", false), { amount: "$12.00", keepOrder: false });
+  assert.deepEqual(voucherTopup(15_022, "/share-market/", true), { amount: "$150.22", keepOrder: true });
+});
+
 test("service dispute resolution can record zero or exact cent refunds", () => {
   assert.equal(parseNonNegativeUsdMinor("0.00"), 0);
   assert.equal(parseNonNegativeUsdMinor("0.01"), 1);
