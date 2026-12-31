@@ -6,7 +6,7 @@ import { Check, ChevronRight, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { walletTopupHref } from "@/lib/market-wallet-money";
 import { muted, useData, useWords, type KeyInfo } from "./common";
-import { firstCall, type Progress, type Step } from "./first-call";
+import { firstCall, keyHint, type Progress, type Step } from "./first-call";
 
 const STEPS: Step[] = ["key", "funds", "connect"];
 const TRIAL_STEPS: Step[] = ["key", "connect", "funds"];
@@ -76,9 +76,7 @@ export function FirstCallGuide({
     connect: trial ? w("接入工具，先免费试", "Connect for free") : w("接入工具", "Connect a tool"),
   };
   const hints: Record<Step, string> = {
-    key: guest
-      ? w("点开下面任意模型看价格和接入方法，登录后创建 Key。", "Open any model below for its price and setup. Sign in to create a key.")
-      : w("点开下面任意模型，再点“获取 API Key”。", "Open any model below, then choose “Get an API key”."),
+    key: keyHint(w, guest, trial),
     funds: w("余额至少 $0.10 才能调用，用多少扣多少。", "Calls need at least $0.10. You pay only for what you use."),
     connect: w("复制配置到 Claude Code、Codex 等工具，发出第一个请求。", "Copy the setup into Claude Code, Codex or another tool and send a first request."),
   };

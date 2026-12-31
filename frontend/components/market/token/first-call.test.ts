@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { KeyInfo } from "./common";
-import { firstCall } from "./first-call";
+import type { KeyInfo, Model, Spend } from "./common";
+import { offersByApi } from "./endpoints";
+import { firstCall, keyHint, openingOffer, trialOffer } from "./first-call";
 
 const key = (over: Partial<KeyInfo> = {}) => ({ id: "k", state: "active", lastUsedMs: null, ...over }) as KeyInfo;
 
@@ -28,4 +29,50 @@ test("an available free trial puts connection before funding without marking the
   assert.equal(firstCall([], true, true)?.current, "key");
   assert.equal(firstCall([k], true, false)?.current, "funds");
   assert.equal(firstCall([key({ lastUsedMs: 1 })], true, true), null);
+});
+
+const remaining = { remainingUnits: "864000", expiresMs: null, used: false };
+const eligible: Spend = { level: "out", availableUnits: "0", hoursLeft: null, perDayUnits: "0", trial: remaining };
+const offers = offersByApi([
+  { model: "m", supplier: "a", api: "responses", trialAvailable: false },
+  { model: "m", supplier: "b", api: "responses", trialAvailable: false },
+  { model: "m", supplier: "b", api: "chat", trialAvailable: true },
+] as Model[], "");
+
+test("a trial on a secondary API of another supplier marks the model only for eligible buyers and guests", () => {
+  assert.equal(trialOffer(offers), offers[1]);
+  assert.equal(trialOffer(offers, "buyer", eligible), offers[1]);
+  assert.equal(trialOffer([offers[0]], "buyer", eligible), undefined);
+  assert.equal(trialOffer([offers[1]], "buyer", eligible), offers[1]);
+  assert.equal(trialOffer(offers, "loading"), undefined);
+  assert.equal(trialOffer(offers, "paid", { ...eligible, trial: null }), undefined);
+  assert.equal(trialOffer(offers, "expired", { ...eligible, trial: { ...remaining, used: true } }), undefined);
+  for (const level of ["ok", "low", "busy"] as const) {
+    assert.equal(trialOffer(offers, "funded", { ...eligible, level }), undefined);
+  }
+});
+
+test("a model opens on a trial supplier only when the default cannot offer a trial", () => {
+  const [lead, trial] = offers;
+  assert.equal(openingOffer(lead, trialOffer(offers, "buyer", eligible)), trial);
+  assert.equal(openingOffer(lead, trialOffer(offers)), trial);
+  assert.equal(openingOffer(lead, trialOffer(offers, "paid", { ...eligible, trial: null })), lead);
+  assert.equal(openingOffer(lead, trialOffer([lead])), lead);
+  const preferred = { ...trial, supplier: "preferred" };
+  assert.equal(openingOffer(preferred, trial), preferred);
+  assert.equal(openingOffer(lead, trial, lead), lead, "keep a manually chosen paid supplier on reopen");
+  assert.equal(openingOffer(preferred, trial, lead), lead, "a new default cannot override a manual choice");
+});
+
+test("the first step names the trial badge and the correct next action in both languages", () => {
+  const zh = (a: string) => a;
+  const en = (_: string, b: string) => b;
+  assert.equal(keyHint(zh, true, true), "点开标有「可试用」的模型，登录后创建 Key。");
+  assert.equal(keyHint(en, true, true), "Open a model marked “Free trial”, then sign in to create a key.");
+  assert.equal(keyHint(zh, false, true), "点开标有「可试用」的模型，再点“获取 API Key”。");
+  assert.equal(keyHint(en, false, true), "Open a model marked “Free trial”, then choose “Get an API key”.");
+  for (const guest of [true, false]) {
+    assert.match(keyHint(zh, guest, false), /任意模型/);
+    assert.match(keyHint(en, guest, false), /any model/);
+  }
 });

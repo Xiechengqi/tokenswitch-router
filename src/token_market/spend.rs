@@ -563,6 +563,9 @@ pub(super) fn request_error(
         return error;
     };
     match code {
+        trial::BUSY => trial::busy(crate::proxy::chinese(
+            h.get(axum::http::header::ACCEPT_LANGUAGE),
+        )),
         "token_market_price_limit" => {
             let zh = crate::proxy::chinese(h.get(axum::http::header::ACCEPT_LANGUAGE));
             let cap = discount(
@@ -605,10 +608,10 @@ pub(super) fn request_error(
                         .into()
                 }
                 (Some("none_available"), true) => {
-                    "现在没有卖家提供免费试用。充值 $0.10 以上就能继续用。".into()
+                    "这个模型现在没有卖家提供免费试用。可以换标有「可试用」的模型，或充值 $0.10 以上继续用。".into()
                 }
                 (Some("none_available"), false) => {
-                    "No sellers offer a free trial right now. Top up at least $0.10 to continue."
+                    "No seller offers a free trial for this model right now. Try a model marked “Free trial”, or top up $0.10 to continue."
                         .into()
                 }
                 _ if details["trialSearchExcluded"] == true => if zh {

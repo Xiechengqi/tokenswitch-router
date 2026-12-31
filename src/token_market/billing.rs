@@ -86,6 +86,34 @@ fn input_price(t: &Terms, bounds: &Bounds) -> Result<i64> {
     Ok(t.units(&input, 0)?.0)
 }
 
+/// Reserve a billable terminal observation at the selected supplier's frozen
+/// price. Unpriceable usage still goes through normal evidence review.
+pub(super) fn reserve_trial_usage_tx(
+    c: &Connection,
+    id: &str,
+    buyer: &str,
+    tokens: ValueTokens,
+) -> Result<()> {
+    let Some(usage) = bounds_tx(c, id)?.billable(tokens) else {
+        return Ok(());
+    };
+    let raw: String = c.query_row(
+        "SELECT terms_json FROM token_market_orders WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let terms: Terms = decode(&raw)?;
+    if let Ok((amount, _)) = terms.units(&usage, carry_tx(c, buyer)?) {
+        c.execute(
+            "UPDATE token_market_orders SET trial_reserve_units=?2
+             WHERE id=?1 AND status='awaiting_usage' AND trial_value_units IS NOT NULL
+             AND trial_reserve_units<?2",
+            params![id, amount],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) struct Purchase<'a> {
     pub api: Api,
     pub buyer: &'a str,
@@ -579,6 +607,9 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         WHERE id=?1 AND settlement_seq IS NULL",params![id,status,reason,usage,due,paid,fee,before,after,fee_before,fee_after,seq,now,MATURITY_MS,trial_value])?;
     if changed != 1 {
         return Err(AppError::Conflict("order changed during settlement".into()));
+    }
+    if trial {
+        queue::QUEUE.trial_released(&buyer);
     }
     if recovered {
         // The settlement trigger has cleared the verification blocker.

@@ -11,7 +11,21 @@ pub(super) static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
 
 #[derive(Default)]
 pub(super) struct Queue {
-    lines: Mutex<HashMap<String, Line>>,
+    lines: Mutex<HashMap<Capacity, Line>>,
+}
+
+// A buyer can finish a trial on a different model. Keep buyer waits out of
+// the seller's FIFO while sharing the queue limits and the ticket deadline.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Capacity {
+    Model(String),
+    Trial(String),
+}
+
+impl From<&str> for Capacity {
+    fn from(model: &str) -> Self {
+        Self::Model(model.to_owned())
+    }
 }
 
 #[derive(Default)]
@@ -35,7 +49,7 @@ impl Line {
 pub(super) struct Ticket<'a> {
     queue: &'a Queue,
     stop: CancellationToken,
-    model: &'a str,
+    capacity: Capacity,
     wake: Arc<Notify>,
     until: Instant,
 }
@@ -49,7 +63,7 @@ impl Queue {
         &'a self,
         stop: &CancellationToken,
         buyer: &str,
-        model: &'a str,
+        capacity: impl Into<Capacity>,
         remaining: i64,
     ) -> Option<Ticket<'a>> {
         let ms = std::env::var("TOKENSWITCH_TOKEN_MARKET_QUEUE_MS")
@@ -71,23 +85,32 @@ impl Queue {
             return None;
         }
         let wake = Arc::new(Notify::new());
+        let capacity = capacity.into();
         lines
-            .entry(model.to_owned())
+            .entry(capacity.clone())
             .or_default()
             .waiting
             .push_back((buyer.to_owned(), wake.clone()));
         Some(Ticket {
             queue: self,
             stop: stop.clone(),
-            model,
+            capacity,
             wake,
             until: Instant::now() + Duration::from_millis(ms as u64),
         })
     }
 
     pub(super) fn released(&self, model: &str) {
+        self.release(Capacity::Model(model.to_owned()));
+    }
+
+    pub(super) fn trial_released(&self, buyer: &str) {
+        self.release(Capacity::Trial(buyer.to_owned()));
+    }
+
+    fn release(&self, capacity: Capacity) {
         let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(line) = lines.get_mut(model) {
+        if let Some(line) = lines.get_mut(&capacity) {
             line.releases = (line.releases + 1).min(line.waiting.len());
             line.waiting[0].1.notify_one();
         }
@@ -99,9 +122,19 @@ impl Ticket<'_> {
         self.until = self.until.min(Instant::now() + Duration::from_secs(20));
     }
 
-    pub(super) fn still_busy(&self) {
+    pub(super) fn still_busy(&mut self, capacity: Capacity) {
         let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
-        let line = lines.get_mut(self.model).unwrap();
+        if self.capacity != capacity {
+            let waiter = self.remove(&mut lines);
+            lines
+                .entry(capacity.clone())
+                .or_default()
+                .waiting
+                .push_back(waiter);
+            self.capacity = capacity;
+            return;
+        }
+        let line = lines.get_mut(&self.capacity).unwrap();
         if Arc::ptr_eq(&line.waiting[line.next_check].1, &self.wake) {
             line.next_check += 1;
             line.advance();
@@ -113,7 +146,7 @@ impl Ticket<'_> {
         while !self.stop.is_cancelled() && Instant::now() < self.until {
             let check = {
                 let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
-                let line = lines.get_mut(self.model).unwrap();
+                let line = lines.get_mut(&self.capacity).unwrap();
                 let first = Arc::ptr_eq(&line.waiting[0].1, &self.wake);
                 if first && line.releases > 0 {
                     line.releases -= 1;
@@ -131,20 +164,17 @@ impl Ticket<'_> {
         }
         false
     }
-}
 
-impl Drop for Ticket<'_> {
-    fn drop(&mut self) {
-        let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
-        let line = lines.get_mut(self.model).unwrap();
+    fn remove(&self, lines: &mut HashMap<Capacity, Line>) -> (String, Arc<Notify>) {
+        let line = lines.get_mut(&self.capacity).unwrap();
         let pos = line
             .waiting
             .iter()
             .position(|(_, w)| Arc::ptr_eq(w, &self.wake))
             .unwrap();
-        line.waiting.remove(pos);
+        let waiter = line.waiting.remove(pos).unwrap();
         if line.waiting.is_empty() {
-            lines.remove(self.model);
+            lines.remove(&self.capacity);
         } else {
             if pos < line.next_check {
                 line.next_check -= 1;
@@ -155,6 +185,14 @@ impl Drop for Ticket<'_> {
                 line.waiting[0].1.notify_one();
             }
         }
+        waiter
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut lines = self.queue.lines.lock().unwrap_or_else(|e| e.into_inner());
+        self.remove(&mut lines);
     }
 }
 
@@ -164,16 +202,38 @@ mod tests {
     use futures_util::FutureExt;
 
     #[tokio::test(start_paused = true)]
+    async fn switching_from_a_trial_slot_to_a_seller_keeps_the_original_budget() {
+        let q = Queue::default();
+        let drain = crate::shutdown::Drain::default();
+        let start = Instant::now();
+        let mut slot = q
+            .join(&drain.stop, "a", Capacity::Trial("a".into()), 30_500)
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        q.trial_released("b");
+        q.released("a");
+        assert_eq!(slot.wait().now_or_never(), None);
+        q.trial_released("a");
+        assert_eq!(slot.wait().now_or_never(), Some(true));
+        slot.still_busy("model".into());
+        q.trial_released("a");
+        assert!(!slot.wait().await);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        drop(slot);
+        assert!(q.lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_busy_head_does_not_block_other_buyers_slow_checks() {
         let q = Queue::default();
         let drain = crate::shutdown::Drain::default();
-        let first = q.join(&drain.stop, "a", "m", 90_000).unwrap();
+        let mut first = q.join(&drain.stop, "a", "m", 90_000).unwrap();
         let second = q.join(&drain.stop, "b", "m", 90_000).unwrap();
         let start = Instant::now();
         let ((), retry) = tokio::join!(
             async {
                 assert!(first.wait().await);
-                first.still_busy();
+                first.still_busy("m".into());
             },
             second.wait()
         );

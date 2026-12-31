@@ -179,13 +179,10 @@ fn checked_empty_supply_skips_search_payment_but_keeps_the_in_flight_limit() {
     for pool in ["a", "b"] {
         buy(&c, Api::Responses, "web", &[willing(pool)], T).unwrap();
     }
-    assert!(matches!(
-        check(false),
-        Err(AppError::RateLimited {
-            retry_after_secs: 1,
-            ..
-        })
-    ));
+    assert!(matches!(check(false), Err(AppError::Coded {
+        status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+        code: trial::BUSY, details, ..
+    }) if details["retryAfterSeconds"] == 1));
 }
 
 #[test]
@@ -279,7 +276,7 @@ fn trial_respects_key_reservations_and_price_caps_without_charging_the_key() {
 }
 
 #[test]
-fn parallel_admissions_share_two_slots_and_awaiting_usage_counts_until_recovery() {
+fn parallel_admissions_share_two_execution_slots_and_delivery_frees_one_before_recovery() {
     let c = fresh();
     let t = terms(&c);
     let orders = std::sync::Mutex::new(Vec::new());
@@ -296,7 +293,7 @@ fn parallel_admissions_share_two_slots_and_awaiting_usage_counts_until_recovery(
     assert_eq!(
         results
             .iter()
-            .filter(|r| matches!(r, Err(AppError::RateLimited { .. })))
+            .filter(|r| matches!(r, Err(e) if e.code() == Some(trial::BUSY)))
             .count(),
         8
     );
@@ -305,9 +302,11 @@ fn parallel_admissions_share_two_slots_and_awaiting_usage_counts_until_recovery(
     evidence::create(&c, &a.order).unwrap();
     seal(&c, a);
     let call = |ts| buy(&c, Api::Responses, "web", &[willing("a")], ts);
-    assert!(call(T + 150).is_err());
+    let third = call(T + 150).unwrap();
+    assert_eq!(call(T + 151).unwrap_err().code(), Some(trial::BUSY));
     worker::release(&c, T + 200).unwrap();
     assert_eq!(value(&c, &orders[1].order), 0);
+    assert_eq!(reason(&c, &third.order).0, "interrupted");
     assert_eq!(
         c.query_row(
             "SELECT status FROM token_market_orders WHERE id=?1",
@@ -324,6 +323,291 @@ fn parallel_admissions_share_two_slots_and_awaiting_usage_counts_until_recovery(
     assert!(expire_tx(&c, &b.order, T + 1000000).unwrap());
     assert_eq!(value(&c, &b.order), 0);
     low(call(T + 7 * 86_400_000), json!("used"));
+}
+
+fn reserved(c: &Connection, a: &Attempt) -> i64 {
+    c.query_row(
+        "SELECT trial_reserve_units FROM token_market_orders WHERE id=?1",
+        params![a.order],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn five_deliveries_and_one_execution_fill_the_six_unsettled_slots() {
+    let c = fresh();
+    let call = |ts| buy(&c, Api::Responses, "web", &[willing("a")], ts);
+    let mut pending = Vec::new();
+    let usage = json!({"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":1000});
+    for i in 0..5 {
+        let a = call(T + i * 10).unwrap();
+        deliver_usage(&c, &a, usage.clone(), T + i * 10 + 1);
+        assert_eq!(reserved(&c, &a), 51148);
+        assert_eq!(value(&c, &a.order), 0);
+        pending.push(a);
+    }
+    let sixth = call(T + 50).unwrap();
+    assert_eq!(call(T + 51).unwrap_err().code(), Some(trial::BUSY));
+    deliver_usage(&c, &sixth, usage, T + 52);
+    assert_eq!(call(T + 53).unwrap_err().code(), Some(trial::BUSY));
+    evidence::settle(&c, &pending[0].order, T + 3000).unwrap();
+    assert_eq!(value(&c, &pending[0].order), 51148);
+    assert!(call(T + 3001).is_ok());
+}
+
+fn deliver_usage(c: &Connection, a: &Attempt, usage: Value, ts: i64) {
+    let mut obs = delivery::Observer::default();
+    let doc = json!({"status":"completed","model":MODEL,
+        "output":[{"type":"message","content":[{"text":"ok"}]}],"usage":usage});
+    assert!(obs.document(doc.to_string().as_bytes()));
+    atomic(c, |c| {
+        evidence::create(c, &a.order)?;
+        c.execute(
+            "UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,
+            deadline_ms=?2+300000 WHERE id=?1",
+            params![a.order, ts],
+        )?;
+        evidence::deliver(c, a, &obs, ts)
+    })
+    .unwrap();
+}
+
+#[test]
+fn terminal_usage_reserves_the_frozen_price_before_the_receipt_arrives() {
+    let c = fresh();
+    let call = |ts| buy(&c, Api::Responses, "web", &[willing("a")], ts);
+    let a = call(T).unwrap();
+    assert!(reserved(&c, &a) < trial::LIMIT);
+    set_price(&c, MODEL, 1, 2, T + 1000);
+    deliver_usage(
+        &c,
+        &a,
+        json!({"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":25000}),
+        T + 1100,
+    );
+    assert_eq!(reserved(&c, &a), trial::LIMIT);
+    assert_eq!(value(&c, &a.order), 0);
+    assert_eq!(call(T + 1200).unwrap_err().code(), Some(trial::BUSY));
+    evidence::settle(&c, &a.order, T + 4000).unwrap();
+    assert_eq!(value(&c, &a.order), trial::LIMIT);
+    low(call(T + 4100), json!("used"));
+}
+
+#[test]
+fn missing_or_smaller_observations_keep_the_reservation_and_paid_orders_never_raise_it() {
+    for usage in [Value::Null, json!({"input_tokens":1,"output_tokens":1})] {
+        let c = fresh();
+        let a = buy(&c, Api::Responses, "web", &[willing("a")], T).unwrap();
+        let before = reserved(&c, &a);
+        assert!(before > 0);
+        deliver_usage(&c, &a, usage, T + 100);
+        assert_eq!(reserved(&c, &a), before);
+    }
+    let c = memory(500);
+    let a = start(&c, &terms(&c), &[willing("a")], T).unwrap();
+    deliver_usage(
+        &c,
+        &a,
+        json!({"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":25000}),
+        T + 100,
+    );
+    assert_eq!(reserved(&c, &a), 0);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    assert_eq!(billed(&c, &a.order).1, MINIMUM);
+}
+
+// The first two calls use MODEL. The queued key calls a different model so
+// only a buyer-slot notification can wake it before the ordinary slow check.
+async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    let state = proxy_test_state(&proxy_test_config("trial-queue"), Default::default());
+    let c = fresh();
+    let ts = now();
+    let at = time(ts).unwrap();
+    let market = state.store.market_email.as_ref();
+    // Isolate buyer wake-ups from concurrent tests using the shared queue.
+    c.execute(
+        "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
+        VALUES(?1,'queue@example.org',?2,?2,?2)",
+        params![buyer, at],
+    )
+    .unwrap();
+    c.execute("INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64,client_activated_at)
+        VALUES('i','i','linux','1',?1,?1,'fixture',?1)",params![at]).unwrap();
+    for (id, trial) in [("free", true), ("paid", false)] {
+        let mut share = admission::tests::sample();
+        let mut grant = share.user_grants.remove("token@router.test").unwrap();
+        grant.email = market.clone();
+        grant.effective_operations = Some(vec![]);
+        let revision = grant.revision;
+        share.user_grants.insert(market.clone(), grant);
+        let source = share.market_source.as_mut().unwrap();
+        source.profile = "codex.openai_api_key".into();
+        source.listing = Some(id.into());
+        let scope = json!([{"api":"responses","supplier":"codex","model":"astra","follow":false,"binding":source.binding}]);
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,
+            created_ms,applied_ms,grant_revision,consent,allow_trial)
+            VALUES(?1,?1,'i','seller@example.org','s',?2,?1,?3,1,2,?4,?5,?6)",
+            params![id,market,scope.to_string(),revision,source.consent,trial]).unwrap();
+        c.execute("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,parallel_limit,tokens_used,requests_count,share_status,
+            created_at,expires_at,updated_at,subdomain,share_access_policy_version,enabled_codex,app_providers_json,bindings_json,user_grants_json,market_source_json)
+            VALUES(?1,?1,'i',?1,'seller@example.org','codex',-1,1,0,0,'active',?2,'2099-01-01T00:00:00Z',?2,?1,16,1,?3,?4,?5,?6)",
+            params![id,at,encode(&share.app_providers).unwrap(),encode(&share.bindings).unwrap(),
+                encode(&share.user_grants).unwrap(),encode(&share.market_source).unwrap()]).unwrap();
+        let health = crate::store::request_health::evidence_scope_key(&c, id)
+            .unwrap()
+            .unwrap();
+        c.execute("INSERT INTO share_request_health_evidence(share_id,scope_key,last_success_at,last_request_id,last_source,updated_at)
+            VALUES(?1,?2,?3,'ok','router_proxy',?3)", params![id,health,ts / 1000]).unwrap();
+        // Advertise a route for selection without running an answering backend.
+        state
+            .proxy
+            .set_route(
+                id.into(),
+                "127.0.0.1:0".into(),
+                None,
+                Some(id.into()),
+                None,
+                false,
+                1,
+                None,
+            )
+            .await;
+    }
+    c.execute(
+        "INSERT INTO token_market_products VALUES('astra',?1,1,?2,1)",
+        params![MODEL, json!({"codex":100000}).to_string()],
+    )
+    .unwrap();
+    let mut rules = rules(None, "day");
+    rules.scope = None;
+    let (_, key) = keys::create_tx(&c, &state.store.token_market_keys, buyer, rules, ts).unwrap();
+    *state.store.conn.lock().await = c;
+    (state, key)
+}
+
+fn trial_request(key: &str) -> axum::extract::Request {
+    axum::extract::Request::builder()
+        .uri("/v1/responses")
+        .method("POST")
+        .header("x-api-key", key)
+        .header("accept-language", "zh-CN")
+        .body(axum::body::Body::from(r#"{"model":"astra","input":"hi"}"#))
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn third_request_waits_without_the_database_lock_then_gets_a_trial_order() {
+    use tokio::time::{Duration, timeout};
+    let buyer = "queue-wake";
+    let (state, key) = queued_trial(buyer).await;
+    let first = {
+        let c = state.store.conn.lock().await;
+        let a = buy_as(&c, buyer, Api::Responses, "web", &[willing("one")], now()).unwrap();
+        buy_as(&c, buyer, Api::Responses, "web", &[willing("two")], now()).unwrap();
+        a
+    };
+    let mut third = inference::handle(state.clone(), trial_request(&key));
+    assert!(
+        timeout(Duration::from_millis(100), &mut third)
+            .await
+            .is_err()
+    );
+    {
+        let c = timeout(Duration::from_millis(100), state.store.conn.lock())
+            .await
+            .unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        deliver_usage(
+            &c,
+            &first,
+            json!({"input_tokens":1,"output_tokens":10}),
+            now(),
+        );
+    }
+    // An order ID proves admission independently of the transport outcome.
+    let response = third.await;
+    let order = response.headers()["x-tokenswitch-order-id"]
+        .to_str()
+        .unwrap();
+    let c = state.store.conn.lock().await;
+    assert_eq!(reason(&c, &first.order).0, "awaiting_usage");
+    let waited: i64 = c
+        .query_row(
+            "SELECT a.decision_json->>'waitedMs'
+        FROM token_market_orders o JOIN token_market_attempts a ON a.order_id=o.id
+        WHERE o.id=?1 AND o.trial_value_units IS NOT NULL AND a.position=1",
+            params![order],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!((100..2000).contains(&waited));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_admission_budget_distinguishes_buyer_and_seller_capacity() {
+    use axum::http::header::RETRY_AFTER;
+    use tokio::time::{Duration, Instant};
+    for (buyer, status, message) in [
+        (
+            "queue-limit",
+            429,
+            "前面的免费试用请求还没结束，请稍等几秒再试。",
+        ),
+        (
+            "queue-cooldown",
+            503,
+            "能免费试用的卖家都在忙，请稍后重试。",
+        ),
+        (
+            "queue-full",
+            503,
+            "能免费试用的卖家都在忙，请稍后重试。充值 $0.10 以上可以使用其他卖家。",
+        ),
+    ] {
+        let (state, key) = queued_trial(buyer).await;
+        {
+            let c = state.store.conn.lock().await;
+            match buyer {
+                "queue-limit" => {
+                    for pool in ["one", "two"] {
+                        buy_as(&c, buyer, Api::Responses, "web", &[willing(pool)], now()).unwrap();
+                    }
+                }
+                "queue-cooldown" => {
+                    for pool in ["free", "paid"] {
+                        rest(&c, pool, now() + 60_000);
+                    }
+                }
+                _ => {
+                    // One other buyer occupies the trial seller's only slot.
+                    buy(&c, Api::Responses, "web", &[willing("free")], now()).unwrap();
+                }
+            }
+        }
+        let start = Instant::now();
+        let response = inference::handle(state.clone(), trial_request(&key)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        assert_eq!(response.status(), status);
+        assert!(response.headers().contains_key(RETRY_AFTER));
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], message);
+        if status == 429 {
+            assert_eq!(body["code"], "token_market_trial_busy");
+        } else {
+            assert_eq!(body["code"], "model_temporarily_unavailable");
+            assert_eq!(body["details"]["trial"], "busy");
+        }
+    }
 }
 
 #[test]
@@ -437,6 +721,7 @@ fn all_three_protocols_settle_streams_and_documents_at_zero_and_keep_measured_us
             assert_eq!(obs.evidence().unwrap().unwrap().output, 1000);
             c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?1,deadline_ms=?1+300000",params![T+100]).unwrap();
             evidence::deliver(&c, &a, &obs, T + 100).unwrap();
+            assert_eq!(reserved(&c, &a), 51148);
             receipt(&c, &a, 1, 1000, T + 200);
             evidence::settle(&c, &a.order, T + 300101).unwrap();
             assert_eq!(value(&c, &a.order), 51148);

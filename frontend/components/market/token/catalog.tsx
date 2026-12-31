@@ -28,6 +28,7 @@ import {
   type Spend,
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
+import { openingOffer, trialOffer } from "./first-call";
 import { CopyId, Discount, estimates, HourBars, idOf, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { cn } from "@/lib/utils";
@@ -108,13 +109,23 @@ export function Models({
     refresh();
   }, [user, refresh]);
   const alerts = useMarketAlerts("token", { onAvailable: refresh });
-  // A `?model=` deep link resolves to a real supplier/model selection once loaded.
+  const chosenSuppliers = React.useRef(new Map<string, string>());
+  const pendingDefault = React.useRef("");
+  // Resolve a model-only link or a card opened before /me/spend arrived once.
+  // An explicit offer link and a manual choice are already final.
   React.useEffect(() => {
-    if (!selection.id.startsWith("_/") || !data?.models.length) return;
-    const model = selection.id.slice(2);
-    const found = data.models.find((m) => m.model === model);
-    if (found) selection.select(idOf(found));
-  }, [data, selection]);
+    const id = selection.id;
+    if (!id || (!id.startsWith("_/") && id !== pendingDefault.current)) return;
+    if (!data?.models.length || (user && spend?.trial === undefined)) return;
+    const model = id.slice(id.indexOf("/") + 1);
+    const offers = offersByApi(data.models.filter((m) => m.model === model), "");
+    if (!offers.length) return;
+    const lead = offers.find((m) => idOf(m) === id) ?? offers[0];
+    const chosen = offers.find((m) => m.supplier === chosenSuppliers.current.get(model));
+    const next = openingOffer(lead, trialOffer(offers, user, spend), chosen);
+    pendingDefault.current = "";
+    if (idOf(next) !== id) selection.select(idOf(next));
+  }, [data, selection, user, spend]);
   const recovery = previous ? (
     <Recovery
       key={previous}
@@ -151,19 +162,28 @@ export function Models({
   const filtered = !!(filter || from || selectedApi || readyOnly);
   const grid = (items: ModelGroup[], remind = false) => (
     <div className={cards}>
-      {items.map((group) => (
-        <ModelCard
-          key={group.model}
-          group={group}
-          usage={usage}
-          searchable={group.offers.some((m) => selectedApi ? m.searchPicos : (m.endpoints ?? [m]).some((v) => v.searchPicos))}
-          others={(everything.find((g) => g.model === group.model)?.offers ?? []).filter(
-            (m) => m.supplier !== group.offers[0].supplier,
-          )}
-          choose={(m) => selection.select(idOf(m))}
-          remind={remind ? { model: group.model, alerts } : undefined}
-        />
-      ))}
+      {items.map((group) => {
+        const all = everything.find((g) => g.model === group.model)?.offers ?? group.offers;
+        const trial = trialOffer(all, user, spend);
+        return (
+          <ModelCard
+            key={group.model}
+            group={group}
+            usage={usage}
+            searchable={group.offers.some((m) => selectedApi ? m.searchPicos : (m.endpoints ?? [m]).some((v) => v.searchPicos))}
+            trial={!!trial}
+            others={all.filter((m) => m.supplier !== group.offers[0].supplier)}
+            choose={(m) => {
+              const supplier = chosenSuppliers.current.get(m.model);
+              const chosen = all.find((v) => v.supplier === supplier);
+              const id = idOf(openingOffer(m, trial, chosen));
+              pendingDefault.current = user && spend?.trial === undefined ? id : "";
+              selection.select(id);
+            }}
+            remind={remind ? { model: group.model, alerts } : undefined}
+          />
+        );
+      })}
     </div>
   );
   return (
@@ -341,7 +361,11 @@ export function Models({
           chooseUse={chooseUse}
           supplier={selection.id.split("/")[0]}
           initialApi={selectedApi || undefined}
-          choose={(m) => selection.select(idOf(m))}
+          choose={(m) => {
+            pendingDefault.current = "";
+            chosenSuppliers.current.set(m.model, m.supplier);
+            selection.select(idOf(m));
+          }}
           catalog={data}
           low={low}
           spend={spend}
@@ -365,8 +389,18 @@ export function Models({
   );
 }
 
+const badge = "shrink-0 whitespace-nowrap rounded-md bg-emerald-50 px-1.5 py-0.5 text-xs font-medium text-emerald-800";
+
 /** The offer a request would use. The drawer compares the rest. */
-function ModelCard({ group, usage, searchable, others, choose, remind }: { group: ModelGroup; usage: UsageView; searchable: boolean; others: Model[]; choose: (offer: Model) => void; remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> } }) {
+function ModelCard({ group, usage, searchable, trial, others, choose, remind }: {
+  group: ModelGroup;
+  usage: UsageView;
+  searchable: boolean;
+  trial: boolean;
+  others: Model[];
+  choose: (offer: Model) => void;
+  remind?: { model: string; alerts: ReturnType<typeof useMarketAlerts> };
+}) {
   const w = useWords();
   const { t } = useLocaleText();
   const names = useStatusNames();
@@ -400,11 +434,8 @@ function ModelCard({ group, usage, searchable, others, choose, remind }: { group
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <CopyId id={group.model} />
-          {searchable && (
-            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-xs font-medium text-emerald-800">
-              {w("可联网搜索", "Web search")}
-            </span>
-          )}
+          {searchable && <span className={badge}>{w("可联网搜索", "Web search")}</span>}
+          {trial && <span className={badge}>{w("可试用", "Free trial")}</span>}
         </div>
       </header>
       {base ? (

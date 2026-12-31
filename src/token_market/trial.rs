@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 pub(super) const LIMIT: i64 = billing::MINIMUM;
 pub(super) const DAY_LIMIT: i64 = 10 * LIMIT;
+pub(super) const BUSY: &str = "token_market_trial_busy";
 const WINDOW: i64 = 7 * demand::DAY_MS;
 
 struct Account {
@@ -33,13 +34,14 @@ fn account(c: &Connection, buyer: &str, ts: i64) -> Result<Option<Account>> {
     let Some(enabled) = enabled else {
         return Ok(None);
     };
-    let (first, spent, held, n): (Option<i64>, i64, i64, i64) = c.query_row(
+    let (first, spent, held, active, unsettled): (Option<i64>, i64, i64, i64, i64) = c.query_row(
         "SELECT min(started_ms),coalesce(sum(trial_value_units),0),
           coalesce(sum(trial_reserve_units) FILTER(WHERE settlement_seq IS NULL),0),
+          count(*) FILTER(WHERE status='active'),
           count(*) FILTER(WHERE settlement_seq IS NULL)
          FROM token_market_orders WHERE buyer=?1 AND trial_value_units IS NOT NULL",
         params![buyer],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let expires = first.map(|t| t.saturating_add(WINDOW));
     let remaining = if expires.is_some_and(|end| ts >= end) {
@@ -50,7 +52,9 @@ fn account(c: &Connection, buyer: &str, ts: i64) -> Result<Option<Account>> {
     Ok(Some(Account {
         remaining,
         expires,
-        busy: n >= 2 || held >= remaining,
+        // Delivery frees an execution slot. Its reservation and the larger
+        // limit on unverified orders last until settlement.
+        busy: active >= 2 || unsettled >= 6 || held >= remaining,
         enabled,
     }))
 }
@@ -127,6 +131,20 @@ pub(super) fn low(available: i64, reason: Option<&str>, search: bool) -> AppErro
     }
 }
 
+pub(super) fn busy(zh: bool) -> AppError {
+    AppError::Coded {
+        status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+        code: BUSY,
+        message: if zh {
+            "前面的免费试用请求还没结束，请稍等几秒再试。"
+        } else {
+            "Earlier free trial requests are still running. Try again in a few seconds."
+        }
+        .into(),
+        details: json!({"retryAfterSeconds":1}),
+    }
+}
+
 pub(super) enum Supply<'a> {
     SearchDenied,
     Evaluated {
@@ -139,10 +157,7 @@ pub(super) enum Funding {
     Wallet,
     Busy,
     Out(i64),
-    Trial {
-        available: i64,
-        paid_only: Vec<Offer>,
-    },
+    Trial { paid_only: Vec<Offer> },
 }
 
 pub(super) fn funding(
@@ -171,10 +186,7 @@ pub(super) fn funding(
         } => {
             // Zero remaining also makes held >= remaining true.
             if !required_search && a.remaining > 0 && a.busy {
-                return Err(AppError::RateLimited {
-                    message: "Free trial requests are still running".into(),
-                    retry_after_secs: 1,
-                });
+                return Err(busy(false));
             }
             // Leave restart waits, retry hints and counting to normal admission.
             if offers.is_empty() {
@@ -192,10 +204,7 @@ pub(super) fn funding(
     if a.enabled {
         let paid_only = filter(c, offers, buyer, ts, None)?;
         if !offers.is_empty() {
-            return Ok(Funding::Trial {
-                available,
-                paid_only,
-            });
+            return Ok(Funding::Trial { paid_only });
         }
     }
     Err(low(available, Some("none_available"), false))
