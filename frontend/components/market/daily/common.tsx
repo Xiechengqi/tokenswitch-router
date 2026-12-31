@@ -188,7 +188,7 @@ export function Who({ offered, tag, children }: { offered: Offered; tag?: React.
       </span>
       <div className="min-w-0">
         <p className="flex min-w-0 flex-wrap items-center gap-x-2">
-          <strong className="min-w-0 truncate text-sm font-semibold text-slate-900">{planName(offered, w)}</strong>
+          <strong className="min-w-0 break-words text-sm font-semibold text-slate-900">{planName(offered, w)}</strong>
           <VerificationBadge value={offered.source?.verification} />
           {tag}
         </p>
