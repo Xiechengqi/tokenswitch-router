@@ -57,7 +57,13 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Vec<Value>> {
         if key == "custom_http" {
             continue;
         }
-        let provider = text(&group["providerType"], 96).and_then(short);
+        let provider = text(&group["providerType"], 96).and_then(|name| {
+            if key == "claude_oauth" {
+                short_supplier(name)
+            } else {
+                short(name)
+            }
+        });
         let site = group["site"]
             .as_str()
             .filter(|s| matches!(*s, "intl" | "cn"));
