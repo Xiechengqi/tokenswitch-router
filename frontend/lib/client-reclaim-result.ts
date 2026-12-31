@@ -5,6 +5,9 @@ import { formatWalletUnits } from "@/lib/market-wallet-money";
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
+/** While it is open, `capUnits` is what the seller's income from this rental can still pay. */
+export const canContestReclaim = (value: ClientReclaimCompensation) => value.state === "contestable" && value.capUnits !== "0";
+
 /** Where the compensation for an early reclaim stands. The seller and the Owner read the same text. */
 export function reclaimResultText(value: ClientReclaimCompensation, buyer: boolean, locale: string, t: Translate) {
   const money = (units: string) => formatWalletUnits(units, "$", locale);
@@ -23,6 +26,7 @@ export function reclaimResultText(value: ClientReclaimCompensation, buyer: boole
     case "resolved":
       return key(paid === 0n ? "declined" : "awarded");
     case "contestable":
+      return key(canContestReclaim(value) || !buyer ? "contestable" : "empty");
     case "contested":
     case "expired":
       return key(value.state);

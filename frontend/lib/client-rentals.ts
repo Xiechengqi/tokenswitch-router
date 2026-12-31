@@ -6,7 +6,7 @@ import { validAiReach, type ClientAiReach } from "./client-ai-reach";
 import { AUDIT_ATTENTION, AUDIT_STATUSES, type AuditDetail, type AuditRecord } from "./client-rental-audit";
 
 export const CLIENT_RENTAL_PAGE_SIZE = 5;
-export const CLIENT_RENTAL_MONEY_FIELDS = ["chargedUnits", "returnedUnits", "unfulfilledUnits", "serviceUnits", "compensationUnits", "netUnits"] as const;
+export const CLIENT_RENTAL_MONEY_FIELDS = ["chargedUnits", "returnedUnits", "unfulfilledUnits", "serviceUnits", "compensationUnits", "refundedUnits", "netUnits"] as const;
 export type ClientRentalView = "current" | "history";
 export type ClientRentalMoney = Record<typeof CLIENT_RENTAL_MONEY_FIELDS[number], string>;
 export type ClientRentalRecord = Pick<AuditRecord,
@@ -107,7 +107,7 @@ function validRecord(v: unknown): v is ClientRentalRecord {
     || (v.violations30d !== undefined && !(integer(v.violations30d) && v.violations30d > 0))) return false;
   if (v.money === null) return true;
   return object(v.money) && CLIENT_RENTAL_MONEY_FIELDS.every(k => units(v.money && (v.money as Record<string, unknown>)[k]))
-    && BigInt(v.money.chargedUnits as string) - BigInt(v.money.returnedUnits as string) === BigInt(v.money.netUnits as string);
+    && BigInt(v.money.chargedUnits as string) - BigInt(v.money.returnedUnits as string) - BigInt(v.money.refundedUnits as string) === BigInt(v.money.netUnits as string);
 }
 export function parseClientRentalPage(v: unknown, view: ClientRentalView): ClientRentalPage {
   if (!object(v) || v.view !== view || !Array.isArray(v.items) || !v.items.every(i => validRecord(i) && i.group === view)

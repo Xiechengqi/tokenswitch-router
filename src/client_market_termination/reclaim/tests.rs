@@ -531,7 +531,10 @@ fn a_claimed_violation_pays_only_what_the_owner_awards() {
         assert_eq!((wallet(&conn), pending(&conn)), (cents(5000), cents(4500)));
         assert_eq!(recover_isolated(&conn, &at, 50).unwrap(), 0);
         let before = view_tx(&conn, &t.id, &at).unwrap().unwrap();
-        assert_eq!(before.state, "contestable");
+        assert_eq!(
+            (before.state.as_str(), before.cap_units),
+            ("contestable", cents(1000))
+        );
         assert_eq!(
             before.contest_until.as_deref(),
             Some(&*plus(&at, 72 * 3_600))
@@ -597,6 +600,12 @@ fn the_objection_window_closes_after_exactly_72_hours() {
 #[test]
 fn an_objection_without_refundable_income_opens_nothing() {
     let (conn, t, at) = violation(0);
+    // Nobody is told to ask for $10 that cannot be paid.
+    let view = view_tx(&conn, &t.id, &at).unwrap().unwrap();
+    assert_eq!((view.state.as_str(), view.cap_units), ("contestable", 0));
+    let mut notice = json!({});
+    notice_tx(&conn, &t.id, &mut notice).unwrap();
+    assert_eq!(notice["reclaimCapUnits"], "0");
     assert!(contest_tx(&conn, &t.id, "buyer", &at).is_err());
     assert_eq!(row(&conn).state, "contestable");
     assert_eq!(

@@ -26,6 +26,8 @@ pub(crate) struct ReclaimCompensation {
     pub(crate) settled_at: Option<String>,
     #[serde(skip)]
     dispute: Option<String>,
+    #[serde(skip)]
+    contract: String,
 }
 
 fn floor_minor(units: i64) -> i64 {
@@ -39,7 +41,7 @@ fn cap_units(period: i64, rate_bps: i64) -> i64 {
 
 fn row_tx(conn: &Connection, termination: &str) -> Result<Option<ReclaimCompensation>, AppError> {
     conn.query_row(
-        "SELECT state,cap_units,paid_units,contest_until,settled_at,dispute_id
+        "SELECT state,cap_units,paid_units,contest_until,settled_at,dispute_id,contract_id
          FROM client_reclaim_compensations WHERE termination_id=?1",
         params![termination],
         |r| {
@@ -50,11 +52,24 @@ fn row_tx(conn: &Connection, termination: &str) -> Result<Option<ReclaimCompensa
                 contest_until: r.get(3)?,
                 settled_at: r.get(4)?,
                 dispute: r.get(5)?,
+                contract: r.get(6)?,
             })
         },
     )
     .optional()
     .map_err(db_error("read Client reclaim compensation"))
+}
+
+/// While the Owner may still award something, the limit people read is what
+/// this rental's income can really pay, not only the agreed rate.
+fn awardable_tx(
+    conn: &Connection,
+    mut row: ReclaimCompensation,
+) -> Result<ReclaimCompensation, AppError> {
+    if matches!(row.state.as_str(), "contestable" | "contested") {
+        row.cap_units = payable_tx(conn, &row.contract, row.cap_units)?;
+    }
+    Ok(row)
 }
 
 /// The stored row, with a missed objection deadline shown as `expired`.
@@ -63,14 +78,13 @@ pub(crate) fn view_tx(
     termination: &str,
     at: &str,
 ) -> Result<Option<ReclaimCompensation>, AppError> {
-    let mut row = row_tx(conn, termination)?;
-    if let Some(r) = row.as_mut()
-        && r.state == "contestable"
-        && !can_contest(r, at)?
-    {
-        r.state = "expired".into();
+    let Some(mut row) = row_tx(conn, termination)? else {
+        return Ok(None);
+    };
+    if row.state == "contestable" && !can_contest(&row, at)? {
+        row.state = "expired".into();
     }
-    Ok(row)
+    awardable_tx(conn, row).map(Some)
 }
 
 fn can_contest(r: &ReclaimCompensation, at: &str) -> Result<bool, AppError> {
@@ -401,6 +415,7 @@ pub(super) fn notice_tx(
     payload: &mut serde_json::Value,
 ) -> Result<(), AppError> {
     if let Some(row) = row_tx(conn, termination)? {
+        let row = awardable_tx(conn, row)?;
         payload["reclaimState"] = json!(row.state);
         payload["reclaimCapUnits"] = json!(row.cap_units.to_string());
         payload["reclaimPaidUnits"] = json!(row.paid_units.to_string());
@@ -543,7 +558,8 @@ pub(crate) fn dispute_context_tx(
     dispute: &str,
     contract: &str,
 ) -> Result<Option<ReclaimContext>, AppError> {
-    conn.query_row(
+    let mut found = conn
+        .query_row(
         "SELECT w.termination_id,w.dispute_id IS ?1,w.cap_units,w.contest_until IS NOT NULL,t.claim
          FROM client_reclaim_compensations w JOIN client_market_terminations t ON t.id=w.termination_id
          WHERE w.contract_id=?2 AND (w.dispute_id=?1 OR (w.dispute_id IS NULL
@@ -561,7 +577,11 @@ pub(crate) fn dispute_context_tx(
         },
     )
     .optional()
-    .map_err(db_error("read reclaim behind service dispute"))
+    .map_err(db_error("read reclaim behind service dispute"))?;
+    if let Some(c) = found.as_mut().filter(|c| c.state == "deciding") {
+        c.cap_units = payable_tx(conn, contract, c.cap_units)?;
+    }
+    Ok(found)
 }
 
 /// What taking a running rental back now would cost its seller.

@@ -471,7 +471,7 @@ export default {
  "clientRentals.egress": "出口",
  "clientRentals.egressDiffers": "Client 的网络在上次出口检查后有变化，Router 会在一小时内重新检查。",
  "clientRentals.error": "Client 租用记录加载失败。",
- "clientRentals.financialHelp": "美元账本实值。净支出为实扣租金减已退回；待返还尚未到账，补偿含在租金内，不另收。",
+ "clientRentals.financialHelp": "美元账本实值。净支出为实扣租金减已退回，再减卖家补偿和争议退款；待返还尚未到账，补偿含在租金内，不另收。",
  "clientRentals.followup": "服务已结束，清理或结算仍有待处理事项。",
  "clientRentals.history": "租用历史",
  "clientRentals.historyEmpty": "暂无 Client 租用历史。",

@@ -12,7 +12,7 @@ function record(): ClientRentalRecord {
     contractId: "contract", status: "ended", cleanupStatus: "pending", attention: "cleanup_pending", terminationId: "termination",
     pricingModel: "prepaid_calendar_month", cyclePriceMinor: 5, dailyRateMinor: null, offerRevision: 1, trialSecondsRemaining: 0,
     renewalPolicy: "manual", group: "history", periodEnd: at, expiresAt: null, freeDurationDays: null, contractStatus: "ending",
-    money: { chargedUnits: "432000", returnedUnits: "345600", serviceUnits: "43200", compensationUnits: "43200", unfulfilledUnits: "0", netUnits: "86400" } };
+    money: { chargedUnits: "432000", returnedUnits: "345600", serviceUnits: "43200", compensationUnits: "43200", unfulfilledUnits: "0", refundedUnits: "21600", netUnits: "64800" } };
 }
 const page = () => ({ items: [record()], view: "history", total: 1, page: 1, totalPages: 1, pageSize: 5, focusedId: null, serverNow: at });
 const detail = (): ClientRentalDetail => ({ record: record(), rental: null, periods: [], periodsNextCursor: null, events: [], eventsNextCursor: null, trialConsumedSeconds: 30, serverNow: at, settlement: null });
@@ -28,7 +28,7 @@ test("current rental index checks identity and status separately from paginated 
 test("personal history keeps exact wallet amounts and stopped-but-unsettled services", () => {
   const value = parseClientRentalPage(page(), "history");
   assert.equal(value.items[0].attention, "cleanup_pending");
-  assert.equal(formatWalletUnits(value.items[0].money!.netUnits), "$0.01");
+  assert.equal(formatWalletUnits(value.items[0].money!.netUnits), "$0.0075");
   assert.equal(formatWalletUnits(value.items[0].money!.compensationUnits), "$0.005");
   assert.equal(parseClientRentalDetail(detail(), record().id).rental, null);
   assert.equal(clientRentalLabel({ ...record(), clientSubdomain: null }), "old-client");

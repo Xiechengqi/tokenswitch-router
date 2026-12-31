@@ -325,7 +325,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                 </div>
                 {row.money ? (
                   <RecordDetailList
-                    items={CLIENT_RENTAL_MONEY_FIELDS.map((key) => ({
+                    items={CLIENT_RENTAL_MONEY_FIELDS.filter((key) => key !== "refundedUnits" || row.money![key] !== "0").map((key) => ({
                       label: t(key === "netUnits" ? "clientRentals.netUnits" : `rentalAudit.${key}`),
                       value: money(row.money![key]),
                     }))}

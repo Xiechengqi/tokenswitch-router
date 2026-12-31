@@ -323,6 +323,22 @@ fn attach_money(conn: &Connection, records: &mut [Value]) -> Result<(), AppError
         .collect();
     let mut amounts: HashMap<String, [i64; 9]> =
         ids.iter().map(|id| (id.clone(), [0; 9])).collect();
+    // What the seller's earnings gave back: decided disputes and the
+    // compensation for an early reclaim. Not part of the rent returned above.
+    let refunded: HashMap<String, i64> = conn
+        .prepare(
+            "SELECT d.contract_id,SUM(d.refunded_units) FROM json_each(?1) ids
+             JOIN market_platform_contracts c ON c.id=ids.value
+             JOIN market_service_disputes d ON d.buyer_user_id=c.buyer_user_id AND d.contract_id=c.id
+             GROUP BY d.contract_id",
+        )
+        .map_err(db_error("prepare audit refunds"))?
+        .query_map(params![json!(ids).to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(db_error("query audit refunds"))?
+        .collect::<crate::db::Result<_>>()
+        .map_err(db_error("read audit refunds"))?;
     if !ids.is_empty() {
         let marks = (1..=ids.len())
             .map(|n| format!("?{n}"))
@@ -382,6 +398,10 @@ fn attach_money(conn: &Connection, records: &mut [Value]) -> Result<(), AppError
                     .map(|(k, v)| (k.to_string(), json!(v.to_string())))
                     .collect::<serde_json::Map<_, _>>()
             );
+            let back = record["contractId"]
+                .as_str()
+                .and_then(|id| refunded.get(id));
+            record["money"]["refundedUnits"] = json!(back.unwrap_or(&0).to_string());
         }
     }
     Ok(())

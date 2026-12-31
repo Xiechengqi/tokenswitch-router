@@ -238,6 +238,7 @@ fn buyer_record(value: &Value) -> Result<Value, AppError> {
                 "unfulfilledUnits",
                 "serviceUnits",
                 "compensationUnits",
+                "refundedUnits",
             ],
         );
         let amount = |key: &str| -> Result<i64, AppError> {
@@ -248,6 +249,7 @@ fn buyer_record(value: &Value) -> Result<Value, AppError> {
         };
         let net = amount("chargedUnits")?
             .checked_sub(amount("returnedUnits")?)
+            .and_then(|n| n.checked_sub(amount("refundedUnits").ok()?))
             .filter(|n| *n >= 0)
             .ok_or_else(|| AppError::Internal("inconsistent personal rental amounts".into()))?;
         money["netUnits"] = json!(net.to_string());
