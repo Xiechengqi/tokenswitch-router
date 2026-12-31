@@ -72,7 +72,7 @@ impl QueueFixture {
             .no_response_for_test(&self.route_id, &format!("queue-{i}"));
     }
 
-    fn held(&self) -> Option<u64> {
+    pub(super) fn held(&self) -> Option<u64> {
         self.state
             .store
             .model_route_runtime
@@ -509,7 +509,17 @@ async fn last_resort_streams_keep_the_full_header_wait_and_timeout_is_neutral() 
     f.save_rules(1, vec![quota::rule("*", false)]).await;
     f.state.config.proxy_stream.response_header_timeout_secs = 35;
     f.open(0);
-    assert_eq!(f.time_out(f.stream_call(0, None)).await.status(), 504);
+    let _hold = f.primary_headers_gate.write().await;
+    let call = f.at_primary(f.stream_call(0, None)).await;
+    long_answers::advance(91).await;
+    let response = call.await;
+    assert_eq!(response.status(), 200);
+    long_answers::advance(240).await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("response.failed"));
+    assert_eq!(f.quota_attempts().await[0].status_code, Some(504));
     assert!(f.held().is_some(), "only a full wait counts as no response");
     assert!(f.state.store.route_breakers.is_open(&f.route_id, A));
     assert_eq!(f.counts()[0], 1);

@@ -413,6 +413,7 @@ struct Hint {
     app: String,
     lang: Language,
     cause: Cause,
+    late_stream: bool,
     // A completed gateway JSON peek can also settle the final 400 hint.
     needs_history_hint: Option<bool>,
     attempts: Vec<(String, Cause)>,
@@ -443,6 +444,7 @@ pub(super) fn tag(
             app: app(parts),
             lang: Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
             cause,
+            late_stream: long_answer::wait(parts).is_some_and(long_answer::Wait::stream_open),
             needs_history_hint: None,
             attempts: Vec::new(),
             total: 0,
@@ -752,6 +754,12 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
             Cause::Account(_) => ("account limit reached", "卖家账号限额用完"),
             Cause::Limited(_) => ("account limit reached", "账号限额用完"),
             Cause::Offline(_) => Refusal::Offline(false).short(),
+            Cause::Timeout(wait) if hint.late_stream => {
+                let n = wait.as_secs_f64().ceil() as u64;
+                en.push(format!("{name} no response after {n}s"));
+                zh.push(format!("{name} 没有回应（等了{n}秒）"));
+                continue;
+            }
             Cause::Timeout(_) => ("no response", "没有回应"),
             Cause::Tools => Refusal::Tools.short(),
             Cause::Unavailable => Refusal::Unavailable.short(),
@@ -987,7 +995,19 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(name) = &facts.name {
             details["shareName"] = json!(name);
         }
-        let (en, zh) = refusal.copy(&facts, &hint.app, now);
+        let (en, zh) = if let Refusal::Timeout(wait) = refusal
+            && hint.late_stream
+        {
+            let name = facts.name.as_deref().unwrap_or("Share");
+            let en = crate::proxy_stream::no_answer(*wait, Language::English);
+            let zh = crate::proxy_stream::no_answer(*wait, Language::Chinese);
+            (
+                format!("{name}. {en} This request may still use quota."),
+                format!("{name} {zh}这次可能已经产生用量。查看你的 Share"),
+            )
+        } else {
+            refusal.copy(&facts, &hint.app, now)
+        };
         (en, zh, refusal.link(&hint.share, &facts))
     };
     drop(c);

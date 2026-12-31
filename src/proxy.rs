@@ -546,6 +546,12 @@ impl Drop for ShareConcurrencyPermit {
 }
 
 impl ShareConcurrencyPermit {
+    fn text_stream(&self) {
+        if let Some(entry) = self.registry.lock().running.get_mut(&self.lease_id) {
+            entry.text_stream = true;
+        }
+    }
+
     fn persistent_reasoning(&self, enabled: bool) {
         let mut requests = self.registry.lock();
         if let Some(entry) = requests.running.get_mut(&self.lease_id) {
@@ -610,6 +616,7 @@ struct ShareRequestEntry {
     cancellation: CancellationToken,
     watchdog_timeout: Arc<AtomicBool>,
     persistent_reasoning: bool,
+    text_stream: bool,
     keyed_releases: Vec<KeyedConcurrencyRelease>,
 }
 
@@ -683,6 +690,7 @@ impl ShareRequestRegistry {
                 cancellation: cancellation.clone(),
                 watchdog_timeout: watchdog_timeout.clone(),
                 persistent_reasoning: false,
+                text_stream: false,
                 keyed_releases: Vec::new(),
             },
         );
@@ -1000,15 +1008,23 @@ fn stale_share_request_reason(
             Duration::from_secs(n)
         }
     };
+    let start = |secs| {
+        let timeout = budget(secs, PERSISTENT_START);
+        if entry.text_stream {
+            timeout.max(long_answer::STREAM_START)
+        } else {
+            timeout
+        }
+    };
     let phase_age = now.duration_since(entry.phase_started_at);
     match entry.phase {
         ShareRequestPhase::AwaitingResponseHeaders
-            if phase_age >= budget(config.response_header_timeout_secs, PERSISTENT_START) =>
+            if phase_age >= start(config.response_header_timeout_secs) =>
         {
             Some("response_header_timeout")
         }
         ShareRequestPhase::AwaitingFirstEvent
-            if phase_age >= budget(config.first_event_timeout_secs, PERSISTENT_START) =>
+            if phase_age >= start(config.first_event_timeout_secs) =>
         {
             Some("first_event_timeout")
         }
@@ -3511,11 +3527,10 @@ struct ModelRouteDispatch {
     number: u32,
     retry: bool,
     /// Same-Share retries must also charge preparation time to the failover clock.
-    overload_deadline: Option<Instant>,
+    overload_deadline: Option<tokio::time::Instant>,
     progress: Arc<DispatchProgress>,
     has_next: bool,
-    /// Response-header wait for this attempt when shorter than the default:
-    /// a half-open probe, or what is left of the failover deadline.
+    /// Per-attempt override for a probe, failover or the last usable stream target.
     header_timeout: Option<Duration>,
 }
 
@@ -3536,7 +3551,8 @@ impl ModelRouteDispatch {
         timeout: &mut Duration,
     ) -> Result<(), ReorderBeforeSend> {
         if let Some(deadline) = self.overload_deadline {
-            *timeout = (*timeout).min(deadline.saturating_duration_since(Instant::now()));
+            *timeout =
+                (*timeout).min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             if *timeout < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT {
                 return Err(ReorderBeforeSend);
             }
@@ -3657,7 +3673,7 @@ fn model_route_header_timeout(
 /// Marks the 504 the Router itself returns when a Share sent no response
 /// headers in time, as opposed to a 504 the upstream sent.
 #[derive(Clone, Copy, Debug)]
-struct RouterHeaderTimeout;
+struct RouterHeaderTimeout(Duration);
 
 /// A failover forward is not started with less header wait than this left;
 /// a healthy target would only be cut off and blamed for it.
@@ -4081,12 +4097,14 @@ async fn execute_resolved_model_route(
     };
     let (mut ordered_at, mut deferred_for_maintenance) = order(&mut queue, &mut sticky);
     let long_wait = long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled);
-    let streaming = !long_wait && model_route_request_streams(parts.uri.path(), &body_bytes);
+    let text_stream = long_answer::stream(&parts);
+    let streaming = text_stream.is_some()
+        || (!long_wait && model_route_request_streams(parts.uri.path(), &body_bytes));
     let default_header_timeout =
         model_route_header_timeout(&state.config.proxy_stream, long_wait, None);
     // A pinned Share's first 529 starts this same clock before its backoff.
     // A hung primary still leaves the backups one full header wait.
-    let mut failover_started: Option<Instant> = None;
+    let mut failover_started: Option<tokio::time::Instant> = None;
     let mut trace = Vec::with_capacity(candidates.len());
     let mut reasons = HashMap::new();
     let mut deferred = vec![false; candidates.len()];
@@ -4125,7 +4143,8 @@ async fn execute_resolved_model_route(
             },
         )
     };
-    let has_backup = async |queue: &VecDeque<usize>| {
+    use overloaded::Capacity::{MayQueue, RequireFreeSlot};
+    let has_backup = async |queue: &VecDeque<usize>, capacity| {
         let backups = queue.iter().filter_map(|&i| {
             let (id, domain, _, unavailable) = &candidates[i];
             (unavailable.is_none()
@@ -4140,6 +4159,7 @@ async fn execute_resolved_model_route(
             state,
             backups,
             (app_type == "gemini").then(|| parts.uri.path()),
+            capacity,
         )
         .await
     };
@@ -4234,7 +4254,9 @@ async fn execute_resolved_model_route(
                 }
                 continue;
             }
-            if !overloaded::early(&parts, Duration::ZERO) || !has_backup(&queue).await {
+            if !overloaded::early(&parts, Duration::ZERO)
+                || !has_backup(&queue, RequireFreeSlot).await
+            {
                 continue;
             }
         }
@@ -4252,7 +4274,7 @@ async fn execute_resolved_model_route(
                 trace.push(attempt);
             }
         };
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let mut attempt = crate::models::ModelRouteAttempt {
             target_share_id: target_share_id.clone(),
             position: *priority,
@@ -4271,9 +4293,22 @@ async fn execute_resolved_model_route(
             skipped(attempt);
             continue;
         }
-        let remaining = failover_started
+        // A full backup can still queue after failover. Only a same-Share
+        // overload retry needs another Share with a free slot right now.
+        let has_backup_now = if text_stream.is_some() {
+            has_backup(&queue, MayQueue).await || has_backup(&last_resorts, MayQueue).await
+        } else {
+            !queue.is_empty()
+        };
+        let mut remaining = failover_started
             .map(|started| default_header_timeout.saturating_sub(started.elapsed()));
-        if remaining.is_some_and(|remaining| remaining < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT) {
+        if let Some(stream) = text_stream
+            && !has_backup_now
+        {
+            remaining = Some(stream.last_budget(&state.config.proxy_stream, remaining));
+        }
+        // Preparation can consume the stream budget even before the first send.
+        if remaining.is_some_and(|left| left < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT) {
             attempt.outcome = "budget_exhausted";
             skipped(attempt);
             continue;
@@ -4469,8 +4504,8 @@ async fn execute_resolved_model_route(
                 .and(failover_started)
                 .map(|start| start + default_header_timeout),
             progress: dispatched.clone(),
-            has_next: !queue.is_empty(),
-            header_timeout: (header_timeout < default_header_timeout).then_some(header_timeout),
+            has_next: has_backup_now,
+            header_timeout: (header_timeout != default_header_timeout).then_some(header_timeout),
         });
         let mut response = forward_to_selected_share(
             state.clone(),
@@ -4480,7 +4515,7 @@ async fn execute_resolved_model_route(
             &attempt_resolution,
         )
         .await;
-        let answered = Instant::now();
+        let answered = tokio::time::Instant::now();
         let sent = dispatched.started.get().map(|&(sent, _)| sent);
         // Some pre-upstream refusals skip the normal forwarded counter.
         sent_to_client |= sent.is_some();
@@ -4558,10 +4593,19 @@ async fn execute_resolved_model_route(
         let status = response.status();
         attempt.status_code = Some(status.as_u16());
         attempt.duration_ms = duration_ms;
-        let router_timeout = response.extensions().get::<RouterHeaderTimeout>().is_some();
-        if router_timeout {
+        let timed_out = response.extensions().get::<RouterHeaderTimeout>().copied();
+        let router_timeout = timed_out.is_some();
+        if let Some(RouterHeaderTimeout(actual)) = timed_out {
             attempt.reason = Some(crate::route_answers::NO_RESPONSE);
-            let cut_short = header_timeout < default_header_timeout;
+            let cut_short = if text_stream.is_some() {
+                (!has_backup_now || actual < default_header_timeout)
+                    && actual
+                        < Duration::from_secs(
+                            crate::config::DEFAULT_PROXY_RESPONSE_HEADER_TIMEOUT_SECS,
+                        )
+            } else {
+                actual < default_header_timeout
+            };
             if streaming
                 && !counts_tokens
                 && !cut_short
@@ -4680,7 +4724,7 @@ async fn execute_resolved_model_route(
                 sticky == Some(index) && trace.len() == 1,
                 !counts_tokens && !probing && !last_pass && !capacity && !quota,
             )
-            && has_backup(&queue).await
+            && has_backup(&queue, RequireFreeSlot).await
         {
             drop(guard);
             failover_started.get_or_insert(answered);
@@ -4761,16 +4805,21 @@ async fn execute_resolved_model_route(
                 )
                 .await;
         }
-        // Full slots and queue refusals already continued above. Once the
-        // client has a 200, only explicit pre-output refusals, or a Share the
-        // request never reached, can still move.
+        // Only early JSON restricts failover. An SSE comment has not
+        // selected an upstream, even after a 429, 403 or 529.
         let stop = long_answer::committed(&parts)
             && did_forward
             && !status.is_success()
             && !quota
             && !quota_busy
             && refusal.is_none();
-        let failoverable = failoverable && !stop;
+        // A malformed late 2xx can already have used quota. Never replay it.
+        let failoverable = failoverable
+            && !stop
+            && response
+                .extensions()
+                .get::<long_answer::Failure>()
+                .is_none();
         if stop {
             response.extensions_mut().remove::<overflow::Pending>();
         } else if purchase {
@@ -4810,7 +4859,7 @@ async fn execute_resolved_model_route(
             let search = has_next || busy.is_some() || pending.is_some() || last_pass;
             if search && !keep_original {
                 if did_forward {
-                    failover_started.get_or_insert_with(Instant::now);
+                    failover_started.get_or_insert_with(tokio::time::Instant::now);
                 }
                 continued_search |= has_next || pending.is_some();
             }
@@ -4849,8 +4898,12 @@ async fn execute_resolved_model_route(
         // A local refusal can still own an unconsumed response body.
         let full = busy.take().is_some();
         drop((std::mem::take(&mut failures), pending.take()));
+        let restart = tokio::time::Instant::now();
         let back = parts.extensions.get::<recovery::Waited>().is_none()
             && state.wait_for_shares(returning).await;
+        if let Some(stream) = text_stream {
+            stream.exclude(restart.elapsed());
+        }
         // Still gone: fall through to the buyer's pay-as-you-go. A Share that
         // is only full never leads to a purchase.
         if back || full {
@@ -4952,6 +5005,11 @@ async fn execute_resolved_model_route(
         selected
     } else if socket_turn.is_some_and(|t| t.parent) {
         (responses_ws::unavailable(), None, None)
+    } else if let Some(stream) = text_stream
+        && !sent_to_client
+        && trace.iter().any(|a| a.outcome == "budget_exhausted")
+    {
+        (stream.exhausted(&parts), None, None)
     } else if !runtime_unavailable && model_blocked {
         (
             requested_model_blocked_response(app_type, requested_model),
@@ -7546,6 +7604,12 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         None
     };
 
+    let text_stream = long_answer::stream(&parts).filter(|_| share_permit.is_some());
+    if text_stream.is_some()
+        && let Some(permit) = &share_permit
+    {
+        permit.text_stream();
+    }
     let free_share_ip_permit = if list.is_none()
         && !skips_share_edge_auth
         && route.is_free_share
@@ -7859,6 +7923,9 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else {
         responses_request_model(&state, &body_context, &parts.headers, &body, &path).await
     };
+    if let Some(stream) = text_stream {
+        let _ = stream.model.set(stream_model.clone());
+    }
     let persistent_candidate = market.is_none()
         && share_permit.is_some()
         && model_route_dispatch.is_none()
@@ -7957,6 +8024,34 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else {
         None
     };
+    if let Some(stream) = text_stream
+        && !long_wait
+    {
+        if let Some(d) = &model_route_dispatch {
+            header_timeout = d.header_timeout.unwrap_or(header_timeout);
+            if d.number == 1 && !d.has_next {
+                // Recheck after admission and signing. The route loop will
+                // record budget_exhausted without claiming a trial or sending.
+                header_timeout = header_timeout.min(stream.remaining(&state.config.proxy_stream));
+                if header_timeout < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT {
+                    return axum::Extension(ReorderBeforeSend).into_response();
+                }
+            }
+        } else {
+            header_timeout = stream.remaining(&state.config.proxy_stream);
+            if header_timeout < MODEL_ROUTE_MIN_FAILOVER_HEADER_WAIT {
+                if let Some(guard) = &mut recent_traffic_guard {
+                    guard.set_status(StatusCode::GATEWAY_TIMEOUT);
+                }
+                if let Some(guard) = &mut share_llm_metrics_guard {
+                    guard.status = 504;
+                    guard.terminal = Some("timeout");
+                    guard.count_service = false;
+                }
+                return stream.exhausted(&parts);
+            }
+        }
+    }
     if let Some(dispatch) = &model_route_dispatch {
         if let Err(reorder) =
             dispatch.start(&state.metrics, &share_cancellation, &mut header_timeout)
@@ -7984,7 +8079,19 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         model_route_dispatch.as_ref(),
     )
     .await
-    {
+    .map_err(|error| {
+        // The watchdog and the send timer can expire on the same tick.
+        if matches!(error, ProxyUpstreamRequestError::Cancelled)
+            && text_stream.is_some()
+            && share_permit
+                .as_ref()
+                .is_some_and(|p| p.watchdog_timeout.load(Ordering::Acquire))
+        {
+            ProxyUpstreamRequestError::ResponseHeaderTimeout
+        } else {
+            error
+        }
+    }) {
         Ok(response) => response,
         Err(ProxyUpstreamRequestError::ResponseHeaderTimeout) => {
             if let Some(permit) = &web_permit {
@@ -8009,6 +8116,11 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream-response-header-timeout",
             );
+            if text_stream.is_some() {
+                state
+                    .metrics
+                    .record_proxy_status(StatusCode::GATEWAY_TIMEOUT);
+            }
             if long_answer::user_text(&parts, peer)
                 && let (Some(id), Some(buyer), Some(email)) = (
                     route.share_id(),
@@ -8024,7 +8136,9 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     refusals::Cause::Timeout(header_timeout),
                 );
             }
-            response.extensions_mut().insert(RouterHeaderTimeout);
+            response
+                .extensions_mut()
+                .insert(RouterHeaderTimeout(header_timeout));
             return tunnel_failure(response, &state.proxy.request_body_budget);
         }
         Err(ProxyUpstreamRequestError::Cancelled) => {
@@ -8184,11 +8298,16 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     if long_wait && let Some(permit) = &share_permit {
         permit.persistent_reasoning(confirmed);
     }
-    let mut response_timeouts = ProxyResponseTimeouts::from(&state.config.proxy_stream);
+    let mut response_timeouts = if text_stream.is_some() {
+        ProxyResponseTimeouts::text_stream(&state.config.proxy_stream)
+    } else {
+        ProxyResponseTimeouts::from(&state.config.proxy_stream)
+    };
     if confirmed {
         response_timeouts.first_event = response_timeouts.first_event.max(PERSISTENT_START);
         response_timeouts.idle = response_timeouts.idle.max(PERSISTENT_IDLE);
     }
+    let start_wait = text_stream.map(|_| response_timeouts.first_event);
     let upload_failed = route.is_share() && upload_failure(upstream_status, &response_headers);
     let ingress_rejection = if upload_failed && upstream_status == StatusCode::BAD_REQUEST {
         Some(simple_response(
@@ -8230,23 +8349,21 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         }
     });
     let upstream_body = if status.is_success()
-        && long_answer::committed(&parts)
+        && let Some(wait) = long_answer::wait(&parts)
+        && (long_answer::committed(&parts) || wait.check_stream(&response_headers))
         && let Some(permit) = &share_permit
     {
         match long_answer::validated(
             &state,
+            wait,
             upstream_body,
-            &response_headers,
+            &mut response_headers,
             permit,
-            response_timeouts,
+            &mut response_timeouts,
         )
         .await
         {
-            Ok(bytes) => {
-                response_headers.remove(header::CONTENT_ENCODING);
-                response_headers.remove(header::CONTENT_LENGTH);
-                futures_util::future::Either::Left(futures_util::stream::iter([Ok(bytes)]))
-            }
+            Ok(stream) => futures_util::future::Either::Left(stream),
             Err(failure) => {
                 let (status, terminal) = match failure {
                     long_answer::Failure::Invalid => (StatusCode::BAD_GATEWAY, "protocol_error"),
@@ -8263,12 +8380,27 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     guard.terminal = Some(terminal);
                 }
                 let mut response = simple_response(status, terminal);
+                if let Some(wait) = start_wait
+                    && matches!(failure, long_answer::Failure::Timeout)
+                {
+                    if !permit.watchdog_timeout.load(Ordering::Acquire) {
+                        state.metrics.record_proxy_stream_first_event_timeout();
+                    }
+                    let language = Language::from(parts.headers.get(header::ACCEPT_LANGUAGE));
+                    response = json_response(
+                        status,
+                        serde_json::json!({
+                            "code":ProxyStreamFailure::FirstEventTimeout.code(),
+                            "message":crate::proxy_stream::no_answer(wait, language)
+                        }),
+                    );
+                }
                 response.extensions_mut().insert(failure);
                 return response;
             }
         }
     } else {
-        futures_util::future::Either::Right(upstream_body)
+        futures_util::future::Either::Right(upstream_body.map(|r| r.map_err(std::io::Error::other)))
     };
     if let Some(guard) = recent_traffic_guard.as_mut() {
         guard.set_status(status);
@@ -8358,12 +8490,10 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         return tunnel_failure(response, &state.proxy.request_body_budget);
     }
     let is_event_stream = is_event_stream_response(&response_headers);
+    let encoded_stream = is_event_stream && response_headers.contains_key(header::CONTENT_ENCODING);
     // Token counts are not answers, and an encoded stream hides its last event.
     let answer = model_route_dispatch
-        .filter(|_| {
-            !is_token_count_path(&path)
-                && !(is_event_stream && response_headers.contains_key(header::CONTENT_ENCODING))
-        })
+        .filter(|_| !is_token_count_path(&path) && !encoded_stream)
         .and_then(|d| d.answer(status));
     let signal = route
         .is_share()
@@ -8404,12 +8534,16 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         .copied()
         .unwrap_or_else(|| Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)));
     let mut output = StreamOutput::new(stream_model, language);
+    output.start_wait = start_wait;
     let delivery = (market.is_some() && protocol == Some(ProxyStreamProtocol::OpenAiResponses))
         .then(|| output.defer_until_delivery());
+    // Keep the protocol for terminal accounting, but never split encoded
+    // wire bytes at apparent SSE boundaries or append a plaintext error.
+    let plain_sse = is_event_stream && !(text_stream.is_some() && encoded_stream);
     let body_stream = proxy_response_body_stream(
         upstream_body,
         protocol,
-        is_event_stream,
+        plain_sse,
         output,
         response_timeouts,
         state.metrics.clone(),
@@ -9144,7 +9278,9 @@ async fn handle_image_generation_stream_submit(
                 warn!(request_id = %log_meta.request_id, error = %log_err, "record image stream header timeout log failed");
             }
             let mut response = json_error_response(StatusCode::GATEWAY_TIMEOUT, message);
-            response.extensions_mut().insert(RouterHeaderTimeout);
+            response
+                .extensions_mut()
+                .insert(RouterHeaderTimeout(header_timeout));
             return response;
         }
         Err(ProxyUpstreamRequestError::Cancelled) => {
@@ -11524,6 +11660,17 @@ struct ProxyResponseTimeouts {
     max_lifetime: Duration,
 }
 
+impl ProxyResponseTimeouts {
+    fn text_stream(config: &ProxyStreamConfig) -> Self {
+        let mut timeouts = Self::from(config);
+        timeouts.first_event = timeouts
+            .first_event
+            .max(long_answer::STREAM_START)
+            .min(timeouts.max_lifetime);
+        timeouts
+    }
+}
+
 impl From<&crate::config::ProxyStreamConfig> for ProxyResponseTimeouts {
     fn from(config: &crate::config::ProxyStreamConfig) -> Self {
         Self {
@@ -11639,7 +11786,7 @@ fn record_proxy_chunk_send_failure(
 fn proxy_response_body_stream<S, E>(
     upstream_stream: S,
     protocol: Option<ProxyStreamProtocol>,
-    is_event_stream: bool,
+    plain_sse: bool,
     mut stream_output: StreamOutput,
     timeouts: ProxyResponseTimeouts,
     metrics: Arc<MetricsRegistry>,
@@ -11658,14 +11805,13 @@ where
         let mut comparison = lifecycle.comparison.take();
         let mut lifecycle = Some(lifecycle);
         let mut upstream_stream = Box::pin(upstream_stream);
-        let mut detector = protocol.map(ProxyStreamDetector::new);
+        let mut detector = protocol.filter(|_| plain_sse).map(ProxyStreamDetector::new);
         if comparison.is_some()
             && let Some(detector) = &mut detector
         {
             detector.usage = Some(Default::default());
         }
-        let mut document =
-            (!is_event_stream && comparison.is_some()).then(usage_check::Output::default);
+        let mut document = (!plain_sse && comparison.is_some()).then(usage_check::Output::default);
         let mut progress_deadline = tokio::time::Instant::now() + timeouts.first_event;
         let mut meaningful_progress_seen = false;
         let mut captured_error_body = Vec::new();
@@ -11681,7 +11827,23 @@ where
             let next = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    record_proxy_terminal(&mut lifecycle, "interrupted");
+                    let timed_out = stream_output.start_wait.is_some()
+                        && lifecycle.as_ref().and_then(|l| l.share.as_ref())
+                            .is_some_and(|p| p.watchdog_timeout.load(Ordering::Acquire));
+                    if timed_out {
+                        let failure = if tokio::time::Instant::now() >= hard_deadline {
+                            ProxyStreamFailure::HardLifetime
+                        } else if meaningful_progress_seen {
+                            ProxyStreamFailure::IdleTimeout
+                        } else {
+                            ProxyStreamFailure::FirstEventTimeout
+                        };
+                        record_proxy_terminal(&mut lifecycle, "timeout");
+                        send_proxy_stream_failure(&sender, protocol, plain_sse, &stream_output,
+                            failure, std::io::ErrorKind::TimedOut.into());
+                    } else {
+                        record_proxy_terminal(&mut lifecycle, "interrupted");
+                    }
                     capture_failed = true;
                     break;
                 }
@@ -11704,7 +11866,7 @@ where
                     send_proxy_stream_failure(
                         &sender,
                         protocol,
-                        is_event_stream,
+                        plain_sse,
                         &stream_output,
                         ProxyStreamFailure::HardLifetime,
                         std::io::Error::new(
@@ -11724,7 +11886,7 @@ where
                             metrics.record_proxy_stream_idle_timeout();
                             warn!(
                                 timeout_secs = timeouts.idle.as_secs(),
-                                error_frame = is_event_stream,
+                                error_frame = plain_sse,
                                 "proxy stream closed after business idle timeout"
                             );
                         }
@@ -11737,7 +11899,7 @@ where
                             metrics.record_proxy_stream_first_event_timeout();
                             warn!(
                                 timeout_secs = timeouts.first_event.as_secs(),
-                                error_frame = is_event_stream,
+                                error_frame = plain_sse,
                                 "proxy stream closed after first event timeout"
                             );
                         }
@@ -11749,7 +11911,7 @@ where
                     send_proxy_stream_failure(
                         &sender,
                         protocol,
-                        is_event_stream,
+                        plain_sse,
                         &stream_output,
                         failure,
                         std::io::Error::new(std::io::ErrorKind::TimedOut, message),
@@ -11789,14 +11951,14 @@ where
                                 record_proxy_terminal(&mut lifecycle, "protocol_error");
                                 metrics.record_proxy_stream_parser_overflow();
                                 warn!(
-                                    error_frame = is_event_stream,
+                                    error_frame = plain_sse,
                                     "proxy stream protocol event exceeded parser capacity"
                                 );
                                 drop(lifecycle.take());
                                 send_proxy_stream_failure(
                                     &sender,
                                     protocol,
-                                    is_event_stream,
+                                    plain_sse,
                                     &stream_output,
                                     ProxyStreamFailure::EventTooLarge,
                                     std::io::Error::new(
@@ -11895,7 +12057,7 @@ where
                     metrics.record_proxy_stream_upstream_error();
                     warn!(
                         error = %error,
-                        error_frame = is_event_stream,
+                        error_frame = plain_sse,
                         "proxy upstream response stream failed"
                     );
                     capture_failed = true;
@@ -11905,7 +12067,7 @@ where
                     // behind them rather than jump a full channel.
                     let chunk = proxy_stream_failure_chunk(
                         protocol,
-                        is_event_stream,
+                        plain_sse,
                         &stream_output,
                         ProxyStreamFailure::UpstreamError,
                         std::io::Error::other(error.to_string()),
@@ -11941,7 +12103,7 @@ where
                     {
                         record.finish(counter.tokens());
                     }
-                    missing_terminal = is_event_stream
+                    missing_terminal = plain_sse
                         && protocol == Some(ProxyStreamProtocol::OpenAiResponses)
                         && stream_output.missing_terminal(meaningful_progress_seen);
                     record_proxy_terminal(
@@ -11954,9 +12116,9 @@ where
                             )
                         ) {
                             "missing_terminal"
-                        } else if detector.is_some() {
+                        } else if protocol.is_some() {
                             "incomplete"
-                        } else if is_event_stream {
+                        } else if plain_sse {
                             "interrupted"
                         } else if meaningful_progress_seen {
                             "completed"

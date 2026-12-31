@@ -205,6 +205,10 @@ for (const locale of ["en", "zh-CN"] as const) {
     const renderAttempts = (attempts: typeof row.attempts) => render({
       events: [{ ...row, attempts, statusCode: 504 }], initialOpen: row.sequence,
     });
+    for (const seconds of [179.5, 330]) {
+      const late = renderAttempts([{ ...timeout, durationMs: seconds * 1000 }]);
+      assert.ok(late.includes(t("gateway.why.noResponse", { n: seconds })));
+    }
     const html = renderAttempts([timeout, final]);
     assert.match(html, /text-rose-700[^>]*>[\s\S]*>504</);
     assert.ok(html.includes(locale === "en" ? "No response after 120s, trying the next one" : "等了 120 秒没有回应，换下一个"));

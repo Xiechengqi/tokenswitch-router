@@ -383,6 +383,7 @@ async fn a_late_overload_or_a_probe_switches_without_retry() {
 async fn retries_never_get_a_fresh_failover_budget() {
     let mut f = fixture(false).await;
     f.state.config.proxy_stream.response_header_timeout_secs = 9;
+    f.state.config.proxy_stream.max_request_lifetime_secs = 9;
     assert_eq!(f.stream_in(SESSION).await.status(), 529);
     assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
     let attempts = f.quota_attempts().await;

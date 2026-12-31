@@ -131,13 +131,21 @@ impl ProxyStreamDetector {
         &mut self,
         chunk: &Bytes,
     ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
-        self.consume(chunk, None)
+        self.consume(chunk, None, None)
+    }
+
+    /// Only the HTTP keepalive wrapper needs to distinguish opening events
+    /// from output. A created response is still progress for the relay.
+    pub(crate) fn push_opening(&mut self, chunk: &Bytes) -> bool {
+        let mut opening = true;
+        self.consume(chunk, None, Some(&mut opening)).is_ok() && opening
     }
 
     fn consume(
         &mut self,
         chunk: &Bytes,
         mut output: Option<&mut StreamOutput>,
+        mut opening: Option<&mut bool>,
     ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
         let previous = self.pending.len();
         // All offsets below refer to pending, including any prefix already
@@ -155,6 +163,7 @@ impl ProxyStreamDetector {
                 self.protocol,
                 &self.pending[consumed..end],
                 self.usage.as_mut(),
+                opening.as_deref_mut(),
             );
             observation.meaningful_progress |= parsed.meaningful;
             observation.policy = crate::request_moderation::feedback::Signal::merge(
@@ -272,6 +281,7 @@ impl DeliveryOutput {
 
 #[derive(Default)]
 pub(crate) struct StreamOutput {
+    pub(crate) start_wait: Option<std::time::Duration>,
     language: Language,
     fields: ResponseFields,
     delivery: Option<DeliveryOutput>,
@@ -302,7 +312,7 @@ impl StreamOutput {
         bytes: &Bytes,
     ) -> Result<ProxyStreamObservation, ProxyStreamParseError> {
         if detector.protocol == ProxyStreamProtocol::OpenAiResponses {
-            detector.consume(bytes, Some(self))
+            detector.consume(bytes, Some(self), None)
         } else {
             detector.push(bytes)
         }
@@ -344,10 +354,14 @@ impl StreamOutput {
         protocol: Option<ProxyStreamProtocol>,
         failure: ProxyStreamFailure,
     ) -> Bytes {
+        let message = match (failure, self.start_wait) {
+            (ProxyStreamFailure::FirstEventTimeout, Some(wait)) => no_answer(wait, self.language),
+            _ => failure.message(self.language),
+        };
         let frame = stream_error_frame(
             protocol,
             failure.code(),
-            &failure.message(self.language),
+            &message,
             failure.http_status(),
             &self.fields,
         );
@@ -374,8 +388,12 @@ fn parse_event(
     protocol: ProxyStreamProtocol,
     event: &[u8],
     usage: Option<&mut crate::token_market::usage_check::Output>,
+    opening: Option<&mut bool>,
 ) -> ParsedEvent {
     let Ok(text) = std::str::from_utf8(event) else {
+        if let Some(opening) = opening {
+            *opening = false;
+        }
         return ParsedEvent {
             value: None,
             policy: None,
@@ -431,6 +449,13 @@ fn parse_event(
         || payload
             .as_deref()
             .is_some_and(|payload| payload_is_terminal(protocol, payload, value.as_ref()));
+    if let Some(opening) = opening
+        && has_non_comment_field
+    {
+        *opening &= !terminal
+            && (payload.is_none() || value.is_some())
+            && opening_event(protocol, declared_event, value.as_ref());
+    }
     let policy = value
         .as_ref()
         .filter(|_| meaningful)
@@ -448,6 +473,47 @@ fn parse_event(
         }),
         value,
     }
+}
+
+fn opening_event(
+    protocol: ProxyStreamProtocol,
+    declared: Option<&str>,
+    value: Option<&Value>,
+) -> bool {
+    if value.is_some_and(|v| !v.is_object()) {
+        return false;
+    }
+    let kind = value.and_then(|v| v.get("type"));
+    if kind.is_some_and(|v| !v.is_string() || declared.is_some_and(|name| v != name)) {
+        return false;
+    }
+    let name = declared.or_else(|| kind.and_then(Value::as_str));
+    match protocol {
+        ProxyStreamProtocol::OpenAiResponses => matches!(
+            name,
+            Some("response.created" | "response.in_progress" | "response.queued")
+        ),
+        ProxyStreamProtocol::AnthropicMessages => matches!(name, Some("message_start" | "ping")),
+        ProxyStreamProtocol::OpenAiChat if name.is_none() => value
+            .and_then(|v| v["choices"].as_array())
+            .is_some_and(|choices| !choices.is_empty() && choices.iter().all(opening_choice)),
+        _ => false,
+    }
+}
+
+fn opening_choice(choice: &Value) -> bool {
+    let Some(delta) = choice["delta"].as_object() else {
+        return false;
+    };
+    choice["finish_reason"].is_null()
+        && choice["error"].is_null()
+        && delta.iter().all(|(key, v)| match key.as_str() {
+            "role" => v.is_string(),
+            "content" | "reasoning_content" | "reasoning" | "refusal" => v.is_null() || v == "",
+            "tool_calls" => v.is_null() || v.as_array().is_some_and(Vec::is_empty),
+            "function_call" => v.is_null(),
+            _ => false,
+        })
 }
 
 pub(crate) fn terminal_status(
@@ -687,6 +753,14 @@ pub(crate) enum ProxyStreamFailure {
     IdleTimeout,
     HardLifetime,
     EventTooLarge,
+}
+
+pub(crate) fn no_answer(wait: std::time::Duration, language: Language) -> String {
+    let n = wait.as_secs_f64().ceil() as u64;
+    language.text(
+        format!("No answer after {n} seconds."),
+        format!("等了{n}秒，没有收到回答。"),
+    )
 }
 
 impl ProxyStreamFailure {

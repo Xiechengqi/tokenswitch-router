@@ -17,7 +17,13 @@ async fn occupied_by(
         statuses,
     )
     .await;
-    enable_outage(&f).await;
+    let permit = occupy_daily(&f, email).await;
+    tokio::time::pause();
+    (f, permit)
+}
+
+pub(super) async fn occupy_daily(f: &QueueFixture, email: &str) -> ShareConcurrencyPermit {
+    enable_outage(f).await;
     let grant = |email: &str, id: &str| {
         serde_json::json!({
             "email":email, "role":"shareto", "manager":"routerShareMarket", "entitlementId":id,
@@ -32,9 +38,7 @@ async fn occupied_by(
     f.state.store.conn.lock().await.execute(
         "UPDATE shares SET owner_email='seller@example.org',user_grants_json=?1,parallel_limit=1 WHERE share_id='queue-0'",
         crate::db::params![grants.to_string()]).unwrap();
-    let permit = f.occupy_share(SHARE, email).await;
-    tokio::time::pause();
-    (f, permit)
+    f.occupy_share(SHARE, email).await
 }
 
 async fn queued<'a>(

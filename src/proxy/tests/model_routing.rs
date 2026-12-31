@@ -21,6 +21,7 @@ mod request_body;
 mod responses;
 mod restart;
 mod share_refusals;
+mod stream_answers;
 mod token_counts;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
@@ -119,7 +120,25 @@ impl QueueFixture {
         primary: (HeaderMap, impl Into<Bytes>),
         backup: (HeaderMap, &'static str),
     ) -> Self {
-        let primary = (primary.0, primary.1.into());
+        let bytes = primary.1.into();
+        Self::with_body(
+            online,
+            statuses,
+            primary.0,
+            move || Body::from(bytes.clone()),
+            backup,
+        )
+        .await
+    }
+
+    async fn with_body(
+        online: [bool; 6],
+        statuses: [StatusCode; 6],
+        primary_headers: HeaderMap,
+        primary_body: impl Fn() -> Body + Send + Sync + 'static,
+        backup: (HeaderMap, &'static str),
+    ) -> Self {
+        let primary_body = Arc::new(primary_body);
         let backup = (backup.0, Bytes::from_static(backup.1.as_bytes()));
         let config = proxy_test_config("model-route-queue");
         let state = proxy_test_state(&config, Arc::new(ProxyRegistry::default()));
@@ -178,11 +197,13 @@ impl QueueFixture {
                 backup_headers_gate.clone()
             };
             let waiting = waiting.clone();
-            let (headers, response) = if index == 0 {
-                primary.clone()
+            let headers = if index == 0 {
+                primary_headers.clone()
             } else {
-                backup.clone()
+                backup.0.clone()
             };
+            let primary_body = primary_body.clone();
+            let backup_body = backup.1.clone();
             let seen = seen.clone();
             let upstream = axum::Router::new().fallback(any(move |req: Request| {
                 let count = count.clone();
@@ -191,7 +212,7 @@ impl QueueFixture {
                 let gate = gate.clone();
                 let waiting = waiting.clone();
                 let headers = headers.clone();
-                let response = response.clone();
+                let response = if index == 0 { primary_body() } else { Body::from(backup_body.clone()) };
                 async move {
                     {
                         let _active = waiting.acquire().await.unwrap();
@@ -274,7 +295,7 @@ impl QueueFixture {
                         ]);
                         return ([("content-type","text/event-stream")],Body::from_stream(chunks)).into_response();
                     }
-                    (status, headers, Body::from(response)).into_response()
+                    (status, headers, response).into_response()
                 }
             }));
             servers.push(tokio::spawn(async move {
