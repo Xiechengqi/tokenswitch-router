@@ -7,15 +7,19 @@ type Props = {
   children?: ReactNode;
   "aria-label"?: string;
   "aria-description"?: string;
+  "aria-expanded"?: boolean;
+  "aria-controls"?: string;
   tabIndex?: number;
   isDisabled?: boolean;
 };
 
 function part(tag: string): unknown {
-  const render = ({ children, "aria-label": label, "aria-description": description, tabIndex, isDisabled }: Props) =>
+  const render = ({ children, "aria-label": label, "aria-description": description, tabIndex, isDisabled, ...props }: Props) =>
     createElement(tag, {
       "aria-label": label,
       "aria-description": description,
+      "aria-expanded": props["aria-expanded"],
+      "aria-controls": props["aria-controls"],
       tabIndex,
       disabled: tag === "button" && isDisabled ? true : undefined,
     }, children);

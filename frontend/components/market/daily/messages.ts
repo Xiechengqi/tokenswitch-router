@@ -74,6 +74,33 @@ export function renewalSummary(plan: RenewalSummary | null | undefined, w: Words
   };
 }
 
+/** The short line and the full facts must agree on whether renewal is automatic. */
+export function nextPeriod(s: Subscription, w: Words, t: Translate, day: (ms: number) => string) {
+  const { nextDailyUsd: daily, nextPeriodDays: days, renewal } = s;
+  const date = s.periodEndMs ? day(s.periodEndMs) : "";
+  const ends = s.status === "closing" ? w("不再续订", "No renewal")
+    : daily === 0 ? w("不续订，到期结束", "Cancelled at period end")
+    : renewal?.declined ? w("卖家不再续订，到期结束", "The seller will not renew. The subscription will end.") : "";
+  if (ends) return { text: ends, summary: date ? w(`${date}，${ends}`, `${date} · ${ends}`) : ends };
+
+  // Prices lock three days before renewal. A rise needs consent even before it locks.
+  const dearer = !!renewal && !renewal.confirmed && renewal.rateMilli > (s.lockedRateMilli ?? renewal.rateMilli);
+  const confirmation = renewal?.needsConfirmation ? t("shareMarket.change.waiting")
+    : renewal?.termChanged || dearer ? t("shareMarket.term.ask")
+    : s.exit?.changes?.length && !renewal?.confirmed ? t("shareMarket.change.later") : "";
+  const amount = money(renewal?.amountUnits ?? 0);
+  return {
+    text: s.whole ? t("shareMarket.term.price", { days, amount }) : t("shareMarket.term.next", { daily, days, amount }),
+    hint: confirmation || t("shareMarket.term.renews"),
+    summary: !date ? "" : confirmation ? w(`${date}到期，${confirmation}`, `${date} · ${confirmation}`)
+      : !renewal ? w(`${date}到期`, `Ends ${date}`)
+      : s.status === "renewing" ? w(`${date}到期，待续 ${days} 天 ${amount}`, `Renewal due ${date} · ${days} days for ${amount}`)
+      : w(`${date}续 ${days} 天 ${amount}`, `Renews ${date} for ${days} days at ${amount}`),
+    shortfall: s.status === "active" && BigInt(renewal?.shortfallUnits ?? 0) > 0n ? w("余额不够", "Insufficient balance") : "",
+    dearer,
+  };
+}
+
 export function renewalPause(s: Subscription, w: Words, at: (ms: number) => string) {
   if (s.status !== "renewing" || !s.renewal) return;
   const { waitingReason, deadlineMs, shortfallUnits } = s.renewal;
