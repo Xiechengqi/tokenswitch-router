@@ -409,6 +409,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 业务事务先在同一 libSQL 事务内写入 `client_chat_system_outbox`,后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
 
+通知服务每分钟按 Client 和供应商账号检查近期使用或挂售的 Share，两个不同半小时格出现登录或凭据错误且其后没有成功，再等 10 分钟才通知主人。同一台 Client 的失效账号合并写入 `market_notification_outbox`，投递前再次核对，限流、额度不足和模型不存在都不会触发。
+
 平台钱包的充值、扣款、余额、Provider 供应商收入不进入公开聊天室,只写入私有的 `market_notification_outbox`(站内通知、邮件与 Telegram)。收款资料与付款凭证随旧商家直付一起退役，baseline 中的 `chat_public_payment_assets` 表不再被写入。后端禁止 API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥、SSH/lease 凭据和带凭据 query/fragment 的 URL 进入 outbox，前端渲染前再次过滤。系统消息不创建 `chat_email_events`,只有真人访客消息可触发 Owner 聊天提醒邮件。
 
 ---
@@ -554,6 +556,12 @@ Bark 绑定链路：`POST /v1/me/notifications/bark` 只接受管理员指定 Se
 - Share 沿用每 30 秒的路由检查，不增加请求。只统计 `probe_succeeded` 和 `public_path_failure` 识别的公网失败。有一次成功就算通，全部公网失败才算失败。没有结论时保留原状。Share 检查不提供 HTTP 状态码。
 - 成功记录按完整地址保存在数据目录的 `router-entry.json`，Share 用通配域名。首次成功写入，同一地址之后最多每天更新一次。先写临时文件再改名。损坏或超过 4 KiB 的记录按空记录处理。从未成功的地址只提示服务器可能访问不了自己的域名。
 - 启用指标后，各入口连续失败 3 次分别触发严重告警 `router_entry_unreachable`。只有新检查能推进计数。重启后没有结果、只有一两次失败或只成功一次时，`unavailable` 保留旧事故。连续成功 2 次直接关闭。恢复通知中的中断时长取 `details.outageSecs`，从首次失败算到连续成功的第一次。通知写明地址、起始时间、原因和排查建议，链接指向 `/metrics/?tab=router`。Telegram 和 Bark 都关闭时，「指标 → 告警」顶部提供两个渠道的设置链接。
+
+「指标 → 客户端」把可信心跳和控制台能否打开分开显示。管理快照的 `clockOffsetMs` 为 Client 相对 Router 的毫秒偏差，负值表示慢。绝对值达到 2 秒时在在线状态下提示自动校时。`entryFailingSince` 为这次连续失败开始的 Unix 秒数，满 10 分钟才显示时长。两个字段都可省略，不写入历史指标，也不提供给公开接口。
+
+- `client_entry_failing` 是站长的关注级告警。监控中的 Client 心跳为 `online` 且入口连续 10 分钟没有成功时，每个安装最多一条。沿用现有 Client Web 检查，`public_probe_failed_backend_reachable`、`probe_failure_confirmed`、`route_offline`、`route_reconnecting` 算失败。检查繁忙、路由更换、没有结论或公网请求未转发但直连成功，都不开始也不打断计时。
+- 失败开始时间和最近一次失败原因只存内存。重启后还没有读数、读取心跳失败或新失败不足 10 分钟时，原告警标为「暂时没有读数」。一次 `probe_succeeded` 即确认恢复。离线、下架或停止监控时关闭告警并注明不再跟踪。
+- `router_entry_unreachable` 开启时不新开单机告警。最多同时开 5 条，空位按持续失败时间从长到短补入，已有事故继续跟踪。告警正文只说明 Client 名称、持续时间及隧道或控制台问题，不包含邮箱、IP 或报错原文。此规则不改变心跳状态、市场健康判断或租用流程。
 
 「指标 → Router → 其他 Router」显示快照 `peers` 中各地址的最近检查结果。站长在「设置 → 运维告警 → 看着其他 Router」填入另一台 Router 的 HTTPS 地址，每行一个，保存后生效。默认不检查任何站点。允许内网地址和端口，去重后最多 10 个。两台 Router 互填就能互相看着。建议分开放在不同机房，两台同时停机时没人能发告警。
 

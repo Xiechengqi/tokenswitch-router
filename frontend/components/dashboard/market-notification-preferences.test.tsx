@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { interpolate, type AppLocale } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
 import type { MarketNotificationPreference as Preference } from "@/lib/market-wallet-api";
+import { marketWalletMessagesEn, marketWalletMessagesZh } from "@/lib/market-wallet-messages";
 import { groupPreferences, groupState, preferenceUpdates, savePreferences } from "@/lib/notification-preferences";
 import { MarketNotificationPreferencePanel, MarketNotificationPreferenceRows } from "./market-notification-preferences";
 import { EmailIssueNotice, TelegramBindingNotice } from "./notification-channel-notices";
@@ -103,7 +104,7 @@ function preference(eventKind: string, enabled = true): Preference {
 // The preferences response, independent of the UI's group definitions.
 const optional = [
   "market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched",
-  "market_sold", "seller_income_week", "market_maintenance", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting",
+  "share_account_failed", "market_sold", "seller_income_week", "market_maintenance", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting",
   "share_daily_failed", "share_daily_renewal", "share_daily_paused", "share_daily_ended",
   "share_daily_declined", "share_daily_exit_available", "share_daily_refunded", "share_daily_down",
   "share_daily_back", "share_daily_quota_low", "share_daily_quota_used", "share_daily_self_use",
@@ -129,12 +130,31 @@ const mandatory = [
   "usage_high", "secret_exposed", "login_password_changed",
 ].map((kind) => ({ ...preference(kind), mandatory: true }));
 const inAppOnly = ["share_daily_started", "share_daily_sold"].map((kind) => ({ ...preference(kind), inAppOnly: true }));
-const all = [...inAppOnly, ...optional, ...mandatory];
+const accountOk = { ...preference("share_account_ok"), inAppOnly: true };
+const all = [...inAppOnly, ...optional, ...mandatory, accountOk];
 
-test("the nine groups contain all 48 switches once and keep locked rows separate", () => {
+test("account failure has one external switch and recovery is bell-only in the outage group", () => {
+  const failed = preference("share_account_failed");
+  const { groups, always } = groupPreferences([failed, accountOk]);
+  assert.deepEqual(groups.map((g) => g.id), ["outage"]);
+  assert.deepEqual(groups[0].items, [failed]);
+  assert.deepEqual(groups[0].locked, [accountOk]);
+  assert.deepEqual(always, []);
+  assert.deepEqual(preferenceUpdates([failed, accountOk]), [{ eventKind: "share_account_failed", enabled: false }]);
+  for (const locale of ["zh-CN", "en"] as const) {
+    const html = renderPanel(locale, [failed, accountOk]);
+    assert.equal(html.match(/role="switch"/g)?.length, 2);
+    assert.ok(html.includes(locale === "zh-CN" ? "上游账号登录失效" : "Upstream account sign-in expired"));
+    assert.ok(html.includes(locale === "zh-CN" ? "上游账号已恢复" : "Upstream account works again"));
+    assert.ok(html.includes(locale === "zh-CN" ? "只在站内" : "In the bell only"));
+    assert.ok(html.includes(locale === "zh-CN" ? "关闭后不再发邮件和 Telegram。" : "Turning this group off stops email and Telegram."));
+  }
+});
+
+test("the nine groups contain all 49 switches once and keep locked rows separate", () => {
   const { groups, always } = groupPreferences(all);
   assert.deepEqual(groups.map(({ id, items }) => [id, items.length]), [
-    ["outage", 7], ["sales", 6], ["usage", 4], ["balance", 6], ["subscriptions", 9],
+    ["outage", 8], ["sales", 6], ["usage", 4], ["balance", 6], ["subscriptions", 9],
     ["client", 3], ["token_price", 2], ["listing", 7], ["requests", 4],
   ]);
   const kinds = (items: Preference[]) => items.map((item) => item.eventKind).sort();
@@ -153,7 +173,7 @@ test("the account and Share expiry reminder is a bilingual sales switch", () => 
   assert.ok(renderPanel("en", [reminder]).includes("Account or Share ending within 3 days while buyers are still covered"));
 });
 
-test("waiting orders have a bilingual seller switch among the 48 optional notices", () => {
+test("waiting orders have a bilingual seller switch among the 49 optional notices", () => {
   const reminder = preference("share_daily_order_waiting");
   const { groups } = groupPreferences([reminder]);
   assert.equal(groups[0].id, "sales");
@@ -161,15 +181,15 @@ test("waiting orders have a bilingual seller switch among the 48 optional notice
   assert.deepEqual(groups[0].items, [reminder]);
   for (const locale of ["zh-CN", "en"] as const) {
     const html = renderPanel(locale, optional);
-    assert.equal(html.match(/role="switch"/g)?.length, 9 + 48);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 49);
     assert.ok(html.includes(locale === "zh-CN" ? "有订单在等你恢复" : "Orders are waiting for your Share"));
   }
 });
 
-test("failed orders are one of 48 optional switches and belong to seller notices in both languages", () => {
+test("failed orders are one of 49 optional switches and belong to seller notices in both languages", () => {
   const reminder = preference("share_daily_order_failed");
   const { groups } = groupPreferences(optional);
-  assert.equal(groups.flatMap((g) => g.items).length, 48);
+  assert.equal(groups.flatMap((g) => g.items).length, 49);
   const sales = groups.find((g) => g.id === "sales")!;
   assert.equal(sales.bell, false);
   assert.ok(sales.items.some((item) => item.eventKind === reminder.eventKind));
@@ -241,7 +261,7 @@ test("both locales explain the two bell behaviors and show every preference unde
     const zh = locale === "zh-CN";
     const html = renderPanel(locale, all);
     assert.equal(html.match(/aria-expanded="false"/g)?.length, 10);
-    assert.equal(html.match(/role="switch"/g)?.length, 9 + 48);
+    assert.equal(html.match(/role="switch"/g)?.length, 9 + 49);
     for (const button of html.match(/<button[^>]*>.*?<\/button>/g) ?? []) {
       assert.doesNotMatch(button, /<input/);
       const id = button.match(/aria-controls="([^"]+)"/)?.[1];
@@ -250,11 +270,16 @@ test("both locales explain the two bell behaviors and show every preference unde
     for (const { eventKind } of optional) assert.ok(html.includes(`id="market-notification-pref-${eventKind}"`));
     assert.ok(html.includes(zh ? "关闭后不再发邮件和 Telegram，铃铛里还会有。" : "Turning one off stops email and Telegram. It still appears in the bell."));
     const exception = zh ? "关闭后铃铛里也没有。" : "Turning it off removes it from the bell too.";
-    assert.equal(html.split(exception).length - 1, 2);
-    for (const id of ["outage", "sales"] as const) {
-      const description = messages[locale][`marketNotifications.group.${id}.description`];
-      assert.ok(html.includes(description + (zh ? "" : " ") + exception));
-    }
+    assert.equal(html.split(exception).length - 1, 1);
+    const sales = messages[locale]["marketNotifications.group.sales.description"];
+    assert.ok(html.includes(sales + (zh ? "" : " ") + exception));
+    const description = messages[locale]["marketNotifications.group.outage.description"];
+    const outageBell = zh
+      ? "{description}关闭后不再发邮件和 Telegram。账号失效和恢复还会留在铃铛里，其他的铃铛里也没有。"
+      : "{description} Turning this group off stops email and Telegram. Account failures and recoveries stay in the bell; the others do not.";
+    const wallet = zh ? marketWalletMessagesZh : marketWalletMessagesEn;
+    assert.equal(wallet["marketNotifications.outageBell"], outageBell);
+    assert.ok(html.includes(outageBell.replace("{description}", description)));
     const outage = html.split('id="market-notification-group-outage"')[1].split("<ul")[0];
     assert.ok(outage.includes(zh ? "关掉停服，就收不到对应的恢复；计划维护里也不再列出它。"
       : "Turning off an outage notice also stops its recovery notice, and planned maintenance no longer lists it."));
@@ -292,7 +317,7 @@ test("group controls reflect mixed, all-on, all-off and saving states in both la
     assert.ok(extra.includes('id="market-notification-pref-future_notice"'));
     const saving = renderPanel(locale, optional, "token_price_up");
     const switches = saving.match(/<input\b[^>]*>/g) ?? [];
-    assert.equal(switches.length, 9 + 48);
+    assert.equal(switches.length, 9 + 49);
     for (const control of switches) assert.match(control, /aria-disabled="true"/);
     // A natively disabled control would lose keyboard focus in the middle of a save.
     assert.doesNotMatch(saving, / disabled=""/);

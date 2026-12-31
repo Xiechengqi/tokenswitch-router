@@ -16,6 +16,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
+        "share_account_failed" => Some("share_account_failed"),
         "owner_alert" => Some("owner_alert"),
         "refund_status" => None,
         "share_pool_reached" | "share_pool_failed" => Some("share_pool_notice"),
@@ -316,6 +317,7 @@ fn prepare_in_tx(
     if let Some(ids) = envelope
         .get("outageIds")
         .or_else(|| envelope.get("listingIds"))
+        .or_else(|| envelope.get("accountShares"))
     {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
@@ -788,6 +790,17 @@ pub(super) async fn deliver(
                         &time,
                     );
                 }
+                if purpose == "share_account_failed" {
+                    let Some(live) = share_account::current_tx(&conn, item, &time)? else {
+                        return Ok(false);
+                    };
+                    if recipient_tx(&conn, item)? != recipient {
+                        return Ok(false);
+                    }
+                    envelope["accountShares"] = live.clone();
+                    content.payload = live;
+                    return Ok(true);
+                }
                 if item.event_kind == "token_source_expiring" {
                     return refresh_expiry_tx(&conn, &mut content);
                 }
@@ -864,6 +877,12 @@ pub(super) async fn deliver(
                         envelope["subject"] = subject.into();
                         envelope["html"] = html.into();
                         envelope["text"] = text.into();
+                    } else if purpose == "share_account_failed" {
+                        let notice = market_copy::account_push(&content, &dashboard)
+                            .ok_or_else(|| failure("invalid Share account notice", false, None))?;
+                        envelope["text"] = notice.text(false).into();
+                        envelope["button"] = notice.cta.into();
+                        envelope["url"] = json!(notice.url);
                     } else {
                         envelope["text"] = super::render(&content, &dashboard).1.into();
                         if let Some(action) = super::daily_action(&content)

@@ -7793,7 +7793,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             path_and_query: signed_path_and_query,
             body_sha256: crate::ingress_context::body_sha256_hex(&body),
             signature_version: crate::ingress_context::SIGNATURE_VERSION,
-            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            issued_at_ms: state.store.client_clock.issued_at_ms(installation_id),
         };
         if let Some(turn) = parts.extensions.get::<responses_ws::Turn>() {
             turn.bind(&route, &mut ingress);
@@ -10935,7 +10935,16 @@ fn ingress_rejection_response(
         crate::ingress_context::INTERNAL_INGRESS_SERVER_TIME_MS_HEADER,
     );
     let is_freshness = matches!(reason.as_str(), "expired" | "future_timestamp");
-    if state.clock_health.record_ingress_rejection(&reason) {
+    if let Some(id) = route.installation_id() {
+        state
+            .store
+            .client_clock
+            .record_rejection(id, &reason, server_time_ms);
+    }
+    if state
+        .clock_health
+        .record_ingress_rejection(route.installation_id().unwrap_or("-"), &reason)
+    {
         warn!(
             ingress_error = %reason,
             ingress_age_ms = ?age_ms,
@@ -11120,7 +11129,7 @@ async fn with_signed_ingress_context(
             method: method.as_str().to_string(),
             path_and_query,
             body_sha256: crate::ingress_context::body_sha256_hex(body),
-            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            issued_at_ms: state.store.client_clock.issued_at_ms(installation_id),
         },
         &control_secret,
     )
@@ -11173,7 +11182,8 @@ fn classify_share_request_as_health_check(is_share_router_probe: bool) -> bool {
 }
 
 fn is_internal_share_context_header(name: &str) -> bool {
-    name.starts_with("x-ctl-")
+    name.starts_with("x-tokenswitch-internal-")
+        || name.starts_with("x-ctl-")
         || name.starts_with("x-cc-gateway-")
         || matches!(
             name,
@@ -12177,6 +12187,7 @@ pub(crate) mod tests {
 
     use super::*;
 
+    mod client_clock;
     mod client_web_login;
     mod lifecycle_ops;
     pub(crate) mod model_routing;
