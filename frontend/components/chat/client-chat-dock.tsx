@@ -11,19 +11,11 @@ import { ClientChatRoomList } from "@/components/chat/client-chat-room-list";
 import { ClientChatRoomPanel } from "@/components/chat/client-chat-room-panel";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import {
-  CONSOLE_DOCK_RESERVED_HEIGHT,
+  CONSOLE_DOCK_HEIGHT,
   useClientConsole,
 } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { ClientChatRoom } from "@/lib/types";
-
-const CHAT_DOCK_BASE_BOTTOM = 80;
-const CHAT_DOCK_CONSOLE_GAP = 12;
-
-function useChatDockBottom() {
-  const { dockVisible } = useClientConsole();
-  return dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + CHAT_DOCK_CONSOLE_GAP : CHAT_DOCK_BASE_BOTTOM;
-}
 
 export function ClientChatDock({
   opening,
@@ -66,7 +58,8 @@ export function ClientChatDock({
 }) {
   const { t } = useLocaleText();
   const { data, stale } = useDashboardData();
-  const dockBottom = useChatDockBottom();
+  const { dockVisible } = useClientConsole();
+  const clearance = dockVisible ? CONSOLE_DOCK_HEIGHT + 12 : 0;
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   // A snapshot kept from an earlier Clients visit would show frozen status.
   const selectedClient = selectedRoom && !stale
@@ -79,7 +72,6 @@ export function ClientChatDock({
     const handlePointer = (event: PointerEvent) => {
       if (!(event.target instanceof Element) || panelRef.current?.contains(event.target)) return;
       if (event.target.closest("[role='dialog']") || event.target.closest("[data-rac]")) return;
-      if (event.target.closest("[data-client-chat-dock]")) return;
       onMinimize();
     };
     const handleKey = (event: KeyboardEvent) => {
@@ -101,8 +93,8 @@ export function ClientChatDock({
       tabIndex={-1}
       aria-modal="true"
       aria-labelledby="client-chat-title"
-      className="fixed right-2 bottom-0 left-2 z-[60] flex h-[min(640px,calc(100dvh-72px))] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl focus-visible:outline-offset-[-2px] lg:right-5 lg:bottom-[var(--chat-bottom)] lg:left-auto lg:z-40 lg:h-[min(640px,calc(100vh-6rem))] lg:w-[min(420px,calc(100vw-2rem))] lg:pb-0"
-      style={{ "--chat-bottom": `${dockBottom}px` } as React.CSSProperties}
+      className="fixed right-2 bottom-0 left-2 z-[60] flex h-[min(640px,calc(100dvh-72px))] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl focus-visible:outline-offset-[-2px] lg:right-5 lg:bottom-[var(--chat-bottom)] lg:left-auto lg:z-40 lg:h-[min(640px,calc(100dvh-var(--chat-bottom)-1rem))] lg:w-[min(420px,calc(100vw-2rem))] lg:pb-0"
+      style={{ "--chat-bottom": `max(var(--app-footer-h, 0px) + 12px, var(--console-dock-inset) + ${clearance}px)` } as React.CSSProperties}
       data-client-chat-dock
     >
       {selectedRoom ? (

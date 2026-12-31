@@ -3,12 +3,10 @@
 import { Badge } from "@heroui/react";
 import { Loader2, MessageCircle } from "lucide-react";
 import * as React from "react";
-import { createPortal } from "react-dom";
 import {
   CLOSED_POLL_MS,
   CHAT_REMINDERS_MUTED_KEY,
   LIST_POLL_MS,
-  chatButtonPosition,
   clearRecentChatLocalCache,
   readAnonymousVisits,
   sortRooms,
@@ -16,7 +14,6 @@ import {
   upsertAnonymousVisit,
 } from "@/components/chat/client-chat-helpers";
 import { useAuth } from "@/components/auth/auth-provider";
-import { CONSOLE_DOCK_RESERVED_HEIGHT, useClientConsole } from "@/components/dashboard/client-console/client-console-manager";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { lazyModule } from "@/components/common/lazy-module";
 import type { ClientChatDock as ClientChatDockComponent } from "@/components/chat/client-chat-dock";
@@ -40,6 +37,11 @@ type ClientChatContextValue = {
   openChat: (installationId: string) => Promise<void>;
   openClientChat: (installationId: string) => Promise<void>;
   unreadByInstallation: Map<string, number>;
+  open: boolean;
+  opening: boolean;
+  unread: number;
+  openChats: () => void;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
 };
 
 const ClientChatContext = React.createContext<ClientChatContextValue | null>(null);
@@ -219,7 +221,16 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
     window.history.replaceState(window.history.state, "", url);
   }, []);
 
-  const handleFabClick = React.useCallback(() => {
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const restoreFocus = React.useRef(false);
+  React.useEffect(() => {
+    if (open || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    triggerRef.current?.focus();
+  }, [open]);
+
+  const openChats = React.useCallback(() => {
+    restoreFocus.current = true;
     if (selectedRoom) {
       setOpen(true);
       return;
@@ -285,20 +296,18 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
       openChat: openClientChat,
       openClientChat,
       unreadByInstallation,
+      open,
+      opening,
+      unread: showUnreadReminders ? totalUnread : 0,
+      openChats,
+      triggerRef,
     }),
-    [openClientChat, unreadByInstallation],
+    [openClientChat, unreadByInstallation, open, opening, showUnreadReminders, totalUnread, openChats],
   );
 
   return (
     <ClientChatContext.Provider value={context}>
       {children}
-      <ChatButtons
-        open={open}
-        opening={opening}
-        totalUnread={totalUnread}
-        showUnreadReminders={showUnreadReminders}
-        onClick={handleFabClick}
-      />
       {open ? (
         <LazyClientChatDock
           opening={opening}
@@ -325,73 +334,28 @@ export function ClientChatProvider({ children }: { children: React.ReactNode }) 
   );
 }
 
-function ChatButtons({ open, opening, totalUnread, showUnreadReminders, onClick }: {
-  open: boolean;
-  opening: boolean;
-  totalUnread: number;
-  showUnreadReminders: boolean;
-  onClick: () => void;
-}) {
+export function ClientChatTrigger() {
+  const chat = React.useContext(ClientChatContext);
   const { t } = useLocaleText();
-  const { dockVisible } = useClientConsole();
-  const dockBottom = dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + 12 : 80;
-  const [slot, setSlot] = React.useState<HTMLElement | null>(null);
-  const header = React.useRef<HTMLButtonElement>(null);
-  const floating = React.useRef<HTMLButtonElement>(null);
-  const restoreFocus = React.useRef(false);
-
-  React.useLayoutEffect(() => { setSlot(document.getElementById("client-chat-slot")); }, []);
-  React.useEffect(() => {
-    if (open || !restoreFocus.current) return;
-    restoreFocus.current = false;
-    // The viewport may have crossed lg while the panel was open.
-    const button = header.current?.getClientRects().length ? header.current : floating.current;
-    button?.focus();
-  }, [open]);
-
-  if (open) return null;
-
-  const unread = showUnreadReminders && totalUnread > 0;
-  const unreadLabel = t("chat.unread", { count: totalUnread });
-  const count = totalUnread > 99 ? "99+" : totalUnread;
-  function trigger(place: "header" | "floating") {
-    const mobile = place === "header";
-    const button = (
-      <button
-        ref={mobile ? header : floating}
-        type="button"
-        onClick={() => { restoreFocus.current = true; onClick(); }}
-        aria-label={t("chat.open")}
-        aria-describedby={mobile && unread ? "header-chat-unread" : undefined}
-        className={mobile
-          ? "inline-flex size-11 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
-          : "flex h-11 w-11 items-center justify-center rounded-full border border-white/60 bg-white/85 text-slate-600 shadow-lg backdrop-blur-md transition hover:border-primary/30 hover:text-primary"}
-      >
-        {opening ? <Loader2 className="h-[18px] w-[18px] animate-spin" /> : <MessageCircle className="h-[18px] w-[18px]" />}
-      </button>
-    );
-    return (
-      <div className={chatButtonPosition(place)} data-client-chat-dock
-        style={mobile ? undefined : { bottom: `calc(${dockBottom}px + var(--page-bottom-bar-h, 0px))` }}>
-        {!unread ? button : mobile ? (
-          <Badge.Anchor>
-            {button}
-            <Badge id="header-chat-unread" color="danger" size="sm" aria-label={unreadLabel} className="pointer-events-none top-1 right-1">{count}</Badge>
-          </Badge.Anchor>
-        ) : (
-          <Badge color="danger" aria-label={unreadLabel}>
-            <Badge.Anchor>{button}</Badge.Anchor>
-            <Badge.Label>{count}</Badge.Label>
-          </Badge>
-        )}
-      </div>
-    );
-  }
+  if (!chat || chat.open) return null;
+  const { opening, unread, openChats, triggerRef } = chat;
   return (
-    <>
-      {slot && createPortal(trigger("header"), slot)}
-      {trigger("floating")}
-    </>
+    <button
+      ref={triggerRef}
+      type="button"
+      onClick={openChats}
+      aria-label={t("chat.open")}
+      aria-haspopup="dialog"
+      aria-describedby={unread > 0 ? "header-chat-unread" : undefined}
+      className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
+    >
+      {opening ? <Loader2 className="size-[18px] animate-spin" /> : <MessageCircle className="size-[18px]" />}
+      {unread > 0 && (
+        <Badge id="header-chat-unread" color="danger" size="sm" aria-label={t("chat.unread", { count: unread })} className="pointer-events-none top-1 right-1">
+          {unread > 99 ? "99+" : unread}
+        </Badge>
+      )}
+    </button>
   );
 }
 

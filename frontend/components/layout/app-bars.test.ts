@@ -1,16 +1,25 @@
+import "@/lib/heroui-test-stub";
+import "@/lib/i18n-all";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chatButtonPosition } from "../chat/client-chat-helpers";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { AuthProvider } from "@/components/auth/auth-provider";
+import { ClientChatProvider, ClientChatTrigger } from "@/components/chat/client-chat";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { stickyHeight, topbarPosition } from "./app-bars";
 
-test("the chat trigger switches from the header to the floating button at lg", () => {
-  const header = chatButtonPosition("header").split(" ");
-  const floating = chatButtonPosition("floating").split(" ");
-  assert.ok(header.includes("flex") && header.includes("size-11"));
-  assert.ok(!header.includes("fixed") && !header.includes("hidden"));
-  assert.ok(floating.includes("fixed") && floating.includes("hidden"));
-  assert.deepEqual(header.filter(c => c.startsWith("lg:")), ["lg:hidden"]);
-  assert.deepEqual(floating.filter(c => c.startsWith("lg:")), ["lg:block"]);
+test("only pages with chat render one header trigger at every width", () => {
+  const render = (children: ReactNode) => renderToStaticMarkup(
+    createElement(LocaleProvider, { children: createElement(AuthProvider, { children }) }),
+  );
+  const trigger = createElement(ClientChatTrigger);
+  assert.equal(render(trigger), "");
+  const html = render(createElement(ClientChatProvider, { children: trigger }));
+  assert.equal(html.match(/<button\b/g)?.length, 1);
+  assert.match(html, /aria-label="Open chats"/);
+  assert.match(html, /class="[^"]*size-11/);
+  assert.doesNotMatch(html, /class="[^"]*\b(fixed|hidden|lg:)/);
 });
 
 test("a footer in the document flow reserves no space, even if it wraps", () => {

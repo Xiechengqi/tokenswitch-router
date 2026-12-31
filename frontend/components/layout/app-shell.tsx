@@ -11,6 +11,7 @@ import { useBrowserAccounts, type AccountControls } from "@/components/auth/use-
 import { useLoginContextKey } from "@/lib/use-login-context";
 import type { LoginDialog as LoginDialogComponent } from "@/components/auth/login-dialog";
 import { useAuth } from "@/components/auth/auth-provider";
+import { ClientChatTrigger } from "@/components/chat/client-chat";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ACCOUNT_NAV_ITEMS, pendingBadgeLabel } from "@/components/dashboard/account-nav-items";
 import type { NotificationsBell as NotificationsBellComponent } from "@/components/dashboard/notifications-bell";
@@ -415,13 +416,13 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   return (
     <>
       {/*
-        Topbar: brand | section tabs | notifications, balance and avatar.
+        Topbar: brand | section tabs | chat, notifications, balance and avatar.
         The outer columns share the leftover width equally, so the tabs sit in
         the true center on xl. Below xl the tabs take their own scrolling row.
         Region, language and currency live in the footer (and the avatar menu).
       */}
       <div ref={headerRef} className={cn("sticky z-40 bg-background/85 backdrop-blur-md", topbarPosition(showDashboardNav))}>
-        <header className={cn("mx-auto w-[calc(100%-2rem)] max-w-7xl", showDashboardNav ? "app-header-tabs pt-3 pb-2 xl:py-3.5" : "py-3.5")}>
+        <header onFocusCapture={showDashboardNav ? revealHeader : undefined} className={cn("mx-auto w-[calc(100%-2rem)] max-w-7xl", showDashboardNav ? "app-header-tabs pt-3 pb-2 xl:py-3.5" : "py-3.5")}>
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-4 sm:gap-x-3 xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
           <Link
             href="/"
@@ -438,8 +439,8 @@ function Topbar({ active }: { active: DashboardShellActive }) {
             </div>
           ) : null}
 
-          <div className="col-start-2 row-start-1 flex min-w-0 flex-nowrap items-center justify-end gap-0.5 justify-self-end sm:gap-1.5 xl:col-start-3">
-            {showDashboardNav ? <div id="client-chat-slot" className="contents" /> : null}
+          <div className="col-start-2 row-start-1 flex min-w-0 flex-nowrap items-center justify-end gap-0.5 justify-self-end sm:gap-1.5 xl:col-start-3 xl:max-w-full">
+            <ClientChatTrigger />
             {authed ? <LazyNotificationsBell key={session?.user?.id || displayEmail} /> : null}
             <NavbarWalletBalance />
             {authed ? (
@@ -485,23 +486,25 @@ function Topbar({ active }: { active: DashboardShellActive }) {
 const ADMIN_PAGES: readonly DashboardShellActive[] = ["settings", "operations", "metrics"];
 
 // A sticky row can stay above the viewport even after native focus scrolling.
-// Capture on the shell so the chat button portalled into the row is included.
 function revealHeader({ target }: React.FocusEvent) {
-  if (target.matches(":focus-visible") && target.closest(".app-header-tabs") && target.getBoundingClientRect().top < 0) {
+  if (target.matches(":focus-visible") && target.getBoundingClientRect().top < 0) {
     window.scrollTo(0, 0);
   }
 }
 
 export function AppShell({
   active,
+  providers,
   children,
 }: {
   active: DashboardShellActive;
+  providers?: React.ComponentType<{ children: React.ReactNode }>;
   children: React.ReactNode;
 }) {
   const { t } = useLocaleText();
   const dashboardDataEnabled = active === "clients";
   const login = useLoginContextKey();
+  const Providers = providers ?? React.Fragment;
   return (
     <DashboardDataProvider enabled={dashboardDataEnabled}>
       <MarketWalletBalanceProvider>
@@ -511,17 +514,14 @@ export function AppShell({
         >
           {t("common.skipToContent")}
         </a>
-        <div className="flex min-h-dvh min-w-0 flex-col" onFocusCapture={revealHeader}>
-          <Topbar active={active} />
-          <div
-            key={login}
-            id="main-content"
-            tabIndex={-1}
-            className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5 [--console-dock-inset:env(safe-area-inset-bottom,0px)] lg:[--console-dock-inset:80px]"
-          >
-            <LazyShareRentalReminders />
-            {children}
-          </div>
+        <div className="flex min-h-dvh min-w-0 flex-col [--console-dock-inset:env(safe-area-inset-bottom,0px)] lg:[--console-dock-inset:80px]">
+          <Providers key={providers && login}>
+            <Topbar active={active} />
+            <div key={login} id="main-content" tabIndex={-1} className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5">
+              <LazyShareRentalReminders />
+              {children}
+            </div>
+          </Providers>
           <AppFooter showPresence={!ADMIN_PAGES.includes(active)} />
         </div>
         <LazyAnnouncementDialog />

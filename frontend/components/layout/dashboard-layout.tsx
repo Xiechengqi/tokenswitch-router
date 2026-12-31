@@ -9,9 +9,8 @@ import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { DashboardViewStateProvider } from "@/components/dashboard/dashboard-view-state";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 
-export function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const { data, stale, error, loading, refreshing } = useDashboardData();
-  const { t } = useLocaleText();
+export function DashboardProviders({ children }: { children: React.ReactNode }) {
+  const { data, stale } = useDashboardData();
   // Focus and verification decide that a target is gone when it is missing
   // from the snapshot, so they wait for a re-read rather than trust one kept
   // from an earlier visit.
@@ -22,18 +21,26 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
       <DashboardViewStateProvider>
         <OperationVerificationProvider data={verifiedData}>
           <ClientConsoleManagerProvider>
-            <ClientChatProvider>
-              <div className="flex flex-1 flex-col" aria-busy={loading || refreshing}>
-                <div className="sr-only" role="status" aria-live="polite">
-                  {loading ? t("common.loading") : error}
-                </div>
-                <div className="flex-1">{children}</div>
-              </div>
-              <ClientConsoleSurfaces />
-            </ClientChatProvider>
+            <ClientChatProvider>{children}</ClientChatProvider>
           </ClientConsoleManagerProvider>
         </OperationVerificationProvider>
       </DashboardViewStateProvider>
     </DashboardFocusProvider>
+  );
+}
+
+export function DashboardLayout({ children }: { children: React.ReactNode }) {
+  const { error, loading, refreshing } = useDashboardData();
+  const { t } = useLocaleText();
+  return (
+    <>
+      <div className="flex flex-1 flex-col" aria-busy={loading || refreshing}>
+        <div className="sr-only" role="status" aria-live="polite">
+          {loading ? t("common.loading") : error}
+        </div>
+        <div className="flex-1">{children}</div>
+      </div>
+      <ClientConsoleSurfaces />
+    </>
   );
 }

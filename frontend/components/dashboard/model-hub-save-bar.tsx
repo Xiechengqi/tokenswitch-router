@@ -28,29 +28,6 @@ export function routingEditText(edit: RoutingEdit, protocol: string, shareName: 
   return { place: `${place} › ${model}`, text };
 }
 
-/** Publishes the bar's height while it is wide enough to reach the chat
- * button, which reads it and moves out of the way. */
-function useBottomBarHeightVar(ref: React.RefObject<HTMLElement | null>) {
-  React.useEffect(() => {
-    const node = ref.current;
-    if (!node) return;
-    const root = document.documentElement;
-    const publish = () => {
-      const reaches = window.innerWidth - node.getBoundingClientRect().right < 72;
-      root.style.setProperty("--page-bottom-bar-h", reaches ? `${node.offsetHeight + 28}px` : "0px");
-    };
-    publish();
-    const observer = new ResizeObserver(publish);
-    observer.observe(node);
-    window.addEventListener("resize", publish);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", publish);
-      root.style.removeProperty("--page-bottom-bar-h");
-    };
-  }, [ref]);
-}
-
 export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protocolLabel, shareName, onUndo, onUndoAll, onSave, onFix, onReload }: {
   edits: RoutingEdit[]; problem: RoutingProblem | null; error: string; conflict: boolean; busy: boolean;
   protocolLabel: (app: RoutingEdit["app"]) => string; shareName: (id: string) => string;
@@ -59,11 +36,9 @@ export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protoco
   const { t } = useLocaleText();
   const [open, setOpen] = React.useState(false);
   const listId = React.useId();
-  const bar = React.useRef<HTMLElement>(null);
-  useBottomBarHeightVar(bar);
   return (
     <div className="pointer-events-none app-bottom-bar fixed inset-x-0 lg:bottom-[calc(var(--app-footer-h,0px)+0.75rem)] z-30 flex justify-center px-4">
-      <section ref={bar} aria-label={t("gateway.save.title", { count: edits.length })}
+      <section aria-label={t("gateway.save.title", { count: edits.length })}
         className="pointer-events-auto w-full max-w-3xl overflow-hidden rounded-xl border border-slate-300 bg-white shadow-xl">
         {conflict ? <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
           <span className="min-w-0 flex-1 basis-56">{t("modelHub.remoteChanged")}</span>

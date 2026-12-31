@@ -260,7 +260,7 @@ export function Shop({
   };
   const remind = <AlertButton market="share" criteria={criteria()} alerts={alerts} />;
   const accountAction = (item: Item) => item.own ? (
-    <span className={sub}>{w("你的商品", "Yours")}</span>
+    <span className={cn(sub, "lg:justify-self-end")}>{w("你的商品", "Yours")}</span>
   ) : item.subscriptionId ? (
     <Button size="sm" variant="outline" className={ACTION} onPress={() => openMine(item.subscriptionId!)}>{w("已订阅", "Subscribed")}</Button>
   ) : null;

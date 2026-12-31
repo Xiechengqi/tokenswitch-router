@@ -3,7 +3,7 @@
 import { usePathname } from "next/navigation";
 import * as React from "react";
 import { AppShell } from "@/components/layout/app-shell";
-import { DashboardLayout } from "@/components/layout/dashboard-layout";
+import { DashboardLayout, DashboardProviders } from "@/components/layout/dashboard-layout";
 import { RootPage } from "@/components/root-page";
 import { pathnameForDashboardShell } from "@/lib/dashboard-nav";
 
@@ -23,7 +23,7 @@ export function DashboardRouteLayout({ children }: { children: React.ReactNode }
 
   return (
     <RootPage>
-      <AppShell active={active}>
+      <AppShell active={active} providers={DashboardProviders}>
         <DashboardLayout>{children}</DashboardLayout>
       </AppShell>
     </RootPage>
