@@ -596,7 +596,7 @@ fn reason(error: &AppError) -> &'static str {
     match error.code() {
         Some("token_market_key_limit") => KEY_LIMIT,
         Some("token_market_balance_low") => BALANCE,
-        Some("model_not_found") => NO_MODEL,
+        Some("model_not_found" | "api_not_supported") => NO_MODEL,
         Some("model_temporarily_unavailable") if matches!(error, AppError::Coded { details, .. } if details["reason"] == "supplier_scope") => {
             SUPPLIER_SCOPE
         }
@@ -711,6 +711,22 @@ pub(super) async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_model_and_unsupported_api_keep_the_same_share_explanation() {
+        for code in ["model_not_found", "api_not_supported"] {
+            let error = AppError::coded_bad_request(code, "market details", serde_json::json!({}));
+            let why = reason(&error);
+            assert_eq!(
+                why,
+                "This model is not sold on the Token Market for this API."
+            );
+            assert_eq!(
+                chinese_reason(why),
+                "按量续用没有接上：Token 市场没有人用这个接口卖这个模型"
+            );
+        }
+    }
 
     #[test]
     fn only_a_supplier_scope_refusal_names_the_key() {

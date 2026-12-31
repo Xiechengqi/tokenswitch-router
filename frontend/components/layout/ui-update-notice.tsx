@@ -46,7 +46,7 @@ export function UiUpdateNotice() {
 
   if (!stale) return null;
   return (
-    <div className="fixed inset-x-0 bottom-0 z-[80] px-3 pb-3" role="status">
+    <div className="fixed inset-x-0 bottom-[calc(var(--app-footer-h,0px)+env(safe-area-inset-bottom))] lg:bottom-0 z-[80] px-3 pb-3" role="status">
       <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-3 text-sm shadow-lg">
         <p>{t("common.uiUpdated")}</p>
         <button

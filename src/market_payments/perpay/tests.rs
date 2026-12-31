@@ -236,6 +236,40 @@ fn correction_without_a_perpay_row_passes_the_existing_finance_audit() {
 }
 
 #[test]
+fn perpay_can_quote_prepare_retry_and_credit_once_during_review() {
+    for code in ["wallet_projection_mismatch", "token_order_orphan_journal"] {
+        let (c, rt, cl) = fixture();
+        let session = crate::market_finance_auth::test_session(&c, "buyer");
+        crate::market_reconcile::case_tx(&c, code, "test", "buyer", &now()).unwrap();
+        let o = start(&c, &rt, "buyer");
+        let eligible =
+            || orders::retry_eligible_tx(&c, &o.id, cl.revision, Some(&session.email)).unwrap();
+        assert!(eligible());
+        c.execute("UPDATE market_finance_control SET new_topups_paused=1", [])
+            .unwrap();
+        assert!(!eligible());
+        let quote = quotes::quote_tx(
+            &c,
+            "buyer",
+            true,
+            quotes::QuoteRequest {
+                channel_id: cl.channel.clone(),
+                amount_minor: 1000,
+                token_id: None,
+            },
+            Utc::now(),
+        );
+        assert_eq!(quote.err().unwrap().code(), Some("MARKET_TOPUP_PAUSED"));
+        let mut v = open(&o);
+        paid(&mut v, 7200, "INFERRED");
+        assert!(observe(&c, &o, &cl, &v));
+        assert!(observe(&c, &o, &cl, &v));
+        assert_eq!(balance(&c, &o.user), 950 * 86400);
+        crate::market_wallet::reconcile_wallet_tx(&c, "buyer").unwrap();
+    }
+}
+
+#[test]
 fn signed_notification_before_create_response_credits_once_and_dispute_never_debits() {
     let (c, rt, cl) = fixture();
     let o = start(&c, &rt, "buyer");
@@ -1196,7 +1230,7 @@ fn concurrent_received_submissions_post_once() {
 }
 
 #[test]
-fn payment_comparison_is_read_only_and_cannot_override_a_hold() {
+fn payment_comparison_is_read_only_and_cannot_override_risk_during_review() {
     let (c, rt, cl) = fixture();
     let o = start(&c, &rt, "buyer");
     let mut v = open(&o);
@@ -1219,12 +1253,18 @@ fn payment_comparison_is_read_only_and_cannot_override_a_hold() {
     assert_eq!(submit(&c, &o, &v, received(&v)).unwrap()["blocked"], true);
     open_reconciliation_case_tx(&c, "wallet_projection_mismatch", "wallet", &o.user, &now())
         .unwrap();
-    assert_eq!(compare()["receivedBlock"], "frozen");
-    assert!(crate::market_reconcile::is_finance_hold(
-        &submit(&c, &o, &v, received(&v)).unwrap_err()
-    ));
+    assert_eq!(compare()["receivedBlock"], "risk");
+    assert_eq!(submit(&c, &o, &v, received(&v)).unwrap()["blocked"], true);
     assert_eq!(balance(&c, &o.user), 0);
     assert!(!owner_payment_resolved_tx(&c, &o.id).unwrap());
+    c.execute(
+        "UPDATE market_financial_risk_policy SET topup_circuit_open=0",
+        [],
+    )
+    .unwrap();
+    assert!(compare()["receivedBlock"].is_null());
+    submit(&c, &o, &v, received(&v)).unwrap();
+    assert!(balance(&c, &o.user) > 0);
 }
 
 #[test]

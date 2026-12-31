@@ -8,7 +8,10 @@ test("Alipay payment choices use the verified amounts and show why credit is una
   const preview = { receivedBlock: null, orderBlock: "short" } as const;
   assert.equal(perpayChoice(preview).decision, "credit_received");
   assert.equal(perpayChoice({ ...preview, orderBlock: null }).decision, "credit", "full or over payment");
-  for (const reason of ["terms", "amount", "risk", "frozen", "manual"] as const) {
+  for (const locale of ["zh-CN", "en"] as const) {
+    assert.equal(Object.hasOwn(messages[locale], "perpay.owner.block.frozen"), false);
+  }
+  for (const reason of ["terms", "amount", "risk", "manual"] as const) {
     const choice = perpayChoice({ ...preview, receivedBlock: reason });
     assert.equal(choice.decision, "refund");
     assert.ok(messages.en[choice.reason!] && messages["zh-CN"][choice.reason!]);

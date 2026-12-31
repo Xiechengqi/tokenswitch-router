@@ -732,6 +732,78 @@ fn all_three_protocols_settle_streams_and_documents_at_zero_and_keep_measured_us
 }
 
 #[test]
+fn a_held_trial_is_hidden_and_returns_balance_low_without_an_order() {
+    for code in ["wallet_projection_mismatch", "token_order_orphan_journal"] {
+        let c = fresh();
+        assert!(trial::summary(&c, "b", T).unwrap().is_object());
+        crate::market_reconcile::case_tx(&c, code, "test", "b", &time(T).unwrap()).unwrap();
+        assert!(trial::summary(&c, "b", T).unwrap().is_null());
+        low(
+            buy(&c, Api::Responses, "web", &[willing("a")], T),
+            Value::Null,
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn reviewed_sellers_can_sell_but_cannot_give_new_trials() {
+    for code in ["wallet_projection_mismatch", "provider_liability_mismatch"] {
+        let c = fresh();
+        crate::market_reconcile::case_tx(&c, code, "test", "s", &time(T).unwrap()).unwrap();
+        let call = || buy(&c, Api::Responses, "web", &[willing("a")], T);
+        low(call(), json!("none_available"));
+        assert!(trial::can_give(&c, "other", T, None).unwrap());
+        wallet::credit_verified_topup_tx(&c, "b", "topup", 100, "proof", &time(T).unwrap())
+            .unwrap();
+        let paid = call().unwrap();
+        assert_eq!(paid.offer.seller, "s");
+        assert!(supply::confirm_seller(&c, &paid.offer, T).unwrap());
+    }
+}
+
+#[test]
+fn a_review_starting_after_trial_admission_blocks_replacement() {
+    let c = fresh();
+    let a = buy(&c, Api::Responses, "web", &[willing("one")], T).unwrap();
+    crate::market_reconcile::case_tx(&c, "journal_unsealed", "journal", "j", &time(T).unwrap())
+        .unwrap();
+    finish_tx(&c, &a.id, Effect::Neutral, "capacity", Some(429), 0, T + 1).unwrap();
+    low(
+        allocate_tx(&c, &a.order, &[willing("two")], None, T + 2, &any),
+        Value::Null,
+    );
+}
+
+#[test]
+fn paid_calls_still_obey_market_and_buyer_switches() {
+    let c = memory(100);
+    let t = terms(&c);
+    for sql in [
+        "UPDATE token_market_settings SET enabled=0",
+        "UPDATE market_finance_control SET new_orders_paused=1",
+        "INSERT INTO token_market_blocks VALUES('buyer','b','test')",
+    ] {
+        c.execute(sql, []).unwrap();
+        assert_eq!(
+            start(&c, &t, &[willing("a")], T).unwrap_err().code(),
+            Some("model_temporarily_unavailable")
+        );
+        c.execute_batch(
+            "UPDATE token_market_settings SET enabled=1;
+            UPDATE market_finance_control SET new_orders_paused=0; DELETE FROM token_market_blocks",
+        )
+        .unwrap();
+    }
+    start(&c, &t, &[willing("a")], T).unwrap();
+}
+
+#[test]
 fn disabled_unverified_blocked_and_search_only_cannot_start_a_trial() {
     let c = fresh();
     let t = terms(&c);
@@ -923,4 +995,207 @@ fn seller_switch_does_not_change_the_client_grant_and_old_operations_cannot_reop
     change("s", "off", false).unwrap();
     change("s", "on", true).unwrap();
     assert!(c.query_row("SELECT NOT allow_trial AND scope='[]' AND grant_revision=3 AND applied_ms=2 FROM token_market_listings",[],|r|r.get::<_,bool>(0)).unwrap());
+}
+
+#[tokio::test]
+async fn every_account_and_global_review_allows_paid_permits_and_replacement() {
+    use crate::market_reconcile::{account_and_global_codes, case_tx, finance_hold_tx};
+    let (state, raw) = queued_trial("pay").await;
+    let network = supply::Snapshot::new(&state).await;
+    let (key, price, seed) = {
+        let c = state.store.conn.lock().await;
+        let at = time(now()).unwrap();
+        wallet::credit_verified_topup_tx(&c, "pay", "topup", 5000, "proof", &at).unwrap();
+        crate::market_provider_identity::ensure_market_provider_identity_tx(
+            &c,
+            Some("b"),
+            "buyer@example.org",
+            &at,
+        )
+        .unwrap();
+        c.execute_batch("UPDATE shares SET owner_email='buyer@example.org' WHERE share_id='paid';
+            UPDATE token_market_listings SET owner='buyer@example.org',seller='b' WHERE share_id='paid'").unwrap();
+        let key: String = c
+            .query_row(
+                "SELECT id FROM token_market_keys WHERE buyer='pay'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let a = buy_as(&c, "pay", Api::Responses, "web", &[willing("seed")], now()).unwrap();
+        atomic(&c, |c| settle_tx(c, &a.order, complete(100), now())).unwrap();
+        // Only the lookup keys of unrelated markets are synthetic. Both the
+        // Token order referenced by a case and the payment ledger are real.
+        c.execute_batch("
+            CREATE TEMP VIEW market_topup_orders AS SELECT 'pay' id,'pay' user_id;
+            CREATE TEMP VIEW market_wallet_transfers AS SELECT 'pay' id,'pay' sender_user_id,'s' recipient_user_id;
+            CREATE TEMP VIEW market_wallet_pending_transfers AS SELECT * FROM market_wallet_transfers;
+            CREATE TEMP VIEW market_transfer_returns AS SELECT 'pay' id,'pay' transfer_id;
+            CREATE TEMP VIEW market_financial_request_proofs AS SELECT 'pay' id,'pay' user_id;
+            CREATE TEMP VIEW market_voucher_batches AS SELECT 'pay' id,'pay' issuer;
+            CREATE TEMP VIEW market_voucher_cards AS SELECT 'pay' id,'pay' batch_id,'pay' holder,NULL redeemed_by,NULL redeemed_from;
+            CREATE TEMP VIEW market_voucher_orders AS SELECT 'pay' id,'pay' buyer,'s' seller;
+            CREATE TEMP VIEW market_voucher_exports AS SELECT 'pay' id,'pay' holder;
+            CREATE TEMP VIEW market_provider_earning_lots AS SELECT 'pay' id,'pay' provider_user_id;
+            CREATE TEMP VIEW market_earning_wallet_conversions AS SELECT 'pay' id,'pay' user_id;
+            CREATE TEMP VIEW market_earning_conversion_allocations AS SELECT 'pay' conversion_id,'pay' earning_lot_id;
+            CREATE TEMP VIEW share_daily_lots AS SELECT 'pay' id,'pay' buyer_user_id,'pay' provider_user_id;
+            CREATE TEMP VIEW share_daily_pool_members AS SELECT 'pool' id,'pool' pool_id,'pay' buyer_user_id;
+            CREATE TEMP VIEW share_daily_pools AS SELECT 'pool' id,'s' provider_user_id;
+            CREATE TEMP VIEW market_platform_contracts AS SELECT * FROM share_daily_lots;
+            CREATE TEMP VIEW market_platform_service_evidence AS SELECT 'pay' id,'pay' contract_id;
+            CREATE TEMP VIEW share_addon_orders AS SELECT 'pay' id,'pay' contract_id;
+            CREATE TEMP VIEW client_market_terminations AS SELECT * FROM share_daily_lots;
+            CREATE TEMP VIEW share_market_terminations AS SELECT * FROM share_daily_lots;").unwrap();
+        (key, terms(&c), a.order)
+    };
+    let mut pool = false;
+    for code in account_and_global_codes() {
+        let mut c = state.store.conn.lock().await;
+        let ts = now();
+        let deadline = ts + 600_000;
+        let object = match code {
+            "token_order_mismatch" => &seed,
+            "share_daily_mismatch" if std::mem::replace(&mut pool, true) => "pool",
+            _ => "pay",
+        };
+        case_tx(&c, code, "test", object, &time(ts).unwrap()).unwrap();
+        assert!(finance_hold_tx(&c, "pay").unwrap().is_some(), "{code}");
+        let before = wallet::wallet_snapshot_tx(&c, "pay")
+            .unwrap()
+            .available_units;
+        let p = supply::products(&c)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.model == "astra")
+            .unwrap()
+            .variant(Api::Responses)
+            .unwrap();
+        let shares =
+            crate::store::matching_shares(&c, None, Some(&state.store.market_email)).unwrap();
+        let offers = supply::evaluate(
+            &c,
+            &state.store,
+            &network,
+            &shares,
+            &p,
+            ts,
+            supply::View::Dispatch,
+        )
+        .unwrap()
+        .offers;
+        assert_eq!(offers.len(), 2, "{code}");
+        let choose = |c: &Connection, order: &str| {
+            require_buyer_tx(c, "pay")?;
+            allocate_tx(c, order, &offers, None, ts, &|o| {
+                supply::confirm_seller(c, o, ts)
+            })
+        };
+        let first = atomic(&c, |c| {
+            let order = begin_tx(
+                c,
+                &Purchase {
+                    api: Api::Responses,
+                    buyer: "pay",
+                    key: &key,
+                    idem: &Uuid::new_v4().to_string(),
+                    hash: "test",
+                    model: "astra",
+                    terms: &price,
+                    deadline,
+                    bounds: BOUNDS,
+                },
+                ts,
+            )?;
+            evidence::create(c, &order)?;
+            let a = choose(c, &order)?;
+            c.execute(
+                "UPDATE token_market_attempts SET initial_sources='[\"codex\"]' WHERE id=?1",
+                params![a.id],
+            )?;
+            Ok(a)
+        })
+        .unwrap();
+        let dispatch = inference::tests::paid_dispatch(&state, &c, &raw, &first, deadline);
+        drop(c);
+        authority::permit(&state, &dispatch).await.unwrap();
+        c = state.store.conn.lock().await;
+        let next = atomic(&c, |c| {
+            finish_tx(c, &first.id, Effect::Neutral, "capacity", Some(429), 0, ts)?;
+            choose(c, &first.order)
+        })
+        .unwrap();
+        assert_ne!(next.offer.seller, first.offer.seller);
+        let dispatch = inference::tests::paid_dispatch(&state, &c, &raw, &next, deadline);
+        drop(c);
+        authority::permit(&state, &dispatch).await.unwrap();
+        c = state.store.conn.lock().await;
+        atomic(&c, |c| {
+            c.execute(
+                "UPDATE token_market_attempts SET dispatched_ms=permit_ms WHERE id=?1",
+                params![next.id],
+            )?;
+            let delivered = now();
+            seal_output_at(c, &next, 1000, delivered);
+            receipt(c, &next, 1, 1000, delivered + 1);
+            evidence::settle(c, &next.order, delivered + 3000)
+        })
+        .unwrap();
+        assert!(verified_tx(&c, &next.order).unwrap(), "{code}");
+        let (due, paid, _) = billed(&c, &next.order);
+        assert!(paid > 0 && paid == due, "{code}");
+        assert_eq!(
+            wallet::wallet_snapshot_tx(&c, "pay")
+                .unwrap()
+                .available_units,
+            before - paid
+        );
+        assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM market_journal_postings GROUP BY journal_id HAVING sum(signed_units)<>0)", [], |r| r.get::<_,bool>(0)).unwrap());
+        assert_eq!(c.execute("UPDATE market_finance_reconciliation_cases SET status='resolved' WHERE status='open'", []).unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn seller_review_keeps_live_supply_but_manual_suspension_stops_it() {
+    let (state, _) = queued_trial("seller-review").await;
+    let network = supply::Snapshot::new(&state).await;
+    let c = state.store.conn.lock().await;
+    let product = supply::products(&c)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.model == "astra")
+        .unwrap()
+        .variant(Api::Responses)
+        .unwrap();
+    let shares = crate::store::matching_shares(&c, None, Some(&state.store.market_email)).unwrap();
+    let offered = || {
+        supply::evaluate(
+            &c,
+            &state.store,
+            &network,
+            &shares,
+            &product,
+            now(),
+            supply::View::Dispatch,
+        )
+        .unwrap()
+        .offers
+        .len()
+    };
+    assert_eq!(offered(), 2);
+    crate::market_reconcile::case_tx(
+        &c,
+        "provider_liability_mismatch",
+        "provider",
+        "s",
+        &time(now()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(offered(), 2);
+    c.execute(
+        "INSERT INTO token_market_blocks VALUES('seller','s','test')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(offered(), 0);
 }

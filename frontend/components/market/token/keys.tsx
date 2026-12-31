@@ -479,6 +479,7 @@ export function KeyDialog({
               apis={apis}
               api={api}
               setApi={setApi}
+              market={{ models: usable, open: catalog.open, choose: (m) => pick(m.model) }}
               secret={value}
               allowWebSearch={keySearch(access)}
               statusOf={statusOf}

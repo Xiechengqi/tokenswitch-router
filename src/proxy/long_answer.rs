@@ -64,11 +64,115 @@ impl StreamWait {
             "code": "budget_exhausted",
             "message": crate::proxy_stream::no_answer(self.elapsed(), language),
         });
-        json_response(
+        let mut response = json_response(
             status,
             crate::key_errors::protocol_body(parts.uri.path(), status, body),
-        )
+        );
+        response.extensions_mut().insert(Exhausted);
+        response
     }
+}
+
+#[derive(Clone, Copy)]
+struct Exhausted;
+
+const TIMEOUT: &str = "tokenswitch_timeout";
+
+fn timeout_message(elapsed: Duration, language: Language) -> String {
+    let n = elapsed.as_secs();
+    language.text(
+        format!(
+            "The Share did not start answering in {n} seconds. Try again or use another model."
+        ),
+        format!("等了{n}秒，Share 没有开始回答。可以再试一次，或换一个模型。"),
+    )
+}
+
+fn stopped_message(total: Duration, language: Language) -> String {
+    let m = (total.as_secs() + 30) / 60;
+    language.text(
+        format!("We waited twice, {m} minutes in total, and the Share never started answering, so this retry was stopped. Send it again in a minute or use another Share."),
+        format!("同一个请求已经等了两次、共{m}分钟，Share 都没有开始回答，所以先停下。请过一分钟再发，或换一份 Share。"),
+    )
+}
+
+fn router_timeout(response: &Response) -> bool {
+    response.status() == StatusCode::GATEWAY_TIMEOUT
+        && (response.extensions().get::<RouterHeaderTimeout>().is_some()
+            || response.extensions().get::<Exhausted>().is_some()
+            || matches!(
+                response.extensions().get::<Failure>(),
+                Some(Failure::Timeout)
+            ))
+}
+
+// Read through the original observers, replaying the wire on any mismatch.
+// Some Clients only provide the code in the protocol error.
+async fn client_timeout(
+    response: &mut Response,
+    elapsed: Duration,
+    language: Language,
+    config: &ProxyStreamConfig,
+    budget: &Arc<BodyBudget>,
+) -> bool {
+    if elapsed < repeated_wait::FULL_WAIT {
+        return false;
+    }
+    let (expected, prefix) = match response.status() {
+        StatusCode::GATEWAY_TIMEOUT => (TIMEOUT, "proxy upstream streaming first byte timeout"),
+        StatusCode::BAD_GATEWAY => (
+            "tokenswitch_forward_failed",
+            "proxy upstream request failed: error sending request",
+        ),
+        _ => return false,
+    };
+    let header = share_error_code(response.status(), response.headers());
+    if header.is_some_and(|code| code != expected) {
+        return false;
+    }
+    let known = header.is_some();
+    // A 502 can also mean the body failed after the Share started answering.
+    let header_only = known && response.status() == StatusCode::GATEWAY_TIMEOUT;
+    let limit = MAX_PROXY_ERROR_RESPONSE_BODY_BYTES;
+    let Some(wire) = refusals::peek_body(response.body_mut(), limit, Duration::from_secs(1)).await
+    else {
+        return header_only;
+    };
+    let Ok(bytes) =
+        crate::proxy_request_body::decode_body(&wire, response.headers(), limit, config, budget)
+            .await
+    else {
+        return header_only;
+    };
+    let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
+        return header_only;
+    };
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str());
+    if code.map_or(!known, |c| c != expected) {
+        return false;
+    }
+    let mut changed = false;
+    for path in ["/error/message", "/message"] {
+        if let Some(message) = body.pointer_mut(path)
+            && message.as_str().is_some_and(|s| s.starts_with(prefix))
+        {
+            *message = Value::String(timeout_message(elapsed, language));
+            changed = true;
+        }
+    }
+    if changed {
+        *response.body_mut() = Body::from(body.to_string());
+        for name in [
+            header::CONTENT_ENCODING,
+            header::CONTENT_LENGTH,
+            header::ETAG,
+        ] {
+            response.headers_mut().remove(name);
+        }
+    }
+    changed || response.status() == StatusCode::GATEWAY_TIMEOUT
 }
 
 const START: Duration = Duration::from_secs(90);
@@ -83,11 +187,128 @@ pub(crate) struct Open;
 pub(crate) struct Wait {
     deadline: OnceLock<Option<Instant>>,
     stream: OnceLock<StreamWait>,
+    retry: OnceLock<Retry>,
+    json_waited: StdMutex<Duration>,
     ready: Notify,
     sent: AtomicBool,
 }
 
+// Only keep_open installs this. Other users of Wait (including socket turns)
+// must never suspend their forwarding future for an HTTP reply.
+#[derive(Debug, Default)]
+struct Retry {
+    key: OnceLock<String>,
+    attempt: OnceLock<Attempt>,
+    skip: AtomicBool,
+}
+
+#[derive(Debug)]
+struct Attempt {
+    received: Instant,
+    input: Input,
+    check: repeated_wait::Check,
+}
+
+#[derive(Debug)]
+struct Input {
+    host: HeaderValue,
+    path: String,
+    bytes: Bytes,
+    memory: usize,
+}
+
+pub(super) fn authenticated(parts: &Parts, hash: &str) {
+    if let Some(retry) = wait(parts).and_then(|w| w.retry.get()) {
+        retry.key.get_or_init(|| hash.to_owned());
+    }
+}
+
+// Consume the existing native identification only. Never infer an Agent here.
+pub(super) fn skip_freehand(parts: &Parts, agent: Option<crate::agent_detect::AgentKey>) {
+    if agent == Some(crate::agent_detect::AgentKey::FreeHand)
+        && let Some(retry) = wait(parts).and_then(|w| w.retry.get())
+    {
+        retry.skip.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Input {
+    fn hash(&self, proxy: &ProxyRegistry) -> Option<[u8; 32]> {
+        let host = self.host.to_str().ok()?.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let _workspace = proxy
+            .request_body_budget
+            .reserve(
+                self.bytes.len().checked_mul(3)?.checked_add(65536)?,
+                self.memory,
+            )
+            .ok()?;
+        repeated_wait::fingerprint(host, &self.path, &self.bytes)
+    }
+}
+
 impl Wait {
+    fn stop(&self) -> Option<Duration> {
+        self.retry.get()?.attempt.get()?.check.stop()
+    }
+
+    pub(super) fn exclude(&self, duration: Duration) {
+        if let Some(stream) = self.stream.get() {
+            stream.exclude(duration);
+        } else if let Ok(mut waited) = self.json_waited.lock() {
+            *waited += duration;
+        }
+    }
+
+    fn elapsed(&self, received: Instant) -> Option<Duration> {
+        if let Some(stream) = self.stream.get() {
+            return Some(stream.elapsed());
+        }
+        Some(
+            received
+                .elapsed()
+                .saturating_sub(*self.json_waited.lock().ok()?),
+        )
+    }
+
+    async fn finish(
+        &self,
+        proxy: &ProxyRegistry,
+        started: Instant,
+        response: &mut Response,
+        language: Language,
+        config: &ProxyStreamConfig,
+    ) {
+        if let Some(retry) = self.retry.get()
+            && let Some(key) = retry.key.get()
+            && let Some(attempt) = retry.attempt.get()
+            && let Some(elapsed) = self.elapsed(attempt.received)
+        {
+            let router = router_timeout(response);
+            if router && elapsed < repeated_wait::FULL_WAIT {
+                return;
+            }
+            let timeout = router
+                || client_timeout(
+                    response,
+                    elapsed,
+                    language,
+                    config,
+                    &proxy.request_body_budget,
+                )
+                .await;
+            proxy.repeated_wait.finish(
+                key,
+                &attempt.check,
+                started,
+                timeout.then_some(elapsed),
+                || attempt.input.hash(proxy),
+            );
+        }
+    }
+
     // Only JSON commitment restricts retries and requires a buffered reply.
     pub(super) fn enabled(&self) -> bool {
         self.stream.get().is_none() && self.deadline.get().is_some_and(Option::is_some)
@@ -134,7 +355,7 @@ impl Wait {
                     surface,
                 )
                 .await;
-            let output = decoded.ok().and_then(|bytes| text_output(&bytes));
+            let output = decoded.as_ref().ok().and_then(|bytes| text_output(bytes));
             if let Some((true, image_tool)) = output
                 && let Some(protocol) = ProxyStreamProtocol::from_path(path)
                 && matches!(
@@ -147,6 +368,50 @@ impl Wait {
                 let _ = self
                     .stream
                     .set(StreamWait::new(protocol, received, image_tool));
+            }
+            if output.is_some()
+                && let Ok(bytes) = decoded
+                && let Some(retry) = self.retry.get()
+                && !retry.skip.load(Ordering::Relaxed)
+                && let Some(key) = retry.key.get()
+                && let Some(host) = headers.get(header::HOST)
+            {
+                let input = Input {
+                    host: host.clone(),
+                    path: path.to_owned(),
+                    bytes,
+                    memory: config.request_memory_budget_bytes(),
+                };
+                if let Some(check) = state
+                    .proxy
+                    .repeated_wait
+                    .inspect(key, context.started, || input.hash(&state.proxy))
+                {
+                    let _ = retry.attempt.set(Attempt {
+                        received,
+                        input,
+                        check,
+                    });
+                }
+                if let Some(total) = self.stop() {
+                    let stopped = state.metrics.record_repeated_wait_stop();
+                    info!(ingress_id = %context.request_id, surface, waited_secs = total.as_secs(),
+                        proxy_repeated_wait_stopped_total = stopped,
+                        "stopped retry after two unanswered Share requests");
+                    if let Some(stream) = self.stream.get()
+                        && stream.protocol == ProxyStreamProtocol::OpenAiResponses
+                        && let Some(attempt) = retry.attempt.get()
+                    {
+                        let _ = stream.model.set(extract_user_model_request_model(
+                            "codex",
+                            path,
+                            &attempt.input.bytes,
+                        ));
+                    }
+                    // Even a fully ready route must not run one more step.
+                    self.ready.notify_one();
+                    std::future::pending::<()>().await;
+                }
             }
             let open =
                 output == Some((false, false)) || self.stream.get().is_some_and(|s| !s.image_tool);
@@ -173,7 +438,9 @@ impl Wait {
                     sleep_until(*deadline).await;
                 }
             } => {
-                self.sent.store(true, Ordering::Release);
+                if self.stop().is_none() {
+                    self.sent.store(true, Ordering::Release);
+                }
                 None
             }
         }
@@ -302,7 +569,7 @@ pub(super) fn run(
     let context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
     let language = parts.headers.get(header::ACCEPT_LANGUAGE).cloned();
     let config = state.config.proxy_stream.clone();
-    let budget = state.proxy.request_body_budget.clone();
+    let proxy = state.proxy.clone();
     let req = Request::from_parts(parts, body);
     let forward = if unified {
         user_model_proxy_handler_inner(state, peer, req)
@@ -310,20 +577,38 @@ pub(super) fn run(
         direct_reply(state, peer, req)
     };
     match app {
-        Some(app) => Box::pin(keep_open(forward, context, app, language, config, budget)),
+        Some(app) => Box::pin(keep_open(forward, context, app, language, config, proxy)),
         None => forward,
     }
 }
 
 async fn keep_open(
-    mut forward: BoxFuture<'static, Response>,
+    forward: BoxFuture<'static, Response>,
     context: Arc<BodyContext>,
     app: &'static str,
     language: Option<HeaderValue>,
     config: ProxyStreamConfig,
-    budget: Arc<BodyBudget>,
+    proxy: Arc<ProxyRegistry>,
 ) -> Response {
-    let wait = context.answer_wait.get_or_init(Default::default);
+    let wait = context.answer_wait.get_or_init(Default::default).clone();
+    let budget = proxy.request_body_budget.clone();
+    if app != "gemini" {
+        wait.retry.get_or_init(Default::default);
+    }
+    // Observe once before any conversion to an early 200, a late error or
+    // an image-tool reply. Dropping either future never produces a result.
+    let mut forward: BoxFuture<'static, Response> = {
+        let wait = wait.clone();
+        let started = context.started;
+        let config = config.clone();
+        let language = Language::from(language.as_ref());
+        Box::pin(async move {
+            let mut response = forward.await;
+            wait.finish(&proxy, started, &mut response, language, &config)
+                .await;
+            response
+        })
+    };
     if let Some(mut response) = wait.before_open(&mut forward).await {
         if let Some(stream) = wait.stream.get()
             && !stream.image_tool
@@ -339,6 +624,28 @@ async fn keep_open(
             );
         }
         return response;
+    }
+    if let Some(total) = wait.stop() {
+        drop(forward);
+        let language = Language::from(language.as_ref());
+        let message = stopped_message(total, language);
+        if let Some(stream) = wait.stream.get() {
+            let frame = stream_error_frame(
+                Some(stream.protocol),
+                TIMEOUT,
+                &message,
+                504,
+                &ResponseFields::new(stream.model.get().cloned().flatten()),
+            );
+            return open_response("text/event-stream", Body::from(frame));
+        }
+        return refusals::response(
+            StatusCode::GATEWAY_TIMEOUT.into_response(),
+            app,
+            TIMEOUT,
+            message,
+            serde_json::json!({}),
+        );
     }
     if let Some(stream) = wait.stream.get() {
         let wait = wait.clone();
@@ -743,6 +1050,179 @@ async fn late_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_and_repeated_timeouts_use_the_selected_language_and_actual_times() {
+        for (language, en, zh) in [
+            (Language::English, true, false),
+            (Language::Chinese, false, true),
+            (Language::Both, true, true),
+        ] {
+            let first = timeout_message(Duration::from_secs(281), language);
+            let stop = stopped_message(Duration::from_secs(570), language);
+            assert_eq!(
+                first.contains("The Share did not start answering in 281 seconds."),
+                en
+            );
+            assert_eq!(first.contains("等了281秒，Share 没有开始回答。"), zh);
+            assert_eq!(stop.contains("We waited twice, 10 minutes in total"), en);
+            assert_eq!(stop.contains("同一个请求已经等了两次、共10分钟"), zh);
+        }
+        assert!(
+            stopped_message(Duration::from_millis(569999), Language::English).contains("9 minutes")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_client_first_byte_message_changes_and_peek_failures_replay_the_wire() {
+        let config = ProxyStreamConfig::default();
+        let budget = Arc::new(BodyBudget::default());
+        for (code, message, replace) in [
+            (
+                "tokenswitch_timeout",
+                "proxy upstream streaming first byte timeout after 300000ms",
+                true,
+            ),
+            ("tokenswitch_timeout", "another timeout", false),
+            (
+                "provider_timeout",
+                "proxy upstream streaming first byte timeout after 300000ms",
+                false,
+            ),
+        ] {
+            let raw = format!(
+                r#" {{ "error":{{"type":"timeout_error","code":"{code}","message":"{message}"}} }} "#
+            );
+            let mut response = (StatusCode::GATEWAY_TIMEOUT, raw.clone()).into_response();
+            if code == "provider_timeout" {
+                response
+                    .headers_mut()
+                    .insert("x-tokenswitch-error-code", TIMEOUT.parse().unwrap());
+            }
+            let matched = client_timeout(
+                &mut response,
+                Duration::from_secs(301),
+                Language::English,
+                &config,
+                &budget,
+            )
+            .await;
+            assert_eq!(matched, code == "tokenswitch_timeout");
+            let bytes = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            if replace {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"]["code"], code);
+                assert_eq!(body["error"]["type"], "timeout_error");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("301 seconds")
+                );
+                assert!(!body.to_string().contains("proxy upstream"));
+            } else {
+                assert_eq!(bytes, raw);
+            }
+        }
+        let chunks = async_stream::stream! {
+            yield Ok::<_, std::io::Error>("abc");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            yield Ok("def");
+        };
+        let mut response = (StatusCode::GATEWAY_TIMEOUT, Body::from_stream(chunks)).into_response();
+        assert!(
+            !client_timeout(
+                &mut response,
+                STREAM_START,
+                Language::Both,
+                &config,
+                &budget
+            )
+            .await
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 16)
+                .await
+                .unwrap(),
+            "abcdef"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_502_header_requires_a_readable_send_error_after_the_full_wait() {
+        let config = ProxyStreamConfig::default();
+        let budget = Arc::new(BodyBudget::default());
+        let raw = r#"{"error":{"message":"proxy upstream request failed: error sending request: timeout"}}"#;
+        for readable in [false, true] {
+            let chunks = async_stream::stream! {
+                if !readable {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                yield Ok::<_, std::io::Error>(raw);
+            };
+            let mut r = (
+                StatusCode::BAD_GATEWAY,
+                [("x-tokenswitch-error-code", "tokenswitch_forward_failed")],
+                Body::from_stream(chunks),
+            )
+                .into_response();
+            let at = Instant::now();
+            let short = Duration::from_secs(200);
+            assert!(!client_timeout(&mut r, short, Language::Both, &config, &budget).await);
+            assert_eq!(Instant::now(), at);
+            let full = repeated_wait::FULL_WAIT;
+            assert_eq!(
+                client_timeout(&mut r, full, Language::Both, &config, &budget).await,
+                readable
+            );
+            assert_eq!(r.status(), 502);
+            let data = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+            if !readable {
+                assert_eq!(data, raw);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_final_no_answer_504s_are_eligible_and_queues_do_not_count() {
+        for streaming in [false, true] {
+            let wait = Wait::default();
+            let at = Instant::now();
+            if streaming {
+                wait.stream
+                    .set(StreamWait::new(ProxyStreamProtocol::OpenAiChat, at, false))
+                    .unwrap();
+            }
+            tokio::time::advance(Duration::from_secs(200)).await;
+            wait.exclude(Duration::from_secs(185));
+            wait.exclude(Duration::from_secs(15));
+            tokio::time::advance(Duration::from_secs(100)).await;
+            assert_eq!(wait.elapsed(at), Some(Duration::from_secs(100)));
+        }
+        let mut r = StatusCode::GATEWAY_TIMEOUT.into_response();
+        assert!(!router_timeout(&r));
+        r.extensions_mut().insert(RouterHeaderTimeout(STREAM_START));
+        assert!(router_timeout(&r));
+        r.extensions_mut().remove::<RouterHeaderTimeout>();
+        r.extensions_mut().insert(Failure::Timeout);
+        assert!(router_timeout(&r));
+        r.extensions_mut().insert(Failure::Broken);
+        assert!(!router_timeout(&r));
+        let config = ProxyStreamConfig::default();
+        let budget = Arc::new(BodyBudget::default());
+        r.headers_mut().insert(
+            "x-tokenswitch-error-code",
+            "tokenswitch_timeout".parse().unwrap(),
+        );
+        assert!(client_timeout(&mut r, STREAM_START, Language::Both, &config, &budget).await);
+        *r.status_mut() = StatusCode::BAD_GATEWAY;
+        assert!(!client_timeout(&mut r, STREAM_START, Language::Both, &config, &budget).await);
+        let (parts, _) = Request::new(Body::empty()).into_parts();
+        let stream = StreamWait::new(ProxyStreamProtocol::OpenAiChat, Instant::now(), false);
+        assert!(router_timeout(&stream.exhausted(&parts)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stream_commitment_does_not_close_any_routing_or_purchase_gate() {

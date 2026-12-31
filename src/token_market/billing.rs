@@ -152,8 +152,8 @@ pub(super) fn replay_tx(
     }
 }
 
-/// Apply the same buyer suspension and reconciliation gates to every
-/// dispatch. A replacement reuses the original hold, not its permission.
+/// Recheck operator switches on every dispatch. Reconciliation must not
+/// interrupt paid API calls. Trials and payouts have their own checks.
 pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
     let open: bool = c.query_row(
         "SELECT s.enabled AND NOT f.new_orders_paused AND NOT EXISTS(
@@ -165,7 +165,7 @@ pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
     if !open {
         return Err(inactive());
     }
-    ensure_finance_scopes_safe_tx(c, &[FinanceScope::User(buyer)])
+    Ok(())
 }
 
 #[cfg(test)]

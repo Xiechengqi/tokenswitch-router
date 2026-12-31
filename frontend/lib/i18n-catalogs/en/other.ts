@@ -208,7 +208,6 @@ export default {
  "perpay.reviewDue": "Amount due {amount}. We’re checking which order the Alipay payment belongs to. Do not pay again.",
  "perpay.returned": "Alipay payment returned. No wallet credit was added. Refund reference {reference}.",
  "perpay.owner.block.amount": "Nothing would be credited after conversion and fees.",
- "perpay.owner.block.frozen": "Wallet credits are on hold. Check the finance alerts.",
  "perpay.owner.block.manual": "Only a manually matched payment can be credited by amount received.",
  "perpay.owner.block.risk": "Risk controls have paused this credit.",
  "perpay.owner.block.terms": "Check the payment status, refund status and amounts before crediting.",

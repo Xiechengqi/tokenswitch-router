@@ -560,6 +560,7 @@ pub(super) fn select_tx(
     let offers = if let Some(started) = rates.trial_day
         && !used.is_empty()
     {
+        trial::require_finance(c, &buyer)?;
         if !trial::enabled(c)? {
             return Err(inactive());
         }

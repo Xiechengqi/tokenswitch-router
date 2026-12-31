@@ -1204,6 +1204,19 @@ mod tests {
     }
 
     #[test]
+    fn a_review_blocks_even_a_previously_quoted_transfer() {
+        for code in ["wallet_projection_mismatch", "journal_unsealed"] {
+            let (conn, auth) = fixture();
+            let input = quoted(&conn, 100, "before");
+            crate::market_reconcile::case_tx(&conn, code, "test", "sender", AT).unwrap();
+            let error = commit(&conn, &auth, "review-transfer", &input, AT)
+                .err()
+                .unwrap();
+            assert!(crate::market_reconcile::is_finance_hold(&error));
+        }
+    }
+
+    #[test]
     fn transfers_work_in_all_topup_modes_but_respect_their_own_pause() {
         let (conn, auth) = fixture();
         for (i, mode) in ["disabled", "shadow", "enabled"].iter().enumerate() {

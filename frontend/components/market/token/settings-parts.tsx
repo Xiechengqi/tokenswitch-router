@@ -3,11 +3,11 @@
 import * as React from "react";
 import { Alert } from "@heroui/react";
 import { apiIds, apiNames } from "./endpoints";
+import { apiApps } from "./suppliers";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { discountText, editDiscount, priceBadge, rate, type DiscountDraft } from "./pricing";
 import { field, muted, tab, useWords, type Api, type Rates, type Words } from "./common";
 
-const apps = { responses: "Codex", chat: "Codex", messages: "Claude", gemini: "Gemini" };
 /** Which buyer APIs a supplier, or one of its models, accepts. */
 export function ApiRules({
   max,
@@ -22,6 +22,7 @@ export function ApiRules({
   nested?: boolean;
 }) {
   const w = useWords();
+  const apps = apiApps(w);
   return (
     <fieldset className="min-w-0">
       <legend className={nested ? "sr-only" : "mb-1 " + muted}>{w("接收的 API", "Accepted APIs")}</legend>

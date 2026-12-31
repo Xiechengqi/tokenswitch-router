@@ -721,6 +721,29 @@ mod tests {
     const END: &str = "2026-02-10T00:00:00+00:00";
     const AT: &str = "2026-02-18T00:00:00+00:00";
     #[test]
+    fn a_review_keeps_earnings_out_of_the_wallet() {
+        for code in [
+            "wallet_projection_mismatch",
+            "provider_liability_mismatch",
+            "journal_unsealed",
+        ] {
+            let (c, _) = fixture(1000, "share");
+            let q = preview(&c, None);
+            crate::market_reconcile::case_tx(&c, code, "test", "provider", AT).unwrap();
+            assert_eq!(
+                capacity_tx(&c, "provider", AT).unwrap().conversion_blockers,
+                ["finance_hold"]
+            );
+            assert!(convert(&c, &q, "review").is_err());
+            assert_eq!(credit_due_earnings_isolated(&c, AT, 200).unwrap(), 0);
+            assert_eq!(
+                number(&c, "SELECT count(*) FROM market_earning_wallet_conversions"),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn automatic_credit_is_exactly_once_net_of_commission_and_requires_no_action() {
         for product in ["share", "client_host"] {
             let (conn, _) = fixture(1000, product);

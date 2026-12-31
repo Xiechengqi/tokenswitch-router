@@ -4,7 +4,7 @@
  * accepts only ten of those in 15 minutes. Turning the market on or off is
  * saved at once and leaves the draft alone. */
 import { apiNames, apiIds } from "./endpoints";
-import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
+import { apiGap, supplierApiDraft, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
 import { SuggestDialog } from "./suggest-dialog";
@@ -27,6 +27,7 @@ import Link from "next/link";
 import { Alert, Button } from "@heroui/react";
 import { ArrowRight, Globe, ListTree, Percent, Plus, Power } from "lucide-react";
 import { DetailDisclosure, DetailRow, DetailRows } from "@/components/common/detail-rows";
+import { useBarHeight } from "@/components/layout/app-bars";
 import { StatusChip } from "@/components/dashboard/share-market/rental-ui";
 import {
   api,
@@ -63,6 +64,7 @@ export function TokenMarketSettings({
   setDraft: (draft?: SettingsDraft) => void;
 }) {
   const w = useWords();
+  const saveBar = useBarHeight("--page-header-h");
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
   const trials = useAction();
@@ -155,6 +157,7 @@ export function TokenMarketSettings({
         supply={supply.items.filter((v) => v.supplier === id)}
         loading={!!supply.loading}
         edit={open}
+        stage={stage}
       />
     );
   return (
@@ -171,7 +174,7 @@ export function TokenMarketSettings({
       {data && stored ? (
         <>
           {draft ? (
-            <div className="sticky top-32 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 md:top-20">
+            <div ref={saveBar} className="sticky top-[var(--app-header-h,0px)] z-10 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5">
               <span className="min-w-0 flex-1 text-sm font-medium text-amber-900">
                 {changes.length + (draft.verifications?.length ?? 0)} {w("项修改未保存", "unsaved changes")}
               </span>
@@ -277,7 +280,7 @@ export function TokenMarketSettings({
           </section>
           <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 id="tm-products" className={heading + " scroll-mt-20"}>
+              <h3 id="tm-products" className={heading}>
                 {w("模型与售价", "Models and prices")}
                 {modelCount ? (
                   <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
@@ -391,6 +394,7 @@ function SupplierGroup({
   supply,
   loading,
   edit,
+  stage,
 }: {
   id: string;
   config: Config;
@@ -399,10 +403,12 @@ function SupplierGroup({
   supply: Preview[];
   loading: boolean;
   edit: (next: Editing) => void;
+  stage: (change: Partial<Editable>) => void;
 }) {
   const w = useWords();
   const products = config.products.filter((p) => id in p.sources);
-  const supportsOrders = canLinkModel(config, id);
+  const { max, missing, enableAll } = supplierApiDraft(config, id);
+  const supportsOrders = max.length > 0;
   return (
     <section
       aria-label={providerName(id, w)}
@@ -442,6 +448,16 @@ function SupplierGroup({
           </Button>
         </div>
       </header>
+      {missing.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-2">
+          <p className="min-w-0 flex-1 basis-60 text-sm text-slate-700 [overflow-wrap:anywhere]">
+            {apiGap(missing, w)}
+          </p>
+          <Button size="sm" variant="outline" className="ml-auto h-9 shrink-0 focus-visible:outline-offset-[-2px]" onPress={() => stage(enableAll)}>
+            {w("全部开放", "Enable all")}
+          </Button>
+        </div>
+      )}
       {products.length ? (
         <div
           aria-hidden
@@ -854,11 +870,10 @@ function SupplierDialog({
   const [selected, choose] = React.useState("");
   const choices = supplierChoices(config, query, w);
   const chosen = id ?? (choices.includes(selected) ? selected : "");
-  const supportsOrders = canLinkModel(config, chosen);
+  const { max, selected: defaults } = supplierApiDraft(config, chosen);
+  const supportsOrders = max.length > 0;
   const [rules, setRules] = React.useState<Record<string, Api[]>>({});
-  const max = config.apiCapabilities[chosen] ?? [];
-  const apis =
-    rules[chosen] ?? config.apiRules[chosen] ?? (id ? [] : apiIds.filter((a) => max.includes(a)).slice(0, 1));
+  const apis = rules[chosen] ?? defaults;
   const saved = config.suppliers[chosen];
   const [discount, setDiscount] = React.useState<DiscountDraft>({ ppm: saved ?? DEFAULT_PPM });
   const { ppm } = discount;
