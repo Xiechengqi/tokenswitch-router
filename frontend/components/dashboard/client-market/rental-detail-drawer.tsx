@@ -1,40 +1,14 @@
 "use client";
 
 import * as React from "react";
-import { useSearchParams } from "next/navigation";
 import { Button, Drawer } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ClientTerminationDialog } from "@/components/market/client-termination-dialog";
+import { ClientTerminationDialog } from "./lazy-dialogs";
 import { ApiError } from "@/lib/api";
 import { getClientRentals } from "@/lib/client-rentals";
 import { clientMarketTenantHref } from "@/lib/dashboard-nav";
-import { closeRental, openRental } from "@/lib/rental-navigation";
 import { drawerDialogClassName } from "../share-dashboard-utils";
 import { RentalDetail } from "./rental-detail";
-
-export function useRentalDrawer(market: boolean) {
-  // Next links on this same page update the query without a popstate.
-  const linkedRecord = useSearchParams().get("recordId");
-  const [id, setId] = React.useState("");
-  React.useEffect(() => {
-    if (!market) return;
-    const read = () => setId(new URLSearchParams(location.search).get("recordId") ?? "");
-    read();
-    window.addEventListener("popstate", read);
-    return () => window.removeEventListener("popstate", read);
-  }, [market, linkedRecord]);
-  return {
-    id,
-    open(record: string) {
-      if (market) openRental("recordId", record);
-      setId(record);
-    },
-    close() {
-      if (market) closeRental("recordId");
-      setId("");
-    },
-  };
-}
 
 export function RentalDetailDrawer({ id, onClose, onChanged, market }: {
   id: string;
@@ -78,8 +52,8 @@ export function RentalDetailDrawer({ id, onClose, onChanged, market }: {
             : <RentalDetail key={record} id={record} refreshKey={String(revision)} onChanged={onChanged}
                 beforeChat={onClose} onForbidden={failed} onTerminationOpen={setTermination} />}
           {!market && <a className="mt-4 inline-block text-sm text-accent hover:underline" href={clientMarketTenantHref() + "&section=history"}>{t("clientRentals.history")}</a>}
-          <ClientTerminationDialog terminationId={termination} initialRole="buyer" onClose={() => setTermination(null)}
-            onChanged={() => { retry(); onChanged(); }} />
+          {termination && <ClientTerminationDialog terminationId={termination} initialRole="buyer" onClose={() => setTermination(null)}
+            onChanged={() => { retry(); onChanged(); }} />}
         </Drawer.Body>
       </Drawer.Dialog>
     </Drawer.Content>

@@ -11,7 +11,8 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { VerifiedClientsDetail } from "./verified-clients";
 import { marketEligibilityFromError } from "@/components/common/seller-approval-dialog";
 import { ShareConnectCredentials } from "@/components/dashboard/share-connect-dialog";
-import { InPlaceTopup } from "@/components/market/in-place-topup";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { InPlaceTopup, preloadTopup } from "@/components/market/lazy-in-place-topup";
 import { ApiError, getShareRentalOrderStatus, quoteShareMarketSeat, rentShareMarketSeat } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { connectHref, remember, type RentalReceipt } from "@/lib/share-onboarding";
@@ -628,7 +629,7 @@ export function useShareSeatCheckout({
                   {t("shareRent.action.retry")}
                 </Button>
               ) : action === "topup" && funding ? (
-                <Button className="min-h-11 whitespace-nowrap" variant="primary" isDisabled={busy} onPress={openTopup}>
+                <Button className="min-h-11 whitespace-nowrap" variant="primary" isDisabled={busy} {...preloadOnIntent(preloadTopup)} onPress={openTopup}>
                   <Wallet className="size-4" aria-hidden />
                   {t("shareRent.action.topup", { amount: formatUnitsCentsUp(funding.shortfallUnits, "$", locale) })}
                 </Button>

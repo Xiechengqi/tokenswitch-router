@@ -199,6 +199,22 @@ function InlineCopyButton({ value, t }: { value: string; t: TFn }) {
 
 type TestState = "idle" | "running" | "done" | "error";
 
+export function ShareConnectionTests({ apps, actor, share, initialImage, responsesWebsocket, ...props }:
+  Omit<React.ComponentProps<typeof ShareConnectionTestRow>, "app"> & { apps: TestApp[]; actor: string }) {
+  return <div className="grid gap-2">
+    {apps.map(app => (
+      <div key={app} className="min-w-0 rounded-lg border border-slate-300 bg-white px-3">
+        <ShareConnectionTestRow
+          key={`${JSON.stringify(initialImage)}:${actor}:${props.apiToken.slice(0,14) || "no-key"}:${share.shareId}:${share.configRevision}:${app}:${share.bindings?.[app]}:${share.appRuntimes?.[app]?.modelProbe?.healthFingerprint || "no-probe"}`}
+          {...props} app={app} share={share}
+          initialImage={app === "codex" ? initialImage : undefined}
+          responsesWebsocket={app === "codex" && responsesWebsocket}
+        />
+      </div>
+    ))}
+  </div>;
+}
+
 export function ShareConnectionTestRow({
   responsesWebsocket,
   allowWebSearch,

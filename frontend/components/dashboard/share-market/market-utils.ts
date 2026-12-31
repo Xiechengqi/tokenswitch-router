@@ -1,3 +1,4 @@
+import { isSeatIdle } from "./seat-availability";
 import { shareAccountPresentation } from "../share-account-presentation";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { ApiError } from "@/lib/api";
@@ -111,13 +112,7 @@ export function activeSubscriptionForShare(
   );
 }
 
-export function isSeatIdle(seat: Pick<ShareMarketSeat, "status" | "readOnly">) {
-  return seat.status === "available" && !seat.readOnly;
-}
-
-export function listingIdleCount(listing: { seats: Array<Pick<ShareMarketSeat, "status" | "readOnly">> }) {
-  return listing.seats.filter(isSeatIdle).length;
-}
+export { isSeatIdle, listingIdleCount } from "./seat-availability";
 
 export function listingLowestDailyRate(listing: {
   seats: Array<Pick<ShareMarketSeat, "status" | "readOnly" | "dailyRateMinor" | "cyclePriceMinor" | "isFree">>;

@@ -8,12 +8,13 @@ if (!existsSync(out)) {
   process.exit(1);
 }
 
-// Final measured gzip totals plus 10%, rounded up. Update only after measuring
-// a real production-shape export; never loosen them to hide a regression.
+// Gzip totals for the initial scripts and styles. Revisit targets only after
+// measuring a production export. Never loosen them to hide a regression.
 const budgets = {
-  "/share-market/": 842242,
+  "/": 720000,
+  "/share-market/": 620000,
   "/token-market/": 540925,
-  "/client-market/": 798855,
+  "/client-market/": 640000,
   "/vouchers/": 524264,
 };
 

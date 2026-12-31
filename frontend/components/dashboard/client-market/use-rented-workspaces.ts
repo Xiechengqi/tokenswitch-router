@@ -1,6 +1,8 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
+import { closeRental, openRental } from "@/lib/rental-navigation";
 import { useClientConsole } from "../client-console";
 import { clientOperationalSummary } from "../operational-status";
 import { canEnter, workspaceChanged, workspaceIntent, workspaceRequested, workspaceWindow } from "@/lib/client-workspace";
@@ -149,5 +151,29 @@ export function useRentedWorkspaces(enabled: boolean, mine: boolean, clients: Ma
       : rows.slice().sort((a, b) => Number(b.leaseId === highlight) - Number(a.leaseId === highlight)),
     pending: focus?.id, highlight, loading: !data, failed: data?.failed, delayed: current?.delayed,
     cancel, retry, restart: () => setIntent(prev => prev && { ...prev, since: Date.now() }),
+  };
+}
+
+export function useRentalDrawer(market: boolean) {
+  // Next links on this same page update the query without a popstate.
+  const linkedRecord = useSearchParams().get("recordId");
+  const [id, setId] = React.useState("");
+  React.useEffect(() => {
+    if (!market) return;
+    const read = () => setId(new URLSearchParams(location.search).get("recordId") ?? "");
+    read();
+    window.addEventListener("popstate", read);
+    return () => window.removeEventListener("popstate", read);
+  }, [market, linkedRecord]);
+  return {
+    id,
+    open(record: string) {
+      if (market) openRental("recordId", record);
+      setId(record);
+    },
+    close() {
+      if (market) closeRental("recordId");
+      setId("");
+    },
   };
 }

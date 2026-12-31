@@ -60,3 +60,17 @@ export function clientOpsAccess(client: DashboardClient, canChangeSubdomain: boo
     delist: !rented && client.canDelist === true,
   };
 }
+
+export type PolicyClient = { clientId: string; url: string };
+
+export function policyClientForShare(client?: DashboardClient): PolicyClient | undefined {
+  if (!client || !clientOpsAccess(client, false).console) return;
+  try {
+    const url = new URL(clientTunnelDisplayUrl(client.clientTunnel?.tunnelUrl));
+    if (url.protocol === "https:" || url.protocol === "http:") {
+      return { clientId: client.rental?.controlId || client.installation.id, url: url.href };
+    }
+  } catch {
+    // Older or incomplete tunnel records can still display their published policies.
+  }
+}

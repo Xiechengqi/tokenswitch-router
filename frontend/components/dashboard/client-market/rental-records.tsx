@@ -13,7 +13,13 @@ import { parseAuditPageNumber } from "@/lib/client-rental-audit";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { scrollToRentalHistory } from "@/lib/rental-navigation";
 import { CLIENT_MARKET_POLL_MS } from "./host-utils";
-import { RentalDetail } from "./rental-detail";
+import { lazyModule } from "@/components/common/lazy-module";
+import { rentalRegions } from "./lazy-dialogs";
+
+const [RentalDetail, preloadDetail] = lazyModule(
+  async () => (await import("./rental-detail")).RentalDetail,
+  { regions: rentalRegions },
+);
 
 export function ClientRentalHistory({ revision, onChanged, onTerminationOpen, onIndex }: {
   revision: number;
@@ -104,6 +110,7 @@ export function ClientRentalHistory({ revision, onChanged, onTerminationOpen, on
       ariaLabel={t("clientRentals.history")}
       rowTone={row => row.cleanupStatus === "failed" ? "danger" : row.attention !== "none" ? "attention" : undefined}
       onExpandedChange={setExpanded}
+      preloadDetail={preloadDetail}
       renderDetail={row => <RentalDetail key={row.id} id={row.id} refreshKey={JSON.stringify([row.canOpen, row.status, row.attention, row.cleanupStatus, row.money, row.periodEnd, row.renewalPolicy])} onChanged={onChanged} onTerminationOpen={onTerminationOpen} onForbidden={revokeAccess} />}
       empty={<p className="text-sm text-muted-foreground">{t("clientRentals.historyEmpty")}</p>}
     /> : null}
