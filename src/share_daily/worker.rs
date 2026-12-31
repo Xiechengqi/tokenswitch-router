@@ -274,6 +274,7 @@ async fn tick(
 
 pub(crate) fn start(state: ServerState, started_ms: i64) {
     let health = state.metrics.run_health.clone();
+    guidance::start(state.store.clone(), &health);
     health.spawn_loop("Daily quota maintenance", async move {
         let mut next_listing_scan = 0;
         let mut next_service_flush = 0;

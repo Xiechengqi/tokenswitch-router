@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
+import { checkoutAdvice, dayAdvice, hoursFor } from "./guidance";
 import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, cheapest, choices, continuationReason, cost, coversOutage, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
@@ -581,4 +582,130 @@ test("only the explicit account-unavailable flag enables the seller account cont
   assert.equal(continuationReason(s), undefined);
   assert.equal(coversOutage(s), false);
   assert.equal(outageContinuation(s, null), undefined);
+});
+
+const hourly = [
+  { model: "gemini-pro", usdPerHour: 4 },
+  { model: "claude-opus-5-6", usdPerHour: 18 },
+  { model: "gpt-6.3-astra", usdPerHour: 27 },
+  { model: "gpt-mini", usdPerHour: 1 },
+  { model: "gpt-slow", usdPerHour: 2.5 },
+];
+const chinese = (zh: string) => zh;
+const english = (_: string, en: string) => en;
+
+test("only the first three matching models on the selected shelf get hours", () => {
+  const claude = item({ models: ["anthropic/claude-opus-5-6"] });
+  const gpt = item({ hourlyModels: ["gpt-6.3-astra", "gpt-mini", "gpt-slow"] });
+  const shelf = [gpt, claude, item({ own: true, models: ["gemini-pro"] })];
+  assert.deepEqual(hoursFor(hourly, shelf, 30, chinese), ["Claude Opus 5.6 1.7 小时", "GPT-6.3 Astra 1.1 小时", "gpt-mini 全天"]);
+  assert.deepEqual(hoursFor(hourly, [claude], 60, english), ["Claude Opus 5.6 3.3 h"]);
+  assert.deepEqual(hoursFor(hourly, [gpt], 30, english), ["GPT-6.3 Astra 1.1 h", "gpt-mini all day", "gpt-slow 12 h"]);
+  assert.deepEqual(hoursFor(hourly, [item({ ...gpt, fixedModel: "openai/gpt-6.3-astra" })], 270, english), ["GPT-6.3 Astra 10.0 h"]);
+  assert.deepEqual(hoursFor(hourly, [item({ ...gpt, fixedModel: "gpt-mini" })], 24, chinese), ["gpt-mini 24 小时"]);
+  assert.deepEqual(hoursFor(undefined, shelf, 30, chinese), []);
+  assert.deepEqual(hoursFor(hourly, [{ ...claude, hourlyModels: [] }], 30, english), []);
+  assert.deepEqual(hoursFor(hourly, [{ ...gpt, whole: true }, { ...claude, subscriptionId: "mine" }], 30, chinese), []);
+  assert.deepEqual(hoursFor(hourly, [item({ models: ["other"] })], 30, english), []);
+});
+
+const usual = { loading: false, data: { usedPicos: ["30000000000000", "30000000000001", "73000000000000"], dailyUsd: 75 } };
+
+test("shop guidance compares exact days without changing the selected amount", () => {
+  const shelf = [item()];
+  for (const missing of [undefined, { usedPicos: [], dailyUsd: null }, { ...usual.data, usedPicos: usual.data.usedPicos.slice(0, 2) }]) {
+    const fallback = dayAdvice({ loading: false, data: missing }, 30, chinese, shelf);
+    assert.match(fallback.text, /拿不准.*7 天.*立即生效.*剩余天数/);
+    assert.equal(fallback.suggested, undefined);
+  }
+  const small = dayAdvice(usual, 30, chinese, shelf);
+  assert.match(small.text, /近 14 天有 3 天.*\$75/);
+  assert.equal(small.suggested, 75);
+  assert.equal(small.warning, "选 $30 的话，这 3 天里有 2 天会提前用完。");
+  assert.doesNotMatch(small.text, /拿不准/);
+  assert.match(dayAdvice(usual, 35, english, shelf).warning!, /1 of 3 days/);
+  assert.equal(dayAdvice(usual, 75, english, shelf).warning, undefined);
+  assert.equal(dayAdvice(usual, 120, chinese, shelf).warning, undefined);
+});
+
+test("selecting the suggested quota keeps the usage text and hides the action", () => {
+  const shelf = [item()];
+  const selected = dayAdvice(usual, 75, chinese, shelf);
+  assert.equal(selected.text, dayAdvice(usual, 30, chinese, shelf).text);
+  assert.equal(selected.suggested, undefined);
+  assert.equal(dayAdvice(usual, 120, english, shelf).suggested, 75);
+  assert.equal(dayAdvice(usual, 30, english, [item({ availableDailyUsd: 90 })]).suggested, undefined);
+});
+
+test("pending history leaves the shop row blank and checkout waits for usable data", () => {
+  const shelf = [item()];
+  const options = choices(shelf[0]);
+  for (const pending of [{ loading: true }, { ...usual, loading: true }]) {
+    assert.deepEqual(dayAdvice(pending, 30, chinese, shelf), { text: "" });
+    assert.equal(checkoutAdvice(pending, 30, options, english), null);
+  }
+  for (const missing of [{ loading: false }, { ...usual, error: "offline" }, { loading: false, data: { usedPicos: ["1"], dailyUsd: null } }]) {
+    assert.match(dayAdvice(missing, 30, chinese, shelf).text, /拿不准/);
+    assert.equal(checkoutAdvice(missing, 30, options, chinese), null);
+  }
+  assert.match(dayAdvice(usual, 30, english, shelf).text, /\$75/);
+  assert.equal(checkoutAdvice(usual, 30, options, english)?.suggested, 75);
+});
+
+test("busy-day guidance uses the largest single purchase even when it does not fit the current quota", () => {
+  const heavy = { loading: false, data: { usedPicos: ["30000000000000", "80000000000000", "235000000000000"], dailyUsd: 235 } };
+  const unavailable = [
+    item({ availableDailyUsd: 300, whole: true }),
+    item({ availableDailyUsd: 300, own: true }),
+    item({ availableDailyUsd: 300, subscriptionId: "mine" }),
+    item({ availableDailyUsd: 300, blockedReason: "share_offline" }),
+    item({ availableDailyUsd: 300, blockedReason: "not_for_you" }),
+    item({ availableDailyUsd: 300, maxBuyers: 2 }),
+    item({ availableDailyUsd: 0 }),
+  ];
+  const shelf = [...unavailable, item({ availableDailyUsd: 60 }), item({ minDailyUsd: 90, blockedReason: "below_minimum" })];
+  const small = dayAdvice(heavy, 30, chinese, shelf);
+  assert.match(small.text, /一天约 \$235。现在单份最多能买 \$120。$/);
+  assert.equal(small.suggested, 120);
+  assert.equal(small.warning, "选 $30 的话，这 3 天里有 2 天会提前用完。");
+  assert.equal(dayAdvice(heavy, 30, english, [item({ availableDailyUsd: 235 })]).suggested, 235);
+  for (const daily of [120, 180, 235]) {
+    const note = dayAdvice(heavy, daily, english, shelf);
+    assert.match(note.text, /\$235 a day on busy days\. The most one Share offers right now is \$120\.$/);
+    assert.equal(note.suggested, undefined);
+  }
+  assert.equal(dayAdvice(heavy, 120, chinese, shelf).warning, "选 $120 的话，这 3 天里有 1 天会提前用完。");
+  for (const empty of [[], unavailable]) {
+    const note = dayAdvice(heavy, 30, chinese, empty);
+    assert.equal(note.text, "你近 14 天有 3 天在用，用得多的时候一天约 $235。");
+    assert.equal(note.suggested, undefined);
+  }
+});
+
+test("checkout only offers an exact increase that leaves a sellable remainder", () => {
+  const open = item({ fixedModel: "gpt-6.3-astra", models: ["claude-opus-5-6"] });
+  assert.deepEqual(hoursFor(hourly, [open], 30, english), ["GPT-6.3 Astra 1.1 h"]);
+  assert.deepEqual(hoursFor(hourly, [open], 75, english), ["GPT-6.3 Astra 2.8 h"]);
+  assert.deepEqual(checkoutAdvice(usual, 30, choices(open), chinese), {
+    warning: "你近 14 天有 2 天用得比这多。", suggested: 75,
+  });
+  for (const availableDailyUsd of [60, 90]) {
+    const note = checkoutAdvice(usual, 30, choices(item({ availableDailyUsd })), english);
+    assert.match(note!.warning, /2 of the last 14 days/);
+    assert.equal(note!.suggested, undefined);
+  }
+  assert.equal(checkoutAdvice(undefined, 30, choices(open), english), null);
+  assert.equal(checkoutAdvice(usual, 75, choices(open), chinese), null);
+  assert.equal(checkoutAdvice({ loading: false, data: { ...usual.data, dailyUsd: 30 } }, 30, choices(open), chinese), null);
+  assert.equal(checkoutAdvice({ loading: false, data: { ...usual.data, usedPicos: ["1", "2", "3"] } }, 30, choices(open), chinese), null);
+});
+
+test("a platform minimum must not be stated as a measured day", () => {
+  const low = { loading: false, data: { usedPicos: ["1", "2", "3"], dailyUsd: 15 } };
+  const shelf = [item({ minDailyUsd: 15 })];
+  const note = dayAdvice(low, 30, chinese, shelf, 15);
+  assert.equal(note.suggested, 15);
+  assert.match(note.text, /最低额度/);
+  assert.doesNotMatch(note.text, /一天约 \$15/);
+  assert.match(dayAdvice(low, 30, english, shelf, 15).text, /minimum/);
 });

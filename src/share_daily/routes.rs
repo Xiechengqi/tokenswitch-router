@@ -21,6 +21,10 @@ pub(crate) fn router() -> Router<ServerState> {
             get(market_sales).layer(axum::middleware::map_response(private)),
         )
         .route("/v1/share-daily/catalog", get(catalog))
+        .route(
+            "/v1/share-daily/me/usual",
+            get(usual).layer(axum::middleware::map_response(private)),
+        )
         .route("/v1/share-daily/quotes", post(quote))
         .route("/v1/share-daily/subscriptions", post(purchase))
         .route("/v1/share-daily/trials", post(trial))
@@ -165,8 +169,10 @@ async fn catalog(
             json!({"stepUsd": STEP_USD}),
         ));
     }
+    let hourly = guidance::cached(&state.store, now());
+    let mut models = guidance::Capabilities::new();
     let c = state.store.conn.lock().await;
-    let view = views::catalog(
+    let view = views::catalog_with_models(
         &c,
         session.as_ref().map(buyer).as_ref(),
         wanted,
@@ -175,8 +181,12 @@ async fn catalog(
             .as_deref()
             .filter(|provider| !provider.is_empty()),
         now(),
+        (!hourly.is_empty()).then_some(&mut models),
     )?;
-    shown(&state, &c, view)
+    let Json(mut view) = shown(&state, &c, view)?;
+    drop(c);
+    guidance::attach(&mut view, hourly, models);
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -250,6 +260,18 @@ async fn trial(
     let who = buyer(&session(&state, &headers).await?);
     let id = write(&state, |c| orders::trial(c, &who, &input.offer_id, now())).await?;
     subscription(&state, &who.id, &id).await
+}
+
+async fn usual(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let prices = state.store.pricing_catalog();
+    let view = guidance::usual(&state.store.conn, &prices, &who, now())
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "daily quota history unavailable");
+            json!({})
+        });
+    Ok(Json(view))
 }
 
 async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {

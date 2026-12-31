@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { availableGuideDailies, compareMarkets, nearestGuideDaily, shareBreakEvenDays, tokenCostCents } from "./compare";
 import { moneyCents } from "../daily/model";
@@ -51,4 +52,15 @@ test("the daily-tier fallback uses any priced tier and chooses the nearest one",
   assert.equal(nearestGuideDaily(availableGuideDailies(family), 30), 15);
   assert.equal(nearestGuideDaily(availableGuideDailies(family), 120), 60);
   assert.equal(nearestGuideDaily([], 30), undefined);
+});
+
+test("the shop and home comparison label presets by dollars alone", () => {
+  const shop = readFileSync(new URL("../daily/shop.tsx", import.meta.url), "utf8");
+  const guide = readFileSync(new URL("./market-guide.tsx", import.meta.url), "utf8");
+  for (const source of [shop, guide]) {
+    assert.doesNotMatch(source, /轻度|日常|重度|团队|"(Light|Daily|Heavy|Team)"/);
+  }
+  assert.match(shop, /\$\{daily\}\s*<\/button>/);
+  assert.match(guide, /\$\{amount\}\s*<\/button>/);
+  assert.match(shop, /独享/);
 });

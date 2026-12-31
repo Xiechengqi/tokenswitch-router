@@ -290,7 +290,6 @@ export function MarketGuide() {
     families.length === 1 && selected ? w(`${productName}：哪个更划算`, `${productName}: which is cheaper`) : w("哪个更划算", "Which is cheaper");
   const priceClass = (side: "token" | "share") =>
     comparison && comparison.cheaper !== "tie" && comparison.cheaper === side ? "font-semibold text-slate-900" : "font-normal text-slate-600";
-  const usual = [w("轻度", "Light"), w("日常", "Daily"), w("重度", "Heavy"), w("团队", "Team")];
   const savingsBadge = comparison ? (
     comparison.cheaper === "tie" ? (
       <span className="rounded bg-slate-100 px-1.5 text-[11px] font-semibold leading-5 text-slate-700">{w("价格相同", "Same price")}</span>
@@ -368,7 +367,7 @@ export function MarketGuide() {
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="text-xs text-slate-500">{w("每天用", "Usage a day")}</span>
                 <div role="group" aria-label={w("每天用量", "Usage per day")} className="flex min-w-0 flex-wrap items-center gap-1">
-                  {GUIDE_DAILY_AMOUNTS.map((amount, index) => {
+                  {GUIDE_DAILY_AMOUNTS.map((amount) => {
                     const available = selectedDailies.includes(amount);
                     const unavailable = w("这个额度暂时没有", "Not available at this usage");
                     return (
@@ -386,7 +385,6 @@ export function MarketGuide() {
                           onClick={() => setDaily(amount)}
                         >
                           ${amount}
-                          {usual[index] ? <span className="font-normal">{usual[index]}</span> : null}
                         </button>
                       </span>
                     );
