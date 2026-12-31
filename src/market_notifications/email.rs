@@ -158,6 +158,21 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if super::share_access::is_notice(item) {
+        url.domain()?;
+        url.set_path("/");
+        match item.payload["shares"].as_array()?.as_slice() {
+            [] => return None,
+            [one] if item.event_kind != "share_access_ended" => {
+                let id = field(one, "id").filter(|id| super::share_access::safe_id(id))?;
+                url.query_pairs_mut()
+                    .append_pair("focusKind", "share")
+                    .append_pair("focusId", id);
+            }
+            _ => url.set_query(Some("tab=mine")),
+        }
+        return Some(url.into());
+    }
     if item.event_kind == "client_console_down" {
         url.domain()?;
         url.set_path("/");
@@ -519,7 +534,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("terminationId", field(&item.payload, "terminationId")?);
         return Some(url.to_string());
     }
-    if item.event_kind.starts_with("share_quota_") {
+    if super::share_access::is_rental_quota(item) {
         url.set_path("/share-market/");
         url.query_pairs_mut().append_pair("scope", "mine");
         if let Some(id) = field(&item.payload, "subscriptionId") {
@@ -751,11 +766,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Wallet funding needed",
             "Your available balance may not cover upcoming renewals or continued service. Review the current funding needs in your wallet.",
         ),
-        "share_quota_low" => (
+        "share_quota_low" if super::share_access::is_rental_quota(item) => (
             "Share allowance running low",
             "Less than 20% of the current allowance is left on this Share rental. Open the rental to see the balance, the reset time and whether an extra pack is available.",
         ),
-        "share_quota_exhausted" => (
+        "share_quota_exhausted" if super::share_access::is_rental_quota(item) => (
             "Share allowance used up",
             "This Share rental has used its current allowance, so new requests are refused until it resets. Open the rental to see the reset time and whether an extra pack is available.",
         ),
@@ -805,7 +820,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     {
         rows.push(("Days paid", days.to_string()));
     }
-    if item.event_kind.starts_with("share_quota_")
+    if super::share_access::is_rental_quota(item)
         && let Some(share) = field(p, "share")
     {
         rows.push(("Share", share.into()));
@@ -964,7 +979,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
     } else if item.event_kind == "market_maintenance" && url.is_some() {
         "查看详情 / View details"
-    } else if item.event_kind.starts_with("share_quota_") {
+    } else if super::share_access::is_rental_quota(item) {
         "View rental"
     } else if refund
         || matches!(

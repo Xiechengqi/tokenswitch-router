@@ -9,6 +9,9 @@ fn text_field<'a>(item: &'a Claimed, key: &str) -> &'a str {
     item.payload.get(key).and_then(Value::as_str).unwrap_or("")
 }
 pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
+    if share_access::is_notice(item) {
+        return Some("share_access");
+    }
     let role = text_field(item, "role");
     let exited = item.payload["reason"] == "exit";
     match item.event_kind.as_str() {
@@ -77,7 +80,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             Some("client_renewal_shortfall")
         }
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
-        "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
+        _ if share_access::is_rental_quota(item) => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
@@ -151,7 +154,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
 
 pub(super) fn semantic_key(item: &Claimed, purpose: &str) -> String {
     let created = text_field(item, "notificationTime");
-    if item.event_kind == "secret_exposed" {
+    if purpose == "share_access" || item.event_kind == "secret_exposed" {
         return format!("{purpose}:{}", item.id);
     }
     if purpose == "service_paused" {
@@ -320,13 +323,16 @@ fn prepare_in_tx(
         .or_else(|| envelope.get("listingIds"))
         .or_else(|| envelope.get("accountShares"))
         .or_else(|| envelope.get("consoleClients"))
+        .or_else(|| envelope.get("accessShares"))
     {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
         let digest = hex::encode(Sha256::digest(ids.to_string()));
         semantic.push_str(&format!(":{digest}"));
         conn.execute(
-            "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed' THEN 'uncertain' ELSE 'suppressed' END,
+            "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed'
+                    OR (purpose='share_access' AND channel='email' AND first_attempt_at IS NOT NULL)
+                 THEN 'uncertain' ELSE 'suppressed' END,
                  claim_token=NULL, claim_expires_at=NULL, last_error='notification list changed'
              WHERE event_id=?1 AND channel=?2 AND semantic_key!=?3 AND (status IN ('queued','blocked_config')
                 OR (status='claimed' AND claim_expires_at<=?4))",
@@ -792,8 +798,16 @@ pub(super) async fn deliver(
                         &time,
                     );
                 }
-                if matches!(purpose, "share_account_failed" | "client_console_down") {
-                    let (field, live) = if purpose == "client_console_down" {
+                if matches!(
+                    purpose,
+                    "share_account_failed" | "client_console_down" | "share_access"
+                ) {
+                    let (field, live) = if purpose == "share_access" {
+                        (
+                            "accessShares",
+                            share_access::current_tx(&conn, item, &time)?,
+                        )
+                    } else if purpose == "client_console_down" {
                         (
                             "consoleClients",
                             client_console::current_tx(
@@ -815,8 +829,13 @@ pub(super) async fn deliver(
                     if recipient_tx(&conn, item)? != recipient {
                         return Ok(false);
                     }
-                    envelope[field] = live.clone();
-                    content.payload = live;
+                    if purpose == "share_access" {
+                        envelope[field] = share_access::share_ids(&live["shares"]);
+                        content.payload["shares"] = live["shares"].clone();
+                    } else {
+                        envelope[field] = live.clone();
+                        content.payload = live;
+                    }
                     return Ok(true);
                 }
                 if item.event_kind == "token_source_expiring" {
@@ -895,8 +914,11 @@ pub(super) async fn deliver(
                         envelope["subject"] = subject.into();
                         envelope["html"] = html.into();
                         envelope["text"] = text.into();
-                    } else if matches!(purpose, "share_account_failed" | "client_console_down") {
-                        let notice = if purpose == "client_console_down" {
+                    } else if matches!(
+                        purpose,
+                        "share_account_failed" | "client_console_down" | "share_access"
+                    ) {
+                        let notice = if purpose != "share_account_failed" {
                             market_copy::notice(&content, &dashboard)
                         } else {
                             market_copy::account_push(&content, &dashboard)
@@ -936,7 +958,8 @@ pub(super) async fn deliver(
         };
         let a = match prepared {
             Prepared::Done(status)
-                if purpose == "client_console_down" && status == "superseded" =>
+                if matches!(purpose, "client_console_down" | "share_access")
+                    && status == "superseded" =>
             {
                 // finish_tx preserves a sibling's successful receipt.
                 return Ok(status);
