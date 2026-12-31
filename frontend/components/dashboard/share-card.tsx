@@ -61,6 +61,8 @@ import {
 } from "@/lib/share-app";
 import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
+import { ShareOfferRow } from "./share-offer-row";
+import type { GuideShareOffer } from "@/components/market/guide/compare";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
@@ -103,6 +105,7 @@ function shouldOpenShareCard(
 
 export const ShareCard = React.memo(function ShareCard({
   share,
+  offer,
   onOpen,
   rentalFooter,
   standalone = false,
@@ -111,6 +114,7 @@ export const ShareCard = React.memo(function ShareCard({
   onConnect,
 }: {
   share: ShareView;
+  offer?: GuideShareOffer;
   rentalFooter?: React.ReactNode;
   standalone?: boolean;
   highlighted?: boolean;
@@ -503,6 +507,7 @@ export const ShareCard = React.memo(function ShareCard({
           </div>
         </div>
         {rentalFooter ?? <ClientShareMarketEntryButton shareId={share.shareId} />}
+        <ShareOfferRow offer={offer} locale={locale} />
       </Card.Content>
     </Card>
   );

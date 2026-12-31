@@ -13,9 +13,19 @@ export type MarketGuideFamily = {
   steady?: GuideTierSteady;
 };
 
+export type GuideShareOffer = {
+  shareId: string;
+  offerId: string;
+  dailyUsd: number;
+  monthlyCents: number;
+  whole: boolean;
+  more: boolean;
+  trial: boolean;
+};
+
 export type MarketGuideResponse = {
   token: { open: boolean; models: number; lowestPpm: number | null } | null;
-  share: { open: boolean; offers: number; from30: number | null; steady30?: boolean | null } | null;
+  share: { open: boolean; offers: number; from30: number | null; steady30?: boolean | null; items?: GuideShareOffer[] } | null;
   client: { available: number; fromCents: number | null; approval: boolean } | null;
   families: MarketGuideFamily[];
 };

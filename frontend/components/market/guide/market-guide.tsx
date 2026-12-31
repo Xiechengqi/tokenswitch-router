@@ -44,7 +44,7 @@ function writeCollapsed(collapsed: boolean) {
   }
 }
 
-function useMarketGuide() {
+export function useMarketGuide() {
   const [state, setState] = React.useState<{ data?: MarketGuideResponse; settled: boolean }>({ settled: false });
   React.useEffect(() => {
     let active = true;
@@ -187,11 +187,10 @@ function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide() {
+export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarketGuide>) {
   const { t } = useLocaleText();
   const w = useWords();
   const actor = useLoginContextKey();
-  const { data: guide, settled } = useMarketGuide();
   const [collapsed, setCollapsed] = React.useState(false);
   const [hydrated, setHydrated] = React.useState(false);
   const [daily, setDaily] = React.useState<GuideDailyAmount>(30);

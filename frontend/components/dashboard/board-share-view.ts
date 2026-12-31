@@ -1,11 +1,13 @@
 /*
  * Pure helpers for the home board's Share view, provider tabs and the
- * "Shares with free seats first" order. Kept apart from the board so they stay
+ * "rentable Shares first" order. Kept apart from the board so they stay
  * easy to read and to test.
  */
 import { shareOperationalSummary } from "@/components/dashboard/operational-status";
+import type { GuideShareOffer, MarketGuideResponse } from "@/components/market/guide/compare";
 import { clientRentalMode } from "@/lib/client-rental-mode";
 import { clientOwnedByViewer, type ClientListTab } from "@/lib/model-routing";
+import { canConnectShare } from "@/lib/share-onboarding";
 import type { DashboardClient, PublicProviderIdentity, ShareView } from "@/lib/types";
 
 export type BoardView = "client" | "share";
@@ -68,7 +70,23 @@ export function providerSelectionFrom(value: unknown): string[] {
   return typeof value === "string" && value && value !== ALL_PROVIDERS ? [value] : [];
 }
 
-/** Shares with a free seat to rent first; the order is otherwise kept. */
+/** Use the same viewer-specific offers for the card, drawer and sort. */
+export function boardShareOffers(
+  shares: ReadonlyMap<string, ShareView>, guide: MarketGuideResponse["share"] | undefined,
+  seats: ReadonlySet<string>, personal: boolean,
+) {
+  const offers = new Map<string, GuideShareOffer>();
+  for (const item of guide?.items ?? []) {
+    const share = shares.get(item.shareId);
+    if (share && !share.canManage && !share.userBlocked && !canConnectShare(share)) {
+      offers.set(share.shareId, item);
+    }
+  }
+  const rentableIds = personal ? new Set<string>() : new Set([...seats, ...offers.keys()]);
+  return { offers, rentableIds };
+}
+
+/** Rentable Shares first, preserving the order within each group. */
 export function rentableFirst(shares: ShareView[], rentableIds: ReadonlySet<string>) {
   if (!rentableIds.size) return shares;
   const rentable = shares.filter((share) => rentableIds.has(share.shareId));

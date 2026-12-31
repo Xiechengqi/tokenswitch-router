@@ -16,10 +16,13 @@ import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatma
 import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
 import { ShareEditStatusBanner } from "./share-edit/share-edit-section";
 import { ShareCard } from "@/components/dashboard/share-card";
+import { ShareOfferRow } from "./share-offer-row";
+import type { GuideShareOffer, MarketGuideResponse } from "@/components/market/guide/compare";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import {
   BOARD_VIEWS,
   boardProviderTabs,
+  boardShareOffers,
   boardViewFrom,
   groupSharesByClient,
   matchesProviders,
@@ -273,12 +276,14 @@ function shareMatchesQuery(share: ShareView, query: string) {
 
 const ShareScroller = React.memo(function ShareScroller({
   shares,
+  offers,
   totalCount = shares.length,
   onOpenShare,
   onEditShare,
   onConnectShare,
 }: {
   shares: ShareView[];
+  offers: ReadonlyMap<string, GuideShareOffer>;
   totalCount?: number;
   onOpenShare: (share: ShareView) => void;
   onEditShare: (share: ShareView) => void;
@@ -317,6 +322,7 @@ const ShareScroller = React.memo(function ShareScroller({
             <ShareCard
               key={share.shareId}
               share={share}
+              offer={offers.get(share.shareId)}
               onOpen={onOpenShare}
               onEdit={onEditShare}
               onConnect={onConnectShare}
@@ -330,6 +336,7 @@ const ShareScroller = React.memo(function ShareScroller({
 function ClientCard({
   client,
   shares,
+  offers,
   summaryShares,
   onOpenClient,
   onOpenShare,
@@ -342,6 +349,7 @@ function ClientCard({
 }: {
   client: DashboardClient;
   shares: ShareView[];
+  offers: ReadonlyMap<string, GuideShareOffer>;
   summaryShares?: ShareView[];
   onOpenClient: (client: DashboardClient) => void;
   onOpenShare: (share: ShareView) => void;
@@ -554,6 +562,7 @@ function ClientCard({
           {expanded && (
             <ShareScroller
               shares={shares}
+              offers={offers}
               totalCount={allShares.length}
               onOpenShare={onOpenShare}
               onEditShare={onEditShare}
@@ -596,11 +605,13 @@ export function ClientBoard({
   clients,
   pendingClients,
   shares,
+  shareGuide,
   onChanged,
 }: {
   clients: DashboardClient[];
   pendingClients?: DashboardPendingClient[];
   shares: ShareView[];
+  shareGuide?: MarketGuideResponse["share"];
   onChanged?: () => Promise<void> | void;
 }) {
   const { locale, t } = useLocaleText();
@@ -631,7 +642,7 @@ export function ClientBoard({
   const setProviderFilter = React.useCallback((next: string[]) => setProviderFilterRaw(next), [setProviderFilterRaw]);
   const favorites = useShareFavorites();
   const [favoritesScopeRaw, setFavoritesScope] = React.useState(false);
-  // Shares with a free seat to rent; both views list them first.
+  // The legacy seat catalog still contributes to public Share ordering.
   const [rentableShareIds, setRentableShareIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const filtersRef = React.useRef<HTMLDivElement>(null);
   const [query, setQuery] = React.useState("");
@@ -733,6 +744,10 @@ export function ClientBoard({
     [defaultExpandedClientId, expandedClientIds],
   );
   const shareById = React.useMemo(() => new Map(shares.map((share) => [share.shareId, share])), [shares]);
+  const { offers, rentableIds } = React.useMemo(
+    () => boardShareOffers(shareById, shareGuide, rentableShareIds, personal),
+    [shareById, shareGuide, rentableShareIds, personal],
+  );
   const mineShares = React.useMemo(() => hasViewerIdentity
     ? sortShares(listViewerShares(shares, sessionEmail)) : [], [hasViewerIdentity, sessionEmail, shares]);
   const clientById = React.useMemo(() => new Map(clients.map((client) => [client.installation.id, client])), [clients]);
@@ -917,7 +932,7 @@ export function ClientBoard({
   }, [hostByShareId, regionFilters]);
 
   // Every list below is first narrowed by status, search and region (the
-  // "base"); the provider tab then filters it and Shares with a free seat go first.
+  // "base"); the provider tab then filters it and rentable Shares go first.
   // Share view: every Share, those of each Client in board order, then the unlinked ones.
   const boardSharesBase = React.useMemo(() => {
     if (boardView !== "share") return [];
@@ -980,8 +995,8 @@ export function ClientBoard({
   const pickShares = React.useCallback(
     (list: ShareView[]) => rentableFirst(list.filter((share) =>
       matchesProviders(share, providerFilterKey ? providerFilterKey.split("\n") : [])
-      && (!favoritesScope || favoriteIds.has(share.shareId))), rentableShareIds),
-    [providerFilterKey, favoritesScope, favoriteIds, rentableShareIds],
+      && (!favoritesScope || favoriteIds.has(share.shareId))), rentableIds),
+    [providerFilterKey, favoritesScope, favoriteIds, rentableIds],
   );
 
   const openConnectShare = React.useCallback((share: ShareView, image?: import("@/lib/share-onboarding").ImageTestIntent) =>
@@ -1402,6 +1417,7 @@ export function ClientBoard({
                 key={client.installation.id}
                 client={client}
                 shares={visibleShares}
+                offers={offers}
                 summaryShares={allShares}
                 onOpenClient={openClient}
                 onOpenShare={openShare}
@@ -1424,6 +1440,7 @@ export function ClientBoard({
           visibleMineShares.length ? (
             <ShareScroller
               shares={visibleMineShares}
+              offers={offers}
               totalCount={mineShares.length}
               onOpenShare={openShare}
               onEditShare={openEditShare}
@@ -1454,6 +1471,7 @@ export function ClientBoard({
           visibleBoardShares.length ? (
             <ShareScroller
               shares={visibleBoardShares}
+              offers={offers}
               totalCount={shares.length}
               onOpenShare={openShare}
               onEditShare={openEditShare}
@@ -1509,6 +1527,7 @@ export function ClientBoard({
             <Card.Content className="p-4">
               <ShareScroller
                 shares={visibleOrphanShares}
+                offers={offers}
                 onOpenShare={openShare}
                 onEditShare={openEditShare}
                 onConnectShare={openConnectShare}
@@ -1638,6 +1657,7 @@ export function ClientBoard({
             <Drawer.Body className="overflow-y-auto">
               {selectedShare ? (
                 <div className="grid gap-5">
+                  <ShareOfferRow offer={offers.get(selectedShare.shareId)} locale={locale} />
                   {selectedShare.activeEdit?.status === "rejected" ? (
                     <ShareEditStatusBanner share={selectedShare} t={t} refresh={() => handleSaved({ appliedSynchronously: false })} />
                   ) : null}

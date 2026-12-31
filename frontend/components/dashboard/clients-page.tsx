@@ -3,7 +3,7 @@
 import { useAuth } from "@/components/auth/auth-provider";
 import { markets, publicPages } from "@/lib/public-pages";
 import { PublicIntro } from "@/components/layout/public-intro";
-import { MarketGuide } from "@/components/market/guide/market-guide";
+import { MarketGuide, useMarketGuide } from "@/components/market/guide/market-guide";
 import { useSearchParams } from "next/navigation";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";
@@ -18,6 +18,7 @@ import { shareMarketHref } from "@/lib/dashboard-nav";
 
 export function ClientsPage() {
   const { data, error, loading, refreshing, refresh } = useDashboardData();
+  const guide = useMarketGuide();
   const { t, locale } = useLocaleText();
   const { session, pendingEmail } = useAuth();
   const { target } = useDashboardFocus();
@@ -29,7 +30,7 @@ export function ClientsPage() {
     <ClientShareMarketProvider onChanged={refresh}>
       <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing || initialLoading}>
         {pendingEmail === null && <PublicIntro path="/" />}
-        <MarketGuide />
+        <MarketGuide {...guide} />
         {initialLoading ? (
           <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -44,6 +45,7 @@ export function ClientsPage() {
               clients={data?.clients || []}
               pendingClients={pendingClients}
               shares={data?.shares || []}
+              shareGuide={guide.data?.share}
               onChanged={refresh}
             />
             {pendingEmail === null && !session?.authenticated && !mine && (

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import {
   ALL_PROVIDERS,
   BOARD_VIEWS,
   personalClients,
   boardProviderTabs,
+  boardShareOffers,
   boardViewFrom,
   groupSharesByClient,
   matchesProvider,
@@ -15,6 +18,9 @@ import {
   rentableFirst,
   shareInStatusTab,
 } from "@/components/dashboard/board-share-view";
+import { ShareOfferRow } from "./share-offer-row";
+import type { GuideShareOffer } from "@/components/market/guide/compare";
+import type { AppLocale } from "@/lib/i18n";
 import type { DashboardClient, ShareView } from "@/lib/types";
 
 function share(shareId: string, familyId?: string, overrides: Partial<ShareView> = {}): ShareView {
@@ -81,6 +87,66 @@ test("Shares with a free seat come first and the order is otherwise kept", () =>
   assert.deepEqual(rentableFirst(list, new Set(["c", "a"])).map((item) => item.shareId), ["a", "c", "b", "d"]);
   assert.equal(rentableFirst(list, new Set()), list);
   assert.equal(rentableFirst(list, new Set(["x"])), list);
+});
+
+const offer: GuideShareOffer = {
+  shareId: "daily", offerId: "offer-a", dailyUsd: 40, monthlyCents: 3360, whole: false, trial: false, more: false,
+};
+const guide = { open: true, offers: 0, from30: null };
+const renderOffer = (locale: AppLocale, offer?: GuideShareOffer) =>
+  renderToStaticMarkup(createElement(ShareOfferRow, { offer, locale }));
+
+test("only a visitor or buyer without access sees a daily offer or gets it sorted first", () => {
+  const list = [
+    share("owner", undefined, { canManage: true, canConnect: false }),
+    share("connected", undefined, { canConnect: true }),
+    share("granted", undefined, { canViewSecret: true }),
+    share("blocked", undefined, { userBlocked: true }),
+    share("daily"),
+  ];
+  const items = list.map(({ shareId }) => ({ ...offer, shareId }));
+  const byId = new Map(list.map(s => [s.shareId, s]));
+  const { offers, rentableIds } = boardShareOffers(byId, { ...guide, items }, new Set(), false);
+  assert.deepEqual([...offers.keys()], ["daily"]);
+  assert.deepEqual([...rentableIds], ["daily"]);
+});
+
+test("daily offers and free seats share one stable order outside Mine", () => {
+  const list = ["a", "daily", "b", "seat"].map(id => share(id));
+  const byId = new Map(list.map(s => [s.shareId, s]));
+  const order = (personal: boolean, items: GuideShareOffer[], seats: string[]) =>
+    rentableFirst(list, boardShareOffers(byId, { ...guide, items }, new Set(seats), personal).rentableIds);
+  assert.deepEqual(order(false, [offer], ["seat"]).map(s => s.shareId), ["daily", "seat", "a", "b"]);
+  assert.equal(order(true, [offer], ["seat"]), list);
+  assert.equal(order(false, [], []), list);
+});
+
+test("pending, failed and older guides leave the original seat order and no price row", () => {
+  const list = [share("daily"), share("seat")];
+  const byId = new Map(list.map(s => [s.shareId, s]));
+  for (const section of [undefined, null, guide, { ...guide, items: [] }]) {
+    const { offers, rentableIds } = boardShareOffers(byId, section, new Set(["seat"]), false);
+    assert.equal(renderOffer("zh-CN", offers.get("daily")), "");
+    assert.deepEqual(rentableFirst(list, rentableIds), [list[1], list[0]]);
+  }
+});
+
+test("Share prices link to the quoted offer without a checkout intent in both languages", () => {
+  const more = { ...offer, dailyUsd: 20, monthlyCents: 1320, more: true, trial: true };
+  const whole = { ...offer, dailyUsd: 10, monthlyCents: 4500, whole: true };
+  for (const [item, query, zh, en] of [
+    [offer, "dailyUsd=40", "每天 $40 额度 · 30 天 $33.60", "$40 a day · $33.60 for 30 days"],
+    [more, "dailyUsd=20", "每天 $20 额度起 · 30 天 $13.20 起 · 可试用", "From $20 a day · from $13.20 for 30 days · trial available"],
+    [whole, "dailyUsd=10&whole=1", "整份出租 · 30 天 $45.00", "Whole Share · $45.00 for 30 days"],
+  ] as const) {
+    for (const [locale, label, link] of [["zh-CN", zh, "去购买"], ["en", en, "Buy"]] as const) {
+      const html = renderOffer(locale, item);
+      assert.ok(html.includes(`>${label}</span>`));
+      const params = html.match(/href="\/share-market\/?\?([^"]+)"/)?.[1].replaceAll("&amp;", "&");
+      assert.equal(params, `offer=offer-a&${query}`);
+      assert.ok(html.includes(`>${link}<`));
+    }
+  }
 });
 
 test("status tabs read a Share's own state and count available as online", () => {

@@ -80,13 +80,7 @@ fn candidates(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Vec<Cand
     let mut catalog = views::catalog(c, Some(buyer), 30, None, ts)?;
     let mut out = Vec::new();
     for item in catalog["items"].as_array_mut().into_iter().flatten() {
-        // The amount is chosen below, so only it may be wrong here.
-        let open = matches!(
-            item["blockedReason"].as_str(),
-            None | Some("below_minimum" | "not_enough" | "remainder")
-        );
-        if !open
-            || item["whole"] != false
+        if item["whole"] != false
             || item["own"] != false
             || item["steady"] != true
             // The quota would not last as long as the replay assumes.
@@ -97,14 +91,14 @@ fn candidates(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Vec<Cand
         {
             continue;
         }
-        let share = offer(c, item["id"].as_str().unwrap_or_default())?.share;
-        if let Some(serves) = daily::share_tx(c, &share)?.and_then(|share| share.capability) {
+        let Some(amounts) = views::catalog_choices(item) else {
+            continue;
+        };
+        let share = item["shareId"].as_str().unwrap_or_default();
+        if let Some(serves) = daily::share_tx(c, share)?.and_then(|share| share.capability) {
             out.push(Candidate {
                 serves,
-                amounts: orders::choices(
-                    item["minDailyUsd"].as_i64().unwrap_or(i64::MAX),
-                    item["availableDailyUsd"].as_i64().unwrap_or(0),
-                ),
+                amounts,
                 offer: item.take(),
             });
         }

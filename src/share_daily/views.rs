@@ -133,6 +133,23 @@ fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
 
+/// A different amount can resolve only a refusal about the requested quota.
+pub(crate) fn catalog_choices(item: &Value) -> Option<Vec<i64>> {
+    if !matches!(
+        item["blockedReason"].as_str(),
+        None | Some("below_minimum" | "not_enough" | "remainder")
+    ) {
+        return None;
+    }
+    if item["whole"] == true {
+        return Some(vec![item["totalDailyUsd"].as_i64()?]);
+    }
+    Some(orders::choices(
+        item["minDailyUsd"].as_i64()?,
+        item["availableDailyUsd"].as_i64()?,
+    ))
+}
+
 pub(super) fn active(c: &Connection, policy: &Policy) -> Result<Vec<Offer>> {
     if policy.sales_enabled {
         rows(
@@ -346,6 +363,7 @@ pub(super) fn catalog_with_models(
             "own": own,
             "subscriptionId": subscription,
         });
+        item["shareId"] = json!(o.share);
         if shown.limits.credits_used_up && blocked.as_deref() == Some("quota_blocked") {
             item["creditsUsedUp"] = json!(true);
         }
