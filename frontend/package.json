@@ -17,7 +17,7 @@
     "test:share-account-identity": "tsx --test components/dashboard/share-dashboard-utils.test.ts components/dashboard/share-account-identity.test.tsx lib/share-account-identity-transport.test.ts lib/account-forecast.test.ts",
     "test:account-usage": "tsx --test components/dashboard/account-usage.test.tsx",
     "test:share-email-usage": "tsx --test components/dashboard/share-email-usage.test.tsx",
-    "test:share-market": "tsx --test components/dashboard/share-market/rental-quota-utils.test.ts lib/share-catalog.test.ts lib/provider-presentation.test.ts components/dashboard/share-market/buyer-catalog-utils.test.ts lib/share-checkout.test.ts lib/share-termination.test.ts lib/share-control-progress.test.ts lib/market-trial-policy.test.ts components/dashboard/share-market/owner-workspace-utils.test.ts components/dashboard/share-market/market-share-identity.test.ts components/dashboard/share-market/subscription-utils.test.ts components/dashboard/share-market/seat-quota.test.ts lib/share-seat-terms.test.ts lib/agent-client-compatibility.test.ts",
+    "test:share-market": "tsx --test components/dashboard/share-market/rental-quota-utils.test.ts lib/share-catalog.test.ts lib/provider-presentation.test.ts components/dashboard/share-market/buyer-catalog-utils.test.ts lib/share-checkout.test.ts lib/share-termination.test.ts lib/share-control-progress.test.ts lib/market-trial-policy.test.ts components/dashboard/share-market/owner-workspace-utils.test.ts components/dashboard/share-market/market-share-identity.test.ts components/dashboard/share-market/subscription-utils.test.ts components/dashboard/share-market/seat-quota.test.ts lib/share-seat-terms.test.ts lib/agent-client-compatibility.test.ts components/dashboard/share-free-users.test.tsx",
     "test:token-units": "tsx --test lib/token-units.test.ts",
     "test:token-market": "tsx --test components/market/token/*.test.ts",
     "test:share-daily": "tsx --test components/market/daily/*.test.ts",
@@ -25,10 +25,10 @@
     "test:subscription-usage": "tsx --test lib/subscription-usage.test.ts",
     "test:subscription-usage-browser": "node scripts/subscription-usage-browser-test.mjs",
     "test:usd-micros": "tsx --test lib/usd-micros.test.ts",
-    "test:market-wallet": "tsx --test lib/money-errors.test.ts lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/binance-pay-review.test.ts lib/dujiaopay-review.test.ts lib/perpay-review.test.ts lib/topup-reversal.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts components/settings/market-finance-receipts.test.tsx",
+    "test:market-wallet": "tsx --test lib/money-errors.test.ts lib/financial-auth.test.ts lib/market-wallet-money.test.ts lib/binance-pay-review.test.ts lib/dujiaopay-review.test.ts lib/perpay-review.test.ts lib/topup-reversal.test.ts lib/wallet-policy-api.test.ts lib/market-commission.test.ts lib/earning-settlement.test.ts lib/topup-methods.test.ts lib/wallet-ledger-helpers.test.ts components/settings/market-finance-receipts.test.tsx lib/market-money.test.ts lib/qr-code.test.ts",
     "test:voucher-market": "tsx --test lib/market-vouchers.test.ts lib/market-voucher-errand.test.ts lib/balance-errand.test.ts components/dashboard/voucher-market/voucher-dispute.test.tsx lib/receive-qr.test.ts",
     "test:financial-auth-browser": "node scripts/financial-auth-browser-test.mjs",
-    "test:share-settings": "tsx --test lib/share-settings.test.ts lib/account-reset-display.test.ts components/dashboard/share-edit/share-edit-draft.test.ts components/dashboard/share-edit/share-provider-policies.test.ts lib/share-capabilities.test.ts",
+    "test:share-settings": "tsx --test lib/share-settings.test.ts lib/account-reset-display.test.ts components/dashboard/share-edit/share-edit-draft.test.ts components/dashboard/share-edit/share-provider-policies.test.ts lib/share-capabilities.test.ts lib/share-grant-capabilities.test.ts",
     "test:share-value-quota": "tsx --test lib/share-value-quota.test.ts lib/share-value-usage-transport.test.ts lib/value-tariff-delivery.test.ts lib/resource-prices.test.ts lib/share-model-prices.test.ts",
     "test:share-settings-browser": "node scripts/share-settings-browser-test.mjs",
     "test:share-account-reset-browser": "node scripts/share-account-reset-browser-test.mjs",
@@ -73,7 +73,7 @@
     "test:share-capabilities-browser": "node scripts/share-capabilities-browser-test.mjs",
     "test:client-web-login-browser": "node scripts/client-web-login-browser-test.mjs",
     "test:market-alerts": "tsx --test components/market/alerts/*.test.ts components/metrics/metrics-tables.test.tsx components/metrics/metrics-utils.test.ts components/metrics/refusals-table.test.tsx components/metrics/unserved-table.test.tsx components/metrics/stopped-tasks.test.tsx components/metrics/entry-health.test.tsx components/metrics/database-health.test.tsx components/metrics/database-lock.test.tsx components/metrics/incident-summary.test.tsx components/metrics/metrics-client-alerts.test.tsx components/settings/latest-binary-error.test.tsx components/settings/rollback-status.test.tsx components/settings/database-backup.test.tsx components/settings/offsite-backup.test.tsx components/settings/router-log.test.tsx lib/dashboard-nav.test.ts lib/market-todos.test.ts",
-    "test:market-guide": "tsx --test components/market/*.test.ts components/market/guide/*.test.ts"
+    "test:market-guide": "tsx --test components/market/*.test.ts components/market/guide/*.test.ts components/layout/app-bars.test.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

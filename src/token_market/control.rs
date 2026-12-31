@@ -168,15 +168,23 @@ pub(crate) async fn cached_catalog(state: &ServerState) -> Result<Value> {
 
 async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     let network = Snapshot::new(state).await;
-    let c = state.store.conn.lock().await;
+    let page = state.clone();
+    state
+        .store
+        .read(move |c| catalog_tx(c, &page, network))
+        .await
+}
+
+fn catalog_tx(c: &Connection, state: &ServerState, network: Snapshot) -> Result<(Value, i64)> {
     let ts = now();
-    let mut data = policy(&c, state, &network, ts)?;
-    let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
+    let mut data = policy(c, state, &network, ts)?;
+    let items = crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
+    supply::prepare(c, &items)?;
     let mut rows = Vec::new();
-    let products = supply::products(&c)?;
-    let burns = usage_check::Burns::read(&c, "token")?;
-    let (_, official) = official_prices::read(&c, &products, ts, None)?;
-    let trials = trial::enabled(&c)?;
+    let products = supply::products(c)?;
+    let burns = usage_check::Burns::read(c, "token")?;
+    let (_, official) = official_prices::read(c, &products, ts, None)?;
+    let trials = trial::enabled(c)?;
     let mut trial_sellers = BTreeMap::new();
     // Pin one sample generation across all suppliers for this response.
     let estimates = state
@@ -190,13 +198,27 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         .read()
         .unwrap_or_else(|e| e.into_inner());
     // One row for each supplier of a model, because each has its own price.
-    for (supplier, p) in products
+    let endpoints = products
         .iter()
         .filter(|p| p.enabled)
         .flat_map(|p| p.endpoints())
-    {
+        .collect::<Vec<_>>();
+    let keys: Vec<_> = endpoints
+        .iter()
+        .map(|(supplier, p)| endpoint_key(&p.model, supplier, p.api))
+        .collect();
+    c.page_keys(crate::db::By::Endpoint, keys.iter().map(String::as_str));
+    let comparisons: Vec<_> = endpoints
+        .iter()
+        .map(|(supplier, p)| json!([supplier, p.model, null]).to_string())
+        .collect();
+    c.page_keys(
+        crate::db::By::Comparison,
+        comparisons.iter().map(String::as_str),
+    );
+    for (supplier, p) in endpoints {
         let view = supply::evaluate(
-            &c,
+            c,
             &state.store,
             &network,
             &items,
@@ -204,11 +226,16 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             ts,
             supply::View::Catalog,
         )?;
-        let terms = supply::terms(&c, &state.store, &p, ts).ok();
+        let terms = supply::terms(c, &state.store, &p, ts).ok();
         let change = official_prices::for_source(&official, &p.model, supplier);
-        let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
-            WHERE model=?1 AND started_ms>=?2 AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let windows = hours(&c, &p.model, supplier, p.api, ts)?;
+        let (n,ok):(i64,i64)=c.batch_row(crate::db::By::Endpoint,
+           "SELECT count(*),coalesce(sum(o.status='success'),0),k.value FROM json_each(?1) k
+            JOIN token_market_orders o ON o.model=k.value->>0 AND o.supplier=k.value->>1 AND o.api=k.value->>2
+            WHERE o.started_ms>=?2 AND o.status IN ('success','failed','interrupted')
+              AND o.reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')
+            GROUP BY k.value",params![endpoint_key(&p.model,supplier,p.api),ts-86400000],
+            |r|Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or_default();
+        let windows = hours(c, &p.model, supplier, p.api, ts)?;
         let Hour {
             samples,
             ready,
@@ -245,7 +272,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     trial_sellers.entry(o.seller.clone())
                 {
-                    e.insert(trial::can_give(&c, &o.seller, ts, None)?);
+                    e.insert(trial::can_give(c, &o.seller, ts, None)?);
                 }
                 if trial_sellers[&o.seller] {
                     trial_available = true;
@@ -254,7 +281,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             }
         }
         rows.push(json!({"trialAvailable":trial_available,"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
-            "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
+            "usageComparison":usage_check::public(c,"token",supplier,Some(&p.model),None)?,
             "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
@@ -270,6 +297,10 @@ struct Hour {
     ready: i64,
     busy: i64,
 }
+fn endpoint_key(model: &str, supplier: &str, api: Api) -> String {
+    json!([model, supplier, api.id()]).to_string()
+}
+
 /// Missing samples never count as a successful or a failed minute.
 fn hours(
     c: &Connection,
@@ -280,19 +311,24 @@ fn hours(
 ) -> Result<Vec<Option<Hour>>> {
     let first = ts / 60000 - 1439;
     let mut all = vec![None; 24];
-    let mut stmt=c.prepare("SELECT (minute-?2)/60,count(*),sum(pools>0),sum(pools=0 AND busy>0)
-      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND api=?4 AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
-    for row in stmt.query_map(params![model, first, supplier, api.id()], |r| {
-        Ok((
-            r.get::<_, usize>(0)?,
-            Hour {
-                samples: r.get(1)?,
-                ready: r.get(2)?,
-                busy: r.get(3)?,
-            },
-        ))
-    })? {
-        let (hour, window) = row?;
+    for (hour, window) in c.batch_rows(
+        crate::db::By::Endpoint,
+        "SELECT (a.minute-?2)/60,count(*),sum(a.pools>0),sum(a.pools=0 AND a.busy>0),k.value
+         FROM json_each(?1) k JOIN token_market_availability a ON a.model=k.value->>0
+           AND a.supplier=k.value->>1 AND a.api=k.value->>2
+         WHERE a.minute BETWEEN ?2 AND ?2+1439 GROUP BY k.value,1",
+        params![endpoint_key(model, supplier, api), first],
+        |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                Hour {
+                    samples: r.get(1)?,
+                    ready: r.get(2)?,
+                    busy: r.get(3)?,
+                },
+            ))
+        },
+    )? {
         all[hour] = Some(window);
     }
     Ok(all)
@@ -533,13 +569,29 @@ pub(crate) async fn installation_sales(
 async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let user = reader(&state, &h, false).await?;
     let network = Snapshot::new(&state).await;
-    let c = state.store.conn.lock().await;
+    {
+        let c = state.store.conn.lock().await;
+        auth::require_live_session_tx(&c, &user, &time(now())?)?;
+    }
+    state
+        .store
+        .clone()
+        .read(move |c| supply_page(c, &state, &user, network))
+        .await
+}
+
+fn supply_page(
+    c: &Connection,
+    state: &ServerState,
+    user: &AuthSession,
+    network: Snapshot,
+) -> Result<Json<Value>> {
     let ts = now();
-    auth::require_live_session_tx(&c, &user, &time(ts)?)?;
-    let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
-    let mut rows = seller_rows(&c, &state, &network, &items, &user.email, ts)?;
-    let history = offer_changes::History::recent(&c, ts)?;
-    let given = trial::given(&c, &user.user_id, ts, None)?.0.to_string();
+    let items = crate::store::matching_shares(c, Some(&user.email), None)?;
+    supply::prepare(c, &items)?;
+    let mut rows = seller_rows(c, state, &network, &items, &user.email, ts)?;
+    let history = offer_changes::History::recent(c, ts)?;
+    let given = trial::given(c, &user.user_id, ts, None)?.0.to_string();
     let mut schedules = serde_json::Map::new();
     let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
     for (_, s) in &items {
@@ -557,14 +609,14 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     let inflight=c.prepare("SELECT share_id,count(*) FROM token_market_attempts WHERE seller=?1 AND finished_ms IS NULL GROUP BY share_id")?
         .query_map(params![user.user_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<crate::db::Result<std::collections::HashMap<_,_>>>()?;
     for item @ (installation, s) in &items {
-        let view = network.schedule(&c, installation, s, &state.store.market_email, ts)?;
+        let view = network.schedule(c, installation, s, &state.store.market_email, ts)?;
         let mut summary = view.summary(ts);
         if view.problem == Some("schedule_unconfirmed") {
             summary["previousPlan"] = json!(schedule::previous_plan(
-                &c,
+                c,
                 installation,
                 s,
-                &user,
+                user,
                 &state.store.market_email
             )?);
         }
@@ -578,9 +630,9 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .filter(|id| *id != s.share_id)
                 .collect::<Vec<_>>()
         );
-        let source = network.source(&c, installation, s, &state.store.market_email)?;
+        let source = network.source(c, installation, s, &state.store.market_email)?;
         history.annotate(
-            &c,
+            c,
             &state.store.market_email,
             item,
             &source,
@@ -607,7 +659,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .collect::<Vec<_>>()
         );
         if !listing.current {
-            summary["ended"] = json!(listing::last_end(&c, installation, s, &user.email)?);
+            summary["ended"] = json!(listing::last_end(c, installation, s, &user.email)?);
         }
         summary["confirmed"] = json!(
             listing.current
@@ -616,13 +668,13 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         );
         schedules.insert(s.share_id.clone(), summary);
     }
-    let busy = busy_today(&c, &rows, ts)?;
+    let busy = busy_today(c, &rows, ts)?;
     let speeds = state
         .store
         .token_market_speed
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    speeds.add_demand(&c, &user.user_id, &mut rows, &mut schedules, ts)?;
+    speeds.add_demand(c, &user.user_id, &mut rows, &mut schedules, ts)?;
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
             if let Some(own) = speeds.own(&user.user_id, row, ts) {
@@ -636,11 +688,11 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             }
             if row["verification"]["expiring"] == true {
                 let market = &state.store.market_email;
-                let source = network.source(&c, install, s, market)?;
+                let source = network.source(c, install, s, market)?;
                 row["verification"]["listed"] = json!(source.listed_verified(s, market, ts));
             }
             if let Some(review) =
-                source_requests::view(&c, &user.user_id, install, s, &state.store.market_email)?
+                source_requests::view(c, &user.user_id, install, s, &state.store.market_email)?
             {
                 row["review"] = review;
             }

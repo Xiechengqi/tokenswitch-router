@@ -6,13 +6,14 @@ pub(crate) use keys::revoke_tx;
 const USD: i64 = 100 * crate::market_common::MONEY_UNITS_PER_MINOR;
 
 fn enabled(c: &Connection) -> Result<bool> {
-    Ok(c.query_row("SELECT s.enabled AND NOT f.new_orders_paused FROM token_market_settings s, market_finance_control f WHERE s.id=1 AND f.id=1", [], |r| r.get(0))?)
+    Ok(c.cached_row("SELECT s.enabled AND NOT f.new_orders_paused FROM token_market_settings s, market_finance_control f WHERE s.id=1 AND f.id=1", [], |r| r.get(0))?)
 }
 
 pub(super) fn subscription(c: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT json_extract(details_json,'$.subscriptionId') FROM token_market_audit
-        WHERE subject=?1 AND action='share_daily_overflow'",
+    Ok(c.batch_row(
+        crate::db::By::Key,
+        "SELECT json_extract(details_json,'$.subscriptionId'),subject FROM token_market_audit
+        WHERE subject IN (SELECT value FROM json_each(?1)) AND action='share_daily_overflow'",
         params![key],
         |r| r.get(0),
     )
@@ -30,14 +31,14 @@ const HISTORY: &str = "SELECT subject FROM token_market_audit WHERE action='shar
     AND json_extract(details_json,'$.subscriptionId')=?1";
 
 pub(crate) fn spent_tx(c: &Connection, sub: &str, since: i64, until: Option<i64>) -> Result<i64> {
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Subscription,
         &format!(
             "SELECT coalesce(sum(gross),0) FROM token_market_daily
         WHERE audience='key' AND subject IN ({HISTORY}) AND settlement_day>=?2
         AND (?3 IS NULL OR settlement_day<?3)"
         ),
         params![sub, since, until],
-        |r| r.get(0),
     )?)
 }
 
@@ -47,13 +48,13 @@ pub(super) fn held_tx(
     buyer: &str,
     replacing: Option<&str>,
 ) -> Result<i64> {
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Subscription,
         &format!(
             "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders
         WHERE key_id IN ({HISTORY}) AND buyer=?2 AND settlement_seq IS NULL AND id IS NOT ?3"
         ),
         params![sub, buyer, replacing],
-        |r| r.get(0),
     )?)
 }
 
@@ -177,18 +178,17 @@ fn live_limit(
     key: &str,
     email: Option<&str>,
 ) -> Result<Option<(i64, i64)>> {
-    Ok(c.query_row(
-        "SELECT k.limit_units,k.revision FROM token_market_keys k JOIN users u ON u.id=k.buyer
+    Ok(c.batch_rows(crate::db::By::Key,
+        "SELECT k.limit_units,k.revision,json_extract(a.details_json,'$.subscriptionId'),k.id FROM token_market_keys k JOIN users u ON u.id=k.buyer
         JOIN token_market_audit a ON a.subject=k.id AND a.action='share_daily_overflow'
-        WHERE k.id=?1 AND k.buyer=?2 AND json_extract(a.details_json,'$.subscriptionId')=?3
+        WHERE k.id IN (SELECT value FROM json_each(?1)) AND k.buyer=?2
         AND k.revoked_ms IS NULL AND k.paused=0 AND k.auth_version=u.auth_version
         AND u.status='active' AND u.email_verified_at IS NOT NULL AND k.limit_period='day'
         AND k.limit_units IS NOT NULL AND k.expires_ms IS NULL AND k.scope_json IS NULL
-        AND (?4 IS NULL OR u.email_normalized=?4)",
-        params![key, buyer, sub, email],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?)
+        AND (?3 IS NULL OR u.email_normalized=?3)",
+        params![key, buyer, email],
+        |r| Ok((r.get(0)?, r.get(1)?,r.get::<_,Option<String>>(2)?)),
+     )?.into_iter().find_map(|(limit,rev,id)| (id.as_deref()==Some(sub)).then_some((limit,rev))))
 }
 
 pub(crate) fn view(

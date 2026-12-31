@@ -236,9 +236,12 @@ pub(super) fn publish(
     Ok(())
 }
 pub(super) fn read_resource_settings_meta(conn: &Connection) -> Result<SettingsMeta, AppError> {
-    let row = read_resource_settings_raw(conn)?;
+    let row: Option<(i64,String,i64)> = conn.cached_row(
+        "SELECT c.version,s.revision,s.effective_from_ms FROM share_value_resource_pricing_config c
+         JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
     Ok(match row {
-        Some((version, revision, at, _)) => SettingsMeta {
+        Some((version, revision, at)) => SettingsMeta {
             version,
             revision: Some(revision),
             effective_from_ms: Some(at),
@@ -258,8 +261,8 @@ pub(super) fn installation_supports_resources(
     id: &str,
 ) -> Result<bool, AppError> {
     Ok(conn
-        .query_row(
-            "SELECT resources FROM installation_value_capabilities WHERE installation_id=?1",
+        .batch_row(crate::db::By::Client,
+            "SELECT resources,installation_id FROM installation_value_capabilities WHERE installation_id IN (SELECT value FROM json_each(?1))",
             params![id],
             |r| r.get(0),
         )

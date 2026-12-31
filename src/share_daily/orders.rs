@@ -1146,17 +1146,21 @@ pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> R
 
 /// One trial per buyer, seller and Share, seats included.
 pub(super) fn tried(c: &Connection, buyer: &Buyer, o: &Offer) -> Result<bool> {
-    exists(
-        c,
-        "SELECT EXISTS(SELECT 1 FROM market_share_trial_scopes WHERE buyer_user_id=?1 AND provider_user_id=?2 AND share_id=?3)",
-        params![buyer.id, o.seller, o.share],
-    )
+    Ok(c.batch_rows(
+        By::Share,
+        "SELECT provider_user_id,share_id FROM market_share_trial_scopes WHERE buyer_user_id=?2
+         AND share_id IN (SELECT value FROM json_each(?1))",
+        params![o.share, buyer.id],
+        |r| r.get::<_, String>(0),
+    )?
+    .contains(&o.seller))
 }
 
 pub(super) fn trial_slots(c: &Connection, share: &str, ts: i64) -> Result<bool> {
-    let (active, today): (i64, i64) = c.query_row(
-        "SELECT COALESCE(SUM(status!='ended'),0),COALESCE(SUM(created_ms>=?2 AND COALESCE(end_reason,'')!='trial_failed'),0)
-         FROM share_daily_subscriptions WHERE share_id=?1 AND kind='trial'",
+    let (active, today): (i64, i64) = c.batch_row(By::Share,
+        "SELECT COALESCE(SUM(s.status!='ended'),0),COALESCE(SUM(s.created_ms>=?2 AND COALESCE(s.end_reason,'')!='trial_failed'),0),k.value
+         FROM json_each(?1) k LEFT JOIN share_daily_subscriptions s ON s.share_id=k.value AND s.kind='trial'
+         GROUP BY k.value",
         params![share, day_of(ts) * DAY_MS],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

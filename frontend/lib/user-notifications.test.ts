@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { messages } from "./i18n-all";
+import { notificationCenterMessagesEn, notificationCenterMessagesZh } from "./notification-center-messages";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
 import { canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
@@ -1189,4 +1190,34 @@ test("broken free Share snapshots cannot expose a contact or supply a link", () 
       }
     }
   }
+});
+
+test("chat bells name the owner and room once and link only to the installation", () => {
+  const reply: UserNotification = { ...item, category: "client", eventKind: "chat_reply", objectKind: "chat_room",
+    objectId: "room", payload: { name: "seller", clientLabel: "alpha", count: 1, installationId: "desk/a&b",
+      href: "https://untrusted.test", summary: "PRIVATE", body: "PRIVATE" } };
+  assert.ok(MARKET_NOTIFICATION_KINDS.includes("chat_reply"));
+  assert.equal(notificationHref(reply), "/?chat=desk%2Fa%26b");
+  assert.deepEqual(clientNotificationActions(reply), [{ label: "notificationCenter.chatReply.view", href: notificationHref(reply) }]);
+  for (const locale of ["zh-CN", "en"] as const) {
+    const zh = locale === "zh-CN";
+    const bundle = zh ? notificationCenterMessagesZh : notificationCenterMessagesEn;
+    for (const key of ["notificationCenter.kind.chat_reply", "notificationCenter.chatReply.one",
+      "notificationCenter.chatReply.many", "notificationCenter.chatReply.oneUnnamed",
+      "notificationCenter.chatReply.manyUnnamed", "notificationCenter.chatReply.view"] as const) {
+      assert.equal(messages[locale][key], bundle[key]);
+    }
+    for (const key of [notificationTypeKey(reply.eventKind), notificationKindKey(reply.eventKind), notificationCategoryKey(reply)]) {
+      assert.equal(messages[locale][key], zh ? "聊天室回复" : "Chat replies");
+    }
+    assert.equal(messages[locale]["notificationCenter.chatReply.view"], zh ? "查看回复" : "View reply");
+    const copy = (count: number, clientLabel: unknown) => localizedNotice({ ...reply, payload: { ...reply.payload, count, clientLabel } }, locale);
+    assert.deepEqual(copy(1, "alpha"), { title: zh ? "seller 在 alpha 聊天室回复了你" : "seller replied to you in the alpha chat", summary: null });
+    assert.deepEqual(copy(5, "alpha"), { title: zh ? "seller 在 alpha 聊天室回复了 5 条" : "seller sent 5 replies in the alpha chat", summary: null });
+    assert.equal(copy(1, null)?.title, zh ? "seller 在这个 Client 聊天室回复了你" : "seller replied to you in this Client chat");
+    assert.equal(copy(3, "name@example.test")?.title, zh ? "seller 在这个 Client 聊天室回复了 3 条" : "seller sent 3 replies in this Client chat");
+    assert.equal(copy(-1, "alpha"), null);
+    assert.equal(localizedNotice({ ...reply, payload: { ...reply.payload, name: "private@example.test" } }, locale), null);
+  }
+  assert.equal(notificationHref({ ...reply, payload: { installationId: "bad@example.test" } }), "/");
 });

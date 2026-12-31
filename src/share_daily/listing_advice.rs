@@ -7,13 +7,12 @@ pub(super) const IDLE_MS: i64 = 3 * DAY_MS;
 /// Only the first successful charge starts a paid subscription. Creating a
 /// reservation, growing it and renewing it do not start this clock.
 fn last_sale(c: &Connection, o: &Offer) -> Result<Option<i64>> {
-    Ok(c.query_row(
+    Ok(c.batch_scalar(By::Offer,
         "SELECT MAX(l.applied_ms) FROM share_daily_subscriptions s
          JOIN share_daily_lots l ON l.subscription_id=s.id
-         WHERE s.share_id=?1 AND s.offer_id=?2 AND s.kind='paid'
+         WHERE s.share_id=(SELECT share_id FROM share_daily_offers WHERE id=?1) AND s.offer_id=?1 AND s.kind='paid'
            AND l.kind='base' AND l.period_seq=1 AND l.status!='failed'",
-        params![o.share, o.id],
-        |r| r.get(0),
+        params![o.id],
     )?)
 }
 
@@ -86,13 +85,13 @@ fn price(c: &Connection, listing: &Listing, rate: i64, ts: i64) -> Result<Value>
     };
     let gain = income(listing.left, rate);
     // A price already fixed for next period is unaffected by editing today.
-    let subs = rows(
-        c,
+    let subs = c.batch_rows(By::Offer,
         &format!(
-            "SELECT {SUB} FROM share_daily_subscriptions WHERE share_id=?1 AND offer_id=?2
+            "SELECT {SUB},offer_id FROM share_daily_subscriptions WHERE offer_id IN (SELECT value FROM json_each(?1))
+         AND share_id=(SELECT share_id FROM share_daily_offers WHERE id=offer_id)
          AND status='active' AND kind='paid' AND renewal_rate_milli IS NULL"
         ),
-        params![o.share, o.id],
+        params![o.id],
         sub_row,
     )?;
     let mut count = 0;

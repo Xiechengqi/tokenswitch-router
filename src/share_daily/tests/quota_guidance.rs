@@ -345,6 +345,8 @@ async fn catalog_uses_only_a_finished_public_snapshot_and_never_waits_for_it() {
     let state = proxy_test_state(&proxy_test_config("daily-hours"), Default::default());
     let cache = &state.store.share_daily_hourly;
     let ask = || async {
+        // Guests share one page for five seconds; read a fresh one each time.
+        state.store.share_daily_catalog.lock().await.clear();
         let req = axum::http::Request::builder()
             .uri("/v1/share-daily/catalog")
             .header("authorization", "Bearer guest")

@@ -664,9 +664,13 @@ async fn buyers_visitors_and_the_seller_read_the_same_numbers() {
         }
         assert_eq!(reader.user_id, "reader");
     }
+    // The page reads on a worker thread. Count on this one.
     READS.set(0);
-    let public = public_listings_value(&state).await.unwrap();
+    let c = state.store.conn.lock().await;
+    listings_tx(&c, &state, ListingsQuery::default(), None).unwrap();
+    drop(c);
     assert_eq!(READS.get(), 1);
+    let public = public_listings_value(&state).await.unwrap();
     let rows = |value: &Value| -> HashMap<String, Value> {
         value["listings"]
             .as_array()

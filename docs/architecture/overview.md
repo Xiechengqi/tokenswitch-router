@@ -323,6 +323,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 业务库与 metrics 库分离。业务 schema 由冻结 baseline 与顺序 migration 管理，清单以 `src/schema.rs` 的 `MIGRATIONS` 为准（逐条说明见[迁移历史](migration-history.md)）。
 
+使用本地文件库时，每日额度 Share、Token 市场和在线 Client 列表的页面读取使用独立只读连接，在一个事务内生成整页数据。每个业务库同时最多执行 4 个这样的读取，其余排队。登录校验仍走主连接，下单时在主锁内重新核对权限和余量。
+
 **数据库模式**:
 
 - `local` 使用独立的本地 libSQL 文件和 WAL。启动 10 分钟后开始按文件时间检查，相隔 24 小时保存一份每日备份。已有库需要升级时，`schema::apply_with_hook` 在校验通过、第一条待执行迁移之前同步备份一次。新库和无待执行项的启动跳过钩子。失败会记录原因并继续升级。
@@ -410,6 +412,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 聊天室身份只使用 `installation.id`。每个已验证 Owner 的 installation 最多有一个 active 房间,该 Client 下所有 Share、Share Market 租约和 Client Market 租约的市场事件都写入同一房间；系统不创建 Share 房间或 Share 成员期。
 
 业务事务先在同一 libSQL 事务内写入 `client_chat_system_outbox`,后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
+
+当前房主发言时，Router 用保存点将 `chat_reply` 写入 `market_notification_outbox`，按收件人和 `chat_room` 合并，只通知近 30 天在本房间有未删除发言、账号正常且邮箱已验证的最近 50 人，归档申诉房间只通知房主快照所对应的申诉对方。铃铛立即显示，邮件和 Telegram 等 2 分钟后逐渠道核对房主、已读进度和可见回复并现取摘要，同一房间持续未读时两次外发至少间隔 1 小时。
 
 通知服务每分钟按 Client 和供应商账号检查近期使用或挂售的 Share，两个不同半小时格出现登录或凭据错误且其后没有成功，再等 10 分钟才通知主人。同一台 Client 的失效账号合并写入 `market_notification_outbox`，投递前再次核对，限流、额度不足和模型不存在都不会触发。
 

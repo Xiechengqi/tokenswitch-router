@@ -617,6 +617,27 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
     if super::share_access::is_notice(item) {
         return share_access_notice(item, dashboard);
     }
+    if item.event_kind == "chat_reply" {
+        let p = &item.payload;
+        let name = display(p, "name").filter(|name| !name.contains('@'))?;
+        let count = p["count"].as_u64().filter(|n| *n > 0)?;
+        let client = display(p, "clientLabel").filter(|label| !label.contains('@'));
+        let (zh, en) = match client {
+            Some(label) => (format!("在 {label} 聊天室"), format!("in the {label} chat")),
+            None => ("在这个 Client 聊天室".into(), "in this Client chat".into()),
+        };
+        let title = if count == 1 {
+            format!("{name} {zh}回复了你 / {name} replied to you {en}")
+        } else {
+            format!("{name} {zh}回复了 {count} 条 / {name} sent {count} replies {en}")
+        };
+        return Some(Notice {
+            title,
+            cta: "查看回复 / View reply",
+            url: Some(email::destination(item, dashboard)?),
+            ..Notice::default()
+        });
+    }
     if item.event_kind == "client_console_down" {
         return console_notice(item, dashboard);
     }

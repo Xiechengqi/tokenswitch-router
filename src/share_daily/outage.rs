@@ -278,16 +278,12 @@ pub(super) fn evaluated_ms(c: &Connection, share: &str) -> Result<i64> {
 }
 
 pub(crate) fn open(c: &Connection, share: &str) -> Result<bool> {
-    exists(
-        c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL)",
-        params![share],
-    )
+    Ok(current(c, share)?.is_some())
 }
 
 pub(super) fn current(c: &Connection, share: &str) -> Result<Option<(i64, String)>> {
-    Ok(c.query_row(
-        "SELECT started_ms,reason FROM share_daily_outages WHERE share_id=?1 AND ended_ms IS NULL",
+    Ok(c.batch_row(crate::db::By::Share,
+        "SELECT started_ms,reason,share_id FROM share_daily_outages WHERE share_id IN (SELECT value FROM json_each(?1)) AND ended_ms IS NULL",
         params![share],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -305,9 +301,8 @@ pub(super) fn buyer_reason(reason: &str) -> &'static str {
 }
 
 pub(super) fn spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
-    rows(
-        c,
-        "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1
+    Ok(c.batch_rows(crate::db::By::Share,
+        "SELECT started_ms,ended_ms,share_id FROM share_daily_outages WHERE share_id IN (SELECT value FROM json_each(?1))
          AND (ended_ms IS NULL OR ended_ms>?2) ORDER BY started_ms",
         params![share, since],
         |r| {
@@ -316,16 +311,15 @@ pub(super) fn spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>
                 to: r.get(1)?,
             })
         },
-    )
+    )?)
 }
 
 // The earlier of the last two confirmed public failures. No evidence remains
 // once the last one is ten minutes old, even if runtime refresh is still late.
 fn entry_since(c: &Connection, share: &str, ts: i64) -> Result<Option<i64>> {
-    let failures = rows(
-        c,
-        "SELECT checked_at,coalesce(reason,'') FROM share_health_checks
-         WHERE share_id=?1 AND checked_at>?2 AND checked_at<=?3 AND status='unhealthy'
+    let failures = c.batch_rows(crate::db::By::Share,
+        "SELECT checked_at,coalesce(reason,''),share_id FROM share_health_checks
+         WHERE share_id IN (SELECT value FROM json_each(?1)) AND checked_at>?2 AND checked_at<=?3 AND status='unhealthy'
          ORDER BY checked_at DESC,id DESC",
         params![share, (ts - 10 * MINUTE_MS) / 1000, ts / 1000],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
@@ -509,9 +503,8 @@ fn start(c: &Connection, share: &str, from: i64, to: Option<i64>, reason: &str) 
 
 /// Seller quality and net income. Buyer refunds and exit use all spans.
 pub(super) fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Vec<Span>> {
-    rows(
-        c,
-        "SELECT started_ms,ended_ms FROM share_daily_outages WHERE share_id=?1
+    Ok(c.batch_rows(crate::db::By::Share,
+        "SELECT started_ms,ended_ms,share_id FROM share_daily_outages WHERE share_id IN (SELECT value FROM json_each(?1))
          AND (ended_ms IS NULL OR ended_ms>?2) AND reason NOT IN (SELECT value FROM json_each(?3))",
         params![share, since, PLATFORM_JSON.as_str()],
         |r| {
@@ -520,7 +513,7 @@ pub(super) fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Ve
                 to: r.get(1)?,
             })
         },
-    )
+    )?)
 }
 
 /// Thousandths of the last seven days the Share was usable, None while it has
@@ -535,7 +528,7 @@ pub(super) fn uptime(
     if ts - from < HOUR_MS {
         return Ok(None);
     }
-    let down = down_ms(&seller_spans(c, share, from)?, from, ts);
+    let down = down_ms(&seller_spans(c, share, ts - WEEK_MS)?, from, ts);
     Ok(Some(1000 - (down * 1000 + (ts - from) / 2) / (ts - from)))
 }
 

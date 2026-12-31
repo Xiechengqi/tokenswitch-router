@@ -24,11 +24,10 @@ pub(super) struct Support {
 }
 
 pub(crate) fn negotiated(c: &Connection, installation: &str) -> Result<bool> {
-    exists(
-        c,
+    Ok(c.batch_scalar(crate::db::By::Client,
         "SELECT EXISTS(SELECT 1 FROM share_daily_clients WHERE installation_id=?1 AND web_search_json IS NOT NULL)",
         params![installation],
-    )
+    )?)
 }
 
 pub(super) fn support(c: &Connection, id: &str, share: Option<&DailyShare>) -> Result<Support> {
@@ -45,15 +44,13 @@ pub(super) fn support(c: &Connection, id: &str, share: Option<&DailyShare>) -> R
     let Some(provider) = &share.bound_provider else {
         return Ok(no("unsupported"));
     };
-    let runtime: Option<String> = c
-        .query_row(
-            "SELECT j.value FROM share_daily_clients d, json_each(d.web_search_json) j
-             WHERE d.installation_id=?2 AND j.key=?1
-               AND json_extract(j.value,'$.app')=?3 AND json_extract(j.value,'$.providerId')=?4",
-            params![id, share.installation, share.app, provider],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let runtime = c.batch_rows(By::Share,
+        "SELECT j.value, json_extract(j.value,'$.app'), json_extract(j.value,'$.providerId'),j.key
+         FROM share_daily_clients d, json_each(d.web_search_json) j JOIN shares s ON s.share_id=j.key
+         WHERE d.installation_id IN (SELECT installation_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1)))
+           AND d.installation_id=s.installation_id AND j.value IS NOT NULL AND j.key IN (SELECT value FROM json_each(?1))",
+        params![id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))?
+        .into_iter().find_map(|(raw,app,bound)| (app.as_ref()==Some(&share.app) && bound.as_ref()==Some(provider)).then_some(raw));
     let (Some(runtime), Some(cap)) = (runtime, share.capability.as_ref().filter(|_| share.adopted))
     else {
         return Ok(no("unsupported"));

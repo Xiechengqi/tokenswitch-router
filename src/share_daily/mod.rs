@@ -9,7 +9,7 @@
 //! Every `*_tx` function runs inside an IMMEDIATE transaction owned by its
 //! caller and does no network I/O.
 use crate::{
-    db::{Connection, OptionalExtension, Row, TransactionBehavior, params},
+    db::{By, Connection, OptionalExtension, Row, TransactionBehavior, params},
     error::AppError,
     models::{ShareTokenPeriod, ShareUserPolicy},
 };
@@ -189,7 +189,7 @@ pub(crate) struct Policy {
 }
 
 pub(crate) fn policy(c: &Connection) -> Result<Policy> {
-    Ok(c.query_row(
+    Ok(c.cached_row(
         "SELECT version,sales_enabled,min_daily_usd,max_buyers,max_parallel,outage_minutes,outage_failures,
          trial_usd_micros,trial_hours FROM share_daily_policy WHERE id=1",
         [],
@@ -277,8 +277,8 @@ fn offer_at(r: &Row<'_>, offset: usize) -> crate::db::Result<Offer> {
 }
 
 fn offer(c: &Connection, id: &str) -> Result<Offer> {
-    c.query_row(
-        &format!("SELECT {OFFER} FROM share_daily_offers WHERE id=?1"),
+    c.batch_row(By::Offer,
+        &format!("SELECT {OFFER},id FROM share_daily_offers WHERE id IN (SELECT value FROM json_each(?1))"),
         params![id],
         offer_row,
     )
@@ -511,8 +511,8 @@ const OPEN_LOT: &str = "status IN ('scheduled','pending')";
 
 /// The one purchase, renewal or expansion a subscription may have in flight.
 fn open_lot(c: &Connection, sub: &str) -> Result<Option<Lot>> {
-    Ok(c.query_row(
-        &format!("SELECT {LOT} FROM share_daily_lots WHERE subscription_id=?1 AND {OPEN_LOT}"),
+    Ok(c.batch_row(By::Subscription,
+        &format!("SELECT {LOT},subscription_id FROM share_daily_lots WHERE subscription_id IN (SELECT value FROM json_each(?1)) AND {OPEN_LOT}"),
         params![sub],
         lot_row,
     )
@@ -527,17 +527,16 @@ impl Lot {
 
 /// What each buyer holds or is about to hold, in the order they came.
 fn sold_parts(c: &Connection, share: &str) -> Result<Vec<i64>> {
-    rows(
-        c,
+    Ok(c.batch_rows(crate::db::By::Share,
         "SELECT CASE WHEN s.status='renewing' THEN max(COALESCE(s.next_daily_usd,s.current_daily_usd),0)
                 ELSE s.current_daily_usd END
               + CASE WHEN s.status IN ('pending','active') THEN COALESCE((SELECT SUM(l.daily_usd) FROM share_daily_lots l
-                  WHERE l.subscription_id=s.id AND l.status IN ('scheduled','pending')),0) ELSE 0 END
+                  WHERE l.subscription_id=s.id AND l.status IN ('scheduled','pending')),0) ELSE 0 END,s.share_id
          FROM share_daily_subscriptions s
-         WHERE s.share_id=?1 AND s.kind='paid' AND s.status!='ended' ORDER BY s.created_ms,s.id",
+         WHERE s.share_id IN (SELECT value FROM json_each(?1)) AND s.kind='paid' AND s.status!='ended' ORDER BY s.created_ms,s.id",
         params![share],
         |r| r.get(0),
-    )
+    )?)
 }
 
 /// Dollars a day already promised to someone: what running subscriptions hold

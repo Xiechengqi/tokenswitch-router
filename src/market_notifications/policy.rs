@@ -43,6 +43,9 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "chat_reply" {
+        return Ok(chat_reply::current_tx(conn, item, time)?.is_some());
+    }
     if share_access::is_notice(item) {
         return Ok(share_access::current_tx(conn, item, time)?.is_some());
     }

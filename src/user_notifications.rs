@@ -25,7 +25,7 @@ fn visible_sql(query: &str) -> String {
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free',
-            'client_console_down','client_console_back') THEN 'client' WHEN event_kind IN (
+            'client_console_down','client_console_back','chat_reply') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
@@ -79,13 +79,15 @@ fn visible_sql(query: &str) -> String {
        ))
 ), visible AS (
     SELECT * FROM scoped s
-    WHERE s.source != 'event' OR s.event_kind != 'client_termination_started'
+    WHERE (s.event_kind!='chat_reply' OR (json_extract(s.payload_json,'$.merged') IS NULL
+           AND coalesce(json_extract(s.payload_json,'$.count'),1)>0))
+      AND (s.source != 'event' OR s.event_kind != 'client_termination_started'
        OR s.object_kind != 'client_termination' OR NOT EXISTS (
            SELECT 1 FROM market_notification_outbox m INDEXED BY idx_market_notification_outbox_service
            WHERE m.object_kind = 'client_termination' AND m.object_id = s.object_id
              AND m.event_kind = 'client_termination_settled'
              AND m.recipient_user_id = ?1 AND m.audience = 'provider'
-       )
+       ))
 ) {query}", crate::market_vouchers::restriction_sql(), crate::market_vouchers::open_reversal_sql("o.id"))
 }
 
@@ -805,6 +807,62 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn chat_reply_bells_hide_merged_rows_and_read_only_the_selected_room() {
+        let c = memory();
+        for (room, key, payload) in [
+            ("a", "a1", json!({"merged":1})),
+            ("a", "a2", json!({"count":2})),
+            ("b", "b1", json!({"count":1})),
+        ] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                "buyer",
+                "buyer",
+                "chat_reply",
+                "chat_room",
+                room,
+                key,
+                payload,
+                "2026-12-31T04:30:00Z",
+            )
+            .unwrap();
+        }
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.unread, 2);
+        assert!(page.items.iter().all(|r| r.category == "client"));
+        // If the link a user opened was already merged, it still has a cursor
+        // position but must not mark the newer reply read.
+        let old: String = c
+            .query_row(
+                "SELECT 'market:'||id FROM market_notification_outbox WHERE dedupe_key='a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            mark_read_tx(&c, &buyer(), &old, &ReadRequest::default())
+                .unwrap()
+                .unread,
+            2
+        );
+        assert!(feed_tx(&c, &buyer(), Some(&old)).is_ok());
+        let a = page.items.iter().find(|r| r.object_id == "a").unwrap();
+        mark_read_tx(&c, &buyer(), &a.id, &ReadRequest { through: None }).unwrap();
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(page.unread, 1);
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|r| r.read_at.is_none())
+                .unwrap()
+                .object_id,
+            "b"
+        );
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 0);
     }
 
     #[test]

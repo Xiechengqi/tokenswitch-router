@@ -11,7 +11,7 @@ fn actor(id: &str) -> MarketAccessActor {
     }
 }
 
-fn approval(c: &Connection, required: bool) {
+pub(super) fn approval(c: &Connection, required: bool) {
     update_policy_tx(
         c,
         &actor("seller"),

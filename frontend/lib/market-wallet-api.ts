@@ -1046,7 +1046,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "share_access_granted", "share_access_ended", "share_free_ended", "share_free_listed",
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",
-  "client_console_down", "client_console_back",
+  "chat_reply", "client_console_down", "client_console_back",
   "share_account_failed", "share_account_ok",
   "share_daily_down", "share_daily_back", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting",
   "share_daily_renewal", "share_daily_renewal_short", "share_daily_paused",

@@ -106,21 +106,12 @@ impl AppStore {
         Ok(status)
     }
     async fn value_tariff_needs_retry(&self) -> Result<bool, AppError> {
-        let reader = {
-            let conn = self.conn.lock().await;
-            if needs_retry(
-                &conn,
-                self.pricing_catalog().revision(),
-                Utc::now().timestamp(),
-            )? {
-                return Ok(true);
-            }
-            conn.open_reader()?
-        };
-        // Inspect bindings on an independent handle, outside the writer mutex.
-        tokio::task::spawn_blocking(move || crate::supplier_prices::quota::Inputs::pending(&reader))
-            .await
-            .map_err(db_error)?
+        let catalog = self.pricing_catalog();
+        self.read(move |c| {
+            Ok(needs_retry(c, catalog.revision(), Utc::now().timestamp())?
+                || crate::supplier_prices::quota::Inputs::pending(c)?)
+        })
+        .await
     }
     pub(crate) async fn run_value_tariff_delivery(self) -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));

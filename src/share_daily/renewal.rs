@@ -134,10 +134,11 @@ pub(super) fn waiting_reason(c: &Connection, s: &Sub) -> Result<Option<String>> 
     if s.status != "renewing" {
         return Ok(None);
     }
-    Ok(
-        c.query_row(&waiting_reason_sql("?1"), params![s.id], |r| r.get(0))
-            .optional()?,
-    )
+    Ok(c.batch_scalar(
+        By::Subscription,
+        &format!("SELECT ({})", waiting_reason_sql("?1")),
+        params![s.id],
+    )?)
 }
 
 /// Fixes the price of the next period and tells the buyer what it will cost.

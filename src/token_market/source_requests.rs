@@ -49,9 +49,9 @@ const REQUEST_COLUMNS: &str =
     "id,share_id,seller,identity,models,note,created_ms,closed_ms,outcome,reason";
 
 fn open_for_share(c: &Connection, share: &str) -> Result<Option<Request>> {
-    Ok(c.query_row(
+    Ok(c.batch_row(crate::db::By::Share,
         &format!(
-            "SELECT {REQUEST_COLUMNS} FROM token_source_requests WHERE share_id=?1 AND closed_ms IS NULL"
+            "SELECT {REQUEST_COLUMNS},share_id FROM token_source_requests WHERE share_id IN (SELECT value FROM json_each(?1)) AND closed_ms IS NULL"
         ),
         params![share],
         |r| row(r),
@@ -71,9 +71,9 @@ fn open_by_id(c: &Connection, id: &str) -> Result<Option<Request>> {
 }
 
 fn latest_closed(c: &Connection, share: &str) -> Result<Option<Request>> {
-    Ok(c.query_row(
+    Ok(c.batch_row(crate::db::By::Share,
         &format!(
-            "SELECT {REQUEST_COLUMNS} FROM token_source_requests WHERE share_id=?1 AND closed_ms IS NOT NULL ORDER BY closed_ms DESC LIMIT 1"
+            "SELECT {REQUEST_COLUMNS},share_id FROM token_source_requests WHERE share_id IN (SELECT value FROM json_each(?1)) AND closed_ms IS NOT NULL ORDER BY closed_ms DESC"
         ),
         params![share],
         |r| row(r),
