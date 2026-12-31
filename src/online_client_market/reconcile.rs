@@ -1734,6 +1734,193 @@ mod tests {
         assert!(commit_quote(&tx, &again, &buyer, false).is_ok());
     }
 
+    fn active_for_cleanup(tx: &Transaction<'_>, trial_hours: Option<u32>) -> (String, i64) {
+        match trial_hours {
+            None => listed(tx),
+            Some(hours) => paid_listing(tx, hours),
+        }
+        let buyer = actor("alpha");
+        commit_quote(tx, &offer(tx, &buyer), &buyer, false).unwrap();
+        let rental = current(tx, "physical").unwrap().unwrap();
+        let now = stamp();
+        assert!(apply_status(tx, "physical", 2, &status(2, Some(&rental)), now).unwrap());
+        (rental.id, now)
+    }
+
+    fn pause_wallet(c: &Connection, user: &str, now: i64) {
+        crate::market_reconcile::case_tx(
+            c,
+            "wallet_projection_mismatch",
+            "wallet",
+            user,
+            &iso(now).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            crate::market_reconcile::finance_hold_tx(c, user)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn money_rows(c: &Connection) -> [i64; 9] {
+        [
+            "market_wallet_accounts",
+            "market_wallet_holds",
+            "market_journal_transactions",
+            "market_journal_postings",
+            "market_journal_seals",
+            "market_provider_earning_holds",
+            "market_provider_earning_lots",
+            "client_termination_compensations",
+            "client_reclaim_compensations",
+        ]
+        .map(|table| {
+            c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        })
+    }
+
+    fn assert_cleanup_result(c: &Connection, lease: &str, expected: &str) {
+        let (state, availability, occupied): (String, String, bool) = c
+            .query_row(
+                "SELECT t.status,s.availability,s.occupied FROM client_market_terminations t
+             JOIN online_client_supply s ON s.installation_id=t.host_id
+             JOIN online_client_leases r ON r.id=t.installation_id
+             JOIN client_cleanup_receipts e ON e.installation_id=r.id AND e.host_id=t.host_id
+             WHERE r.id=?1 AND r.released_at IS NOT NULL AND t.cleanup_confirmed_at IS NOT NULL",
+                params![lease],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, expected);
+        let completed = expected == "completed";
+        assert_eq!(occupied, !completed);
+        assert_eq!(
+            availability,
+            if completed { "available" } else { "occupied" }
+        );
+        let notices: (i64, i64, i64) = c
+            .query_row(
+                "SELECT count(*),
+                count(*) FILTER (WHERE audience='buyer' AND recipient_user_id=t.buyer_user_id),
+                count(*) FILTER (WHERE audience='provider' AND recipient_user_id=t.provider_user_id)
+             FROM market_notification_outbox n JOIN client_market_terminations t ON t.id=n.object_id
+             WHERE t.installation_id=?1 AND n.event_kind='client_termination_settled'",
+                params![lease],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(notices, if completed { (2, 1, 1) } else { (0, 0, 0) });
+    }
+
+    #[test]
+    fn free_unused_and_idle_reclaims_complete_during_either_partys_wallet_hold() {
+        for user in ["alpha", "owner"] {
+            for reason in ["unused", "idle"] {
+                let c = crate::test_support::database().unwrap();
+                let tx = c.transaction().unwrap();
+                let (lease, start) = active_for_cleanup(&tx, None);
+                let due = start + 3 * 86400;
+                pause_wallet(&tx, user, due);
+                let before = money_rows(&tx);
+                if reason == "unused" {
+                    let request =
+                        serde_json::from_value(json!({"reason":"idle","mode":"immediate"}))
+                            .unwrap();
+                    let _ = seller::schedule_tx(&tx, &lease, "owner", &request, due).unwrap();
+                } else {
+                    tx.execute("UPDATE online_client_leases SET reclaim_mode='idle',reclaim_reason='idle',
+                        idle_days=3,reclaim_requested_at=?2-86400,reclaim_effective_at=?2 WHERE id=?1",
+                        params![lease,due]).unwrap();
+                    fence(&tx, "physical", &lease, due).unwrap();
+                }
+                assert!(apply_status(&tx, "physical", 3, &status(3, None), due + 1).unwrap());
+                assert_cleanup_result(&tx, &lease, "completed");
+                assert_eq!(
+                    tx.query_row(
+                        "SELECT reason FROM client_market_terminations WHERE installation_id=?1",
+                        params![lease],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    reason
+                );
+                assert_eq!(money_rows(&tx), before);
+                assert!(
+                    crate::market_reconcile::finance_hold_tx(&tx, user)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paid_and_trial_contracts_still_wait_for_either_partys_wallet_hold() {
+        for user in ["alpha", "owner"] {
+            for trial in [0, 24] {
+                let c = crate::test_support::database().unwrap();
+                let tx = c.transaction().unwrap();
+                let (lease, start) = active_for_cleanup(&tx, Some(trial));
+                fence(&tx, "physical", &lease, start).unwrap();
+                pause_wallet(&tx, user, start);
+                assert!(apply_status(&tx, "physical", 3, &status(3, None), start + 1).unwrap());
+                assert_cleanup_result(&tx, &lease, "finance_pending");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_completes_a_released_free_lease_once_while_the_wallet_is_still_paused() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        let (lease, start) = active_for_cleanup(&tx, None);
+        let due = start + 86400;
+        pause_wallet(&tx, "alpha", due);
+        let request = serde_json::from_value(json!({"reason":"idle","mode":"immediate"})).unwrap();
+        let _ = seller::schedule_tx(&tx, &lease, "owner", &request, due).unwrap();
+        // Reproduce the old saved receipt and open cleanup case without sending notices.
+        tx.execute_batch("CREATE TEMP TRIGGER defer_free_cleanup BEFORE UPDATE OF status ON client_market_terminations
+            WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'defer settlement'); END;").unwrap();
+        assert!(apply_status(&tx, "physical", 3, &status(3, None), due + 1).unwrap());
+        tx.execute_batch("DROP TRIGGER defer_free_cleanup").unwrap();
+        tx.commit().unwrap();
+        assert_cleanup_result(&c, &lease, "finance_pending");
+        let before = money_rows(&c);
+        for (offset, count) in [(30, 1), (60, 0)] {
+            let at = iso(due + offset).unwrap();
+            assert_eq!(
+                crate::client_market_termination::recover_cleanup_isolated(&c, &at).unwrap(),
+                count
+            );
+            assert_cleanup_result(&c, &lease, "completed");
+        }
+        assert!(
+            crate::market_reconcile::finance_hold_tx(&c, "alpha")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(money_rows(&c), before);
+    }
+
+    #[test]
+    fn free_cleanup_still_requires_valid_termination_evidence() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        let (lease, start) = active_for_cleanup(&tx, None);
+        // A policy version without matching period terms fails the evidence check.
+        tx.execute("INSERT INTO client_market_terminations (id,installation_id,host_id,buyer_user_id,
+            provider_user_id,policy_version,rate_bps,period_amount_units,remaining_units,compensation_cap_units,
+            reason,responsibility,status,cutoff_at,updated_at)
+            VALUES ('invalid',?1,'physical','alpha','owner',1,0,0,0,0,'workspace_expired','none','cleanup_pending',?2,?2)",
+            params![lease,iso(start).unwrap()]).unwrap();
+        assert!(!crate::client_market_termination::evidence_valid_tx(&tx, "invalid").unwrap());
+        fence(&tx, "physical", &lease, start).unwrap();
+        assert!(apply_status(&tx, "physical", 3, &status(3, None), start + 1).unwrap());
+        assert_cleanup_result(&tx, &lease, "finance_pending");
+    }
+
     fn status(seq: i64, rental: Option<&Rental>) -> ClientStatus {
         ClientStatus {
             move_accounts: Some(0),

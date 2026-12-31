@@ -861,6 +861,19 @@ fn ensure_settlement_safe_tx(conn: &Connection, t: &Termination) -> Result<(), A
             "Client termination evidence requires Owner review".into(),
         ));
     }
+    // Without a contract, funds or reclaim compensation, cleanup and notices make no financial writes.
+    if t.contract_id.is_none()
+        && t.period_amount_units == 0
+        && t.remaining_units == 0
+        && t.compensation_cap_units == 0
+        && t.returned_units == 0
+        && t.compensation_units == 0
+        && t.held_units == 0
+        && t.credited_units == 0
+        && t.reclaim_compensation.is_none()
+    {
+        return Ok(());
+    }
     crate::market_reconcile::ensure_finance_scopes_safe_tx(
         conn,
         &[
