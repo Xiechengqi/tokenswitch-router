@@ -39942,7 +39942,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&config.database.path);
     }
 
-    fn model_health_slot_result(
+    pub(crate) fn model_health_slot_result(
         status: &str,
         checked_at: i64,
         installation_id: &str,
@@ -39985,7 +39985,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn model_probe_epoch_input(
+    pub(crate) fn model_probe_epoch_input(
         capacity_pool_id: &str,
         health_fingerprint: &str,
     ) -> ShareModelProbeEpochInput {
@@ -40017,7 +40017,10 @@ pub(crate) mod tests {
         assert!(!share_model_probe_epoch_matches(&stored, &input));
     }
 
-    fn test_provider_model_probe(api_type: &str, model: &str) -> crate::models::ProviderModelProbe {
+    pub(crate) fn test_provider_model_probe(
+        api_type: &str,
+        model: &str,
+    ) -> crate::models::ProviderModelProbe {
         let (path, body, response_mode) = match api_type {
             "anthropic" => (
                 "/v1/messages".to_string(),
