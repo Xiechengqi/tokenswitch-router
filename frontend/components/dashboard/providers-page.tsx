@@ -350,7 +350,7 @@ function DailyShareRow({ item }: { item: MarketProviderDailySupply }) {
         <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
         <span className="truncate font-medium" title={item.shareName}>{item.shareName}</span>
       </span>
-      {item.whole ? <span>{t("providers.detail.whole")}</span> : <Discount rate={item.rateMilli} />}
+      {item.whole ? <span>{t("providers.detail.whole")}</span> : <Discount rate={item.rateMilli} burn={item.burnMilli} />}
       {item.uptimeMilli != null ? (
         <span className="tabular-nums">{t("providers.uptimeDays", { days: 7 })} {percent(item.uptimeMilli)}</span>
       ) : null}

@@ -704,6 +704,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         232,
         include_str!("../schema/0232_token_market_route_orders.sql"),
     ),
+    (233, include_str!("../schema/0233_usage_burn.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1297,6 +1298,32 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_233_takes_an_old_finding_for_none_until_it_is_checked_again() {
+        let c = memory_connection();
+        install_schema_through(&c, 232);
+        c.execute_batch(
+            "INSERT INTO usage_comparisons(market,seller,source,model,listed_model,hidden,input_high,output_high,ratio,episode,checked_ms)
+             VALUES('share','s','x','m','',0.1,1,0,108.5,'e',1),('token','s','x','m','m',0.1,1,0,3,'f',1);",
+        )
+        .unwrap();
+        upgrade_schema_through(&c, 233);
+        use crate::token_market::usage_check::{Burns, public};
+        for (market, model) in [("share", ""), ("token", "m")] {
+            assert_eq!(Burns::read(&c, market).unwrap().get("s", "x", model), None);
+            let row = public(&c, market, "x", None, Some("s")).unwrap().unwrap();
+            assert_eq!(row["inputHigh"], true);
+        }
+        let new: (Option<f64>, Option<f64>, Option<f64>) = c
+            .query_row(
+                "SELECT burn,charged,fair FROM usage_comparisons LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(new, (None, None, None));
     }
 
     #[test]

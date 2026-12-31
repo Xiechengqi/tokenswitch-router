@@ -549,6 +549,13 @@ fn share_matching_follows_the_shop_rules() {
     let found = worker::share_available_tx(&c, &buyer("ann"), &wanted, T).unwrap();
     assert!(found.0);
     assert_eq!(found.1, Some(4500));
+    // With a usage finding it still matches, and still names its own price
+    // while nothing else is on offer.
+    crate::token_market::usage_check::test_finding(&c, "share", "seller", "share-a", "m", Some(3.));
+    assert_eq!(
+        worker::share_available_tx(&c, &buyer("ann"), &wanted, T).unwrap(),
+        found
+    );
     // The seller never matches their own offer.
     assert!(
         !worker::share_available_tx(&c, &buyer("seller"), &wanted, T)

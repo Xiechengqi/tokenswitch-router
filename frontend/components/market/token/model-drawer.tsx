@@ -1,7 +1,7 @@
 "use client";
-import { UsageTrend } from "../usage-comparison";
-
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
+import { priceParts, type Burn } from "@/components/market/actual-price";
+import { BurnNote, PriceParts, UsageTrend } from "@/components/market/usage-comparison";
 import * as React from "react";
 import { Button, Drawer } from "@heroui/react";
 import { Calculator, Check, CirclePlay, Copy, KeyRound, ReceiptText, ShieldCheck, Wrench } from "lucide-react";
@@ -54,11 +54,12 @@ export function StatusDot({ status }: { status: OfferStatus }) {
 }
 
 /** The discount as a buyer reads it, such as "1 折". */
-export function Discount({ ppm }: { ppm: number }) {
-  const w = useWords();
+export function Discount({ ppm, burn }: { ppm: number; burn?: Burn }) {
+  const parts = priceParts(ppm, burn, useWords());
   return (
-    <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-md bg-orange-100/70 px-1.5 py-0.5 text-xs font-semibold leading-4 tabular-nums text-orange-800">
-      {priceBadge(ppm, w)}
+    <span className={"rounded-md bg-orange-100/70 px-1.5 py-0.5 text-xs font-semibold leading-4 tabular-nums text-orange-800 " +
+      (parts.length === 1 ? "inline-flex shrink-0 items-center whitespace-nowrap" : "inline-block min-w-0 text-right")}>
+      <PriceParts parts={parts} />
     </span>
   );
 }
@@ -489,6 +490,12 @@ export function ModelDrawer({
                       <span className="hidden text-right tabular-nums text-slate-700 sm:block">
                         {first == null ? "—" : seconds(t, first)}
                       </span>
+                      {v.burnMilli == null ? null : (
+                        <span className="col-span-full mt-1">
+                          <Discount ppm={v.coefficientPpm} burn={v.burnMilli} />
+                        </span>
+                      )}
+                      <BurnNote item={v} token />
                       <UsageTrend value={v.usageComparison} pooled />
                     </button>
                   );

@@ -523,6 +523,9 @@ pub(super) fn price_book(
 pub(super) struct Projection {
     pub reconnecting: Vec<Offer>,
     pub offers: Vec<Offer>,
+    /// The offers that can take a new conversation now or once a slot frees,
+    /// by index, and whether one is free. Not filled in for dispatch.
+    pub open: Vec<(usize, bool)>,
     pub prices: BTreeMap<String, Price>,
     pub samples: Vec<(String, &'static str)>,
     /// Listed Shares that cannot take this request at all.
@@ -539,6 +542,23 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    /// What a buyer of this supplier has to reckon with: nothing while even one
+    /// of the sellers a new conversation can reach has no finding, or else the
+    /// smallest one, whose Share is also the first in order.
+    pub(super) fn burn(
+        &self,
+        burns: &usage_check::Burns,
+        supplier: &str,
+        model: &str,
+    ) -> Option<i64> {
+        let ready = self.open.iter().any(|(_, ready)| *ready);
+        self.open
+            .iter()
+            .filter(|(_, free)| *free == ready)
+            .map(|(i, _)| burns.get(&self.offers[*i].seller, supplier, model))
+            .min()
+            .flatten()
+    }
     /// When the first account with a limit reported by its Client is due back.
     pub(super) fn resting(&self, now: i64) -> Option<i64> {
         self.excluded
@@ -1124,9 +1144,11 @@ pub(super) fn evaluate(
             "cooldown"
         } else if load.busy {
             busy.insert(&offer.pool);
+            out.open.push((i, false));
             "busy"
         } else {
             pools.insert(&offer.pool);
+            out.open.push((i, true));
             "ready"
         };
         if view == View::Prices

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { marketTarget, offerParams } from "./route";
 import { offerShare, poolShare } from "./share";
-import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, choices, continuationReason, cost, coversOutage, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, lowest, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
+import { adjustPrefill, buyerUsage, canExpand, cardFit, charge, cheapest, choices, continuationReason, cost, coversOutage, currentQuota, dailyQuotaState, DAY, dayFee, downOn, duration, enableContinuation, filterFamilies, fitKey, HOUR, listedOffers, MAJOR_FAMILIES, money, monthPrice, nearest, nearestReplacement, nextQuota, nextReset, offerStatus, outageContinuation, outageDefault, overflowHalt, overflowLimit, overflowPrices, paidBuyers, parallel, parallelRange, planName, poolFull, poolMinimum, poolSections, quotaSize, rateOfMonth, refusal, remaining, renewalLoss, replacements, searchHint, searchStatus, searchTerms, selectedFamily, sellerLoad, shortDays, sorted, suggestedDailyUsd, unsoldModels, usageText, used, usedUp, valueRate, WHOLE, type Item, type Pool, type Subscription } from "./model";
 
 test("web search terms show the actual price, exclusions and disabled reason in both languages", () => {
   const zh = (text: string) => text;
@@ -243,8 +243,30 @@ test("offers that break down come last and never set the lowest price", () => {
   assert.deepEqual(ids("price"), ["good", "dear", "cheap"]);
   assert.deepEqual(ids("uptime"), ["good", "dear", "cheap"]);
   assert.deepEqual(ids("left"), ["cheap", "good", "dear"]);
-  assert.equal(lowest([cheap, dear, good]), 40);
-  assert.equal(lowest([cheap]), 20);
+  const lowest = (items: Item[]) => cheapest(items).map((o) => o.id);
+  assert.deepEqual(lowest([cheap, dear, good]), ["good"]);
+  assert.deepEqual(lowest([cheap]), ["cheap"]);
+  assert.deepEqual(lowest([]), []);
+});
+
+test("a usage finding compares by actual price and never sets the lowest one", () => {
+  const cheap = item({ id: "cheap", rateMilli: 22, burnMilli: 3000 });
+  const fair = item({ id: "fair", rateMilli: 50 });
+  const down = item({ id: "down", rateMilli: 10, steady: false });
+  const ids = (items: Item[]) => items.map((o) => o.id);
+  assert.deepEqual(ids(sorted([cheap, down, fair], "price")), ["fair", "cheap", "down"]);
+  assert.deepEqual(ids(sorted([{ ...cheap, burnMilli: null }, fair], "price")), ["cheap", "fair"]);
+  assert.deepEqual(ids(sorted([cheap, fair], "uptime")), ["fair", "cheap"]);
+  // Still cheaper than the other one: it leads the list, without the tag.
+  const less = item({ id: "less", rateMilli: 22, burnMilli: 1500 });
+  assert.deepEqual(ids(sorted([fair, less], "price")), ["less", "fair"]);
+  assert.deepEqual(ids(cheapest([fair, less, cheap, down])), ["fair"]);
+  assert.deepEqual(ids(cheapest([less, down])), ["down"]);
+  assert.deepEqual(ids(cheapest([cheap, less])), ["less"]);
+  // Switching goes there only when nothing else is left.
+  const from = { offerId: "x", appType: "codex", providerType: "codex_oauth", providerIdentity: null, whole: false } as Subscription;
+  assert.deepEqual(ids(replacements([less, fair], from, 60)), ["fair"]);
+  assert.deepEqual(ids(replacements([cheap, less], from, 60)), ["less", "cheap"]);
 });
 
 test("first token sort puts missing timings last without affecting the default order", () => {

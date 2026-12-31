@@ -88,6 +88,8 @@ fn candidates(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Vec<Cand
             || item["whole"] != false
             || item["own"] != false
             || item["steady"] != true
+            // The quota would not last as long as the replay assumes.
+            || !item["burnMilli"].is_null()
             || !item["subscriptionId"].is_null()
         {
             continue;

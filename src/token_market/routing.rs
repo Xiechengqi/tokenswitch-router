@@ -271,7 +271,10 @@ fn tables(
         let total = rows.len();
         let next = rows.iter().position(|r| r.best.state == "ready");
         let ready = rows.iter().filter(|r| r.best.state == "ready");
-        let lowest = ready.clone().filter_map(|r| r.best.ppm).min();
+        let lowest = ready
+            .clone()
+            .filter_map(|r| Some(usage_check::real(r.best.ppm?, r.best.burn_milli)))
+            .min();
         let ready = ready.count();
         let rows = rows
             .iter()
@@ -319,7 +322,7 @@ fn view(
         .get(&(s.share_id.clone(), p.model.clone()))
         .copied()
         .unwrap_or_default();
-    json!({"share":s.share_id,"rank":rank,"next":next,"supplier":x.supplier,"ppm":x.ppm,"state":x.state,"reason":x.reason,
+    json!({"share":s.share_id,"rank":rank,"next":next,"supplier":x.supplier,"ppm":x.ppm,"burnMilli":x.burn_milli,"state":x.state,"reason":x.reason,
         "detail":x.detail,"until":x.until,"active":x.active,"capacity":x.capacity,
         "apis":row.apis.iter().map(|(api, _)| api).collect::<Vec<_>>(),"differ":differ,
         "account":account,"quota":provider.and_then(|v| v.quota.as_ref()),

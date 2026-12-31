@@ -1,7 +1,7 @@
 "use client";
 import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
-import { UsageTrend } from "../usage-comparison";
+import { BurnNote, UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
@@ -214,6 +214,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
         </>
       }
     >
+      <BurnNote item={item} dailyUsd={amount} sorting />
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
       <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
@@ -264,7 +265,7 @@ export function Buy({ item, wanted, initialStart, initialDays, close, done }: { 
       <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">
         <Facts
           rows={[
-            [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} · ${discountText(rate, w)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
+            [item.whole ? w("整个 Share", "The whole Share") : `$${amount}${w("/天", "/day")} · ${discountText(rate, w, item.burnMilli)}`, money(dayFee(amount, rate)) + w("/天", "/day")],
             [w("天数", "Days"), "× " + days],
             [<span key="t" className="font-semibold text-slate-900">{t("shareMarket.term.pay", { days })}</span>, <b key="v" className="text-xl font-semibold">{money(total)}</b>],
           ]}
@@ -383,6 +384,7 @@ export function Trial({ item, policy, close, done }: { item: Item; policy: Polic
         </>
       }
     >
+      <BurnNote item={item} dailyUsd={policy.trialUsdMicros / 1_000_000} />
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={item.maintenance} shop />
       <LimitLine source={item} context="trial" />

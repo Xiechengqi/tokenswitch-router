@@ -90,6 +90,9 @@ export function outputCost(m: Pick<Model, "price" | "coefficientPpm">) {
   return BigInt(m.price?.rates["standard/base"]?.output ?? 1) * BigInt(m.coefficientPpm);
 }
 
+/** What the order goes by. `outputCost` is what a buyer pays. */
+export const actualCost = (m: Pick<Model, "price" | "coefficientPpm" | "burnMilli">) => outputCost(m) * BigInt(m.burnMilli ?? 1000);
+
 export function rate(s: string | null | undefined, ppm: number, netBps = 10000) {
   if (s == null) return "—";
   return usd(BigInt(s) * BigInt(ppm) * BigInt(netBps), 16);

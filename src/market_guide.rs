@@ -148,30 +148,48 @@ pub(crate) fn model_family(model: &str) -> Option<&'static str> {
     }
 }
 
+/// The list price of the cheapest offer. As in the Share shop, offers with a
+/// usage finding compare by their actual price and only among themselves.
+fn token_lowest(rows: &[&Value]) -> Option<i64> {
+    rows.iter()
+        .filter_map(|row| {
+            let ppm = row["coefficientPpm"].as_i64()?;
+            Some((actual(row, ppm), ppm))
+        })
+        .min()
+        .map(|(_, ppm)| ppm)
+}
+
+/// Sorts what has a usage finding after everything else, then by actual price.
+fn actual(row: &Value, price: i64) -> (bool, i64) {
+    let burn = row["burnMilli"].as_i64();
+    (burn.is_some(), price * burn.unwrap_or(1000))
+}
+
 fn token_guide(catalog: &Value) -> TokenGuide {
     let open =
         catalog["enabled"].as_bool() == Some(true) && catalog["open"].as_bool() == Some(true);
     let mut names = BTreeSet::new();
-    let mut lowest_ppm: Option<i64> = None;
-    let mut families: BTreeMap<&'static str, i64> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut by_family: BTreeMap<&'static str, Vec<&Value>> = BTreeMap::new();
     for row in catalog["models"].as_array().into_iter().flatten() {
         if row["available"].as_i64().unwrap_or(0) <= 0 {
             continue;
         }
-        if let Some(ppm) = row["coefficientPpm"].as_i64() {
-            lowest_ppm = Some(lowest_ppm.map_or(ppm, |low: i64| low.min(ppm)));
-        }
+        rows.push(row);
         let Some(model) = row["model"].as_str() else {
             continue;
         };
         names.insert(model.to_owned());
-        if let (Some(family), Some(ppm)) = (model_family(model), row["coefficientPpm"].as_i64()) {
-            families
-                .entry(family)
-                .and_modify(|low| *low = (*low).min(ppm))
-                .or_insert(ppm);
+        if let Some(family) = model_family(model) {
+            by_family.entry(family).or_default().push(row);
         }
     }
+    let lowest_ppm = token_lowest(&rows);
+    let families = by_family
+        .into_iter()
+        .filter_map(|(family, rows)| Some((family, token_lowest(&rows)?)))
+        .collect();
     if !open {
         return TokenGuide {
             open,
@@ -194,29 +212,22 @@ fn monthly_price_cents(item: &Value) -> Option<i64> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SharePrice {
-    cents: i64,
+pub(crate) struct SharePrice {
+    pub cents: i64,
     steady: bool,
 }
 
-/// The shop's lowest-price rule: stable offers first, and all offers only
-/// when no stable one can be bought.
-fn steady_lowest(items: &[&Value]) -> Option<SharePrice> {
-    let steady: Vec<&Value> = items
-        .iter()
-        .copied()
-        .filter(|item| item["steady"].as_bool() == Some(true))
-        .collect();
-    let stable = !steady.is_empty();
-    let cohort: &[&Value] = if stable { &steady } else { items };
+/// The shop's lowest price, among the offers it may be taken from.
+pub(crate) fn lowest(items: &[&Value]) -> Option<SharePrice> {
+    let (cohort, steady) = crate::share_daily::views::comparable(items);
     cohort
         .iter()
-        .filter_map(|item| monthly_price_cents(item))
-        .min()
-        .map(|cents| SharePrice {
-            cents,
-            steady: stable,
+        .filter_map(|item| {
+            let cents = monthly_price_cents(item)?;
+            Some((actual(item, cents), cents))
         })
+        .min()
+        .map(|(_, cents)| SharePrice { cents, steady })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -241,10 +252,10 @@ fn share_tier(catalog: &Value) -> ShareTier {
     }
     ShareTier {
         offers: buyable.len(),
-        lowest: steady_lowest(&buyable),
+        lowest: lowest(&buyable),
         families: families
             .into_iter()
-            .map(|(family, items)| (family, steady_lowest(&items)))
+            .map(|(family, items)| (family, lowest(&items)))
             .collect(),
     }
 }
@@ -389,6 +400,45 @@ mod tests {
         assert_eq!(guide.models, 0);
         assert_eq!(guide.lowest_ppm, None);
         assert!(guide.families.is_empty());
+    }
+
+    #[test]
+    fn a_usage_finding_never_sets_the_lowest_price_while_another_offer_has_none() {
+        let row = |model: &str, ppm: i64, burn: Option<i64>| json!({"model": model, "coefficientPpm": ppm, "available": 1, "burnMilli": burn});
+        let guide = |models: Vec<Value>| {
+            token_guide(&json!({"enabled": true, "open": true, "models": models}))
+        };
+        let got = guide(vec![
+            row("gpt-6.3-astra", 20_000, Some(1100)),
+            row("gpt-6.3-astra", 90_000, None),
+            row("grok-4", 30_000, Some(4000)),
+            row("grok-4", 50_000, Some(1200)),
+        ]);
+        assert_eq!(got.models, 2);
+        assert_eq!(got.lowest_ppm, Some(90_000));
+        assert_eq!(got.families["openai"], 90_000);
+        // Only findings in this family: the cheapest in actual price, 0.6.
+        assert_eq!(got.families["xai"], 50_000);
+        let all = guide(vec![row("grok-4", 30_000, Some(4000))]);
+        assert_eq!(all.lowest_ppm, Some(30_000));
+
+        let mut cheap = share_item("openai", 1_000, true, None, false);
+        cheap["burnMilli"] = json!(5000);
+        let honest = share_item("openai", 3_000, true, None, false);
+        let down = share_item("openai", 2_000, false, None, false);
+        let low = |items: Vec<Value>| {
+            let price = share_tier(&share_catalog(true, items)).lowest.unwrap();
+            (price.cents, price.steady)
+        };
+        assert_eq!(
+            low(vec![cheap.clone(), honest, down.clone()]),
+            (3_000, true)
+        );
+        assert_eq!(low(vec![cheap.clone(), down]), (2_000, false));
+        let mut less = share_item("openai", 2_000, true, None, false);
+        less["burnMilli"] = json!(1500);
+        assert_eq!(low(vec![cheap.clone(), less]), (2_000, true));
+        assert_eq!(low(vec![cheap]), (1_000, true));
     }
 
     fn share_item(

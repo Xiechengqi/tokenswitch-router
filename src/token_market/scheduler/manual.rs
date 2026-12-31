@@ -48,7 +48,8 @@ impl Manual {
         !self.site.is_empty() || !self.sellers.is_empty()
     }
     /// Going down the owner's list the comparison price never falls, so the
-    /// listed Shares keep their order and the others still go by price.
+    /// listed Shares keep their order and the others still go by price. It takes
+    /// list prices: a usage finding does not move a Share out of this order.
     pub fn compare<'a>(&mut self, costs: impl Iterator<Item = (&'a str, i128)>) {
         let mut listed: Vec<_> = costs
             .filter_map(|(share, cost)| Some((*self.site.get(share)?, share, cost)))
@@ -61,7 +62,7 @@ impl Manual {
         }
     }
     pub fn cost(&self, share: &str, cost: i128) -> i128 {
-        self.lifted.get(share).map_or(cost, |top| cost.max(*top))
+        self.lifted.get(share).copied().unwrap_or(cost)
     }
     /// Place in the owner's list. The Shares outside of it follow.
     pub(super) fn place(&self, share: &str) -> usize {

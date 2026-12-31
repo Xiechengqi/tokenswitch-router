@@ -9,8 +9,28 @@ mod output;
 mod rolling;
 pub(crate) use notices::copy;
 pub(crate) use output::Output;
-pub(crate) use rolling::public;
-pub(crate) use rolling::refresh;
+pub(crate) use rolling::{Burns, public, real, refresh};
+
+/// A row as `refresh` leaves it: `burn` times the fair cost with a finding, or
+/// `None` once it has ended.
+#[cfg(test)]
+pub(crate) fn test_finding(
+    c: &Connection,
+    market: &str,
+    seller: &str,
+    source: &str,
+    model: &str,
+    burn: Option<f64>,
+) {
+    let listed = if market == "token" { model } else { "" };
+    c.execute(
+        "INSERT OR REPLACE INTO usage_comparisons(market,seller,source,model,listed_model,input_high,output_high,
+            episode,checked_ms,burn,charged,fair)
+         VALUES(?1,?2,?3,?4,?5,?6,0,?7,0,?8,?9,1)",
+        params![market, seller, source, model, listed, burn.is_some(), burn.map(|_| Uuid::new_v4().to_string()), burn, burn.unwrap_or(1.)],
+    )
+    .unwrap();
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Input {

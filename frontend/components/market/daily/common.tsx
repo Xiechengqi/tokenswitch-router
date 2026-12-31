@@ -5,6 +5,8 @@ import { Check, Minus, Plus } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { useWords } from "@/components/market/token/common";
+import { priceParts, type Burn } from "../actual-price";
+import { PriceParts } from "../usage-comparison";
 import { discountText } from "./share";
 import { InterruptionTag, Tag } from "./tag";
 import { ApiError, parseJson } from "@/lib/api";
@@ -165,8 +167,15 @@ export function FixedModel({ model }: { model: string | null | undefined }) {
 }
 
 /** 28 reads "0.28 折" in Chinese and "97.2% off" in English. */
-export function Discount({ rate }: { rate: number }) {
-  return <Tag>{discountText(rate, useWords())}</Tag>;
+export function Discount({ rate, burn }: { rate: number; burn?: Burn }) {
+  const parts = priceParts(rate * 1000, burn, useWords());
+  // Only a price with a finding is long enough to need a second line.
+  if (parts.length === 1) return <Tag>{parts[0]}</Tag>;
+  return (
+    <span className="inline-block min-w-0 rounded bg-amber-100 px-1.5 text-[11px] font-semibold leading-5 tabular-nums text-amber-900">
+      <PriceParts parts={parts} />
+    </span>
+  );
 }
 
 export function Who({ offered, tag, children }: { offered: Offered; tag?: React.ReactNode; children?: React.ReactNode }) {

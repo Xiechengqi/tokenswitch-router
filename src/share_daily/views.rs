@@ -3,6 +3,7 @@ use super::*;
 use crate::market_access::{self, AccessState};
 use crate::market_provider_contacts::{CONTACT_WINDOW, provider_contacts};
 use crate::share_market::daily;
+use crate::token_market::usage_check::Burns;
 
 /// Below this the offer is marked as often interrupted and sorted last.
 pub(super) const STEADY: i64 = 950;
@@ -181,6 +182,26 @@ impl BuyerAccess {
     }
 }
 
+/// The shop items a lowest price is taken from, and whether they are stable.
+/// An item with a usage finding costs more than it says, so it counts only when
+/// every one has a finding, and one that is often down only when all are.
+pub(crate) fn comparable<'a>(items: &[&'a Value]) -> (Vec<&'a Value>, bool) {
+    let some = |keep: fn(&Value) -> bool, items: &[&'a Value]| -> Option<Vec<&'a Value>> {
+        let kept: Vec<_> = items.iter().copied().filter(|item| keep(item)).collect();
+        (!kept.is_empty()).then_some(kept)
+    };
+    let honest = some(|item| item["burnMilli"].is_null(), items).unwrap_or_else(|| items.to_vec());
+    match some(|item| item["steady"] == true, &honest) {
+        Some(steady) => (steady, true),
+        None => (honest, false),
+    }
+}
+
+/// What the shop orders a price by: the list price times the usage finding.
+pub(super) fn real_rate(rate: i64, burn: Option<i64>) -> i64 {
+    rate * burn.unwrap_or(1000)
+}
+
 pub(crate) fn catalog(
     c: &Connection,
     buyer: Option<&orders::Buyer>,
@@ -191,6 +212,7 @@ pub(crate) fn catalog(
     let policy = policy(c)?;
     let mut offers = active(c, &policy)?;
     let speeds = speed::market(c, &offers, ts)?;
+    let burns = Burns::read(c, "share")?;
     let mut providers: std::collections::BTreeMap<String, i64> = Default::default();
     offers.retain(|o| {
         *providers.entry(o.provider_type.clone()).or_default() += 1;
@@ -259,6 +281,7 @@ pub(crate) fn catalog(
             "maintenance": maintenance::view(c,&o.installation,ts,None,None)?,
             "sellerRecord": records[&o.seller],
             "usageComparison": crate::token_market::usage_check::public(c,"share",&o.share,None,Some(&o.seller))?,
+            "burnMilli": burns.get(&o.seller, &o.share, ""),
             "appType": o.app,
             "providerType": o.provider_type,
             "provider": shown.provider,
@@ -306,7 +329,10 @@ pub(crate) fn catalog(
         (
             !item["blockedReason"].is_null(),
             item["steady"] == false,
-            item["rateMilli"].as_i64(),
+            real_rate(
+                item["rateMilli"].as_i64().unwrap_or(0),
+                item["burnMilli"].as_i64(),
+            ),
         )
     });
     Ok(json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}))

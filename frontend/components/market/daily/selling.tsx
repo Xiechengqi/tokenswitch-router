@@ -145,7 +145,7 @@ export function SearchField({ support, whole, checked, change }: {
 
 /** Where this price stands among the same kind of subscription. */
 function peerRates(shop: Item[], share: Candidate | Offer) {
-  return shop.filter((item) => !item.whole && !item.own && item.steady && family(item) === family(share)
+  return shop.filter((item) => !item.whole && !item.own && item.steady && item.burnMilli == null && family(item) === family(share)
     && !refusal(item, item.availableDailyUsd)).map((item) => item.rateMilli);
 }
 
@@ -297,7 +297,7 @@ function Create({ approval, shares, policy, shop, focus, cancel, done }: { appro
   const rate = useRate(50);
   const price = usePrice(null);
   const set = whole ? price.rate : rate.rate;
-  const rents = shop.filter((item) => item.whole && !item.own && planName(item) === planName(share)).map((item) => item.rateMilli);
+  const rents = shop.filter((item) => item.whole && !item.own && item.burnMilli == null && planName(item) === planName(share)).map((item) => item.rateMilli);
   const peers = peerRates(shop, share);
   const ending = endingHint(share.ending, useNow(), w, useClock().day);
   const [bps, setBps] = React.useState<number>();

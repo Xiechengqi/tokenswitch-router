@@ -362,3 +362,4 @@ separate and is not versioned here.
 | 0230 | `0230_share_daily_covers.sql` | Track the platform's downtime payment to the seller once per Share lot and UTC day. / 按批次和 UTC 日记录平台停机给卖家的补款，不补历史结算。 |
 | 0231 | `0231_supplier_model_prices.sql` | Supplier prices, history, candidates, usage, quota overlays and order repricing on supplier changes. / 记录供应商模型定价、历史、候选、用量和额度价差，允许未结订单切换供应商时重新核价。 |
 | 0232 | `0232_token_market_route_orders.sql` | The order of Shares set by hand per Token Market model, for the whole site or one seller. / 按模型保存 Token 市场手动排列的 Share 顺序，分全站和单个卖家。 |
+| 0233 | `0233_usage_burn.sql` | Reported cost, supported cost and their ratio for each usage comparison, without backfill. / 用量对比新增按官方价折算的上报金额、合理金额和两者的倍数；仅加列，不补历史。 |

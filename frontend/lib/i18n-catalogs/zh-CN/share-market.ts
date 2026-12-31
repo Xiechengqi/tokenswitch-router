@@ -563,6 +563,7 @@ export default {
  "shareMarket.idle.sold": "按这个价卖完剩余额度，每 30 天能多到手 {gain}。",
  "shareMarket.idle.unsold": "挂了 {days} 天，还没有人买",
  "shareMarket.idle.unsteady": "近 7 天可用率 {uptime}，商店里排在所有稳定的 Share 后面。先解决断线，降价帮助不大。",
+ "shareMarket.idle.usage": "报的用量偏高，商店按实际价格排序，约相当于 {price}。上游自带的系统提示、缓存被重复统计或隐藏思考都会造成差异，请核对上游账单。",
  "shareMarket.integrity.compatible": "合同校验正常",
  "shareMarket.integrity.reason.appScopeNotEnforced": "全部已启用 App 的访问权限尚未生效",
  "shareMarket.integrity.reason.bindingMissing": "合同包含的某个 App 缺少供应商绑定",

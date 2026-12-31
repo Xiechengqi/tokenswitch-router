@@ -1,6 +1,6 @@
 use super::*;
 use crate::share_value_pricing::ValueTokens;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const DAY: i64 = 86_400_000;
 const BATCH: usize = 256;
@@ -48,7 +48,17 @@ pub(super) struct Totals {
     input: Volume,
     output: Volume,
     off: Volume,
+    /// Reported input Tokens, by what each kind costs.
+    fresh: f64,
+    read: f64,
+    write: f64,
 }
+/// The part of all output that may be hidden, given the peers' median.
+fn hidden_limit(median: f64) -> f64 {
+    (2.5 * median).max(median + 0.5)
+}
+/// Visible Tokens that may be hidden on top while thinking is off.
+const OFF_LIMIT: f64 = 0.5;
 impl Totals {
     fn add(&mut self, buyer: &str, input: u64, output: u64, counted: Input, visible: u64) {
         self.input.add(buyer, input, counted.count);
@@ -57,19 +67,56 @@ impl Totals {
             self.off.add(buyer, output, visible);
         }
     }
+    fn paid(&mut self, tokens: &ValueTokens) {
+        self.fresh += tokens.fresh_input as f64;
+        self.read += tokens.cache_read as f64;
+        self.write +=
+            (tokens.cache_write5m + tokens.cache_write1h + tokens.cache_write_unknown) as f64;
+    }
+    /// The most input Tokens this traffic may report.
+    fn input_limit(&self) -> f64 {
+        self.input.counted * 1.5 + 4000. * self.input.n as f64
+    }
+    /// What the reported Tokens cost, and the part that stays within the limits
+    /// `scores` decides by. Only a finding cuts anything, and always to the
+    /// seller's advantage: extra input is allowed at the full input price.
+    fn cost(&self, rates: &Rates, median: Option<f64>, input: bool, output: bool) -> (f64, f64) {
+        let paid = self.fresh * rates.fresh + self.read * rates.read + self.write * rates.write;
+        let allowed = if input {
+            paid.min(self.input_limit() * rates.fresh)
+        } else {
+            paid
+        };
+        let mut out = self.output.reported;
+        if output {
+            let seen = self.output.reported - self.output.hidden;
+            if let Some(limit) = median.map(hidden_limit).filter(|limit| *limit < 1.) {
+                out = out.min(seen / (1. - limit));
+            }
+            if self.off.enough() {
+                let rest = self.output.reported - self.off.reported;
+                let seen = self.off.reported - self.off.hidden;
+                out = out.min(rest + seen + self.off.counted * OFF_LIMIT);
+            }
+        }
+        (
+            paid + self.output.reported * rates.output,
+            allowed + out * rates.output,
+        )
+    }
     // Each score is relative to its own threshold. Both peer conditions must
     // hold: h > median*2.5 and h - median > 0.5 of all reported output.
     fn scores(&self, median: Option<f64>) -> (Option<f64>, Option<f64>) {
         if !self.input.enough() {
             return (None, None);
         }
-        let input = self.input.reported / (self.input.counted * 1.5 + 4000. * self.input.n as f64);
+        let input = self.input.reported / self.input_limit();
         let peer = median
             .zip(self.output.fraction())
-            .map(|(m, h)| h / (2.5 * m).max(m + 0.5));
+            .map(|(m, h)| h / hidden_limit(m));
         let off = self.off.enough().then(|| {
             if self.off.counted > 0. {
-                self.off.hidden / (self.off.counted * 0.5)
+                self.off.hidden / (self.off.counted * OFF_LIMIT)
             } else if self.off.hidden > 0. {
                 f64::INFINITY
             } else {
@@ -80,6 +127,49 @@ impl Totals {
             Some(input),
             peer.into_iter().chain(off).max_by(f64::total_cmp),
         )
+    }
+}
+
+/// USD per million Tokens at the official price.
+struct Rates {
+    fresh: f64,
+    read: f64,
+    write: f64,
+    output: f64,
+}
+/// Without an official price, the usual proportions between the four kinds.
+const USUAL: Rates = Rates {
+    fresh: 1.,
+    read: 0.1,
+    write: 1.25,
+    output: 5.,
+};
+impl Rates {
+    fn official(price: &crate::model_pricing::ModelPrice) -> Option<Self> {
+        let price =
+            pricing::tariff_model(price, crate::model_pricing::ServiceTier::Standard).ok()?;
+        let base = price.rates.get("standard/base")?;
+        let usd = |raw: &Option<String>| Some(raw.as_deref()?.parse::<f64>().ok()? / 1e6);
+        let fresh = usd(&base.input)?;
+        Some(Self {
+            fresh,
+            read: usd(&base.cache_read)?,
+            write: usd(&base.cache_write5m)
+                .or_else(|| usd(&base.cache_write1h))
+                .unwrap_or(fresh),
+            output: usd(&base.output)?,
+        })
+    }
+}
+
+/// A finding stays finite when the Router counted nothing at all.
+const MOST_BURN: f64 = 1000.;
+fn burn(charged: f64, fair: f64) -> f64 {
+    if charged <= 0. {
+        1.
+    } else {
+        // Dividing by zero gives infinity, which is capped too.
+        (charged / fair).clamp(1., MOST_BURN)
     }
 }
 
@@ -113,7 +203,7 @@ struct Row {
     buyer: String,
     input: Input,
     visible: u64,
-    report: Option<(u64, u64)>,
+    report: Option<ValueTokens>,
 }
 fn page(c: &Connection, cursor: (i64, i64), end: i64) -> Result<Vec<Row>> {
     let mut stmt=c.prepare("SELECT x.observed_ms,x.rowid,x.market,x.seller,coalesce(o.supplier,x.share_id),
@@ -137,12 +227,15 @@ fn page(c: &Connection, cursor: (i64, i64), end: i64) -> Result<Vec<Row>> {
         let report = if let Some(raw) = r.get::<_, Option<String>>(12)? {
             serde_json::from_str::<ValueTokens>(&raw)
                 .ok()
-                .and_then(|t| Some((t.raw_input().ok()?, t.output)))
-        } else if let Some(input) = r.get::<_, Option<u64>>(13)? {
-            Some((
-                input.saturating_add(r.get(14)?).saturating_add(r.get(15)?),
-                r.get(16)?,
-            ))
+                .filter(|t| t.raw_input().is_ok())
+        } else if let Some(fresh_input) = r.get::<_, Option<u64>>(13)? {
+            Some(ValueTokens {
+                fresh_input,
+                cache_read: r.get(14)?,
+                cache_write_unknown: r.get(15)?,
+                output: r.get(16)?,
+                ..Default::default()
+            })
         } else {
             None
         };
@@ -215,7 +308,14 @@ fn peers(groups: &Groups) -> BTreeMap<String, Peers> {
     out
 }
 
-fn publish(c: &Connection, k: &Key, v: &Totals, median: Option<f64>, ts: i64) -> Result<()> {
+fn publish(
+    c: &Connection,
+    k: &Key,
+    v: &Totals,
+    median: Option<f64>,
+    rates: &Rates,
+    ts: i64,
+) -> Result<()> {
     let (mut input, mut output, mut ratio, mut episode) = c
         .query_row(
             "SELECT input_high,input_low_ms,output_high,output_low_ms,ratio,episode
@@ -254,20 +354,25 @@ fn publish(c: &Connection, k: &Key, v: &Totals, median: Option<f64>, ts: i64) ->
     } else if i.is_some_and(|n| n > 1.) {
         ratio = v.input.ratio();
     } else if o.is_some_and(|n| n > 1.) {
-        ratio = if v.off.enough() && v.off.hidden > v.off.counted * 0.5 {
+        ratio = if v.off.enough() && v.off.hidden > v.off.counted * OFF_LIMIT {
             v.off.ratio()
         } else {
             v.output.ratio()
         };
     }
-    c.execute("INSERT INTO usage_comparisons VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+    let (charged, fair) = v.cost(rates, median, input.high, output.high);
+    let burn = episode.is_some().then(|| burn(charged, fair));
+    c.execute("INSERT INTO usage_comparisons(market,seller,source,model,listed_model,hidden,input_high,output_high,
+            input_low_ms,output_low_ms,ratio,episode,checked_ms,burn,charged,fair)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
         ON CONFLICT(market,seller,source,model) DO UPDATE SET
-        listed_model=?5,hidden=?6,input_high=?7,output_high=?8,input_low_ms=?9,output_low_ms=?10,ratio=?11,episode=?12,checked_ms=?13",
-        params![k.market,k.seller,k.source,k.model,v.listed,v.output.fraction(),input.high,output.high,input.low_since,output.low_since,ratio,episode,ts])?;
+        listed_model=?5,hidden=?6,input_high=?7,output_high=?8,input_low_ms=?9,output_low_ms=?10,ratio=?11,episode=?12,checked_ms=?13,
+        burn=?14,charged=?15,fair=?16",
+        params![k.market,k.seller,k.source,k.model,v.listed,v.output.fraction(),input.high,output.high,input.low_since,output.low_since,ratio,episode,ts,burn,charged,fair])?;
     if new {
         let usage = if input.high {
             &v.input
-        } else if v.off.enough() && v.off.hidden > v.off.counted * 0.5 {
+        } else if v.off.enough() && v.off.hidden > v.off.counted * OFF_LIMIT {
             &v.off
         } else {
             &v.output
@@ -279,7 +384,11 @@ fn publish(c: &Connection, k: &Key, v: &Totals, median: Option<f64>, ts: i64) ->
     Ok(())
 }
 
-pub(crate) async fn refresh(conn: &crate::database_lock::DatabaseLock, ts: i64) -> Result<()> {
+pub(crate) async fn refresh(
+    conn: &crate::database_lock::DatabaseLock,
+    catalog: &crate::model_price_catalog::PricingCatalog,
+    ts: i64,
+) -> Result<()> {
     let mut groups = Groups::new();
     let mut cursor = (ts - 7 * DAY, i64::MAX);
     loop {
@@ -287,14 +396,16 @@ pub(crate) async fn refresh(conn: &crate::database_lock::DatabaseLock, ts: i64) 
         let last = rows.len() < BATCH;
         for row in rows {
             cursor = row.cursor;
-            if let Some((input, output)) = row.report
+            if let Some(tokens) = row.report
+                && let Ok(input) = tokens.raw_input()
                 && row.buyer != row.key.seller
                 && !row.key.model.is_empty()
             {
                 let v = groups.entry(row.key).or_default();
                 v.order = row.id;
                 v.listed = row.listed;
-                v.add(&row.buyer, input, output, row.input, row.visible);
+                v.add(&row.buyer, input, tokens.output, row.input, row.visible);
+                v.paid(&tokens);
             }
         }
         if last {
@@ -303,10 +414,21 @@ pub(crate) async fn refresh(conn: &crate::database_lock::DatabaseLock, ts: i64) 
         tokio::task::yield_now().await;
     }
     let peers = peers(&groups);
+    let keys: HashMap<_, _> = supply::products(&*conn.lock().await)?
+        .into_iter()
+        .map(|p| (p.model, p.price_key))
+        .collect();
     for (k, v) in groups {
+        let price = if k.market == "token" {
+            let key = keys.get(&v.listed).map_or("", String::as_str);
+            pricing::product_price(catalog, &k.source, &v.listed, key, ts)
+        } else {
+            catalog.lookup(&k.model, ts / 1000).map(|(_, price)| price)
+        };
+        let rates = price.and_then(Rates::official).unwrap_or(USUAL);
         let median = peers.get(&k.model).and_then(|p| p.median(&k.seller));
         let c = conn.lock().await;
-        atomic(&c, |c| publish(c, &k, &v, median, ts))?;
+        atomic(&c, |c| publish(c, &k, &v, median, &rates, ts))?;
     }
     // No call in seven days leaves nothing to compare, so a flag ends too.
     let c = conn.lock().await;
@@ -348,11 +470,61 @@ pub(crate) fn public(
 ) -> Result<Option<Value>> {
     let row=c.query_row("SELECT model,hidden,input_high,output_high,ratio FROM usage_comparisons
         WHERE market=?1 AND source=?2 AND (?3 IS NULL OR listed_model=?3) AND (?4 IS NULL OR seller=?4)
-        ORDER BY episode IS NOT NULL DESC,ratio DESC,hidden DESC LIMIT 1",
+        ORDER BY episode IS NOT NULL DESC,burn DESC,ratio DESC,hidden DESC LIMIT 1",
         params![market,source,model,seller],|r| Ok(json!({"model":r.get::<_,String>(0)?,
             "hidden":r.get::<_,Option<f64>>(1)?,"inputHigh":r.get::<_,bool>(2)?,
             "outputHigh":r.get::<_,bool>(3)?,"ratio":r.get::<_,Option<f64>>(4)?}))).optional()?;
     Ok(row)
+}
+
+/// How much faster than by the Router's own count an offer uses up quota or
+/// balance, per mille, for the offers with a finding. Orders and
+/// labels use it, nothing is charged by it. Read once for a whole list.
+#[derive(Default)]
+pub(crate) struct Burns(HashMap<(String, String, String), i64>);
+
+/// Below 1.05 times there is nothing worth showing.
+const LEAST_BURN: i64 = 1050;
+
+impl Burns {
+    pub(crate) fn read(c: &Connection, market: &str) -> Result<Self> {
+        // A Share is bought as a whole. One finding prices in all its models.
+        let rows = c
+            .prepare(
+                "SELECT u.seller,u.source,u.listed_model,sum(u.charged),sum(u.fair)
+                FROM (SELECT DISTINCT seller,source,listed_model FROM usage_comparisons
+                      WHERE market=?1 AND episode IS NOT NULL AND burn IS NOT NULL) f
+                JOIN usage_comparisons u ON u.market=?1 AND u.source=f.source
+                  AND u.listed_model=f.listed_model AND u.seller=f.seller
+                GROUP BY 1,2,3",
+            )?
+            .query_map(params![market], |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?, r.get(2)?),
+                    burn(r.get(3)?, r.get(4)?),
+                ))
+            })?
+            .collect::<crate::db::Result<Vec<_>>>()?;
+        Ok(Self(
+            rows.into_iter()
+                .map(|(key, burn)| (key, (burn * 1000.).round() as i64))
+                .filter(|(_, milli)| *milli >= LEAST_BURN)
+                .collect(),
+        ))
+    }
+    /// `model` is the one an order names, and empty for a Share.
+    pub(crate) fn get(&self, seller: &str, source: &str, model: &str) -> Option<i64> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let key = (seller.to_owned(), source.to_owned(), model.to_owned());
+        self.0.get(&key).copied()
+    }
+}
+
+/// A list price with what the finding adds to it.
+pub(crate) fn real(price: i64, burn: Option<i64>) -> i64 {
+    burn.map_or(price, |b| (i128::from(price) * i128::from(b) / 1000) as i64)
 }
 
 #[cfg(test)]
@@ -482,5 +654,137 @@ mod tests {
         assert!(f.high);
         f.update(Some(0.79), 4 * DAY);
         assert_eq!(f, Flag::default());
+    }
+
+    /// 30 requests of two buyers that count `counted` Tokens each.
+    fn traffic(counted: u64, tokens: ValueTokens, visible: u64, off: bool) -> Totals {
+        let mut v = Totals::default();
+        for i in 0..30 {
+            let input = Input {
+                count: counted,
+                off,
+                pdf: false,
+            };
+            let who = if i == 0 { "other" } else { "one" };
+            v.add(
+                who,
+                tokens.raw_input().unwrap(),
+                tokens.output,
+                input,
+                visible,
+            );
+            v.paid(&tokens);
+        }
+        v
+    }
+    /// The factor a first finding would get, or nothing without a finding.
+    fn found(v: &Totals, median: Option<f64>) -> Option<f64> {
+        let (i, o) = v.scores(median);
+        let high = |score: Option<f64>| score.is_some_and(|s| s > 1.);
+        let (charged, fair) = v.cost(&USUAL, median, high(i), high(o));
+        (high(i) || high(o)).then(|| burn(charged, fair))
+    }
+
+    #[test]
+    fn honest_traffic_has_no_factor_at_all() {
+        let usage = |fresh_input, cache_read, cache_write5m, output| ValueTokens {
+            fresh_input,
+            cache_read,
+            cache_write5m,
+            output,
+            ..Default::default()
+        };
+        for (what, counted, tokens, visible) in [
+            ("long context", 200_000, usage(260_000, 0, 0, 900), 850),
+            ("cache", 100_000, usage(2_000, 110_000, 10_000, 900), 850),
+            ("tools and images", 1_500, usage(4_800, 0, 0, 300), 290),
+            (
+                "a system prompt of its own",
+                500,
+                usage(4_500, 0, 0, 200),
+                190,
+            ),
+            ("reasoning", 1_000, usage(1_100, 0, 0, 5_000), 2_000),
+        ] {
+            let v = traffic(counted, tokens, visible, false);
+            assert_eq!(found(&v, Some(0.45)), None, "{what}");
+            let (charged, fair) = v.cost(&USUAL, Some(0.45), false, false);
+            assert_eq!(charged, fair, "{what}");
+        }
+    }
+
+    #[test]
+    fn extra_input_counts_by_what_it_costs() {
+        let usage = |fresh_input, cache_read| ValueTokens {
+            fresh_input,
+            cache_read,
+            output: 500,
+            ..Default::default()
+        };
+        // 300k reported for 100k counted, of which 154k may be reported.
+        let fresh = found(&traffic(100_000, usage(300_000, 0), 490, false), None).unwrap();
+        assert!((1.9..2.).contains(&fresh), "{fresh}");
+        // The same Tokens cost far less when they come from the cache.
+        let cached = traffic(100_000, usage(150_000, 150_000), 490, false);
+        assert_eq!(cached.input.ratio(), Some(3.));
+        let cached = found(&cached, None).unwrap();
+        assert!((1. ..1.1).contains(&cached), "{cached}");
+        // So cheap that nothing is left over: a finding, yet no factor.
+        assert_eq!(
+            found(&traffic(100_000, usage(50_000, 250_000), 490, false), None),
+            Some(1.)
+        );
+    }
+
+    #[test]
+    fn extra_output_is_cut_at_the_limit_of_the_finding() {
+        let usage = ValueTokens {
+            output: 1_000,
+            ..Default::default()
+        };
+        // Peers hide 20%, so up to 70% may be hidden: 100 seen allow 333.
+        let peers = found(&traffic(0, usage.clone(), 100, false), Some(0.2)).unwrap();
+        assert!((peers - 3.).abs() < 1e-9, "{peers}");
+        // With thinking off half of what is seen may come on top.
+        let off = found(&traffic(0, usage.clone(), 400, true), None).unwrap();
+        assert!((off - 1000. / 600.).abs() < 1e-9, "{off}");
+        // Nothing seen at all still gives a number.
+        for (off, median) in [(true, None), (false, Some(0.2))] {
+            let v = traffic(0, usage.clone(), 0, off);
+            assert_eq!(found(&v, median), Some(MOST_BURN));
+        }
+        assert_eq!(burn(0., 0.), 1.);
+    }
+
+    #[test]
+    fn one_finding_prices_in_every_model_of_a_share_until_it_ends() {
+        let c = crate::test_support::database().unwrap();
+        let read = || Burns::read(&c, "share").unwrap();
+        let row =
+            |model: &str, burn| super::super::test_finding(&c, "share", "s", "x", model, burn);
+        row("bad", Some(4.));
+        assert_eq!(read().get("s", "x", ""), Some(4000));
+        // Three times as much traffic on a model without a finding.
+        row("good", None);
+        c.execute(
+            "UPDATE usage_comparisons SET charged=3,fair=3 WHERE model='good'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read().get("s", "x", ""), Some(1750));
+        for (seller, source, model) in [("other", "x", ""), ("s", "y", ""), ("s", "x", "bad")] {
+            assert_eq!(read().get(seller, source, model), None);
+        }
+        assert_eq!(Burns::read(&c, "token").unwrap().get("s", "x", ""), None);
+        // Under 5% in all is not worth a word.
+        c.execute(
+            "UPDATE usage_comparisons SET charged=100,fair=100 WHERE model='good'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read().get("s", "x", ""), None);
+        row("bad", None);
+        assert_eq!(read().get("s", "x", ""), None);
+        assert_eq!((real(220, None), real(220, Some(2400))), (220, 528));
     }
 }

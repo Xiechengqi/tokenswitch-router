@@ -1,15 +1,15 @@
-import { priceBadge } from "../token/pricing";
+import { priceText, type Burn } from "../actual-price";
 import { cost, missingQuota, money, PERIOD, planName, WHOLE, type Term, type Item, type Pool, type Words } from "./model";
 import { offerParams, poolParams } from "./route";
 
-export const discountText = (rate: number, w: Words) => priceBadge(rate * 1000, w);
+export const discountText = (rate: number, w: Words, burn?: Burn) => priceText(rate * 1000, burn, w);
 
-type Listing = Pick<Item, "id" | "whole" | "rateMilli" | "subscriptionLevel" | "providerIdentity" | "providerType">;
+type Listing = Pick<Item, "id" | "whole" | "rateMilli" | "subscriptionLevel" | "providerIdentity" | "providerType" | "burnMilli">;
 
 export function offerShare(item: Listing, amount: number, w: Words, days: Term = PERIOD) {
   const name = planName(item).replace(/\s+/g, " ");
   const price = money(cost(item.whole ? WHOLE : amount, item.rateMilli, item.whole ? PERIOD : days));
-  const discount = discountText(item.rateMilli, w);
+  const discount = discountText(item.rateMilli, w, item.burnMilli);
   const text = item.whole
     ? w(`${name} 整租，30 天 ${price}`, `${name}, whole Share for 30 days: ${price}`)
     : w(`${name}，每天 $${amount} 额度，${days} 天 ${price}（${discount}）`, `${name}, $${amount} a day for ${days} days: ${price} (${discount})`);

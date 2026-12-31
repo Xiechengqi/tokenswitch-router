@@ -352,6 +352,7 @@ test("buyable offers come first, steady before often down, then cheapest first",
   const down = { ...offer, steady: false, uptimeMilli: 820, rateMilli: 40 };
   const items = [down, { ...sold, rateMilli: 20 }, { ...offer, rateMilli: 200 }, sold, offer, { ...down, rateMilli: 30 }];
   assert.deepEqual(sortedDailySupply(items).map((item) => item.rateMilli), [100, 200, 30, 40, 10, 20]);
+  assert.deepEqual(sortedDailySupply([{ ...offer, rateMilli: 60, burnMilli: 2000 }, offer]).map((item) => item.rateMilli), [100, 60]);
   assert.equal(dailySupplyHref(sold), null);
   assert.equal(dailySupplySoldOut(sold), false);
   assert.equal(dailySupplySoldOut({ ...sold, availableDailyUsd: 10 }), true);

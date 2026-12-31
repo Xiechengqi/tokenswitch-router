@@ -1249,6 +1249,10 @@ fn idle_copy(p: &Value) -> LocalizedCopy {
                 "可用率低，排在稳定的 Share 后面",
                 "low uptime puts it behind stable Shares",
             ),
+            Some("usage") => (
+                "报的用量偏高，商店按实际价格排序",
+                "it reports high usage, and the shop sorts by actual price",
+            ),
             Some("price") => ("有更便宜的稳定同类", "similar stable Shares cost less"),
             Some("minimum") => (
                 "最低购买高于多数同类",

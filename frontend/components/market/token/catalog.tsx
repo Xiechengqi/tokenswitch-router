@@ -35,7 +35,8 @@ import { AlertButton } from "@/components/market/alerts/alert-button";
 import { MyAlerts } from "@/components/market/alerts/my-alerts";
 import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import { modelGroups, offerStatus, readyPercent, type ModelGroup, type ModelSort } from "./model-groups";
-import { outputCost } from "./pricing";
+import { actualCost } from "./pricing";
+import { BurnNote } from "../usage-comparison";
 import { firstToken, outputRate } from "./speed";
 import { Recovery } from "./trial";
 
@@ -339,7 +340,7 @@ function ModelCard({ group, searchable, others, choose, remind }: { group: Model
   const [lead] = group.offers;
   const total = estimates(lead);
   const base = lead.price?.rates["standard/base"];
-  const from = others.filter(m => m.price).reduce<Model | undefined>((best, m) => !best || outputCost(m) < outputCost(best) ? m : best, undefined);
+  const from = others.filter(m => m.price).reduce<Model | undefined>((best, m) => !best || actualCost(m) < actualCost(best) ? m : best, undefined);
   return (
     <article className="@container relative isolate flex min-w-0 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm transition-[border-color,box-shadow] duration-200 hover:border-slate-300 hover:shadow-md">
       <header className="min-w-0">
@@ -407,8 +408,9 @@ function ModelCard({ group, searchable, others, choose, remind }: { group: Model
           <span className="flex min-w-0 flex-1 items-center font-medium text-slate-900">
             <Supplier id={lead.supplier} />
           </span>
-          {lead.price ? <Discount ppm={lead.coefficientPpm} /> : null}
+          {lead.price ? <Discount ppm={lead.coefficientPpm} burn={lead.burnMilli} /> : null}
         </p>
+        <BurnNote item={lead} token />
         {lead.speed && (
           <p className={muted + " pl-6 tabular-nums"}>
             {firstToken(t, lead.speed.firstMsP50)}

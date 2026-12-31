@@ -3480,6 +3480,8 @@ export type MarketProviderDailySupply = {
   totalDailyUsd: number;
   minDailyUsd: number;
   rateMilli: number;
+  /** Per mille; set while the seller's reports run well above the Router's count. */
+  burnMilli?: number | null;
   whole: boolean;
   available: boolean;
   uptimeMilli: number | null;

@@ -4797,6 +4797,177 @@ fn an_order_leaves_a_running_conversation_where_it_is() {
     assert_eq!(ask(), "a");
 }
 
+/// Seller `s2` serves [`MODEL`] with this usage finding.
+fn inflated(c: &Connection, burn: Option<f64>) -> Offer {
+    usage_check::test_finding(c, "token", "s2", "codex_oauth", MODEL, burn);
+    let mut offer = offer("bad", "bad");
+    offer.seller = "s2".into();
+    offer
+}
+
+#[test]
+fn a_usage_finding_only_moves_a_seller_down_the_order() {
+    let c = memory(5000);
+    let t = terms(&c);
+    let good = offer("good", "good");
+    let names = |offers: &[Offer]| {
+        let rows = survey(&c, offers, MODEL, T).unwrap();
+        rows.into_iter().map(|(_, x)| x.share).collect::<Vec<_>>()
+    };
+    let facts = |a: &Attempt| {
+        let (decision, terms, reserve) = c
+            .query_row(
+                "SELECT a.decision_json,o.terms_json,o.reserve_units FROM token_market_attempts a
+                 JOIN token_market_orders o ON o.id=a.order_id WHERE a.id=?1",
+                params![a.id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let decision: Value = decode(&decision).unwrap();
+        (decision, terms, reserve)
+    };
+    // The same price, and the first in name order.
+    let bad = inflated(&c, None);
+    assert_eq!(names(&[good.clone(), bad.clone()]), ["bad", "good"]);
+    let honest = start(&c, &t, &[bad.clone()], T).unwrap();
+    let (decision, honest_terms, honest_reserve) = facts(&honest);
+    assert!(decision.get("burnMilli").is_none());
+    assert_eq!(decision["lowestPpm"], 100_000);
+    settle_tx(&c, &honest.order, complete(5000), T).unwrap();
+
+    inflated(&c, Some(2.));
+    let both = [bad.clone(), good.clone()];
+    assert_eq!(names(&both), ["good", "bad"]);
+    // 20% cheaper does not make up for twice the use. 60% does.
+    let mut cheap = bad.clone();
+    cheap.coefficient_ppm = 80_000;
+    assert_eq!(names(&[cheap.clone(), good.clone()]), ["good", "bad"]);
+    let first = start(&c, &t, &[cheap.clone(), good.clone()], T).unwrap();
+    assert_eq!(first.offer.share, "good");
+    let (decision, ..) = facts(&first);
+    assert!(decision.get("burnMilli").is_none());
+    assert_eq!(
+        (&decision["lowestPpm"], &decision["aboveLowest"]),
+        (&json!(100_000), &json!(false))
+    );
+    cheap.coefficient_ppm = 40_000;
+    assert_eq!(names(&[cheap, good.clone()]), ["bad", "good"]);
+
+    // Busy: one short wait as for any dearer seller, then the other one serves.
+    let mut full = good.clone();
+    full.router_active = full.share_limit;
+    let (waits, _) = traced(&c, &t, &[bad.clone(), full.clone()], true, &any);
+    assert_eq!(waits.unwrap_err().code(), Some(WAIT));
+    let (served, seen) = traced(&c, &t, &[bad.clone(), full], false, &any);
+    assert_eq!(served.unwrap().offer.share, "bad");
+    let burns: Vec<_> = seen
+        .iter()
+        .map(|x| (x.share.as_str(), x.burn_milli))
+        .collect();
+    assert_eq!(burns, [("bad", Some(2000)), ("good", None)]);
+    // Resting: at once.
+    rest(&c, "good", T + 60_000);
+    let (served, _) = traced(&c, &t, &both, true, &any);
+    let served = served.unwrap();
+    assert_eq!(served.offer.share, "bad");
+    rest(&c, "good", 0);
+
+    // Terms, reserve and charge are those of the list price.
+    let (decision, terms_json, reserve) = facts(&served);
+    assert_eq!(decision["burnMilli"], 2000);
+    assert_eq!(decision["coefficientPpm"], 100_000);
+    assert_eq!((terms_json, reserve), (honest_terms, honest_reserve));
+    c.execute(
+        "UPDATE token_market_attempts SET dispatched_ms=?2 WHERE id=?1",
+        params![served.id, T],
+    )
+    .unwrap();
+    settle_tx(&c, &served.order, complete(5000), T).unwrap();
+    assert_eq!(billed(&c, &served.order), billed(&c, &honest.order));
+    // The finding ends, and so does its effect.
+    inflated(&c, None);
+    assert!(
+        survey(&c, &both, MODEL, T)
+            .unwrap()
+            .iter()
+            .all(|(_, x)| x.burn_milli.is_none())
+    );
+}
+
+#[test]
+fn a_usage_finding_respects_the_hand_set_order_running_conversations_and_price_caps() {
+    let c = memory(5000);
+    let t = terms(&c);
+    let bad = inflated(&c, None);
+    let input = [hash("1")];
+    let ask = |offers: &[Offer]| {
+        atomic(&c, |c| {
+            let order = pending(c, &t, T)?;
+            let session = Session {
+                key: "k",
+                input: &input,
+                home: "chat",
+            };
+            let options = Options {
+                may_wait: true,
+                ..Default::default()
+            };
+            select_tx(c, &order, offers, Some(session), T, options, &any)
+        })
+    };
+    let both = [bad.clone(), offer("good", "good")];
+    assert_eq!(ask(&[bad.clone()]).unwrap().offer.share, "bad");
+    inflated(&c, Some(5.));
+    // The conversation stays, without a wait.
+    assert_eq!(ask(&both).unwrap().offer.share, "bad");
+    assert_eq!(start(&c, &t, &both, T).unwrap().offer.share, "good");
+    // A price cap is about the list price.
+    catalog(&c);
+    let mut r = rules(None, "total");
+    r.scope = None;
+    r.max_coefficient_ppm = Some(Some(100_000));
+    let (key, _) = keys::create_tx(&c, &KeyVault::for_test(), "b", r, T).unwrap();
+    let capped = start_as(&c, &key, &t, std::slice::from_ref(&bad), T).unwrap();
+    assert_eq!(capped.offer.share, "bad");
+    // The site owner put it first. It stays first, and nobody waits for that.
+    put_order(&c, SITE, &["bad", "good"]);
+    let rows = survey(&c, &both, MODEL, T).unwrap();
+    assert_eq!(rows[0].1.share, "bad");
+    assert_eq!(rows[0].1.burn_milli, Some(5000));
+    let (first, _) = traced(&c, &t, &both, true, &any);
+    assert_eq!(first.unwrap().offer.share, "bad");
+}
+
+#[test]
+fn a_supplier_has_a_factor_only_when_every_open_seller_has_one() {
+    let c = memory(500);
+    let bad = inflated(&c, Some(3.));
+    let mut worse = offer("worse", "worse");
+    worse.seller = "s3".into();
+    usage_check::test_finding(&c, "token", "s3", "codex_oauth", MODEL, Some(6.));
+    let burns = usage_check::Burns::read(&c, "token").unwrap();
+    let burn = |offers: Vec<Offer>, open: &[(usize, bool)]| {
+        supply::Projection {
+            offers,
+            open: open.to_vec(),
+            ..Default::default()
+        }
+        .burn(&burns, "codex_oauth", MODEL)
+    };
+    let all = vec![worse, bad, offer("good", "good")];
+    assert_eq!(burn(all.clone(), &[(0, true), (1, true), (2, true)]), None);
+    assert_eq!(burn(all.clone(), &[(0, true), (1, true)]), Some(3000));
+    // The one without a finding has no free slot, so it cannot help now.
+    assert_eq!(burn(all.clone(), &[(0, true), (2, false)]), Some(6000));
+    assert_eq!(burn(all, &[]), None);
+}
+
 #[test]
 fn the_panel_pages_and_filters_requests() {
     let c = memory(500);

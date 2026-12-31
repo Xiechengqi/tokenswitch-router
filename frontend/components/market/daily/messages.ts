@@ -6,6 +6,8 @@ import { interpolate, type AppLocale, type MessageKey, type MessageValues } from
 import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
+import { relativePrice } from "@/lib/market-price";
+import { aboutPpm } from "../actual-price";
 import { discountText } from "./share";
 import { cost, DAY, duration, HOUR, isPlatformOutage, money, percent, waitingStart, WHOLE, type DailyAccess, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
@@ -154,6 +156,10 @@ export function listingAdvice(advice: ListingAdvice, whole: boolean, t: Translat
     switch (r.kind) {
       case "unsteady":
         return { text: t("shareMarket.idle.unsteady", { uptime: percent(r.uptimeMilli) }) };
+      case "usage":
+        return { text: t("shareMarket.idle.usage", { price: whole
+          ? t("shareMarket.idle.rent", { price: money(cost(WHOLE, r.actualRateMilli)) })
+          : relativePrice(aboutPpm(r.actualRateMilli * 1000), w, "list") }) };
       case "minimum":
         return { text: t("shareMarket.idle.minimum", { min: r.minDailyUsd, median: r.medianDailyUsd }),
           action: t("shareMarket.idle.changeMinimum"), prefill: { minDailyUsd: r.medianDailyUsd } };

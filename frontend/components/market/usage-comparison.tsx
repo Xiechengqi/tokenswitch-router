@@ -1,7 +1,9 @@
 "use client";
 
+import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 
+import { burnTimes, quotaCovers, type Burn } from "./actual-price";
 import { modelName } from "./token/model-groups";
 
 export type RouterEstimate = { input: number; output: number; thinkingOff: boolean | number };
@@ -33,18 +35,57 @@ export function UsageLine({ input, output, estimate }: {
   );
 }
 
-export function UsageTrend({ value, showModel, pooled, highOnly }: {
+/** A list price and its estimate. It breaks between the two, never inside. */
+export function PriceParts({ parts }: { parts: string[] }) {
+  return parts.map((part, i) => (
+    <React.Fragment key={part}>
+      {i ? " · " : null}
+      <span className="inline-block">{part}</span>
+    </React.Fragment>
+  ));
+}
+
+/** What a usage finding means for the buyer. Nothing without one. */
+export function BurnNote({ item, dailyUsd = 0, token, sorting }: {
+  item: { burnMilli?: Burn; whole?: boolean; usageComparison?: UsageComparison | null };
+  dailyUsd?: number;
+  /** Paid by use, so there is no quota to compare with. */
+  token?: boolean;
+  /** Next to a price that is about to be paid. */
+  sorting?: boolean;
+}) {
+  const { t } = useLocaleText();
+  const burn = item.burnMilli;
+  if (burn == null) return null;
+  const times = burnTimes(burn);
+  const model = item.usageComparison ? modelName(item.usageComparison.model) : "";
+  const amount = quotaCovers(dailyUsd, burn);
+  const quota = "$" + dailyUsd.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const text = token
+    ? t("market.usage.billed", { times })
+    : item.whole
+      ? t("market.usage.whole", { times, model })
+      : amount
+        ? t("market.usage.covers", { quota, amount, model })
+        : t("market.usage.coversLittle", { quota, model });
+  return (
+    <span className="col-span-full mt-1 block min-w-0 max-w-full basis-full rounded-md bg-amber-50 px-2 py-1 text-xs font-medium leading-5 tabular-nums text-amber-900 [overflow-wrap:anywhere]">
+      {text}
+      {sorting ? <span className="block font-normal">{t("market.usage.sorting")}</span> : null}
+    </span>
+  );
+}
+
+export function UsageTrend({ value, showModel, pooled }: {
   value?: UsageComparison | null;
   showModel?: boolean;
   /** Several sellers stand behind this row; the figures are of one of them. */
   pooled?: boolean;
-  /** In a list, a Share without a finding needs no extra line. */
-  highOnly?: boolean;
 }) {
   const { t, locale } = useLocaleText();
   if (!value) return null;
   const high = value.inputHigh || value.outputHigh;
-  if (!high && (highOnly || value.hidden == null || value.hidden < 0.1)) return null;
+  if (!high && (value.hidden == null || value.hidden < 0.1)) return null;
   const label = t(value.inputHigh && value.outputHigh ? "market.usage.both" : value.inputHigh ? "market.usage.input" : "market.usage.output");
   const text = high
     ? value.ratio == null ? label : t(pooled ? "market.usage.pooledHigh" : "market.usage.high", { label, ratio: value.ratio.toLocaleString(locale, { maximumFractionDigits: 1 }) })

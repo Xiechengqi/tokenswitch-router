@@ -2,6 +2,7 @@
 /* For the Router owner: the order of the Shares, and where every request goes
  * while it happens. */
 import * as React from "react";
+import { actual, actualText } from "../actual-price";
 import { priceBadge } from "./pricing";
 import {
   Activity,
@@ -552,7 +553,9 @@ function CandidateRow({
           </span>
         ) : null}
       </span>
-      <span className="text-right tabular-nums text-slate-600">{c.ppm == null ? "" : priceBadge(c.ppm, w)}</span>
+      <span className="text-right tabular-nums text-slate-600">{c.ppm == null ? "" : priceBadge(c.ppm, w)}
+        {c.ppm != null && c.burnMilli != null ? <span className="block text-amber-800">{actualText(c.ppm, c.burnMilli, w)}</span> : null}
+      </span>
       <span className={"flex min-w-0 items-center gap-1.5 " + INK[state.tone]}>
         <Dot tone={state.tone} />
         <span className="min-w-0 [overflow-wrap:anywhere]">{state.text}</span>
@@ -702,7 +705,7 @@ function Step({
       c.state,
     );
   const candidates = [...(decision?.candidates ?? [])].sort(
-    (a, b) => rank(a) - rank(b) || (a.ppm ?? Infinity) - (b.ppm ?? Infinity),
+    (a, b) => rank(a) - rank(b) || actual(a.ppm ?? Infinity, a.burnMilli) - actual(b.ppm ?? Infinity, b.burnMilli),
   );
   const facts: [string, string][] = hop
     ? [

@@ -18,6 +18,8 @@ export type RouteTableRow = Stop & {
   next: boolean;
   supplier: string | null;
   ppm: number | null;
+  /** Set while this seller's reports run well above the Router's count. */
+  burnMilli?: number | null;
   active: number;
   capacity: number | null;
   apis: Api[];

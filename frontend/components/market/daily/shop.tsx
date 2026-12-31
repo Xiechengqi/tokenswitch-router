@@ -1,7 +1,7 @@
 "use client";
 import { LimitLine, LimitWindows } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
-import { UsageTrend } from "../usage-comparison";
+import { BurnNote, UsageTrend } from "../usage-comparison";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
@@ -26,7 +26,7 @@ import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { Estimate, PrivateRecord } from "./whole";
 import {
-  choices, cost, family, familyKeyName, familyName, filterFamilies, lowest, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
+  actualRate, cheapest, choices, cost, family, familyKeyName, familyName, filterFamilies, money, nearest, nextReset, parallel, parallelRange, refusal, searchTerms, selectedFamily, sorted, WHOLE, type Catalog, type Item, type Sort, type Words,
 } from "./model";
 
 const REMEMBERED = "tokenswitch_router_daily_provider_v1";
@@ -131,8 +131,9 @@ export function Shop({
   const fits = (item: Item) => refusal(item, wanted) === null;
   const buyable = sorted(shown.filter(fits), whole && sort === "left" ? "price" : sort);
   const rest = sorted(shown.filter((item) => !fits(item)), sort === "first" ? sort : "price");
-  const low = buyable.length ? lowest(buyable) : 0;
-  const cheaperUnsteady = buyable.some((item) => !item.steady && item.rateMilli < low);
+  const best = cheapest(buyable);
+  const low = best[0]?.rateMilli ?? 0;
+  const cheaperUnsteady = !!best[0]?.steady && buyable.some((item) => !item.steady && actualRate(item) < actualRate(best[0]));
   const reset = clock.time(nextReset(now));
   const minimum = data?.policy.minDailyUsd ?? 15;
   const stockSummary = cheaperUnsteady
@@ -333,9 +334,9 @@ export function Shop({
                   <div className="order-2 grid justify-items-end gap-0.5 lg:order-none">
                     <b className="text-lg font-semibold tabular-nums text-slate-900">{money(cost(wanted, item.rateMilli))}</b>
                     {item.allowSevenDays && <span className={cn(sub, "tabular-nums")}>{t("shareMarket.term.price", { days: 7, amount: money(cost(wanted, item.rateMilli, 7)) })}</span>}
-                    <span className="flex flex-wrap justify-end gap-1">
-                      {item.steady && item.rateMilli === low && buyable.length > 1 ? <Tag tone="ok">{w("最低价", "Lowest")}</Tag> : null}
-                      {whole ? null : <Discount rate={item.rateMilli} />}
+                    <span className="flex max-w-36 flex-wrap justify-end gap-1 text-right sm:max-w-none">
+                      {item.steady && best.includes(item) && buyable.length > 1 ? <Tag tone="ok">{w("最低价", "Lowest")}</Tag> : null}
+                      {whole ? null : <Discount rate={item.rateMilli} burn={item.burnMilli} />}
                     </span>
                   </div>
                   <div className="order-5 flex items-center justify-end gap-2 lg:order-none">
@@ -357,7 +358,7 @@ export function Shop({
                 </div>
                 <MaintenanceLine plan={item.maintenance} shop />
                 <LimitLine source={item} />
-                {open !== item.id && <UsageTrend value={item.usageComparison} showModel highOnly />}
+                {open !== item.id && <BurnNote item={item} dailyUsd={wanted} />}
                 {open === item.id ? <More id={"daily-" + item.id} item={item} wanted={wanted} reset={reset} /> : null}
               </li>
             ))}
@@ -378,7 +379,7 @@ export function Shop({
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className="scroll-mt-32 xl:scroll-mt-52 flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0 sm:px-5">
                   <Who offered={item} tag={<>{item.webSearchPricePicos && <Tag tone="ok">{w("可联网搜索", "Web search")}</Tag>}{item.fixedModel && <Tag tone="idle">{w("固定模型", "One model")}</Tag>}</>}>
-                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w)}
+                    {item.shareName} · {whole ? w(`${money(cost(WHOLE, item.rateMilli))}/30 天`, `${money(cost(WHOLE, item.rateMilli))} for 30 days`) : discountText(item.rateMilli, w, item.burnMilli)}
                     {!item.access || item.subscriptionId ? <> · {whyNot(item, wanted, w, clock.at)}</> : null}
                     <SpeedLine speed={item.speed} showModel={sort === "first"} />
                     <MaintenanceLine plan={item.maintenance} shop />
@@ -396,7 +397,7 @@ export function Shop({
                       {w(`改为 $${near}/天，${money(cost(near, item.rateMilli))}`, `Make it $${near} a day, ${money(cost(near, item.rateMilli))}`)}
                     </Button>
                   ) : null}
-                  <UsageTrend value={item.usageComparison} showModel highOnly />
+                  <BurnNote item={item} dailyUsd={wanted} />
                 </li>
               );
             })}
@@ -429,6 +430,7 @@ function More({ id, item, wanted, reset }: { id: string; item: Item; wanted: num
   ];
   return (
     <div id={id} className="mt-4 grid min-w-0 grid-cols-1 gap-3 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700">
+      <BurnNote item={item} dailyUsd={wanted} />
       <UsageTrend value={item.usageComparison} showModel />
       <SpeedDetails speed={item.speed} />
       <LimitWindows windows={item.officialLimits?.windows} />

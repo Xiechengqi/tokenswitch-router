@@ -1,5 +1,6 @@
 import type { Model, Words } from "./common";
-import { estimate100M, outputCost } from "./pricing";
+import { actual } from "../actual-price";
+import { actualCost, estimate100M } from "./pricing";
 
 export const requestText = (w: Words, n: number) =>
   n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
@@ -33,14 +34,14 @@ export function modelGroups(rows: Model[], open: boolean, sort: ModelSort = "def
   const cards = [...groups].map(([model, offers]) => {
     offers.sort(
       (a, b) => rank(a) - rank(b) || Number(!a.price) - Number(!b.price) ||
-        (sort === "first" && latency(a) - latency(b)) || Number(outputCost(a) - outputCost(b)) || latency(a) - latency(b),
+        (sort === "first" && latency(a) - latency(b)) || Number(actualCost(a) - actualCost(b)) || latency(a) - latency(b),
     );
     return { model, offers: offers as ModelGroup["offers"], status: offerStatus(offers[0], open) };
   });
   if (sort === "default") return cards;
   const value = (m: Model) => {
     if (sort === "first") return latency(m);
-    return m.price ? estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.costUsd ?? Infinity : Infinity;
+    return m.price ? actual(estimate100M(m.price, m.coefficientPpm, m.estimateMix)?.costUsd ?? Infinity, m.burnMilli) : Infinity;
   };
   return cards.map((card) => ({ card, value: value(card.offers[0]) }))
     .sort((a, b) => a.value - b.value)

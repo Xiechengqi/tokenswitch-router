@@ -1,7 +1,7 @@
 import { ApiError } from "@/lib/api";
 import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH } from "@/lib/dashboard-nav";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
-import { percent } from "@/components/market/daily/model";
+import { actualRate, percent } from "@/components/market/daily/model";
 import { offerParams } from "@/components/market/daily/route";
 import { PROVIDER_CATEGORY_ORDER, providerCategory } from "@/lib/provider-presentation";
 import type {
@@ -59,7 +59,7 @@ export function sortedDailySupply(items: MarketProviderDailySupply[]) {
   return [...items].sort((a, b) =>
     Number(b.available) - Number(a.available)
     || (a.available ? Number(a.steady === false) - Number(b.steady === false) : 0)
-    || a.rateMilli - b.rateMilli);
+    || actualRate(a) - actualRate(b));
 }
 
 /** Quota left but not `available`: the Share is offline or has all its buyers. */

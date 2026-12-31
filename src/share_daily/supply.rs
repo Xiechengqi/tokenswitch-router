@@ -2,6 +2,7 @@
 use super::*;
 use crate::market_providers::public_share_name;
 use crate::provider_presentation::PublicProviderIdentity;
+use crate::token_market::usage_check::Burns;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +14,8 @@ pub struct DailySupply {
     pub total_daily_usd: i64,
     pub min_daily_usd: i64,
     pub rate_milli: i64,
+    /// How much faster than counted by the Router the quota is used up.
+    pub burn_milli: Option<i64>,
     pub whole: bool,
     pub available: bool,
     pub uptime_milli: Option<i64>,
@@ -39,7 +42,8 @@ pub(crate) fn for_seller(
         params![seller],
         |r| Ok((r.get::<_, Option<String>>(0)?, offer_at(r, 1)?)),
     )?;
-    offers
+    let burns = Burns::read(c, "share")?;
+    let mut items = offers
         .into_iter()
         .map(|(name, o)| {
             let left = (o.total - sold(c, &o.share)?).max(0);
@@ -68,6 +72,7 @@ pub(crate) fn for_seller(
                 total_daily_usd: o.total,
                 min_daily_usd: o.least(&policy),
                 rate_milli: o.rate,
+                burn_milli: burns.get(&o.seller, &o.share, ""),
                 whole: o.whole,
                 available,
                 uptime_milli,
@@ -75,5 +80,7 @@ pub(crate) fn for_seller(
                 id: o.id,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    items.sort_by_key(|item| views::real_rate(item.rate_milli, item.burn_milli));
+    Ok(items)
 }

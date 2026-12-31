@@ -18,7 +18,7 @@
 匹配完全复用商店目录投影，不另写规则：
 
 - token：`token_market::control` 的公共目录缓存（`models()` 用的那份），对应 model 任一供应商 `available > 0`，且市场 enabled/open。
-- share：`share_daily::views::catalog`，存在 `blockedReason` 为 null、`own=false`、`subscriptionId` 为 null 且 `whole` 与条件一致的 item。
+- share：`share_daily::views::catalog`，存在 `blockedReason` 为 null、`own=false`、`subscriptionId` 为 null 且 `whole` 与条件一致的 item。通知里的最低价与商店「最低价」同一规则：跳过报的用量偏高和常中断的商品，除非只剩这些。偏高的商品仍算匹配。
 - client：`online_client_market` 的 viewer 目录（`listings_value_for_viewer`），`buyerAction == "rent"` 且不是自己的。洲的划分在后端 `market_alerts::continent_for_country`，与前端 `host-utils.ts` 的 `shopContinentForCountry` 逐国一致，由 `tests.rs` 的对照测试防漂移。
 - voucher：逐页读取 `market_vouchers/read.rs` 的 `public_listings` 投影（active、库存、可购买、市场开放、CNY 汇率），排除买家自己的挂售，求 `faceMinor × stock` 总和。`{}` 在总和大于 0 时匹配；`amountUsd` 在总和不少于该金额时匹配，允许跨卖家凑够。通知不带价格。
 

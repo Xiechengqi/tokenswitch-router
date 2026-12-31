@@ -244,7 +244,7 @@ fn switched_requests_keep_the_asked_model_alias_rules_and_price_difference() {
 
 #[tokio::test]
 async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
-    use crate::token_market::usage_check::{public, refresh};
+    use crate::token_market::usage_check::{Burns, public, refresh};
     let (c, offer) = market();
     let sub = subscribed(&c, &buyer("ann"), &offer, 30, T);
     c.execute(
@@ -273,14 +273,28 @@ async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
             .unwrap()
             .unwrap()
     };
-    refresh(&conn, T + 32).await.unwrap();
+    // Fresh input at 1, cache reads at 0.1, cache writes at 1 and output at 2.
+    let prices = crate::model_price_catalog::PricingCatalog::for_tests(vec![owner_model_price(
+        "actual",
+        "",
+        &OwnerRates {
+            input: 1_000_000,
+            output: 2_000_000,
+            cache_read: 100_000,
+            cache_write_5m: 1_000_000,
+            cache_write_1h: None,
+        },
+    )]);
+    let burn = |c: &Connection| Burns::read(c, "share").unwrap().get("seller", SHARE, "");
+    refresh(&conn, &prices, T + 32).await.unwrap();
     {
         let c = conn.lock().await;
         assert_eq!(read(&c)["inputHigh"], false);
+        assert_eq!(burn(&c), None);
         add(&c, 29);
     }
     for ts in [T + 33, T + 34] {
-        refresh(&conn, ts).await.unwrap();
+        refresh(&conn, &prices, ts).await.unwrap();
     }
     {
         let c = conn.lock().await;
@@ -288,6 +302,16 @@ async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
         assert_eq!(notice["model"], "actual");
         assert_eq!(notice["inputHigh"], true);
         assert_eq!(notice["ratio"], 3.);
+        // 10,000 + 1,200 + 8,000 for the input where 19,000 is the most, and
+        // 1,600 for the output: three times the Tokens, 1% of the money.
+        let (charged, fair) = c
+            .query_row("SELECT charged,fair FROM usage_comparisons", [], |r| {
+                Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+            })
+            .unwrap();
+        assert!((charged - 30. * 20_800.).abs() < 1e-3, "{charged}");
+        assert!((fair - 30. * 20_600.).abs() < 1e-3, "{fair}");
+        assert_eq!(burn(&c), None);
         assert_eq!(notice["outputHigh"], false);
         let v = view(&c, &sub, T + 34);
         assert_eq!(v["usedPicos"], "123000000");
@@ -312,14 +336,26 @@ async fn comparisons_follow_the_request_once_without_changing_daily_debits() {
             assert!(!raw.contains('@') && raw.contains(SHARE));
         }
         assert_eq!(c.query_row("SELECT count(*) FROM operator_alert_signal_outbox WHERE kind='market_share_usage_high' AND transition='firing'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        c.execute("UPDATE share_request_logs SET cache_read_tokens=0,cache_creation_tokens=0 WHERE request_id LIKE 'usage-%'",[]).unwrap();
+        c.execute("UPDATE share_request_logs SET input_tokens=30000,cache_read_tokens=0,cache_creation_tokens=0 WHERE request_id LIKE 'usage-%'",[]).unwrap();
     }
-    refresh(&conn, T + 35).await.unwrap();
-    refresh(&conn, T + 35 + DAY_MS).await.unwrap();
+    refresh(&conn, &prices, T + 34).await.unwrap();
+    {
+        let c = conn.lock().await;
+        // The same count, all of it at the full price.
+        assert_eq!(burn(&c), Some(1534));
+        c.execute(
+            "UPDATE share_request_logs SET input_tokens=10000 WHERE request_id LIKE 'usage-%'",
+            [],
+        )
+        .unwrap();
+    }
+    refresh(&conn, &prices, T + 35).await.unwrap();
+    refresh(&conn, &prices, T + 35 + DAY_MS).await.unwrap();
     assert_eq!(read(&*conn.lock().await)["inputHigh"], true);
-    refresh(&conn, T + 35 + 2 * DAY_MS).await.unwrap();
+    refresh(&conn, &prices, T + 35 + 2 * DAY_MS).await.unwrap();
     let c = conn.into_inner();
     assert_eq!(read(&c)["inputHigh"], false);
+    assert_eq!(burn(&c), None);
     assert_eq!(view(&c, &sub, T + 35)["usedPicos"], "123000000");
     assert_eq!(wallet_of(&c, "ann"), before);
 }

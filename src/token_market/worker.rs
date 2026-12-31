@@ -359,10 +359,11 @@ pub(crate) fn start(state: ServerState) {
     let booted = now();
     let health = state.metrics.run_health.clone();
     estimates::start(state.store.clone(), &health);
-    let comparisons = state.store.conn.clone();
+    let comparisons = state.store.clone();
     health.spawn_loop("Token usage comparison", async move {
         loop {
-            if let Err(e) = usage_check::refresh(&comparisons, now()).await {
+            let prices = comparisons.pricing_catalog();
+            if let Err(e) = usage_check::refresh(&comparisons.conn, &prices, now()).await {
                 tracing::warn!(error=%e,"usage comparison refresh failed");
             }
             // It reads seven days of requests, a page at a time.

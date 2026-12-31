@@ -563,6 +563,7 @@ export default {
  "shareMarket.idle.sold": "At that price, selling all remaining quota would bring in {gain} more every 30 days after fees.",
  "shareMarket.idle.unsold": "Listed for {days} days with no buyers yet",
  "shareMarket.idle.unsteady": "Uptime over the last 7 days was {uptime}. The shop puts your Share after all stable ones. Fix the interruptions first. A lower price won’t change that order.",
+ "shareMarket.idle.usage": "Your reported usage runs high. The shop sorts by actual price, which is about {price}. System prompts added upstream, cache counted twice or hidden reasoning can explain it, so check the upstream bill.",
  "shareMarket.integrity.compatible": "Contract verified",
  "shareMarket.integrity.reason.appScopeNotEnforced": "Access to all enabled Apps has not taken effect",
  "shareMarket.integrity.reason.bindingMissing": "A contracted App has no provider binding",

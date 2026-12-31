@@ -386,7 +386,7 @@ function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: 
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
   const goal = Math.min(total, Math.max(min, target));
   const least = poolMinimum(goal, policy.maxBuyers);
-  const peers = shop.filter((item) => !item.own && family(item) === family(offered)).map((item) => item.rateMilli);
+  const peers = shop.filter((item) => !item.own && item.burnMilli == null && family(item) === family(offered)).map((item) => item.rateMilli);
   const go = () =>
     task.run(async () => {
       if (rate.rate === null) return;

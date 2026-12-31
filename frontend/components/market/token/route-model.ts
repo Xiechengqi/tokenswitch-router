@@ -6,6 +6,8 @@ export type Candidate = {
   share: string;
   supplier?: string | null;
   ppm?: number | null;
+  /** Set while this seller's reports run well above the Router's count. */
+  burnMilli?: number | null;
   state: "chosen" | "ready" | "busy" | "cooldown" | "price" | "tried" | "blocked" | "seller" | "excluded" | "reach";
   reason?: string | null;
   /** What `reason` comes from, such as a limit reported by the upstream. */

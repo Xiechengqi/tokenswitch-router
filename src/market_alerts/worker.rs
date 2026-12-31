@@ -90,10 +90,8 @@ pub(crate) fn share_available_tx(
     let Some(items) = catalog["items"].as_array() else {
         return Ok((false, None, false));
     };
-    // $1 of daily quota for one day is 8,640,000 units at rate 1.000, and
-    // monthlyUnits covers thirty days of the wanted amount.
-    let mut lowest: Option<i64> = None;
-    let mut matched = false;
+    // The lowest price follows the shop's own rule for it.
+    let mut open = Vec::new();
     for item in items {
         let buyable = item["blockedReason"].is_null()
             && item["own"].as_bool() == Some(false)
@@ -102,19 +100,12 @@ pub(crate) fn share_available_tx(
             && provider
                 .as_deref()
                 .is_none_or(|provider| share_item_family(item) == provider);
-        if !buyable {
-            continue;
-        }
-        matched = true;
-        if let Some(units) = item["monthlyUnits"]
-            .as_str()
-            .and_then(|u| u.parse::<i64>().ok())
-        {
-            let cents = crate::share_daily::monthly_units_to_cents(units);
-            lowest = Some(lowest.map_or(cents, |low: i64| low.min(cents)));
+        if buyable {
+            open.push(item);
         }
     }
-    Ok((matched, lowest, false))
+    let lowest = crate::market_guide::lowest(&open).map(|price| price.cents);
+    Ok((!open.is_empty(), lowest, false))
 }
 
 /// True when the client shop holds at least one listing this viewer could

@@ -226,3 +226,19 @@ fn only_a_share_this_buyer_can_pay_for_is_suggested() {
     assert!(notice["planAdvice"].is_null(), "already subscribed");
     assert_eq!(advice(&c)["offerId"], json!(dear));
 }
+
+#[test]
+fn a_share_with_a_usage_finding_is_never_suggested() {
+    use crate::token_market::usage_check::test_finding;
+    let (c, dear) = shop();
+    for ago in 1..=14 {
+        order(&c, "ann", ago, "gpt-6.3-astra", 9.0);
+    }
+    let cheap = another(&c, T);
+    models(&c, "share-b", json!({"mode": "passthrough"}), &[]);
+    assert_eq!(advice(&c)["offerId"], json!(cheap));
+    test_finding(&c, "share", "seller", "share-b", "m", Some(1.2));
+    assert_eq!(advice(&c)["offerId"], json!(dear));
+    test_finding(&c, "share", "seller", SHARE, "m", Some(1.2));
+    assert!(advice(&c).is_null());
+}

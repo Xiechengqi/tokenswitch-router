@@ -431,3 +431,105 @@ fn shop_and_quote_use_one_fresh_bound_observation_without_account_details() {
     assert_eq!(down["officialLimits"]["state"], "full");
     assert_eq!(down["outageResetMs"], reset);
 }
+
+#[test]
+fn a_usage_finding_moves_an_offer_by_its_actual_price_and_nothing_else() {
+    use crate::token_market::usage_check::test_finding;
+    let (c, id) = market();
+    let cheap = offers::Terms {
+        rate_milli: 22,
+        ..TERMS
+    };
+    let low = peer(&c, "low", cheap.clone(), None);
+    let shop = || views::catalog(&c, Some(&buyer("ann")), 30, None, T).unwrap();
+    let ids = |shop: &Value| {
+        let items = shop["items"].as_array().unwrap();
+        items.iter().map(|i| i["id"].clone()).collect::<Vec<_>>()
+    };
+    let lowest = |shop: &Value| {
+        let items: Vec<_> = shop["items"].as_array().unwrap().iter().collect();
+        views::comparable(&items).0[0]["id"].clone()
+    };
+    let before = shop();
+    assert_eq!(ids(&before), [json!(low), json!(id)]);
+    assert!(before["items"][0]["burnMilli"].is_null());
+    assert_eq!(lowest(&before), json!(low));
+
+    // 0.22 at three times the use comes after an honest 0.5.
+    test_finding(&c, "share", "bob", "low", "m", Some(3.));
+    let found = shop();
+    assert_eq!(ids(&found), [json!(id), json!(low)]);
+    assert_eq!(
+        found["items"][0], before["items"][1],
+        "no finding, no change"
+    );
+    assert_eq!(lowest(&found), json!(id));
+    let mut item = found["items"][1].clone();
+    assert_eq!(item["burnMilli"], 3000);
+    item["burnMilli"] = Value::Null;
+    item["usageComparison"] = Value::Null;
+    assert_eq!(item, before["items"][0], "price and quota stay");
+    let own = supply::for_seller(&c, "bob", T, true).unwrap();
+    assert_eq!((own[0].rate_milli, own[0].burn_milli), (22, Some(3000)));
+
+    // Dearer, yet still cheaper than the other one: it leads, without the tag.
+    test_finding(&c, "share", "bob", "low", "m", Some(1.5));
+    assert_eq!(ids(&shop()), [json!(low), json!(id)]);
+    assert_eq!(lowest(&shop()), json!(id));
+    // With a finding on every offer all of them compare again.
+    test_finding(&c, "share", "seller", SHARE, "m", Some(1.5));
+    assert_eq!(lowest(&shop()), json!(low));
+
+    // An offer that is often down stays behind the steady ones.
+    test_finding(&c, "share", "seller", SHARE, "m", Some(9.));
+    c.execute("INSERT INTO share_daily_outages(share_id,started_ms,ended_ms,reason) VALUES('low',?1,?2,'test')",params![T-DAY_MS,T-HOUR_MS]).unwrap();
+    c.execute(
+        "UPDATE share_daily_offers SET created_ms=?1 WHERE id=?2",
+        params![T - 7 * DAY_MS, low],
+    )
+    .unwrap();
+    assert_eq!(ids(&shop()), [json!(id), json!(low)]);
+    c.execute("DELETE FROM share_daily_outages", []).unwrap();
+    c.execute(
+        "UPDATE share_daily_offers SET created_ms=?1 WHERE id=?2",
+        params![T, low],
+    )
+    .unwrap();
+
+    // And everything is back once both have ended.
+    test_finding(&c, "share", "bob", "low", "m", None);
+    test_finding(&c, "share", "seller", SHARE, "m", None);
+    let after = shop();
+    assert_eq!(ids(&after), ids(&before));
+    assert!(after["items"][0]["burnMilli"].is_null());
+}
+
+#[test]
+fn advice_skips_peers_with_a_finding_and_tells_the_seller_about_their_own() {
+    use crate::token_market::usage_check::test_finding;
+    let (c, id) = market();
+    for (name, rate_milli) in [("cheap", 20), ("fair", 45), ("dear", 60)] {
+        peer(
+            &c,
+            name,
+            offers::Terms {
+                rate_milli,
+                ..TERMS
+            },
+            None,
+        );
+    }
+    assert_eq!(advice(&c, &id, AT)["reasons"][0]["cheapestRateMilli"], 20);
+    test_finding(&c, "share", "bob", "cheap", "m", Some(9.));
+    let got = advice(&c, &id, AT);
+    assert_eq!((&got["peers"], &got["rank"]), (&json!(2), &json!(2)));
+    assert_eq!(got["reasons"][0]["cheapestRateMilli"], 45);
+    // 0.5 at 1.5 times the use sorts as 0.75. A lower price is not the answer.
+    test_finding(&c, "share", "seller", SHARE, "m", Some(1.5));
+    let got = advice(&c, &id, AT);
+    assert_eq!(got["rank"], 3);
+    assert_eq!(
+        got["reasons"],
+        json!([{"kind":"usage","rateMilli":50,"actualRateMilli":75}])
+    );
+}

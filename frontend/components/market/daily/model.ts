@@ -1,6 +1,7 @@
 /* Types of `/v1/share-daily` and the arithmetic the pages repeat locally so a
  * price moves with the finger. The server prices every order again. */
 import { resourceRateInput } from "../../../lib/resource-prices";
+import { actual, honest, type Burn } from "../actual-price";
 import type { Feedback } from "../claims";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
 import type { PublicProviderIdentity } from "@/lib/types";
@@ -92,6 +93,7 @@ export type Item = Offered & {
   sellerRecord?: SellerRecord;
   allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
+  burnMilli?: Burn;
   id: string;
   totalDailyUsd: number;
   availableDailyUsd: number;
@@ -288,6 +290,7 @@ export type Detail = Subscription & {
 export type Terms = { totalDailyUsd: number; minDailyUsd: number; rateMilli: number; trialEnabled: boolean; allowSevenDays?: boolean; allowWebSearch?: boolean; whole: boolean };
 export type ListingReason =
   | { kind: "unsteady"; uptimeMilli: number }
+  | { kind: "usage"; rateMilli: number; actualRateMilli: number }
   | { kind: "price"; cheapestRateMilli: number; monthlyGainUnits: string; renewalLossUnits: string; renewingBuyers: number; worth: boolean }
   | { kind: "minimum"; minDailyUsd: number; medianDailyUsd: number }
   | { kind: "noTrial" };
@@ -677,23 +680,34 @@ export const usedUp = (windows: Window[], now: number) =>
 export type Sort = "price" | "uptime" | "left" | "first";
 /** Cheapest first, but what breaks down often comes last whatever it costs. */
 export function sorted(items: Item[], by: Sort) {
+  const rate = actualRate;
   const up = (item: Item) => item.uptimeMilli ?? 1000;
   if (by === "first") {
     const first = (item: Item) => item.speed?.firstMsP50 ?? Infinity;
-    return [...items].sort((a, b) => first(a) - first(b) || a.rateMilli - b.rateMilli);
+    return [...items].sort((a, b) => first(a) - first(b) || rate(a) - rate(b));
   }
   return [...items].sort((a, b) =>
     by === "price"
-      ? Number(b.steady) - Number(a.steady) || a.rateMilli - b.rateMilli || up(b) - up(a)
+      ? Number(b.steady) - Number(a.steady) || rate(a) - rate(b) || up(b) - up(a)
       : by === "uptime"
-        ? up(b) - up(a) || a.rateMilli - b.rateMilli
-        : b.availableDailyUsd - a.availableDailyUsd || a.rateMilli - b.rateMilli,
+        ? up(b) - up(a) || rate(a) - rate(b)
+        : b.availableDailyUsd - a.availableDailyUsd || rate(a) - rate(b),
   );
 }
-/** The lowest rate among offers that work, or among all if none does. */
-export function lowest(items: Item[]) {
-  const steady = items.filter((item) => item.steady);
-  return Math.min(...(steady.length ? steady : items).map((item) => item.rateMilli));
+/** What the shop compares: the list price times the usage finding. */
+export const actualRate = (item: Pick<Item, "rateMilli" | "burnMilli">) => actual(item.rateMilli, item.burnMilli);
+/** Whose price may count as the lowest, as `views::comparable` on the Router:
+ * without a usage finding and not often down, unless that leaves nobody. */
+export function comparable(items: Item[]) {
+  const kept = honest(items);
+  const steady = kept.filter((item) => item.steady);
+  return steady.length ? steady : kept;
+}
+/** The cheapest offers of those, or none when there is nothing to compare. */
+export function cheapest(items: Item[]) {
+  const pool = comparable(items);
+  const low = Math.min(...pool.map(actualRate));
+  return pool.filter((item) => actualRate(item) === low);
 }
 
 const others = (items: Item[], from: Subscription) =>
@@ -705,7 +719,7 @@ export const nearestReplacement = (items: Item[], from: Subscription, wanted: nu
 /** Where a buyer could go instead: the same kind of agent, or the setup would
  * no longer work, and the same product first. */
 export function replacements(items: Item[], from: Subscription, wanted: number) {
-  const open = others(items, from).filter((item) => refusal(item, wanted) === null);
+  const open = honest(others(items, from).filter((item) => refusal(item, wanted) === null));
   const same = (item: Item) => family(item) === family(from);
   return [...sorted(open.filter(same), "price"), ...sorted(open.filter((item) => !same(item)), "price")];
 }

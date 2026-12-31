@@ -69,6 +69,8 @@ export type Model = {
   officialChange?: OfficialChange | null;
   searchPicos?: string | null;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
+  /** Set only while every seller that can take an order has a usage finding. */
+  burnMilli?: import("../actual-price").Burn;
   api?: Api;
   endpoints?: Model[];
   quote?: string;

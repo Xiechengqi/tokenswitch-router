@@ -1,5 +1,6 @@
 //! Seller-only comparisons. Share names and seller identities never leave this snapshot.
 use super::*;
+use crate::token_market::usage_check::{Burns, real};
 
 pub(super) const IDLE_MS: i64 = 3 * DAY_MS;
 
@@ -21,6 +22,7 @@ struct Listing {
     family: String,
     level: Option<String>,
     uptime: Option<i64>,
+    burn: Option<i64>,
     min: i64,
     left: i64,
 }
@@ -36,6 +38,7 @@ impl Listing {
             && self.offer.whole == other.offer.whole
             && (!self.offer.whole || (self.level.is_some() && self.level == other.level))
             && other.steady()
+            && other.burn.is_none()
     }
 }
 
@@ -43,6 +46,7 @@ impl Listing {
 /// requested amount. The entire remaining block is always a valid choice.
 fn inventory(c: &Connection, ts: i64) -> Result<Vec<Listing>> {
     let policy = policy(c)?;
+    let burns = Burns::read(c, "share")?;
     let mut items = Vec::new();
     for o in views::active(c, &policy)? {
         let parts = sold_parts(c, &o.share)?;
@@ -64,6 +68,7 @@ fn inventory(c: &Connection, ts: i64) -> Result<Vec<Listing>> {
             family,
             level: share.capability.and_then(|a| a.subscription_level),
             uptime: outage::uptime(c, &o.share, o.created, ts)?,
+            burn: burns.get(&o.seller, &o.share, ""),
             min,
             left,
             offer: o,
@@ -127,11 +132,22 @@ impl Market {
             return Ok(Value::Null);
         };
         let peers: Vec<_> = items.iter().filter(|p| me.peer(p)).collect();
-        let rank = 1 + peers.iter().filter(|p| p.offer.rate < o.rate).count();
+        // The shop goes by the actual price, which only a finding changes.
+        let mine = views::real_rate(o.rate, me.burn);
+        let rank = 1 + peers
+            .iter()
+            .filter(|p| views::real_rate(p.offer.rate, None) < mine)
+            .count();
         let mut reasons = Vec::new();
+        if me.burn.is_some() {
+            reasons.push(
+                json!({"kind":"usage","rateMilli":o.rate,"actualRateMilli":real(o.rate, me.burn)}),
+            );
+        }
         if !me.steady() {
             reasons.push(json!({"kind":"unsteady","uptimeMilli":me.uptime}));
-        } else if let Some(first) = peers.first()
+        } else if me.burn.is_none()
+            && let Some(first) = peers.first()
             && first.offer.rate < o.rate
         {
             // Both modes store a validated rate in 1..=1000. Match it exactly.

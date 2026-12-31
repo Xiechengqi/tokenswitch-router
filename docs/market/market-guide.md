@@ -71,9 +71,9 @@
 
 ## 口径
 
-- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。
+- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。
 - Token 产品归类只看最后一个 `/` 后的模型名：`claude-` → `anthropic`，`gpt-`、`codex-`、`o`+数字 → `openai`，`gemini-` → `google`，`grok-` → `xai`。其他模型不参与对比。
-- Share：复用 `share_daily::views::catalog(c, None, daily, None, now)`，`daily` 为 15/30/60/120。排除整租；可买是 `blockedReason` 为 `null`。`offers` 是每天 30 美元档全部可买数。价格沿用商店 `lowest()`：先只看 `steady` 可买项；一个稳定项都没有时才看全部可买项。`monthlyUnits` 用共享函数换算为整数分。
+- Share：复用 `share_daily::views::catalog(c, None, daily, None, now)`，`daily` 为 15/30/60/120。排除整租；可买是 `blockedReason` 为 `null`。`offers` 是每天 30 美元档全部可买数。价格沿用商店的 `views::comparable()`：先去掉报的用量偏高的项，再只看 `steady` 项；某一步去掉后一个不剩时跳过这一步。返回标价。`monthlyUnits` 用共享函数换算为整数分。
 - Share 的 `steady30` 表示 `from30` 是否来自稳定库存；`families[].steady` 对每一档表示该档价格是否来自稳定库存。没有价格的档为 `null`。卡片目前不显示 `steady30`；对比区只在价格为 `false` 时显示「常中断」标签。
 - Client：复用 `online_client_market::public_listings_value`。游客投影里的 `buyerAction: "login"` 也算可租；`accessPolicy: "approval"` 表示需卖家先批准。有可直接租的机器时，最低价只看直接可租；没有时才看需批准机器并返回 `approval: true`。
 - 比较金额全部用整数分。Token 估算月花费为 `每日用量 × 使用天数 × coefficientPpm ÷ 1_000_000`，最后只四舍五入一次到分。盈亏平衡天数是第一个 Token 严格更贵的天数，即 `floor(Share 30 天价 ÷ 每天 Token 花费) + 1`；超过 30 天时返回 `null`，界面写「这个用量下，用满 30 天 Token 也不比 Share 贵。」

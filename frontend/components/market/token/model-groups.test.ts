@@ -99,3 +99,12 @@ test("the card and drawer rank suppliers by discounted output price", () => {
     assert.deepEqual(modelGroups([dear, cheap], true, sort)[0].offers, [cheap, dear]);
   }
 });
+
+test("a supplier whose sellers all report high usage goes by its actual price", () => {
+  const rows = [offer("a", "one", 100_000, { burnMilli: 2400 }), offer("b", "one", 200_000), offer("c", "two", 210_000)];
+  const one = (list: Model[]) => modelGroups(list, true, "price").find((g) => g.model === "one")!.offers.map((m) => m.supplier).join("");
+  assert.equal(one(rows), "ba");
+  assert.equal(one(rows.map((m) => ({ ...m, burnMilli: null }))), "ab");
+  const cards = modelGroups([rows[0], rows[2]].map((m) => ({ ...m, estimateMix: null }) as Model), true, "price");
+  assert.deepEqual(cards.map((g) => g.model), ["two", "one"]);
+});

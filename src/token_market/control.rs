@@ -164,6 +164,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
     let mut rows = Vec::new();
     let products = supply::products(&c)?;
+    let burns = usage_check::Burns::read(&c, "token")?;
     let (_, official) = official_prices::read(&c, &products, ts, None)?;
     // Pin one sample generation across all suppliers for this response.
     let estimates = state
@@ -223,6 +224,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         let search = view.offers.iter().find_map(|o| o.search);
         rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMix":mix,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
+            "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
             "protocol":p.api,"api":p.api,"stream":true,"textOnly":true,"tools":if search.is_some() {"web_search"}else{"local"}}));

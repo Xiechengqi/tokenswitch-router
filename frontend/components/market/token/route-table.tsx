@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { api, Empty, heading, modelName, muted, Provider, useData, useWords, type Words } from "./common";
 import { apiNames } from "./endpoints";
 import { names as labelNames } from "./order-text";
+import { actualText } from "../actual-price";
 import { priceBadge } from "./pricing";
 import { clockOf, Dot, INK, nameOf } from "./route-text";
 import {
@@ -138,6 +139,9 @@ function RowBody({
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-[11px] text-slate-500">
             {price || x.ppm != null ? (
               <span className="min-w-0 font-medium tabular-nums text-slate-700">{price || priceBadge(x.ppm!, w)}</span>
+            ) : null}
+            {x.ppm != null && x.burnMilli != null ? (
+              <span className="min-w-0 font-medium tabular-nums text-amber-800">{actualText(x.ppm, x.burnMilli, w)}</span>
             ) : null}
             {x.account ? (
               <span className="min-w-0 truncate" title={x.account}>

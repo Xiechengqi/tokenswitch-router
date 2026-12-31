@@ -272,6 +272,9 @@ pub(super) struct Candidate {
     pub pool: String,
     pub supplier: Option<String>,
     pub ppm: Option<i64>,
+    /// How much faster than counted by the Router it charges, per mille.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_milli: Option<i64>,
     /// `chosen`, `ready` for one that lost on rank, or why it was passed over.
     pub state: &'static str,
     pub reason: Option<String>,
@@ -294,6 +297,7 @@ impl Candidate {
             pool: o.pool.clone(),
             supplier: Some(o.binding.supplier().to_owned()),
             ppm: Some(ppm),
+            burn_milli: None,
             state,
             reason: load.reason.clone(),
             until: (load.until > 0 && load.until < i64::MAX).then_some(load.until),
@@ -347,25 +351,30 @@ pub(super) fn survey(
 ) -> Result<Vec<(usize, Candidate)>> {
     let (pressure, _) = policy(model);
     let mut manual = Manual::read(c, model)?;
+    let burns = usage_check::Burns::read(c, "token")?;
+    let list = |o: &Offer| {
+        o.quote.as_ref().map_or(i128::from(o.coefficient_ppm), |q| {
+            pricing::output_cost(&q.price, o.coefficient_ppm)
+        })
+    };
     let rows = offers
         .iter()
         .zip(load::batch(c, offers, model, None, None, now)?)
-        .map(|(offer, load)| Choice {
-            offer,
-            binding: String::new(),
-            distance: 2,
-            tier: 0,
-            rate: offer.coefficient_ppm,
-            cost: offer
-                .quote
-                .as_ref()
-                .map_or(i128::from(offer.coefficient_ppm), |q| {
-                    pricing::output_cost(&q.price, offer.coefficient_ppm)
-                }),
-            load,
+        .map(|(offer, load)| {
+            let burn = burns.get(&offer.seller, offer.binding.supplier(), model);
+            Choice {
+                offer,
+                binding: String::new(),
+                distance: 2,
+                tier: 0,
+                rate: offer.coefficient_ppm,
+                burn,
+                cost: burned(list(offer), burn),
+                load,
+            }
         })
         .collect::<Vec<_>>();
-    manual.compare(rows.iter().map(|x| (x.offer.share.as_str(), x.cost)));
+    manual.compare(offers.iter().map(|o| (o.share.as_str(), list(o))));
     let order = ranking(&rows, &manual, now, pressure, false, 0);
     Ok(sorted(rows, &order)
         .iter()
@@ -378,9 +387,18 @@ pub(super) fn survey(
             } else {
                 "ready"
             };
-            (i, Candidate::new(x.offer, &x.load, x.rate, state))
+            let mut row = Candidate::new(x.offer, &x.load, x.rate, state);
+            row.burn_milli = x.burn;
+            (i, row)
         })
         .collect())
+}
+
+/// What an offer counts as when offers are compared: its list price, times what
+/// its seller reports too much. Only the order follows it. The charge, the
+/// reserve and the price limit of a Key stay on the list price.
+fn burned(cost: i128, burn: Option<i64>) -> i128 {
+    burn.map_or(cost, |b| cost * i128::from(b) / 1000)
 }
 
 /// Internal rollback signal. It never crosses the HTTP boundary.
@@ -408,6 +426,8 @@ struct Choice<'a> {
     tier: usize,
     load: Load,
     rate: i64,
+    burn: Option<i64>,
+    /// See [`burned`].
     cost: i128,
 }
 
@@ -496,6 +516,7 @@ pub(super) fn select_tx(
         now,
     )?;
     let mut manual = Manual::read(c, &model)?;
+    let burns = usage_check::Burns::read(c, "token")?;
     if manual.active() {
         manual.compare(offers.iter().filter_map(|o| {
             let (cost, rate) = rates.effective(o);
@@ -524,6 +545,7 @@ pub(super) fn select_tx(
     let note = |o: &Offer, load: &Load, rate: i64, state: &'static str| {
         if let Some(trace) = options.trace {
             let mut x = Candidate::new(o, load, rate, state);
+            x.burn_milli = burns.get(&o.seller, o.binding.supplier(), &model);
             x.member = limits.group > 0 && !load.blocked && group.tier(&o.pool) == 0;
             trace.borrow_mut().push(x);
         }
@@ -537,7 +559,9 @@ pub(super) fn select_tx(
         }
     };
     for (o, load) in offers.iter().zip(loads) {
-        let (cost, rate) = rates.effective(o);
+        let (list_cost, rate) = rates.effective(o);
+        let burn = burns.get(&o.seller, o.binding.supplier(), &model);
+        let cost = burned(list_cost, burn);
         let at_home = home.as_ref().is_some_and(|h| h.share == o.share);
         if at_home {
             absence = if used.contains(&o.pool) {
@@ -554,7 +578,7 @@ pub(super) fn select_tx(
             continue;
         }
         if rates.cap.is_none_or(|cap| rate <= cap) {
-            lowest = lowest.min((cost, rate));
+            lowest = lowest.min((cost, usage_check::real(rate, burn)));
         }
         if used.contains(&o.pool) {
             note(o, &load, rate, "tried");
@@ -569,7 +593,9 @@ pub(super) fn select_tx(
         let tier = group.tier(&o.pool);
         if rates.cap.is_some_and(|cap| rate > cap) {
             if load.until == 0 && !load.busy {
-                over = Some(over.map_or((cost, rate), |min: (i128, i64)| min.min((cost, rate))))
+                over = Some(over.map_or((list_cost, rate), |min: (i128, i64)| {
+                    min.min((list_cost, rate))
+                }))
             }
             note(o, &load, rate, "price");
             *rejected.entry("price").or_default() += 1;
@@ -613,6 +639,7 @@ pub(super) fn select_tx(
         choices.push(Choice {
             cost,
             rate,
+            burn,
             offer: o,
             load,
             distance,
@@ -697,6 +724,7 @@ pub(super) fn select_tx(
         binding,
         cost,
         rate,
+        burn,
     }) = chosen
     else {
         // An affordable supplier in cooldown still offers a way to retry.
@@ -715,7 +743,7 @@ pub(super) fn select_tx(
         .as_ref()
         .is_some_and(|(share, b, ..)| share == &offer.share && b == &binding);
     mark(&offer.share, "chosen", sticky);
-    let decision = json!({
+    let mut decision = json!({
         "class":options.class,"ceilingPpm":rates.cap,"offered":offers.len(),"eligiblePools":available.len(),"rejected":rejected,
         "sticky":sticky,"borrowed":tier>0,"coefficientPpm":rate,"lowestPpm":lowest.1,"lowestCost":lowest.0.to_string(),"aboveLowest":cost>lowest.0,"waitedMs":options.waited_ms,
         "pressure":load.pressure,"degraded":load.quality,"modelActive":load.in_flight,"poolActive":load.total,"capacity":load.capacity,
@@ -723,6 +751,9 @@ pub(super) fn select_tx(
         "shadowDiffers":original!=balanced,"qualityDiffers":adjusted!=balanced,
         "reason":if sticky{"session"}else if unordered.is_some_and(|x|x.as_ref()!=Some(&offer.share)){"order"}else if cost>lowest.0 {"fallback"}else if original.as_ref()!=Some(&offer.share){"balance"}else{"rotation"}
     });
+    if let Some(burn) = burn {
+        decision["burnMilli"] = json!(burn);
+    }
     let (terms, reserve) = billing::quote_tx(
         c,
         order,

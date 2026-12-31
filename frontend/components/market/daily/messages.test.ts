@@ -493,6 +493,10 @@ test("idle listing facts and single-field edits in both languages", () => {
     assert.match(rent.text, cn ? /\$12.00\/30 天/ : /\$12.00 for 30 days/);
     assert.doesNotMatch(rent.text, /折|% off|\$16.20/);
     assert.deepEqual(rent.prefill, { rateMilli: 40 });
+    const usage = { kind: "usage", rateMilli: 22, actualRateMilli: 53 } as const;
+    assert.match(show([usage]).rows[0].text, cn ? /用量偏高.*实际价格排序，约相当于 0.53 折/ : /runs high.*actual price.*94.7% off/);
+    assert.match(show([usage], false, true).rows[0].text, cn ? /\$15.90\/30 天/ : /\$15.90 for 30 days/);
+    assert.equal(show([usage]).rows[0].action, undefined);
     assert.deepEqual(show([]).rows, []);
     assert.match(show([]).empty, cn ? /没有明显问题/ : /No obvious issues/);
     const alone = listingAdvice({ idleDays: 5, everSold: false, rank: 1, peers: 0, reasons: [] }, false,

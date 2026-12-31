@@ -2,6 +2,7 @@
 import { LimitLine } from "./limits";
 import { MaintenanceLine } from "@/components/market/maintenance";
 
+import { BurnNote } from "../usage-comparison";
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
@@ -107,9 +108,10 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
                   <SpeedLine speed={item === chosen && quote ? quote.speed : item.speed} showModel />
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">
-                  {whole ? null : <Discount rate={item.rateMilli} />}
+                  {whole ? null : <Discount rate={item.rateMilli} burn={item.burnMilli} />}
                   <b className="text-sm font-semibold text-slate-900">{t("shareMarket.term.price", { days: item.allowSevenDays ? term : PERIOD, amount: money(cost(amount, item.rateMilli, item.allowSevenDays ? term : PERIOD)) })}</b>
                 </span>
+                <BurnNote item={item} dailyUsd={amount} />
               </label>
             ))}
           </div>
