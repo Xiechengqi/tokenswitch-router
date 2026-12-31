@@ -16,7 +16,8 @@ import { useMarketAlerts } from "@/components/market/alerts/use-market-alerts";
 import type { AlertCriteria } from "@/components/market/alerts/messages";
 import { providerCategory, providerCategoryIdentity, providerCategoryKeyLabel, providerCategoryLabel } from "@/lib/provider-presentation";
 import { cn } from "@/lib/utils";
-import { Block, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { Block, DailyBuyer, WorkTime, choice, chosen, Discount, discountText, FixedModel, InterruptionTag, label, other, Stepper, sub, Tag, Uptime, useClock, useNow, useWords, Who } from "./common";
+import { dayAdvice } from "./guidance";
 import { BuyerAccess } from "./access";
 import { SellerNamed, SellerNotice } from "./custom-source";
 import { shareReason, weekUptime } from "./messages";
@@ -169,7 +170,7 @@ export function Shop({
   // The chip icon of an empty family comes from the category catalog alone.
   const emptyIdentity = (key: string) =>
     providerCategoryKeyLabel(key, locale) ? providerCategoryIdentity(key as Parameters<typeof providerCategoryIdentity>[0], locale) : undefined;
-  const usual = [w("轻度", "Light"), w("日常", "Daily"), w("重度", "Heavy"), w("团队", "Team")];
+  const { text, suggested, warning } = dayAdvice(React.useContext(DailyBuyer).usual, wanted, w, shown, minimum);
   // The alert watches the selected family exactly as the shop groups it:
   // the key is the family, whatever provider types it mixes.
   const criteria = (): AlertCriteria => {
@@ -192,10 +193,9 @@ export function Shop({
         </div>
         <div className="grid min-w-0 gap-2">
           <div role="group" aria-label={w("常用额度", "Common amounts")} className="flex min-w-0 flex-wrap gap-1">
-            {PRESETS.filter((daily) => daily >= minimum).map((daily, index) => (
+            {PRESETS.filter((daily) => daily >= minimum).map((daily) => (
               <button key={daily} type="button" aria-pressed={wanted === daily} className={cn(choice, wanted === daily ? chosen : other)} onClick={() => want(daily)}>
                 ${daily}
-                {usual[index] ? <span className="font-normal">{usual[index]}</span> : null}
               </button>
             ))}
             <button type="button" aria-pressed={whole} className={cn(choice, whole ? chosen : other)} onClick={rentWhole}>
@@ -226,6 +226,20 @@ export function Shop({
             <span className={sub}>{whole ? w("暂时没有可租的", "Nothing to rent right now") : w("这个额度暂时没有", "Nothing at this amount")}</span>
           ) : null}
         </div>
+        {!whole && (
+          <div className={cn(sub, "grid min-w-0 gap-1 tabular-nums md:col-span-full")} aria-live="polite">
+            <WorkTime items={buyable} daily={wanted} />
+            <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              {text && <span>{text}</span>}
+              {suggested !== undefined && (
+                <Button size="sm" variant="outline" className="h-9" onPress={() => want(suggested)}>
+                  {w(`选 $${suggested}`, `Use $${suggested}`)}
+                </Button>
+              )}
+              {warning && <span className="text-amber-800">{warning}</span>}
+            </div>
+          </div>
+        )}
       </section>
 
       <div className="flex min-w-0 flex-wrap items-center gap-2">

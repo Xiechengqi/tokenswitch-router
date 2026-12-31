@@ -93,6 +93,7 @@ export type DailyAccess =
 
 /** One row of the shop. */
 export type Item = Offered & {
+  hourlyModels?: string[];
   webSearchPricePicos?: string | null;
   sellerRecord?: SellerRecord;
   allowSevenDays: boolean;
@@ -123,7 +124,9 @@ export type Item = Offered & {
   own: boolean;
   subscriptionId: string | null;
 };
-export type Catalog = { policy: Policy; items: Item[] };
+export type Hourly = { model: string; usdPerHour: number };
+export type Usual = { usedPicos: string[]; dailyUsd: number | null };
+export type Catalog = { policy: Policy; items: Item[]; hourly?: Hourly[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
   officialLimits?: OfficialLimits | null;
@@ -623,7 +626,7 @@ export function adjustPrefill(s: Subscription, quota: DailyQuotaState, adjust: s
   if (adjust === "fit" && fit && !fit.unused) return fit.dailyUsd;
 }
 
-export function shortDays(recent: Subscription["recentUsage"], dailyUsd: number) {
+export function shortDays(recent: Subscription["recentUsage"] | Usual, dailyUsd: number) {
   if (!recent || dailyUsd <= 0) return 0;
   const limit = BigInt(dailyUsd) * PICOS_PER_USD;
   return recent.usedPicos.filter((used) => BigInt(used) > limit).length;

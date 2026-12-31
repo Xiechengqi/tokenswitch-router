@@ -15,7 +15,7 @@ import { lazyModule } from "@/components/common/lazy-module";
 import { DailyBuyer, loginRequested, useDaily, useWords } from "./common";
 import type { Buy as BuyComponent, Trial as TrialComponent } from "./checkout";
 import type { Manage as ManageComponent } from "./manage";
-import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Term, type Subscription } from "./model";
+import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Term, type Subscription, type Usual } from "./model";
 import type { Groups as GroupsComponent } from "./pools";
 import { marketTarget, offerParams, poolParams, takeIntent, viewOf, type View } from "./route";
 import type { Selling as SellingComponent } from "./selling";
@@ -86,6 +86,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const selling = !!catalog.data?.policy.salesEnabled;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const mine = useDaily<{ items: Subscription[]; renewalSummary: RenewalSummary | null }>(authed ? "me/subscriptions" : null, version, 15_000);
+  const usual = useDaily<Usual>(authed ? "me/usual" : null);
   const pools = useDaily<Pools>(authed ? "pools" : "pools?guest", version, 30_000);
   const [groupDialog, setGroupDialog] = React.useState<"start" | Pool>();
   const seats = useSeats(authed);
@@ -218,7 +219,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     </p>
   );
   return (
-    <DailyBuyer.Provider value={{ items: mine.data?.items, policy: catalog.data?.policy }}>
+    <DailyBuyer.Provider value={{ items: mine.data?.items, policy: catalog.data?.policy, usual: authLoading ? { loading: true } : usual, hourly: catalog.data?.hourly }}>
     <main className={marketPage}>
       <MarketHeader<View>
         title={w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}

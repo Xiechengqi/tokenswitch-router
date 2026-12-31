@@ -20,7 +20,8 @@ import { offerParams } from "./route";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
-import { Block, choice, chosen, other, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { Block, DailyBuyer, WorkTime, choice, chosen, other, daily, discountText, Facts, FixedModel, label, Points, Stepper, sub, useClock, useDaily, useNow, useTask, useWords } from "./common";
+import { checkoutAdvice } from "./guidance";
 import { SellerNotice } from "./custom-source";
 import { endReason, explain } from "./messages";
 import { searchTerms, charge, choices, cost, DAY, dayFee, duration, HOUR, money, nearest, nextReset, PERIOD, planName, type Term, type Detail, type Item, type Policy, type Quote, type Subscription } from "./model";
@@ -140,6 +141,9 @@ export function Buy({ item, tool = "", trialUsd, wanted, initialStart, initialDa
   const now = useNow();
   const options = choices(item);
   const [amount, setAmount] = React.useState(() => nearest(options, wanted) ?? wanted);
+  const { usual } = React.useContext(DailyBuyer);
+  const advice = item.whole ? null : checkoutAdvice(usual, amount, options, w);
+  const suggested = advice?.suggested;
   const [days, setDays] = React.useState<Term>(item.allowSevenDays && initialDays === 7 ? 7 : PERIOD);
   const left = nextReset(now) - now;
   const [today, setToday] = React.useState(initialStart ? initialStart === "now" : left > 6 * HOUR);
@@ -244,6 +248,17 @@ export function Buy({ item, tool = "", trialUsd, wanted, initialStart, initialDa
               {w(`这个订阅可买 $${options[0]}～$${options.at(-1)}`, `$${options[0]} to $${options.at(-1)} available`)}
             </span>
           </div>
+          <WorkTime items={[offered]} daily={amount} />
+          {advice && (
+            <div className={cn(sub, "flex min-w-0 flex-wrap items-center gap-2 text-amber-800")} role="status">
+              <span>{advice.warning}</span>
+              {suggested !== undefined && (
+                <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={() => setAmount(suggested)}>
+                  {w(`改成 $${suggested}`, `Change to $${suggested}`)}
+                </Button>
+              )}
+            </div>
+          )}
           <Block total={item.totalDailyUsd} sold={item.soldParts} mine={amount} />
         </div>
       )}

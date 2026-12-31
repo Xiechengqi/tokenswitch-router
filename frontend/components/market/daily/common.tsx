@@ -15,12 +15,13 @@ import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { modelName } from "@/components/market/token/model-groups";
 import { explain } from "./messages";
-import { percent, planName, STEP, type Offered, type Policy, type Subscription, type Words } from "./model";
+import { hoursFor, type UsualState } from "./guidance";
+import { percent, planName, STEP, type Hourly, type Item, type Offered, type Policy, type Subscription, type Words } from "./model";
 
 export { discountText, useWords };
 export { InterruptionTag, Tag };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
-export const DailyBuyer = React.createContext<{ items?: Subscription[]; policy?: Policy }>({});
+export const DailyBuyer = React.createContext<{ items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
@@ -140,6 +141,24 @@ export const choice =
   "inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ";
 export const chosen = "bg-sky-100 font-semibold text-sky-800";
 export const other = "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900";
+
+export function WorkTime({ items, daily }: { items: Item[]; daily: number }) {
+  const w = useWords();
+  const { hourly } = React.useContext(DailyBuyer);
+  const lines = hoursFor(hourly, items, daily, w);
+  if (!lines.length) return null;
+  return (
+    <p className={cn(sub, "min-w-0 wrap-anywhere tabular-nums")}>
+      {w(`$${daily} 约够 AI 连续干活：`, `Estimated nonstop AI time for $${daily} · `)}
+      {lines.map((line, i) => (
+        <React.Fragment key={line}>
+          {i > 0 && " · "}
+          <span className="inline-block max-w-full">{line}</span>
+        </React.Fragment>
+      ))}
+    </p>
+  );
+}
 
 export function Notice({ title, children, action, compact, tone = "warn" }: { title: string; children?: React.ReactNode; action?: React.ReactNode; compact?: boolean; tone?: "warn" | "danger" | "sky" | "neutral" }) {
   const tones = {

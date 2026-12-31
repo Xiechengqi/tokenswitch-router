@@ -59,7 +59,8 @@ fn history(c: &Connection, buyer: &str, today: i64) -> Result<(i64, Vec<Use>)> {
 }
 
 /// Whether a buyer of this Share gets this model for the quota.
-fn serves(share: &ShareMarketAppCapability, model: &str) -> bool {
+pub(super) fn serves(share: &ShareMarketAppCapability, model: &str) -> bool {
+    let model = leaf(model);
     if share.model_mode == "fixed" {
         return share.upstream_model.as_deref().map(leaf) == Some(model);
     }

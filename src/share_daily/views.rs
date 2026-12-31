@@ -215,6 +215,17 @@ pub(crate) fn catalog(
     provider: Option<&str>,
     ts: i64,
 ) -> Result<Value> {
+    catalog_with_models(c, buyer, wanted, provider, ts, None)
+}
+
+pub(super) fn catalog_with_models(
+    c: &Connection,
+    buyer: Option<&orders::Buyer>,
+    wanted: i64,
+    provider: Option<&str>,
+    ts: i64,
+    mut models: Option<&mut guidance::Capabilities>,
+) -> Result<Value> {
     let policy = policy(c)?;
     let mut offers = active(c, &policy)?;
     let speeds = speed::market(c, &offers, ts)?;
@@ -278,7 +289,17 @@ pub(crate) fn catalog(
                 Some(buyer) => !own && subscription.is_none() && !orders::tried(c, buyer, &o)?,
                 None => true,
             };
-        let shown = shown(c, &o.share, ts)?;
+        let bound = daily::share_tx(c, &o.share)?;
+        let shown = shown_from(c, &o.share, bound.as_ref(), ts)?;
+        // Move the capability already read for this row. Match models off the DB lock.
+        if !o.whole
+            && !own
+            && subscription.is_none()
+            && let Some(models) = models.as_deref_mut()
+            && let Some(cap) = bound.and_then(|s| s.capability)
+        {
+            models.insert(o.id.clone(), cap);
+        }
         let limit = shown.parallel_limit;
         let mut item = json!({
             "id": o.id,

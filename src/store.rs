@@ -1067,6 +1067,7 @@ pub struct AppStore {
         Arc<Mutex<Option<(std::time::Instant, i64, serde_json::Value)>>>,
     /// The public market-guide projection, recomputed by one request at a time.
     pub(crate) market_guide: Arc<Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
+    pub(crate) share_daily_hourly: Arc<StdRwLock<(i64, Vec<serde_json::Value>)>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
     pub(crate) token_market_speed: Arc<StdRwLock<crate::token_market::SpeedBook>>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
@@ -1961,6 +1962,7 @@ impl AppStore {
             tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
+            share_daily_hourly: Default::default(),
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
@@ -2251,6 +2253,7 @@ impl AppStore {
             tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
+            share_daily_hourly: Default::default(),
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
