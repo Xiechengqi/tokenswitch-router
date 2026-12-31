@@ -442,6 +442,7 @@ async fn run() -> Result<()> {
         alerting: alerting.clone(),
         registration_admission: Arc::new(RegistrationAdmissionLimiter::from_env()),
         dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
+        board_history: Arc::default(),
     };
     crate::share_daily::maintenance::refresh(
         &*state.store.conn.lock().await,

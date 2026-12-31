@@ -126,6 +126,8 @@ use crate::registration_admission::{
     RegistrationAdmissionPolicy, RegistrationQuotaWindow, registration_source_scope,
 };
 
+mod board_history;
+pub use board_history::BoardHistoryCache;
 pub(crate) mod browser_accounts;
 mod browser_sessions;
 mod client_identities;
@@ -14480,8 +14482,16 @@ impl AppStore {
         proxy: &ProxyRegistry,
         viewer_email: Option<&str>,
     ) -> Result<DashboardResponse, AppError> {
-        self.dashboard_snapshot_for_viewer(config, server_geo, proxy, viewer_email, None, false)
-            .await
+        self.dashboard_snapshot_for_viewer(
+            config,
+            server_geo,
+            proxy,
+            viewer_email,
+            None,
+            false,
+            &BoardHistoryCache::default(),
+        )
+        .await
     }
     pub async fn dashboard_snapshot_for_viewer(
         &self,
@@ -14491,6 +14501,7 @@ impl AppStore {
         viewer_email: Option<&str>,
         viewer_session: Option<&AuthSession>,
         viewer_is_admin: bool,
+        history_cache: &BoardHistoryCache,
     ) -> Result<DashboardResponse, AppError> {
         let viewer_id = viewer_session.map(|s| s.user_id.as_str());
         let viewer_sees_full_client_ip = viewer_email.is_some_and(|email| {
@@ -14522,11 +14533,7 @@ impl AppStore {
             verification_badges,
             active_edits_by_share,
             mut health_by_share,
-            health_timeline_by_share,
-            availability_by_share,
             health_by_installation,
-            health_timeline_by_installation,
-            health_minutes_by_installation,
             recent_logs,
             mut throughput_by_share,
             recent_model_health_checks,
@@ -14573,11 +14580,6 @@ impl AppStore {
                     .map(|status| (share.share_id.clone(), status))
                 })
                 .collect::<Result<HashMap<_, _>, _>>()?;
-            let ids = shares
-                .iter()
-                .map(|(_, share)| share.share_id.clone())
-                .collect::<Vec<_>>();
-            let availability = share_availability::load(&conn, &ids, now.timestamp())?;
             (
                 list_installations(&conn)?,
                 client_activation::pending_for_dashboard(
@@ -14594,11 +14596,7 @@ impl AppStore {
                 )?,
                 list_active_share_edits(&conn)?,
                 list_health_checks(&conn, None, now.timestamp())?,
-                list_share_health_timeline_24h(&conn, now)?,
-                availability,
                 list_installation_health_checks(&conn, 10)?,
-                list_installation_health_timeline_24h(&conn, now)?,
-                installation_health_minutes_24h(&conn)?,
                 list_recent_share_request_logs(&conn, SHARE_REQUEST_LOG_RECOVERY_LIMIT)?,
                 share_output_throughput(&conn, now.timestamp())?,
                 list_recent_share_model_health_checks(&conn, SHARE_MODEL_HEALTH_CHECK_LIMIT)?,
@@ -14681,6 +14679,9 @@ impl AppStore {
                 client_lifecycle::busy_targets(&conn)?,
             )
         };
+        let history = history_cache
+            .get_or_refresh(board_history::load(self, &shares, now))
+            .await?;
         let client_tunnels_by_installation = client_tunnels
             .into_iter()
             .map(|tunnel| (tunnel.installation_id.clone(), tunnel))
@@ -14821,7 +14822,8 @@ impl AppStore {
                     .cloned()
                     .unwrap_or_default();
                 let route_checks = health_by_share.remove(&share.share_id).unwrap_or_default();
-                let health_timeline = health_timeline_by_share
+                let health_timeline = history
+                    .share_timeline
                     .get(&share.share_id)
                     .cloned()
                     .unwrap_or_default();
@@ -14832,7 +14834,7 @@ impl AppStore {
                 let (route_state, route_state_since) =
                     dashboard_route_state(route_availability.get(&share.subdomain));
                 let is_online = share.share_status == "active" && route_state == "active";
-                let summary = availability_by_share.get(&share.share_id);
+                let summary = history.availability.get(&share.share_id);
                 let (healthy, observed, _) = summary.and_then(|s| s.tunnel).unwrap_or_default();
                 let online_minutes_24h = healthy as usize;
                 let observed_minutes_24h = observed as usize;
@@ -15045,11 +15047,11 @@ impl AppStore {
                 let client_tunnel_online = tunnel_record
                     .map(|tunnel| tunnel.enabled && client_route_state == "active")
                     .unwrap_or(false);
-                let (mut online_minutes_24h, mut observed_minutes_24h) =
-                    health_minutes_by_installation
-                        .get(&installation.id)
-                        .copied()
-                        .unwrap_or_default();
+                let (mut online_minutes_24h, mut observed_minutes_24h) = history
+                    .installation_minutes
+                    .get(&installation.id)
+                    .copied()
+                    .unwrap_or_default();
                 if observed_minutes_24h == 0 && client_tunnel_online {
                     online_minutes_24h = 1;
                     observed_minutes_24h = 1;
@@ -15077,7 +15079,8 @@ impl AppStore {
                         append_current_online_health_check(&mut health_checks);
                     }
                 }
-                let mut health_timeline = health_timeline_by_installation
+                let mut health_timeline = history
+                    .installation_timeline
                     .get(&installation.id)
                     .cloned()
                     .unwrap_or_default();
@@ -28709,46 +28712,29 @@ fn share_output_throughput(
     Ok(throughput)
 }
 
+fn recent_share_request_logs_sql() -> String {
+    // CROSS JOIN keeps the small set of current Shares on the outside of the lookup.
+    format!(
+        "{SHARE_LOG_SELECT}
+         FROM (SELECT share_id AS current_id FROM shares) s
+         CROSS JOIN share_request_logs l ON l.request_id IN (
+             SELECT r.request_id FROM share_request_logs r INDEXED BY idx_share_request_logs_share_id
+             WHERE r.share_id = s.current_id AND COALESCE(r.is_health_check, 0) = 0
+             ORDER BY r.created_at DESC, r.request_id DESC LIMIT ?1
+         )
+         ORDER BY l.created_at DESC, l.request_id DESC"
+    )
+}
+
 fn list_recent_share_request_logs(
     conn: &Connection,
     per_share_limit: usize,
 ) -> Result<Vec<ShareRequestLogEntry>, AppError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
-                    request_model, request_agent, requested_model, actual_model, actual_model_source,
-                    requested_reasoning_effort, effective_reasoning_effort, client_service_tier,
-                    effective_service_tier, service_tier_decision, usage_state, stream_status, usage_revision,
-                    status_code, latency_ms, first_token_ms, input_tokens,
-                    output_tokens, cache_read_tokens, cache_creation_tokens, quota_tokens, is_streaming,
-                    session_id, user_country, user_country_iso3, user_email, is_health_check, created_at,
-                    request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
-                    video_duration_seconds, video_resolution, video_aspect_ratio,
-                    cache_usage_observed, usage_estimated,
-                    started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json
-             FROM (
-                 SELECT request_id, share_id, share_name, provider_id, provider_name, app_type, model,
-                        request_model, request_agent, requested_model, actual_model, actual_model_source,
-                        requested_reasoning_effort, effective_reasoning_effort, client_service_tier,
-                        effective_service_tier, service_tier_decision, usage_state, stream_status, usage_revision,
-                        status_code, latency_ms, first_token_ms, input_tokens,
-                        output_tokens, cache_read_tokens, cache_creation_tokens, quota_tokens, is_streaming,
-                        session_id, user_country, user_country_iso3, user_email, is_health_check, created_at,
-                        request_kind, operation, parent_request_id, error_message, media_task_id, media_status,
-                        video_duration_seconds, video_resolution, video_aspect_ratio,
-                        cache_usage_observed, usage_estimated,
-                        started_at_ms, quota_source_ref, quota_source_epoch, quota_bucket_id, cache_creation_5m_tokens, cache_creation_1h_tokens, service_terminal_json, agent_key, client_family, client_version, image_summary_json,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY share_id
-                            ORDER BY created_at DESC, request_id DESC
-                        ) AS row_num
-                 FROM share_request_logs
-                 WHERE COALESCE(is_health_check, 0) = 0
-             )
-             WHERE row_num <= ?1
-             ORDER BY created_at DESC, request_id DESC",
-        )
-        .map_err(|e| AppError::Internal(format!("prepare recent share request logs failed: {e}")))?;
+        .prepare(&recent_share_request_logs_sql())
+        .map_err(|e| {
+            AppError::Internal(format!("prepare recent share request logs failed: {e}"))
+        })?;
     let rows = stmt
         .query_map(params![per_share_limit as i64], map_share_request_log_row)
         .map_err(|e| AppError::Internal(format!("query recent share request logs failed: {e}")))?;
@@ -42722,6 +42708,105 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dashboard_recent_logs_match_window_query_for_existing_shares() {
+        let store = AppStore::new_in_memory_for_tests().unwrap();
+        for share in ["a", "b", "gone"] {
+            insert_share(&store, "inst", share, &test_share_host(share), "active").await;
+        }
+        let conn = store.conn.lock().await;
+        let now = Utc::now().timestamp();
+        for i in 0..12 {
+            let mut log = test_share_request_log_entry(&format!("a-{i:02}"), "a", now - 3 + i / 3);
+            // The newest two have the same fingerprint. A duplicate still takes a slot.
+            log.latency_ms = i.min(10) as u64;
+            upsert_share_request_log_tx(&conn, "inst", log).unwrap();
+        }
+        for (id, share) in [
+            ("b-01", "b"),
+            ("b-02", "b"),
+            ("removed", "gone"),
+            ("probe", "a"),
+        ] {
+            let mut log = test_share_request_log_entry(id, share, now);
+            log.is_health_check = id == "probe";
+            log.latency_ms = if id == "b-01" { 10 } else { 20 };
+            upsert_share_request_log_tx(&conn, "inst", log).unwrap();
+        }
+        conn.execute("DELETE FROM shares WHERE share_id='gone'", [])
+            .unwrap();
+
+        let limit = SHARE_REQUEST_LOG_RECOVERY_LIMIT;
+        let mut old = conn
+            .prepare(&format!(
+                "{SHARE_LOG_SELECT} FROM (
+                {SHARE_LOG_SELECT}, ROW_NUMBER() OVER (
+                    PARTITION BY share_id ORDER BY created_at DESC, request_id DESC
+                ) AS row_num
+                FROM share_request_logs WHERE COALESCE(is_health_check, 0) = 0
+             ) WHERE row_num <= ?1 ORDER BY created_at DESC, request_id DESC"
+            ))
+            .unwrap();
+        let rows = old
+            .query_map(params![limit as i64], map_share_request_log_row)
+            .unwrap();
+        let mut expected = deduplicate_recent_share_request_logs(collect_rows(rows).unwrap());
+        assert!(expected.iter().any(|log| log.share_id == "gone"));
+        expected.retain(|log| log.share_id != "gone");
+
+        let actual = list_recent_share_request_logs(&conn, limit).unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|log| log.request_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "b-02", "b-01", "a-11", "a-09", "a-08", "a-07", "a-06", "a-05", "a-04", "a-03",
+                "a-02"
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn dashboard_recent_logs_search_by_share_and_request_id_without_scanning_logs() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                recent_share_request_logs_sql()
+            ))
+            .unwrap()
+            .query_map(params![SHARE_REQUEST_LOG_RECOVERY_LIMIT as i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.contains("SEARCH r ")
+                && line.contains("idx_share_request_logs_share_id")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH l ") && line.contains("request_id=?")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| matches!(
+                line.strip_prefix("SCAN ")
+                    .and_then(|rest| rest.split_whitespace().next()),
+                Some("l" | "r" | "share_request_logs")
+            )),
+            "{plan:?}"
+        );
+    }
+
     #[test]
     fn user_ticker_logs_list_only_the_requesters_own_requests() {
         let conn = Connection::open_in_memory().unwrap();
@@ -47135,6 +47220,7 @@ pub(crate) mod tests {
                 Some(&owner.email),
                 Some(&owner),
                 false,
+                &BoardHistoryCache::default(),
             )
             .await
             .unwrap();
@@ -47149,6 +47235,7 @@ pub(crate) mod tests {
                 Some(&other.email),
                 Some(&other),
                 true,
+                &BoardHistoryCache::default(),
             )
             .await
             .unwrap();
@@ -61835,7 +61922,15 @@ pub(crate) mod tests {
             let (store, config, server_geo, proxy) = (&store, &config, &server_geo, &proxy);
             async move {
                 let snapshot = store
-                    .dashboard_snapshot_for_viewer(config, server_geo, proxy, email, None, admin)
+                    .dashboard_snapshot_for_viewer(
+                        config,
+                        server_geo,
+                        proxy,
+                        email,
+                        None,
+                        admin,
+                        &BoardHistoryCache::default(),
+                    )
                     .await
                     .expect("snapshot");
                 let client = snapshot
