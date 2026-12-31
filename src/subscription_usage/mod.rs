@@ -31,7 +31,7 @@ mod plans;
 mod tests;
 
 use budgets::{Budget, Budgets};
-pub(crate) use hours::Worker;
+pub(crate) use hours::{Worker, hour_of, price_for};
 
 type Result<T> = std::result::Result<T, AppError>;
 

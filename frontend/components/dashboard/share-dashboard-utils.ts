@@ -491,6 +491,16 @@ export function requestModelRoute(
   );
 }
 
+export function requestServiceTierLabel(
+  log: Pick<ShareRequestLog, "clientServiceTier" | "effectiveServiceTier" | "serviceTierDecision">,
+) {
+  const client = log.clientServiceTier?.trim().toLowerCase();
+  const effective = log.effectiveServiceTier?.trim().toLowerCase();
+  if (!client) return effective || null;
+  const actual = effective || (log.serviceTierDecision?.trim() ? "standard" : client);
+  return client === actual ? actual : `${client} → ${actual}`;
+}
+
 export function formatShareStatus(value?: string) {
   return value ? String(value).replaceAll("_", " ") : "-";
 }

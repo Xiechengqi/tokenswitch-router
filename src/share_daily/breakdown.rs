@@ -8,12 +8,16 @@ use crate::{
 use std::collections::BTreeMap;
 
 // The receipt writer and the buyer view must use the same model, tier and cache split.
-pub(crate) const USAGE_COLUMNS: &str = "COALESCE(l.started_at_ms,l.created_at*1000) AS at_ms,
+pub(crate) const USAGE_COLUMNS: &str = concat!(
+    "COALESCE(l.started_at_ms,l.created_at*1000) AS at_ms,
                 lower(COALESCE(NULLIF(trim(actual_model),''),trim(model))),
                 COALESCE(NULLIF(trim(request_model),''),''),
-                COALESCE(NULLIF(trim(effective_service_tier),''),client_service_tier,'standard'),
+                ",
+    crate::model_pricing::service_tier_sql!("l"),
+    ",
                 input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
-                COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0)";
+                COALESCE(cache_creation_5m_tokens,0),COALESCE(cache_creation_1h_tokens,0)"
+);
 pub(crate) fn usage(r: &Row<'_>) -> crate::db::Result<(ServiceTier, ValueTokens, u64)> {
     let tier = ServiceTier::parse(&r.get::<_, String>(3)?).unwrap_or(ServiceTier::Standard);
     let n = |i: usize| r.get::<_, u64>(i);
