@@ -434,6 +434,18 @@ export function isShareEditAbandoned(error: unknown) {
     && (error.code === "SHARE_EDIT_ABANDONED" || error.message === "SHARE_EDIT_ABANDONED");
 }
 
+/** A seller preview is optional. It must never block saving or listing. */
+export async function getShareFreeUserCount(shareId: string, signal?: AbortSignal) {
+  try {
+    const { count } = await parseJson<{ count: number }>(await authFetch(
+      `/v1/shares/${encodeURIComponent(shareId)}/free-users`, { cache: "no-store", signal },
+    ));
+    return Number.isSafeInteger(count) && count > 0 ? count : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function getShareAccountResetDetails(shareId: string, expectedConfigRevision: number) {
   return parseJson<import("./types").AccountResetPreview>(await authFetch(
     `/v1/shares/${encodeURIComponent(shareId)}/account-reset-details?expectedConfigRevision=${expectedConfigRevision}`,

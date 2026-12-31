@@ -232,6 +232,8 @@ export default {
  "clientShares.unlisted": "当前未上架，已有租约仍可在此管理。",
  "dashboard.access.private": "私有",
  "dashboard.access.privateHint": "仅所有者和下方用户可调用。",
+ "dashboard.access.freeUser": "最近 30 天有 1 个人免费用过，关掉后会通知他们。",
+ "dashboard.access.freeUsers": "最近 30 天有 {count} 个人免费用过，关掉后会通知他们。",
  "dashboard.access.public": "公开",
  "dashboard.access.publicHint": "除黑名单用户外，已登录的 Router 用户可用自己的 API Token 调用。",
  "dashboard.access.publicUsersNote": "公开模式下，下方用户只是个人限额；移除用户只会取消其限额，不会阻止其调用。",

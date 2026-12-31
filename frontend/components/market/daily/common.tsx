@@ -304,7 +304,7 @@ export function Stepper({
       aria-label={name}
       className={cn(
         "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-inset has-[input:focus-visible]:ring-ring",
-        size === "sm" ? "h-10" : size === "shop" ? "h-[42px] shrink-0 lg:h-12" : "h-12",
+        size === "sm" ? "h-9" : size === "shop" ? "h-[42px] shrink-0 lg:h-12" : "h-12",
       )}
     >
       <button type="button" className={button} aria-label={w("减少", "Less")} disabled={value <= low} onClick={() => step(-1)}>

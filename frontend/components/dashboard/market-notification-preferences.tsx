@@ -160,6 +160,8 @@ export function MarketNotificationPreferenceRows({ items, savingKind, toggle, t 
   t: ReturnType<typeof useLocaleText>["t"];
 }) {
   return items.map((item) => {
+    // Free Share notices follow the subscriptions group switch only.
+    if (item.eventKind === "share_free_ended" || item.eventKind === "share_free_listed") return null;
     const id = `market-notification-pref-${item.eventKind}`;
     const label = item.eventKind === "topup_refunded" ? "marketWallet.paymentReturned" : notificationTypeKey(item.eventKind);
     return (

@@ -678,6 +678,7 @@ export function ShareEditFormBody({
           <ShareAccessModeField
             t={t}
             freeAccess={draft.freeAccess}
+            publicShareId={displayShare.freeAccess ? displayShare.shareId : undefined}
             disabled={fieldsDisabled}
             onChange={(freeAccess) => form.onDraftChange((current) => ({ ...current, freeAccess }))}
           />

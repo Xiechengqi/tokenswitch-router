@@ -15,7 +15,10 @@ fn has_both(text: &str) -> bool {
 const AT: &str = "2026-10-25T12:00:00+00:00";
 fn item(kind: &str, payload: Value) -> Claimed {
     let mut payload = payload;
-    if matches!(kind, "share_access_granted" | "share_access_ended") {
+    if matches!(
+        kind,
+        "share_access_granted" | "share_access_ended" | "share_free_ended" | "share_free_listed"
+    ) {
         payload["notificationObjectKind"] = json!("share_access");
     } else if matches!(kind, "share_quota_low" | "share_quota_exhausted") {
         payload["notificationObjectKind"] = json!("share_subscription");

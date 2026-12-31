@@ -98,3 +98,20 @@ test("a guest press survives a login reload and is consumed once, leaving the pu
   assert.equal(takeIntent(checkout)?.action, "buy");
   assert.equal(takeIntent(checkout), null);
 });
+
+test("an offer-only notice opens the smallest available choice without requesting checkout", () => {
+  const item = { id: "sdo_a", whole: false, minDailyUsd: 30, availableDailyUsd: 45 } as import("./model").Item;
+  const link = at("/share-market/?offer=sdo_a");
+  const target = marketTarget(link, [item]);
+  assert.equal(target.linked, item);
+  assert.equal(target.dailyUsd, 45);
+  assert.equal(target.whole, false);
+  assert.equal(marketTarget(link, []).gone, true);
+  const whole = { ...item, whole: true, minDailyUsd: WHOLE, availableDailyUsd: WHOLE };
+  assert.equal(marketTarget(link, [whole]).whole, true);
+  assert.equal(marketTarget(link, [whole]).linked, whole);
+  for (const action of ["buy", "trial"]) {
+    link.set("intent", action);
+    assert.equal(takeIntent(link), null);
+  }
+});

@@ -417,6 +417,8 @@ Client 有心跳但控制台打不开时，通知服务复用市场的判断，�
 
 通知服务每分钟检查手动授权，使用权限稳定 5 分钟后按用户合并开通或停用提醒，只通知已验证的正常账号。手动授权的额度提醒按周期和上限去重，通过 `object_kind=share_access` 与月租区分，每个渠道发送前重新核对授权和用量。
 
+通知服务每 10 分钟用 `client_first_call` 查找近 30 天成功调用至少 3 次、没有其他授权或租用历史的已验证非主人账号，主人查询免费使用人数时也沿用这套判断。关闭免费开放后，状态稳定满 1 小时才合并提醒，有可买的按天出租时发 `share_free_listed`，否则只对近 14 天用过且未收到过出租提醒的人发 `share_free_ended`，每人每份 Share 每种提醒 30 天内最多一次，发送前逐渠道复核。
+
 平台钱包的充值、扣款、余额、Provider 供应商收入不进入公开聊天室,只写入私有的 `market_notification_outbox`(站内通知、邮件与 Telegram)。收款资料与付款凭证随旧商家直付一起退役，baseline 中的 `chat_public_payment_assets` 表不再被写入。后端禁止 API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥、SSH/lease 凭据和带凭据 query/fragment 的 URL 进入 outbox，前端渲染前再次过滤。系统消息不创建 `chat_email_events`,只有真人访客消息可触发 Owner 聊天提醒邮件。
 
 ---

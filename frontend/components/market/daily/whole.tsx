@@ -72,7 +72,7 @@ export function PriceField({ prefix, price, capacity }: { prefix: string; price:
           $
           <input
             id={prefix + "-price"}
-            className={cn(field, "h-10 w-28 text-base tabular-nums")}
+            className={cn(field, "w-28 text-base tabular-nums")}
             inputMode="decimal"
             autoComplete="off"
             aria-invalid={!!text && rate === null}

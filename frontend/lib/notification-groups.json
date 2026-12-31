@@ -32,7 +32,7 @@
     "id": "subscriptions",
     "bell": true,
     "kinds": [
-      "share_access_granted", "share_access_ended",
+      "share_access_granted", "share_access_ended", "share_free_ended", "share_free_listed",
       "share_daily_failed", "share_daily_renewal", "share_daily_paused", "share_daily_ended",
       "share_daily_declined", "share_daily_exit_available", "share_pool_reached",
       "share_pool_bound", "share_pool_failed"

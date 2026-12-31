@@ -1043,7 +1043,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "topup_credited_received", "topup_refunded", "topup_duplicate_payment",
   "topup_credited", "topup_closed_unpaid", "topup_review_required", "topup_payment_not_found", "topup_reversed",
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
-  "share_access_granted", "share_access_ended",
+  "share_access_granted", "share_access_ended", "share_free_ended", "share_free_listed",
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",
   "client_console_down", "client_console_back",
