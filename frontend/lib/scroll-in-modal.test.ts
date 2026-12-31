@@ -47,6 +47,8 @@ test("does nothing when the heading has no modal body", () => {
 });
 
 test("the share edit dialog avoids scrolling ancestor containers", () => {
-  const source = readFileSync(new URL("../components/dashboard/share-edit-dialog.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /scrollIntoView/);
+  for (const file of ["share-edit-dialog.tsx", "share-edit/share-recent-errors-panel.tsx"]) {
+    const source = readFileSync(new URL(`../components/dashboard/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /scrollIntoView/, file);
+  }
 });
