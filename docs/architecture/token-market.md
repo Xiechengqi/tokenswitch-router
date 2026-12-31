@@ -48,7 +48,7 @@ npm --prefix frontend run test:token-market
 
 迁移 0191 把每个供应商的接收规则从「API 加模型策略」改成 API 列表（`{"codex_oauth":["responses","chat"]}`）。原来的仅固定、仅透传都转为接收该 API，因此原先被挡住的 Share 会恢复匹配。
 
-1. 在「管理 → 设置」为供应商勾选接收的买家 API。模型默认跟随供应商，也可单独选择其中一部分。模型策略不是站点设置：固定模型的 Share 只匹配逐字相同的模型，透传的 Share 匹配过滤器允许的全部商品（`supply::allowed`）。界面按供应商编辑商品，状态与计价模型由各供应商共用，折扣和 API 各自保存。关闭最后一个 API 会暂停对应交易，价格记录保留。
+1. 在「管理 → 设置」添加供应商时，默认勾选它支持的全部 API，站长可以取消勾选。已保存的设置保持原样。供应商行下方会列出未开放的 API 和受影响的工具。点「全部开放」只更新草稿，查看改动并保存后生效。模型默认跟随供应商，单独选过 API 的模型保留原选择。固定模型的 Share 只匹配逐字相同的模型，透传的 Share 匹配过滤器允许的全部商品（`supply::allowed`）。界面按供应商编辑商品，状态与计价模型由各供应商共用，折扣和 API 各自保存。关闭最后一个 API 会暂停对应交易，价格记录保留。
 2. `POST /v1/admin/token-market/preview` 按来源、模型和 API 计算增减与可用池。`PUT /v1/admin/token-market/settings` 保存设置和核验草稿。除单独开关市场外，必须携带对应预览的 `priceStamp`。已开放来源失去最后一个 API 时还需要显式传入 `confirmPause: true`。发布新组合不会替任何卖家授权。不同 API 的可用池可能重合，不可相加。
 3. 自定义来源只通过 `router_verified` 出售，在设置的「自定义来源」单独管理，不出现在供应商选择器。`GET /v1/admin/token-market/verifications` 按 Share 返回最近一次核验及挂售状态，失效后保留 30 天便于续期。核验时输入准确 Share ID 或本站 Share 卡片链接，按 ID 查询 `GET /v1/admin/token-market/verifications/{id}`，核对已安装的驱动、API、模型、许可和证据。尚未定价的模型可在同一草稿中填写折扣。首次核验和续期默认从今天起 30 天，最长 90 天。核验依据、内部备注和站长身份不进入卖家接口或通知。首次核验生效后仍需卖家挂售。撤销、核验到期，以及 Share、安装、所有者、容量池、上游或模型映射变化会使核验失效，重新授权不能恢复旧核验。授权到期、下架和重新挂售不影响核验。Client 升级、代理和过滤设置不改变来源身份。
 
@@ -64,6 +64,8 @@ Share Owner 进入「Token 市场 → 挂售」核对来源、API、精确模型
 到手价已扣除服务费。买家按 1 折付费，服务费为 10% 时，卖家到手 0.9 折，英文显示 `9% of list`。各模型到手价相同只显示一次，有差异时合并为 `0.9–1.8 折`（`9–18% of list`）。跨过原价时分别写出两端，如 `9 折至溢价 25%`。
 
 卖家可以勾选部分商品。默认范围只覆盖本次明确确认的组合。选中跟随后，同一安装、账号池、供应商、绑定和 API 后续符合条件的模型才可自动参与。新 API 始终需要另行确认。所有选择共用同一份 Token 或美元等值额度、并发、周期、期限和接单时段。额度单位切换仍需要已有账本的转换或初始化凭据。
+
+站长补开 API 后，已在同一供应商挂售该模型、且能接这个 API 的 Share 会在卖家自己的路由行提示。点「一起接」打开「挂售设置」，只预勾提示里的新增项。卖家确认并由 Client 应用后才接单。需要重新确认或续期时优先显示处理提示。`me/supply` 的 `schedules[shareId].declined` 按 `[API, 模型 ID]` 记录卖家确认范围时没勾选的可接项，这些项不再提示。只改额度或时段时保留原范围。
 
 每份挂售可单独选择「允许新买家免费试用」。新挂售表单默认打开，已有挂售升级后关闭。卖家承担原价，每个新买家全市场共用 $0.10，同一卖家所有 Share 每个 UTC 日共用 $1。按请求开始日计算，已送出加在途估价达到上限就停接试用，次日恢复。每笔在途预估至少 $0.10，最后一笔结算可能超过上限。付费派单不受影响。挂售和路由表显示该账号今天已送出的原价。
 
@@ -231,7 +233,9 @@ Messages、Responses 和 Chat 的余额错误仍为 402 `token_market_balance_lo
 
 ### API Key
 
-所有 Key 共用 `https://token.<Router 域名>`，路径带不带 `/v1` 都可以。每个账号最多 20 个。在「Token 市场 → API Key」点击「查看」可再次查看、隐藏和复制完整 Key，无需重复登录。复制按钮始终复制完整值。同一弹窗按 Claude Code、Codex、Gemini CLI、curl 给出接入命令，只列所选模型支持的工具，默认选当前有供给的一个。屏幕上隐去 Key，复制的命令带完整 Key。Codex 的 Key 只写入环境变量，不写进 `config.toml`。模型广场「接入」页的命令相同，Key 处为占位符。完整 Key 可以从钱包扣款，请妥善保管。
+所有 Key 共用 `https://token.<Router 域名>`，路径带不带 `/v1` 都可以。每个账号最多 20 个。在「Token 市场 → API Key」点击「查看」可再次查看、隐藏和复制完整 Key，无需重复登录。复制按钮始终复制完整值。屏幕上隐去 Key，复制的命令带完整 Key。Codex 的 Key 只写入环境变量，不写进 `config.toml`。模型广场「接入」页的命令相同，Key 处为占位符。完整 Key 可以从钱包扣款，请妥善保管。
+
+模型抽屉和 Key 弹窗都显示 Claude Code（Messages）、Codex（Responses）、curl 和「其他工具」，支持 Gemini 时才显示 Gemini CLI。默认优先选有供给的入口。所选模型不支持 Claude Code 或 Codex 时，点开会说明原因，并列出最多三个当前能接单的模型，点击即可切换。Key 弹窗只列符合该 Key 范围和限价的模型。未开放 Chat Completions 时，「其他工具」会提示多数聊天软件需要这个 API。
 
 迁移 0180 保留已有 Key 的 ID、认证摘要、额度、状态和历史订单。旧版只保存摘要，升级后首次使用原 Key 通过市场认证时，Router 会补存加密副本。可用下方的 `GET /v1/models` 完成，无需发出付费请求。未补存且已丢失原文的 Key 可在「管理」中换新，并更新调用方配置。
 
@@ -331,7 +335,8 @@ curl -iN "$MARKET_BASE/responses" \
 | 查验限流 | 429 `api_key_attempts_limited` 表示同一地址尝试过多不同的无效密钥。按 `Retry-After: 3` 重试。重复同一错误密钥在 60 秒缓存期内仍返回 401，近期成功的密钥照常查验 |
 | 联网搜索 | 试用强制搜索返回 402。普通请求不支持搜索时返回 400 `token_market_search_unavailable`。只为搜索的请求在建单前被拒绝，不冻结、不收费、不计入缺货。Key 未开启时附设置链接。没有卖家开放或没有单价时指出模型。能搜的账号全忙时仍排队，超时返回 503 |
 | 续接搜索 | 400 `token_market_search_paused`。Messages 最后一条 assistant 消息有未完成的搜索，请重新发送完整问题 |
-| 准入失败 | 400 `model_not_found` 表示该入口不销售所请求的模型，调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限 |
+| 400 `api_not_supported` | 模型在售，但站点没为它开放请求的 API。按 `Accept-Language` 返回中文或英文（默认），列出当前 Key 授权范围内已开放的 API 和完整地址，不看卖家是否在线。OpenAI 和 Messages 的 `error.type` 为 `invalid_request_error`。Share 按量续用保留原提示 |
+| 准入失败 | 400 `model_not_found` 表示模型未在售，或请求的 API 未开放且当前 Key 看不到其他入口。调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 余额不足或 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限 |
 | 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家。未建单且只有范围外的供应商能按请求条件提供同型号、同接口时，返回 `supplier_scope`，`details.allowed` 和 `details.available` 各列出最多 3 个供应商 ID。提示买家修改 Key 或更换试用供应商，不自动切换。后两种情况有明确冷却时间时均返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
 

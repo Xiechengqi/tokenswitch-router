@@ -1,7 +1,7 @@
 import catalog from "@/lib/generated/token-market-suppliers.json";
 import presentation from "@/lib/generated/provider-marks.json";
-import { apiIds, apiNames } from "./endpoints";
-import type { Words } from "./common";
+import { apiIds, apiList, apiNames } from "./endpoints";
+import type { Api, Words } from "./common";
 import type { Config } from "./settings-draft";
 
 // Display historical orders and Key scopes without making old IDs selectable.
@@ -42,6 +42,34 @@ type Catalog = Pick<Config, "providerTypes" | "apiCapabilities" | "apiBlocks" | 
 
 export function supplierApis(config: Catalog, id: string) {
   return config.apiBlocks?.[id] ? [] : apiIds.filter((api) => config.apiCapabilities?.[id]?.includes(api));
+}
+
+export function supplierApiDraft(config: Catalog & Pick<Config, "apiRules">, id: string) {
+  const max = supplierApis(config, id);
+  const selected = Object.hasOwn(config.suppliers, id) ? config.apiRules[id] ?? [] : max;
+  return {
+    max,
+    selected,
+    missing: max.filter((api) => !selected.includes(api)),
+    enableAll: { apiRules: { ...config.apiRules, [id]: max } },
+  };
+}
+
+export const apiApps = (w: Words) => ({
+  responses: "Codex",
+  messages: "Claude Code",
+  chat: w("多数聊天软件", "most chat apps"),
+  gemini: "Gemini CLI",
+});
+
+export function apiGap(missing: Api[], w: Words) {
+  const names = apiList(missing, w);
+  const apps = apiApps(w);
+  const tools = new Intl.ListFormat(w("zh-CN", "en")).format(missing.map((id) => apps[id]));
+  return w(
+    `还没开放 ${names}，${tools}用不了。`.replace(/([a-z])([和用])/gi, "$1 $2"),
+    `${names} ${missing.length === 1 ? "is" : "are"} off, so ${tools} can't use it.`,
+  );
 }
 
 export function canLinkModel(config: Catalog, id: string) {

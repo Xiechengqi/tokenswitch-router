@@ -32,6 +32,7 @@ export type Schedule = {
   /** Why the last confirmed listing ended, when the seller did not end it. */
   ended?: { reason: string; atMs: number } | null;
   listedScope?: { api: import("./common").Api; model: string; supplier: string; follow: boolean }[];
+  declined?: [import("./common").Api, string][];
   scheduleRevision: number;
   plan: Plan | null;
   previousPlan?: Plan | null;

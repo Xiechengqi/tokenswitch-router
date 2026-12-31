@@ -142,6 +142,60 @@ pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
     Ok(())
 }
 
+/// Suggest only published endpoints within the caller's scope. Supply may change
+/// between requests and has no bearing on which APIs the market accepts.
+fn model_error(
+    config: &crate::config::Config,
+    request: &request::Request,
+    visible: Option<supply::Product>,
+    zh: bool,
+) -> AppError {
+    let model = &request.model;
+    let base = config.tunnel_url("token");
+    let alternatives = visible
+        .iter()
+        .flat_map(|p| p.variants())
+        .map(|p| {
+            let url = format!("{base}{}", p.api.path(model, request.stream));
+            let name = p.api.name();
+            if zh {
+                format!("{name}（{url}）")
+            } else {
+                format!("{name} ({url})")
+            }
+        })
+        .collect::<Vec<_>>();
+    if alternatives.is_empty() {
+        let name: String = model
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(80)
+            .collect();
+        let url = KeySite::Market.url(config);
+        return AppError::coded_bad_request(
+            "model_not_found",
+            format!(
+                "The model \"{name}\" is not sold on the Token Market. See the available models at {url}"
+            ),
+            json!({}),
+        );
+    }
+    let api = request.api.name();
+    let message = if zh {
+        format!(
+            "{model} 在这里还不支持 {api}，请改用 {}。",
+            alternatives.join("、")
+        )
+    } else {
+        format!(
+            "{model} doesn't accept {api} here yet. Use {}.",
+            alternatives.join(" or ")
+        )
+    };
+    AppError::coded_bad_request("api_not_supported", message, json!({}))
+}
+
 fn inference_error(config: &crate::config::Config, path: &str, error: AppError) -> Response {
     // A secret can stop matching during upload or before a replacement attempt.
     if matches!(error, AppError::Unauthorized(_)) {
@@ -802,18 +856,18 @@ async fn execute(
                     }
                     return Err(search::unavailable(&model, Some(&edit_key()), zh));
                 }
-                let product = supply::products(c)?
+                let configured = supply::products(c)?
                     .into_iter()
-                    .find(|p| p.model == model && p.enabled)
+                    .find(|p| p.model == model && p.enabled);
+                let product = configured
+                    .as_ref()
                     .and_then(|p| p.variant(api))
                     .ok_or_else(|| {
-                        let name: String = model.trim().chars().filter(|ch| !ch.is_control()).take(80).collect();
-                        let url = KeySite::Market.url(&state.config);
-                        AppError::coded_bad_request(
-                            "model_not_found",
-                            format!("The model \"{name}\" is not sold on the Token Market. See the available models at {url}"),
-                            json!({}),
-                        )
+                        let key_scope = rules.as_ref().and_then(|r| r.scope.as_ref());
+                        let visible = configured
+                            .and_then(|p| keys::Scope::narrow(allowed.as_ref(), p))
+                            .and_then(|p| keys::Scope::narrow(key_scope, p));
+                        model_error(&state.config, &request, visible, zh)
                     })?;
                 known.set(true);
                 let secret: String = c.query_row(
@@ -3128,6 +3182,119 @@ pub(crate) mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_market_api_lists_only_visible_endpoints_even_without_sellers() {
+        let state = market_state();
+        let (id, key) = issue(&state).await;
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                r#"UPDATE token_market_settings SET enabled=1;
+               INSERT INTO token_market_products VALUES
+                 ('gpt-6.1-sol','gpt-6.3-astra',1,'{"codex_oauth":null,"muse_oauth":null}',1),
+                 ('off','gpt-6.3-astra',0,'{"codex_oauth":null}',1),
+                 ('empty','gpt-6.3-astra',1,'{"codex_oauth":null}',1);
+               INSERT INTO token_market_api_rules VALUES
+                 ('','{"codex_oauth":["responses","messages","chat"],"muse_oauth":["gemini"]}'),
+                 ('gpt-6.1-sol','{"codex_oauth":["responses"]}'),
+                 ('empty','{"codex_oauth":[]}');"#,
+            )
+            .unwrap();
+        let call = |api: Api, model: &str, language: &str| {
+            let body =
+                json!({"model":model,"messages":[{"role":"user","content":"hi"}],"max_tokens":16});
+            let req = Request::builder()
+                .uri(api.path(model, false))
+                .method("POST")
+                .header("x-api-key", &key)
+                .header(header::ACCEPT_LANGUAGE, language)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            handle(state.clone(), req)
+        };
+        let model = "gpt-6.1-sol";
+        let responses = "http://token.router.test/v1/responses";
+        let gemini = "http://token.router.test/v1beta/models/gpt-6.1-sol:generateContent";
+        for (api, name) in [(Api::Chat, "Chat Completions"), (Api::Messages, "Messages")] {
+            for (lang, expected) in [
+                (
+                    "zh-CN,en",
+                    format!(
+                        "{model} 在这里还不支持 {name}，请改用 Responses（{responses}）、Gemini（{gemini}）。"
+                    ),
+                ),
+                (
+                    "en",
+                    format!(
+                        "{model} doesn't accept {name} here yet. Use Responses ({responses}) or Gemini ({gemini})."
+                    ),
+                ),
+            ] {
+                let response = call(api, model, lang).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = payload(response).await;
+                assert_eq!(body["code"], "api_not_supported");
+                assert_eq!(body["error"]["code"], "api_not_supported");
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert_eq!(body["message"], expected);
+                assert_eq!(body["error"]["message"], expected);
+                if api == Api::Messages {
+                    assert_eq!(body["type"], "error");
+                } else {
+                    assert_eq!(body["error"].get("param"), Some(&Value::Null));
+                }
+            }
+        }
+        for missing in ["off", "empty", "unknown"] {
+            let body = payload(call(Api::Chat, missing, "en").await).await;
+            assert_eq!(body["code"], "model_not_found");
+        }
+        for (scope, allowed) in [
+            (json!({"codex_oauth":[model]}), true),
+            (json!({"codex_oauth":["other"]}), false),
+            (json!({"other":null}), false),
+        ] {
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE token_market_keys SET scope_json=?1 WHERE id=?2",
+                    params![scope.to_string(), id],
+                )
+                .unwrap();
+            let body = payload(call(Api::Chat, model, "en").await).await;
+            if allowed {
+                assert_eq!(
+                    body["message"],
+                    format!(
+                        "{model} doesn't accept Chat Completions here yet. Use Responses ({responses})."
+                    )
+                );
+            } else {
+                assert_eq!(body["code"], "model_not_found");
+                assert!(!body.to_string().contains("token.router.test"));
+            }
+        }
+        let denied = Request::builder()
+            .uri("/v1/responses")
+            .method("POST")
+            .header("x-api-key", &key)
+            .body(Body::from(json!({"model":model,"input":"hi"}).to_string()))
+            .unwrap();
+        let response = handle(state.clone(), denied).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            payload(response).await["code"],
+            "token_market_model_not_allowed"
+        );
+        let _ = std::fs::remove_file(&state.config.database.path);
     }
 
     #[tokio::test]

@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apiOf, firstApi, marketSearchText, pasteSteps, policyModels, setupSteps, toolOf, toolsFor } from "./setup";
+import { apiOf, firstApi, marketSearchText, marketToolsFor, pasteSteps, policyModels, setupSteps, toolOf, toolsFor } from "./setup";
 
 const target = { baseUrl: "https://token.example.org", model: "m-1", key: "tm_live_x", api: "messages" as const };
+
+test("Token Market keeps Claude Code and Codex visible and only shows Gemini CLI where supported", () => {
+  const tools = ["claude", "codex", "curl", "other"];
+  assert.deepEqual(marketToolsFor(["chat"]), tools);
+  assert.deepEqual(marketToolsFor(["responses"]), tools);
+  assert.deepEqual(marketToolsFor(["messages"]), tools);
+  assert.deepEqual(marketToolsFor(["messages", "responses", "gemini"]), ["claude", "codex", "gemini", "curl", "other"]);
+});
 
 test("only offers the tools these APIs can serve", () => {
   assert.deepEqual(toolsFor(["chat"]), ["curl", "other"]);

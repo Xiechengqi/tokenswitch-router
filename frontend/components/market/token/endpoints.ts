@@ -1,4 +1,4 @@
-import type { Api, Model } from "./common";
+import type { Api, Model, Words } from "./common";
 import type { ShareProviderModelPolicy } from "../../../lib/types";
 
 // Accept the location produced by shareCardUrl, never an external lookup
@@ -24,6 +24,10 @@ export function serves(policy: ShareProviderModelPolicy | undefined, model: stri
 
 export const apiNames = { responses: "Responses", messages: "Messages", chat: "Chat Completions", gemini: "Gemini" };
 export const apiIds = Object.keys(apiNames) as Api[];
+export function apiList(apis: Api[], w: Words) {
+  const names = apis.map((api) => apiNames[api]);
+  return w(names.join("、"), new Intl.ListFormat("en").format(names));
+}
 
 // Pool counts and the price quote always describe the same endpoint. Two
 // endpoints may share a physical account, so never add their capacities.

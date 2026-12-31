@@ -3,11 +3,14 @@ import test from "node:test";
 import presentation from "@/lib/generated/provider-presentation.json";
 import catalog from "@/lib/generated/token-market-suppliers.json";
 import {
+  apiApps,
+  apiGap,
   canLinkModel,
   providerName,
   supplierChoices,
   supplierIcon,
   supplierApis,
+  supplierApiDraft,
   unavailableReason,
 } from "./suppliers";
 import type { Api } from "./common";
@@ -25,6 +28,39 @@ const config = {
   apiBlocks: { muse_web: "no_token_receipt" },
   suppliers: {},
 };
+
+test("new suppliers start with all supported APIs, saved choices and model overrides stay explicit", () => {
+  const draft = { ...config, apiRules: {} };
+  const all = ["responses", "messages", "chat"];
+  assert.deepEqual(supplierApiDraft(draft, "codex_oauth").selected, all);
+  assert.deepEqual(supplierApiDraft(draft, "muse_web").selected, []);
+  const saved = {
+    ...draft,
+    suppliers: { codex_oauth: 100000, devin_oauth: 200000 },
+    apiRules: { codex_oauth: ["responses"], devin_oauth: [] } as Record<string, Api[]>,
+    products: [{ model: "m", apiRules: { codex_oauth: ["responses"] } }],
+  };
+  const { selected, missing, enableAll } = supplierApiDraft(saved, "codex_oauth");
+  assert.deepEqual(selected, ["responses"]);
+  assert.deepEqual(missing, ["messages", "chat"]);
+  assert.deepEqual(supplierApiDraft(saved, "devin_oauth").selected, []);
+  const next = { ...saved, ...enableAll };
+  assert.deepEqual(next.apiRules, { codex_oauth: all, devin_oauth: [] });
+  assert.deepEqual(supplierApiDraft(next, "codex_oauth").missing, []);
+  assert.deepEqual(next.products[0].apiRules.codex_oauth, ["responses"]);
+  assert.deepEqual(saved.apiRules.codex_oauth, ["responses"]);
+});
+
+test("API gaps mention exactly the affected tools", () => {
+  assert.equal(apiGap(["messages"], zh), "还没开放 Messages，Claude Code 用不了。");
+  assert.equal(apiGap(["chat"], zh), "还没开放 Chat Completions，多数聊天软件用不了。");
+  assert.equal(apiGap(["gemini"], zh), "还没开放 Gemini，Gemini CLI 用不了。");
+  assert.equal(apiGap(["responses"], en), "Responses is off, so Codex can't use it.");
+  assert.equal(apiGap(["messages", "chat"], en),
+    "Messages and Chat Completions are off, so Claude Code and most chat apps can't use it.");
+  assert.equal(apiGap(["messages", "chat"], zh), "还没开放 Messages、Chat Completions，Claude Code 和多数聊天软件用不了。");
+  assert.equal(apiApps(en).gemini, "Gemini CLI");
+});
 
 test("every creatable Client family appears once with its own logo and a distinct name", () => {
   const retired = new Set([

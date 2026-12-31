@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Model } from "./common";
-import { modelGroups, offerStatus, readyPercent } from "./model-groups";
+import { modelGroups, offerStatus, readyPercent, setupAlternatives } from "./model-groups";
 import type { UsageView } from "./usage-view";
 
 const offer = (supplier: string, model: string, ppm: number, rest: Partial<Model> = {}) =>
@@ -18,6 +18,20 @@ const offer = (supplier: string, model: string, ppm: number, rest: Partial<Model
     busyMinutes: 0,
     ...rest,
   }) as Model;
+
+test("setup alternatives use the requested API and show at most three distinct ready models", () => {
+  const rows = [
+    offer("a", "unavailable", 1, { api: "messages", available: 0 }),
+    offer("a", "unpriced", 1, { api: "messages", quote: undefined }),
+    offer("a", "other", 1, { api: "chat" }),
+    offer("b", "one", 300000, { api: "messages" }),
+    ...["one", "two", "three", "four"].map((name) => offer("a", name, 100000, { api: "messages" })),
+  ];
+  assert.deepEqual(setupAlternatives(rows, true, "messages").map((m) => [m.model, m.supplier]),
+    [["one", "a"], ["two", "a"], ["three", "a"]]);
+  assert.deepEqual(setupAlternatives(rows, true, "responses"), []);
+  assert.deepEqual(setupAlternatives(rows, false, "messages"), []);
+});
 
 test("a model is listed once, led by the cheapest supplier that can serve now", () => {
   const groups = modelGroups(

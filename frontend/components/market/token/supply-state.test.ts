@@ -4,7 +4,7 @@ import test from "node:test";
 import type { Supply, Words } from "./common";
 import type { Schedule } from "./schedule";
 import {
-  availableText, busyHint, byAvailableRequests, byRequests, demandDetail, isListed, lead, listingHint,
+  availableText, busyHint, byAvailableRequests, byRequests, demandDetail, extraApiOffers, isListed, lead, listingHint,
   listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, renewalPrompt, supplyGroups, supplyState, targetId,
 } from "./supply-state";
 
@@ -74,6 +74,32 @@ const listed = (demand: Partial<NonNullable<Schedule["demand"]>> = {}, dailyList
 const hint = (w: Words, s: Supply, others: Supply[] = []) =>
   listingHint(w, s, [s, ...others], supplyState(w, s.reason, s).fix, true);
 const topLower = { supplier: "openai", coefficientPpm: 50000, requests: 100 };
+
+test("listing settings add only new APIs for the same supplier and model", () => {
+  const schedule = { confirmed: true, declined: [["chat", "other"]] } as Schedule;
+  const chat = { ...offer("m", 10), schedule };
+  const messages = { ...chat, api: "messages" as const };
+  const sold = { ...chat, api: "responses" as const, selected: true, follow: true, reason: "ready" };
+  const rows = [sold, messages, chat, { ...chat, supplier: "other" }, { ...chat, model: "different" }];
+  const extra = extraApiOffers(rows);
+  assert.deepEqual(extra, [messages, chat]);
+  const initial = [targetId(sold)];
+  const chosen = [...initial, ...extra.map(targetId)];
+  const { choices, changed } = listingSelection(rows, initial, chosen, ["responses"]);
+  assert.equal(changed, true);
+  assert.deepEqual(choices.map((r) => [r.api, r.follow]), [["responses", true], ["messages", false], ["chat", false]]);
+  assert.deepEqual(extraApiOffers([sold, { ...chat, selected: true }]), [], "already authorized");
+  assert.deepEqual(extraApiOffers([sold]), [], "API not published");
+  assert.deepEqual(extraApiOffers([sold, { ...chat, eligible: false }]), [], "unsupported by Share");
+  assert.deepEqual(extraApiOffers([sold, { ...chat, quote: undefined }]), [], "no live quote");
+  assert.deepEqual(extraApiOffers([sold, { ...chat, needsConsent: true }]), [], "reconfirmation first");
+  assert.deepEqual(extraApiOffers([sold, { ...chat, schedule: { ...schedule, confirmed: false } }]), []);
+  const declined = { ...chat, schedule: { ...schedule, declined: [["chat", "m"]] } as Schedule };
+  assert.deepEqual(extraApiOffers([sold, messages, declined]), [messages]);
+  assert.deepEqual(extraApiOffers([sold, { ...declined, follow: true }]), []);
+  const quiet = listed({ requests: 0 });
+  assert.deepEqual(hint(en, quiet, [declined]), hint(en, quiet));
+});
 
 test("a partial first day uses the selected APIs' week, without a zero-day share", () => {
   const s = { ...listed({ days: 0, requests: 0, mine: 0, same: 0 }), requests7d: 200 };
