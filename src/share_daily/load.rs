@@ -8,12 +8,15 @@ const TODAY: usize = WEEK_DAYS as usize;
 pub(super) struct Week {
     paid: [bool; TODAY + 1],
     used: [i128; TODAY + 1],
+    /// A buyer had quota that day, but no statement of it came.
+    unread: [bool; TODAY + 1],
 }
 
 impl Week {
-    fn add(&mut self, day: usize, paid: bool, used: i128) {
+    fn add(&mut self, day: usize, paid: bool, used: Option<i128>) {
         self.paid[day] |= paid;
-        self.used[day] = self.used[day].saturating_add(used);
+        self.used[day] = self.used[day].saturating_add(used.unwrap_or(0));
+        self.unread[day] |= paid && used.is_none();
     }
 
     fn completed(&self) -> impl DoubleEndedIterator<Item = i128> + '_ {
@@ -131,7 +134,7 @@ impl Snapshot {
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, bool>(4)?,
-                used.and_then(|v| v.parse().ok()).unwrap_or(0),
+                used.and_then(|v| v.parse().ok()),
             ))
         })? {
             let (id, offer, sub, day, paid, used) = row?;
@@ -155,6 +158,18 @@ impl Snapshot {
                 .add(index, paid, used);
         }
         Ok(snapshot)
+    }
+
+    /// Dollars a day promised or on offer on one account, and what its buyers
+    /// used on each of the seven complete days, oldest first. A day some
+    /// statement is missing for has no figure.
+    pub(super) fn promised(&self, account: &str) -> (i64, [Option<i128>; TODAY]) {
+        let Some(account) = self.accounts.get(account) else {
+            return (0, [Some(0); TODAY]);
+        };
+        let week = &account.week;
+        let bought = std::array::from_fn(|day| (!week.unread[day]).then_some(week.used[day]));
+        (account.committed, bought)
     }
 
     pub(super) fn view(

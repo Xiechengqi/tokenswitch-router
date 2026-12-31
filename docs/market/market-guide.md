@@ -9,6 +9,7 @@
   - 「每天都用 AI 写代码」→ `/share-market/`
   - 「已有订阅，想要一台固定的机器」→ `/client-market/`
 - 三张卡下方的「有闲置账号或机器？挂出来卖」随指引收起。按量卖 Token、按天卖额度、出租 Client 分别进入 `/token-market/?view=selling`、`/share-market/?view=selling`、`/client-market/?view=selling`。
+- 登录用户有闲着的账号时，这句话换成「你有 2 个账号每天约闲着 $520 额度，没用完就作废。」，「按天卖额度」链接到最闲的 Share（`/share-market/?view=selling&focus=<Share ID>`）。数字来自 `GET /v1/share-daily/me/spare`，算法见[每天约闲着多少](../share-market/daily-quota.md#每天约闲着多少)。游客、没有闲置账号、请求失败时保持原句。指引收起时不请求。
 - 卡片实时数字来自 `GET /v1/market-guide`。市场关闭、接口部分失败时没有数字和报错；市场开着但没有可买库存时写「暂时没货，可设提醒」。三张卡不是 `aria-live` 区域，避免 30 秒刷新反复播报。
 - Token 与 Share 都开放、并且至少一个产品在任一额度有 Share 价格时，对比区出现。首次请求未返回前显示同区域骨架；请求失败或返回后没有可比产品时骨架收起。
 - 产品顺序固定为 ChatGPT、Claude、Gemini、Grok。产品按钮列出所有任一额度可比较的产品；只有一个产品时按钮隐藏，标题写成「ChatGPT：哪个更划算」/「ChatGPT: which is cheaper」。多个产品时标题仍是「哪个更划算」。

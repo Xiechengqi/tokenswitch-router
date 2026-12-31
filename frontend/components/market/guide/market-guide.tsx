@@ -5,10 +5,13 @@ import Link from "next/link";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Button } from "@heroui/react";
 import { ArrowRight, ChevronDown, Minus, Plus } from "lucide-react";
-import { choice, chosen, other, Tag } from "@/components/market/daily/common";
+import { useAuth } from "@/components/auth/auth-provider";
+import { choice, chosen, other, Tag, useDaily } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
 import { priceBadge } from "@/components/market/token/pricing";
+import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
+import { useLoginContextKey } from "@/lib/use-login-context";
 import { cn } from "@/lib/utils";
 import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily, type MarketGuideResponse } from "./compare";
 
@@ -165,9 +168,29 @@ function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: n
   );
 }
 
+/** An owner with unused accounts sees how much; everyone else the general line.
+ * `ready` is false until it is known that the guide is not collapsed. */
+function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell: string }[]; ready: boolean }) {
+  const w = useWords();
+  const { session } = useAuth();
+  const idle = idleAccounts(useDaily<SpareSum>(ready && session?.authenticated ? "me/spare" : null, 0, 300_000).data, w);
+  return (
+    <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
+      <span className="min-w-0 tabular-nums">{idle?.text ?? w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
+      {cards.map((card) => (
+        <Link key={card.key} href={(card.key === "share" && idle?.href) || card.href + "?view=selling"}
+          className={cn("inline-flex h-9 items-center rounded font-medium text-accent hover:underline", cardFocus)}>
+          {card.sell}
+        </Link>
+      ))}
+    </p>
+  );
+}
+
 export function MarketGuide() {
   const { t } = useLocaleText();
   const w = useWords();
+  const actor = useLoginContextKey();
   const { data: guide, settled } = useMarketGuide();
   const [collapsed, setCollapsed] = React.useState(false);
   const [hydrated, setHydrated] = React.useState(false);
@@ -321,15 +344,7 @@ export function MarketGuide() {
           ))}
         </div>
 
-        <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
-          <span>{w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
-          {cards.map((card) => (
-            <Link key={card.key} href={card.href + "?view=selling"}
-              className={cn("inline-flex h-9 items-center rounded font-medium text-accent hover:underline", cardFocus)}>
-              {card.sell}
-            </Link>
-          ))}
-        </p>
+        <SellLinks key={actor} cards={cards} ready={hydrated} />
 
         {compareOpen && selected && comparison ? (
           <section aria-label={compareTitle} className="grid min-w-0 gap-3 rounded-xl border border-border bg-white p-4 shadow-sm">

@@ -39,6 +39,8 @@ const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 /// The longest one comes last.
 const WINDOWS: [i64; 2] = [7, 30];
+/// Complete UTC days kept one by one, for what an account leaves unused.
+pub(crate) const DAYS_KEPT: i64 = 7;
 /// A provider's percentage is only a fair yardstick while it is recent.
 const MEASURED_FOR_MS: i64 = 3 * DAY * 1000;
 
@@ -54,6 +56,9 @@ struct Spend {
 pub(crate) struct ShareSpend {
     as_of: i64,
     providers: BTreeMap<String, [Spend; 2]>,
+    /// The same requests by UTC day, whatever Provider served them. Only the
+    /// last [`DAYS_KEPT`] days and today.
+    days: BTreeMap<i64, Spend>,
 }
 
 /// The latest figures, kept in memory: a dashboard load only looks them up.
@@ -90,6 +95,41 @@ impl Book {
             budgets: Arc::new(budgets),
             shares: Arc::new(shares),
         };
+    }
+
+    /// The first UTC day whose requests were all counted, once the first run
+    /// is through.
+    pub(crate) fn first_full_day(&self) -> Option<i64> {
+        let book = self.read();
+        book.ready.then(|| (book.since + DAY - 1).div_euclid(DAY))
+    }
+
+    /// `days` holds Share, UTC day, micros and whether some use has no price.
+    #[cfg(test)]
+    pub(crate) fn counted(first_full_day: i64, days: &[(&str, i64, i128, bool)]) -> Self {
+        let mut shares = HashMap::<String, ShareSpend>::new();
+        for &(share, day, micros, partial) in days {
+            let spend = shares.entry(share.into()).or_default().days.entry(day);
+            *spend.or_default() = Spend {
+                micros,
+                partial,
+                ..Default::default()
+            };
+        }
+        let book = Self::default();
+        let shares = shares.into_iter().map(|(id, s)| (id, Arc::new(s)));
+        book.publish(shares.collect(), Budgets::default(), first_full_day * DAY);
+        book
+    }
+
+    /// List-price micros one Share used on a recent UTC day, and whether
+    /// something without a price comes on top.
+    pub(crate) fn on_day(&self, share_id: &str, day: i64) -> (i128, bool) {
+        self.read()
+            .shares
+            .get(share_id)
+            .and_then(|share| share.days.get(&day))
+            .map_or((0, false), |spend| (spend.micros, spend.partial))
     }
 
     /// The subscriptions behind one Share. The caller decides who may see it.

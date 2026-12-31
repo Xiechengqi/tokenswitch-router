@@ -80,6 +80,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/share-daily/me/pools/:id/cancel", post(pool_cancel))
         .route("/v1/share-daily/me/pools/:id/bind", post(pool_bind))
         .route("/v1/share-daily/me/candidates", get(candidates))
+        .route(
+            "/v1/share-daily/me/spare",
+            get(spare).layer(axum::middleware::map_response(private)),
+        )
         .route("/v1/share-daily/me/offers", get(selling).post(create))
         .route(
             "/v1/share-daily/me/offers/:id",
@@ -622,13 +626,26 @@ fn priced(
 }
 
 async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
-    let who = session(&state, &headers).await?;
-    let (policy, found) = {
+    let who = buyer(&session(&state, &headers).await?);
+    let (policy, found, accounts) = {
         let c = state.store.conn.lock().await;
-        (policy(&c)?, views::candidates(&c, &who.email, None, now())?)
+        let (policy, ts) = (policy(&c)?, now());
+        let accounts = spare::accounts(&c, &who, &state.store.subscription_usage, &policy, ts)?;
+        (
+            policy,
+            views::candidates(&c, &who.email, None, ts)?,
+            accounts,
+        )
     };
+    // Added here and not in the view, which also feeds what Clients get.
+    let spares: std::collections::HashMap<&str, spare::Spare> = accounts
+        .iter()
+        .flat_map(|a| a.shares.iter().map(|id| (id.as_str(), a.spare)))
+        .filter_map(|(id, spare)| Some((id, spare?)))
+        .collect();
     let mut items = Vec::new();
     for mut candidate in found {
+        candidate.view["spare"] = json!(spares.get(candidate.share.as_str()));
         let prices = state
             .store
             .installation_effective_prices(&candidate.installation)
@@ -643,6 +660,62 @@ async fn candidates(State(state): State<ServerState>, headers: HeaderMap) -> Ans
     }
     let c = state.store.conn.lock().await;
     shown(&state, &c, json!({"policy": policy, "items": items}))
+}
+
+/// How many of the owner's accounts could sell something today, and what they
+/// leave unused together. Accounts with a listing are left out.
+async fn spare(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
+    let who = buyer(&session(&state, &headers).await?);
+    let ts = now();
+    let mut idle: Vec<(spare::Spare, Vec<views::Candidate>)> = Vec::new();
+    {
+        let c = state.store.conn.lock().await;
+        let policy = policy(&c)?;
+        if policy.sales_enabled {
+            for account in spare::accounts(&c, &who, &state.store.subscription_usage, &policy, ts)?
+            {
+                let Some(spare) = account.spare.filter(|s| s.suggest_daily_usd > 0) else {
+                    continue;
+                };
+                if account.listed {
+                    continue;
+                }
+                let mut shares = Vec::new();
+                for id in account.shares {
+                    shares.extend(
+                        views::candidate(&c, id, false, ts)?
+                            .filter(|found| found.view["blockedReason"].is_null()),
+                    );
+                }
+                idle.push((spare, shares));
+            }
+        }
+    }
+    let (mut accounts, mut daily) = (0, 0i64);
+    let mut most: Option<(i64, String)> = None;
+    for (spare, shares) in idle {
+        for mut found in shares {
+            let prices = state
+                .store
+                .installation_effective_prices(&found.installation)
+                .await?;
+            priced(&prices, &state.store.pricing_catalog(), &mut found);
+            if found.view["blockedReason"].is_null() {
+                let usd = spare.spare_daily_usd;
+                accounts += 1;
+                daily = daily.saturating_add(usd);
+                if most.as_ref().is_none_or(|(known, _)| usd > *known) {
+                    most = Some((usd, found.share));
+                }
+                break;
+            }
+        }
+    }
+    Ok(Json(json!({
+        "accounts": accounts,
+        "dailyUsd": daily,
+        "shareId": most.map(|(_, share)| share),
+    })))
 }
 
 async fn market_sales(

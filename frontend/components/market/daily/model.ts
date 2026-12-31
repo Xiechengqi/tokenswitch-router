@@ -4,6 +4,7 @@ import { resourceRateInput } from "../../../lib/resource-prices";
 import { actual, honest, type Burn } from "../actual-price";
 import { modelName } from "../token/model-groups";
 import type { Feedback } from "../claims";
+import type { Spare } from "./spare";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
 import type { CustomSource, PublicProviderIdentity } from "@/lib/types";
 import type { SellerContact } from "@/lib/seller-contact";
@@ -380,6 +381,7 @@ export type Candidate = Offered & {
   clientListed: boolean;
   offerId: string | null;
   capacity: Capacity | null;
+  spare?: Spare | null;
   /** The group plan this Share could deliver, if any. */
   plan: string | null;
   blockedReason: string | null;

@@ -46,7 +46,7 @@ Client 可能上报原始值（`prolite`）或名称（`ChatGPT Pro 5x`）。`pl
 
 1. `share_request_logs` 的触发器把发生变化的小时写入 `share_usage_dirty_hours`。
 2. 后台任务每分钟重算这些小时，写入 `share_usage_hours`。表内保存 Token，不保存金额。
-3. 两个窗口的结果放在内存中，仪表盘只做查找。
+3. 两个窗口的结果放在内存中，仪表盘只做查找。同时保留每个 Share 近 7 个 UTC 日的逐日金额，供[每天约闲着多少](../share-market/daily-quota.md#每天约闲着多少)使用。
 
 首次升级会分批补算近 32 天的日志，补完之前卡片不显示用量。`share_usage_hours` 保留 32 天，不受请求日志保留天数影响。日志已被清理的小时不再重算，避免金额变小。升级时日志保留不足 30 天的，说明中会写明记录从哪天开始。
 

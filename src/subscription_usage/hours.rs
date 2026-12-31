@@ -165,6 +165,7 @@ fn windows(c: &Connection, book: &PriceBook, share: &str, now: i64) -> Result<Sh
         ..Default::default()
     };
     let starts = WINDOWS.map(|days| window_start(now, days));
+    let first_day = now.div_euclid(DAY) - DAYS_KEPT;
     let mut rows = c.prepare(
         "SELECT hour,provider_id,model_key,service_tier,context_tier,input_tokens,output_tokens,cache_read_tokens,
                 cache_write_tokens,write_short_tokens,write_long_tokens,unattributed_tokens,unmetered_requests,price_supplier
@@ -208,11 +209,15 @@ fn windows(c: &Connection, book: &PriceBook, share: &str, now: i64) -> Result<Sh
         // which of these requests cost the long-context rate.
         let unclear =
             context == "unpriced" && price.is_some_and(|p| p.long_context_threshold.is_some());
+        let day = hour.div_euclid(DAY);
         let spend = out.providers.entry(provider).or_default();
-        for (window, start) in spend.iter_mut().zip(starts) {
-            if hour < start {
-                continue;
-            }
+        let kept = (day >= first_day).then(|| out.days.entry(day).or_default());
+        for window in spend
+            .iter_mut()
+            .zip(starts)
+            .filter_map(|(window, start)| (hour >= start).then_some(window))
+            .chain(kept)
+        {
             match priced {
                 Some(micros) => window.micros = window.micros.saturating_add(micros),
                 None if !split.is_empty() => {

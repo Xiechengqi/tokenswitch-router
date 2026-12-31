@@ -23,6 +23,7 @@ mod quota_fit;
 mod records;
 mod renewals;
 mod seller_load;
+mod spare_quota;
 mod start_wait;
 mod web_search;
 mod whole_share;
@@ -118,12 +119,17 @@ fn share(c: &Connection, id: &str) {
 /// A seller with one Share on sale and two buyers with $1000 each.
 fn market() -> (Connection, String) {
     let c = crate::test_support::database().unwrap();
+    let offer = stock(&c);
+    (c, offer)
+}
+
+fn stock(c: &Connection) -> String {
     for name in ["seller", "ann", "bob"] {
-        user(&c, name, T);
+        user(c, name, T);
     }
-    fund(&c, "ann", 1000);
-    fund(&c, "bob", 1000);
-    share(&c, SHARE);
+    fund(c, "ann", 1000);
+    fund(c, "bob", 1000);
+    share(c, SHARE);
     c.execute(
         "INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64)
          VALUES('client-a','key','linux','1',?1,?1,'local')",
@@ -137,14 +143,13 @@ fn market() -> (Connection, String) {
          UPDATE share_daily_policy SET sales_enabled=1;",
     )
     .unwrap();
-    usage::supported_tx(&c, "client-a", true, None, T).unwrap();
-    alive(&c, T);
+    usage::supported_tx(c, "client-a", true, None, T).unwrap();
+    alive(c, T);
     let seller = offers::Seller {
         id: "seller".into(),
         email: "seller@example.org".into(),
     };
-    let offer = atomic(&c, |c| offers::create(c, &seller, SHARE, &TERMS, T)).unwrap();
-    (c, offer)
+    atomic(c, |c| offers::create(c, &seller, SHARE, &TERMS, T)).unwrap()
 }
 
 /// The Client and the route are fine at `ts`.
