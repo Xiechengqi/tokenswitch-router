@@ -256,38 +256,92 @@ fn release(c: &Connection) {
 }
 
 #[test]
-fn finance_hold_never_asks_for_money_or_expires_and_retries_on_release() {
+fn reviews_neither_revoke_paid_access_nor_hide_shortfalls() {
+    for (code, user) in [
+        ("wallet_projection_mismatch", "cat"),
+        ("provider_liability_mismatch", "seller"),
+        ("token_order_orphan_journal", "j"),
+    ] {
+        for left in [5, 45] {
+            let (c, ids) = purchases(1, left);
+            let id = &ids[0];
+            crate::market_reconcile::case_tx(&c, code, "test", user, &time(T).unwrap()).unwrap();
+            let price_at = end() - 3 * DAY_MS;
+            pass(&c, price_at);
+            let price = notice(&c, PRICE);
+            assert!(price.get("financeHold").is_none());
+            assert_eq!(price["shortfallUnits"], units(MONTH - left * USD));
+            assert!(renewal_plan::current_tx(&c, "cat", PRICE, &price, price_at).unwrap());
+            let at = end() - DAY_MS;
+            pass(&c, at);
+            if left < 45 {
+                let short = notice(&c, SHORT);
+                assert_eq!(short["shortfallUnits"], units(40 * USD));
+                assert!(renewal_plan::current_tx(&c, "cat", SHORT, &short, at).unwrap());
+            } else {
+                assert_eq!(note_count(&c, "cat", SHORT), 0);
+            }
+            pass(&c, end());
+            pass(&c, end() + 1);
+            if left == 45 {
+                assert!(client(&c, true, end() + 1).is_empty());
+                assert_eq!(sub(&c, id).unwrap().seq, 2);
+                assert_eq!(lots(&c, id).len(), 2);
+                assert_eq!(wallet_of(&c, "cat"), (0, 0));
+                assert_eq!(note_count(&c, "cat", PAUSED), 0);
+            } else {
+                assert_eq!(client(&c, true, end() + 1), ["revoke"]);
+                let p = notice(&c, PAUSED);
+                assert_eq!(p["reason"], "balance");
+                assert_eq!(p["deadlineMs"], end() + DAY_MS);
+                assert_eq!(p["shortfallUnits"], units(40 * USD));
+                assert!(renewal_plan::current_tx(&c, "cat", PAUSED, &p, end() + 1).unwrap());
+                fund(&c, "cat", 40);
+                assert!(!renewal_plan::current_tx(&c, "cat", PAUSED, &p, end() + 2).unwrap());
+                pass(&c, end() + 2);
+                client(&c, true, end() + 2);
+                assert_eq!(sub(&c, id).unwrap().seq, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_finance_hold_resumes_or_starts_a_full_day_for_funding() {
     for left in [5, 45] {
         let (c, ids) = purchases(1, left);
         let id = &ids[0];
         hold(&c);
         pass(&c, end() - 3 * DAY_MS);
-        let p = notice(&c, PRICE);
-        assert_eq!(p["financeHold"], true);
-        assert_eq!(p["shortfallUnits"], "0");
-        pass(&c, end() - DAY_MS);
-        assert_eq!(note_count(&c, "cat", SHORT), 0);
-        pass(&c, end());
-        client(&c, true, end());
-        let back = end() + 3 * DAY_MS;
-        renewal::resume(&c, id, back).unwrap();
-        let me = views::mine(&c, &buyer("cat"), back).unwrap();
+        // Pre-upgrade rows have no deadline and lost access at the old boundary.
+        c.execute("UPDATE share_daily_subscriptions SET status='renewing',renewal_deadline_ms=NULL WHERE id=?1", params![id]).unwrap();
+        event(
+            &c,
+            id,
+            ROUTER,
+            "renewal_waiting",
+            json!({"reason":"finance_hold","deadlineMs":null}),
+            end(),
+        )
+        .unwrap();
+        control::revoke(&c, &sub(&c, id).unwrap(), end()).unwrap();
+        assert_eq!(client(&c, true, end()), ["revoke"]);
+        let me = views::mine(&c, &buyer("cat"), end()).unwrap();
         let r = &me["items"][0]["renewal"];
         assert_eq!(r["waitingReason"], "finance_hold");
         assert!(r["deadlineMs"].is_null());
-        assert_eq!(notice(&c, PAUSED)["reason"], "finance_hold");
-        assert_eq!(note_count(&c, "cat", PAUSED), 1);
-        release(&c);
-        alive(&c, back);
-        renewal::resume(&c, id, back).unwrap();
+        let back = end() + 3 * DAY_MS;
+        pass(&c, back);
         if left == 45 {
-            client(&c, true, back);
+            assert_eq!(client(&c, true, back), ["upsert 30000000"]);
             assert_eq!(sub(&c, id).unwrap().seq, 2);
+            assert_eq!(wallet_of(&c, "cat"), (0, 0));
         } else {
             let p = notice(&c, PAUSED);
             assert_eq!(p["reason"], "balance");
             assert_eq!(p["deadlineMs"], back + DAY_MS);
             assert_eq!(p["shortfallUnits"], units(40 * USD));
+            assert_eq!(note_count(&c, "cat", PAUSED), 1);
             renewal::resume(&c, id, back + DAY_MS - 1).unwrap();
             assert_eq!(status(&c, id), "renewing");
             renewal::resume(&c, id, back + DAY_MS).unwrap();
@@ -297,7 +351,18 @@ fn finance_hold_never_asks_for_money_or_expires_and_retries_on_release() {
 }
 
 #[test]
-fn a_hold_at_the_balance_deadline_protects_both_unpaid_periods() {
+fn a_whole_share_renews_through_a_global_review() {
+    let (c, _, id) = whole_share::rented();
+    let before = wallet_of(&c, "ann").0;
+    hold(&c);
+    pass(&c, end());
+    assert_eq!(sub(&c, &id).unwrap().seq, 2);
+    assert_eq!(wallet_of(&c, "ann").0, before - MONTH);
+    assert!(!client(&c, true, end()).contains(&"revoke".to_string()));
+}
+
+#[test]
+fn a_hold_at_the_balance_deadline_does_not_extend_either_unpaid_period() {
     let (c, ids) = purchases(2, 15);
     pass(&c, end());
     for (id, gap) in ids.iter().zip([30, 75]) {
@@ -314,12 +379,11 @@ fn a_hold_at_the_balance_deadline_protects_both_unpaid_periods() {
     assert_eq!(todo()["deadlineMs"], end() + DAY_MS);
     assert_eq!(todo()["amountUnits"], top["shortfallUnits"]);
     hold(&c);
-    assert!(todo().is_null());
+    assert_eq!(todo()["amountUnits"], top["shortfallUnits"]);
+    assert_eq!(todo()["deadlineMs"], end() + DAY_MS);
     pass(&c, end() + DAY_MS);
-    release(&c);
-    pass(&c, end() + 2 * DAY_MS);
     for id in ids {
-        assert_eq!(sub(&c, &id).unwrap().deadline, Some(end() + 3 * DAY_MS));
+        assert_eq!(sub(&c, &id).unwrap().end_reason.as_deref(), Some("balance"));
     }
 }
 
@@ -338,7 +402,9 @@ fn bell_combines_next_week_and_clears_after_funding() {
     assert!(get("cat", "lease_short").is_null());
     assert!(get("ann", "daily_short").is_null());
     hold(&c);
-    assert!(get("cat", "daily_short").is_null());
+    // The older monthly contract still follows the old review policy.
+    assert_eq!(get("cat", "daily_short")["amountUnits"], units(60 * USD));
+    assert_eq!(get("cat", "daily_short")["count"], 2);
     release(&c);
     fund(&c, "cat", 60);
     let lease = get("cat", "lease_short");
@@ -348,6 +414,22 @@ fn bell_combines_next_week_and_clears_after_funding() {
     fund(&c, "cat", 20);
     assert!(get("cat", "lease_short").is_null());
     assert!(get("cat", "daily_short").is_null());
+}
+
+#[test]
+fn daily_topup_todo_survives_review_of_either_party() {
+    for (code, user) in [
+        ("wallet_projection_mismatch", "cat"),
+        ("provider_liability_mismatch", "seller"),
+    ] {
+        let (c, _) = purchases(1, 5);
+        crate::market_reconcile::case_tx(&c, code, "test", user, &time(T).unwrap()).unwrap();
+        let at = end() - DAY_MS;
+        let gap = || crate::market_todos::find(&c, "cat", false, at, "daily_short");
+        assert_eq!(gap()["amountUnits"], units(40 * USD));
+        fund(&c, "cat", 40);
+        assert!(gap().is_null());
+    }
 }
 
 #[test]

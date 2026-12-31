@@ -4,7 +4,7 @@
  * accepts only ten of those in 15 minutes. Turning the market on or off is
  * saved at once and leaves the draft alone. */
 import { apiNames, apiIds } from "./endpoints";
-import { canLinkModel, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
+import { apiGap, supplierApiDraft, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
 import { SuggestDialog } from "./suggest-dialog";
@@ -157,6 +157,7 @@ export function TokenMarketSettings({
         supply={supply.items.filter((v) => v.supplier === id)}
         loading={!!supply.loading}
         edit={open}
+        stage={stage}
       />
     );
   return (
@@ -393,6 +394,7 @@ function SupplierGroup({
   supply,
   loading,
   edit,
+  stage,
 }: {
   id: string;
   config: Config;
@@ -401,10 +403,12 @@ function SupplierGroup({
   supply: Preview[];
   loading: boolean;
   edit: (next: Editing) => void;
+  stage: (change: Partial<Editable>) => void;
 }) {
   const w = useWords();
   const products = config.products.filter((p) => id in p.sources);
-  const supportsOrders = canLinkModel(config, id);
+  const { max, missing, enableAll } = supplierApiDraft(config, id);
+  const supportsOrders = max.length > 0;
   return (
     <section
       aria-label={providerName(id, w)}
@@ -444,6 +448,16 @@ function SupplierGroup({
           </Button>
         </div>
       </header>
+      {missing.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-2">
+          <p className="min-w-0 flex-1 basis-60 text-sm text-slate-700 [overflow-wrap:anywhere]">
+            {apiGap(missing, w)}
+          </p>
+          <Button size="sm" variant="outline" className="ml-auto h-9 shrink-0 focus-visible:outline-offset-[-2px]" onPress={() => stage(enableAll)}>
+            {w("全部开放", "Enable all")}
+          </Button>
+        </div>
+      )}
       {products.length ? (
         <div
           aria-hidden
@@ -856,11 +870,10 @@ function SupplierDialog({
   const [selected, choose] = React.useState("");
   const choices = supplierChoices(config, query, w);
   const chosen = id ?? (choices.includes(selected) ? selected : "");
-  const supportsOrders = canLinkModel(config, chosen);
+  const { max, selected: defaults } = supplierApiDraft(config, chosen);
+  const supportsOrders = max.length > 0;
   const [rules, setRules] = React.useState<Record<string, Api[]>>({});
-  const max = config.apiCapabilities[chosen] ?? [];
-  const apis =
-    rules[chosen] ?? config.apiRules[chosen] ?? (id ? [] : apiIds.filter((a) => max.includes(a)).slice(0, 1));
+  const apis = rules[chosen] ?? defaults;
   const saved = config.suppliers[chosen];
   const [discount, setDiscount] = React.useState<DiscountDraft>({ ppm: saved ?? DEFAULT_PPM });
   const { ppm } = discount;

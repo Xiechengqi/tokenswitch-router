@@ -282,21 +282,63 @@ fn incomplete_cache_tariff_cannot_be_published_even_for_short_input() {
 }
 
 #[test]
-fn a_finance_hold_excludes_only_affected_sellers_until_resolved() {
-    let c = memory(100);
-    assert!(supply::seller_finance_ready(&c, "s").unwrap());
-    let now = time(T).unwrap();
-    for code in ["provider_liability_mismatch", "wallet_projection_mismatch"] {
-        crate::market_reconcile::case_tx(&c, code, "provider", "s", &now).unwrap();
-        assert!(!supply::seller_finance_ready(&c, "s").unwrap());
-        assert!(supply::seller_finance_ready(&c, "different").unwrap());
+fn a_seller_review_allows_orders_but_defers_credit_until_resolved() {
+    use crate::market_reconcile::{case_tx, is_finance_hold};
+    for code in [
+        "provider_liability_mismatch",
+        "wallet_projection_mismatch",
+        "journal_unsealed",
+    ] {
+        let c = memory(100);
+        case_tx(&c, code, "provider", "s", &time(T).unwrap()).unwrap();
+        let a = start(&c, &terms(&c), &[offer("p", "a")], T).unwrap();
+        assert!(supply::confirm_seller(&c, &a.offer, T).unwrap());
+        atomic(&c, |c| settle_tx(c, &a.order, complete(1000), T)).unwrap();
+        let (_, paid, fee) = billed(&c, &a.order);
+        assert!(paid > fee);
+        if code != "wallet_projection_mismatch" {
+            let refund = atomic(&c, |c| {
+                payout_tx(c, &a.order, "owner", "refunded", "refund", T + 1)
+            });
+            assert!(is_finance_hold(&refund.unwrap_err()));
+        }
+        let due = T + MATURITY_MS;
+        let balance = || wallet::wallet_snapshot_tx(&c, "s").unwrap().available_units;
+        assert!(is_finance_hold(
+            &worker::mature_one_batch(&c, due).unwrap_err()
+        ));
+        assert_eq!(balance(), 0);
         c.execute(
             "UPDATE market_finance_reconciliation_cases SET status='resolved' WHERE status='open'",
             [],
         )
         .unwrap();
-        assert!(supply::seller_finance_ready(&c, "s").unwrap());
+        assert_eq!(worker::mature_one_batch(&c, due + 300_000).unwrap(), 1);
+        assert_eq!(worker::mature_one_batch(&c, due + 600_000).unwrap(), 0);
+        assert_eq!(balance(), paid - fee);
+        assert!(verified_tx(&c, &a.order).unwrap());
     }
+}
+
+#[test]
+fn a_buyer_review_still_blocks_refunds() {
+    let c = memory(100);
+    let a = start(&c, &terms(&c), &[offer("p", "a")], T).unwrap();
+    atomic(&c, |c| settle_tx(c, &a.order, complete(1000), T)).unwrap();
+    crate::market_reconcile::case_tx(
+        &c,
+        "wallet_projection_mismatch",
+        "wallet",
+        "b",
+        &time(T).unwrap(),
+    )
+    .unwrap();
+    let refund = atomic(&c, |c| {
+        payout_tx(c, &a.order, "owner", "refunded", "refund", T + 1)
+    });
+    assert!(crate::market_reconcile::is_finance_hold(
+        &refund.unwrap_err()
+    ));
 }
 
 #[test]
@@ -994,7 +1036,7 @@ fn impossible_usage_costs_nothing_and_stops_the_share() {
             ("interrupted".into(), "usage_out_of_range".into())
         );
         assert!(verified_tx(&c, &a.order).unwrap());
-        let block = supply::pause(&c, "s", &share, true).unwrap().unwrap();
+        let block = supply::pause(&c, "s", &share).unwrap().unwrap();
         assert_eq!(block.reason(), "usage_rejected");
         assert_eq!(
             block.evidence(&c, &share, "s").unwrap(),
@@ -3137,10 +3179,13 @@ fn seal(c: &Connection, a: &Attempt) {
     seal_output(c, a, 1000)
 }
 fn seal_output(c: &Connection, a: &Attempt, output: u64) {
+    seal_output_at(c, a, output, T + 100)
+}
+fn seal_output_at(c: &Connection, a: &Attempt, output: u64, ts: i64) {
     let mut obs = delivery::Observer::default();
-    assert!(obs.document(&serde_json::to_vec(&json!({"status":"completed","model":MODEL,"output":[{"type":"message","content":[{"text":"ok"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":output}})).unwrap()));
-    c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,T+100]).unwrap();
-    evidence::deliver(c, a, &obs, T + 100).unwrap();
+    assert!(obs.document(&serde_json::to_vec(&json!({"status":"completed","model":a.model,"output":[{"type":"message","content":[{"text":"ok"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000},"output_tokens":output}})).unwrap()));
+    c.execute("UPDATE token_market_orders SET status='awaiting_usage',completed_ms=?2,deadline_ms=?2+300000 WHERE id=?1",params![a.order,ts]).unwrap();
+    evidence::deliver(c, a, &obs, ts).unwrap();
 }
 pub(super) fn receipt(c: &Connection, a: &Attempt, rev: i64, n: i64, at: i64) {
     let f = json!({"state":"observed","truncated":false,"read":true,"tokens":ValueTokens{fresh_input:2000,cache_read:8000,output:n as u64,..Default::default()}});

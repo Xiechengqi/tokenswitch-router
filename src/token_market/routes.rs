@@ -27,6 +27,14 @@ impl Api {
             Self::Gemini => "gemini",
         }
     }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Responses => "Responses",
+            Self::Messages => "Messages",
+            Self::Chat => "Chat Completions",
+            Self::Gemini => "Gemini",
+        }
+    }
     pub fn app(self) -> &'static str {
         match self {
             Self::Responses | Self::Chat => "codex",

@@ -1,12 +1,13 @@
 "use client";
 
 import * as React from "react";
+import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
-import { CopyValue, muted, tab, useStatusNames, useWords, type Api } from "./common";
+import { CopyValue, modelName, muted, providerName, tab, useStatusNames, useWords, type Api, type Model } from "./common";
 import { apiNames } from "./endpoints";
-import type { OfferStatus } from "./model-groups";
-import { apiOf, marketSearchText, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
+import { setupAlternatives, type OfferStatus } from "./model-groups";
+import { apiOf, marketSearchText, marketToolsFor, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
 
 /** How to call one model, by the tool in use. With a key, what is copied is ready to paste. */
 export function SetupGuide({
@@ -18,6 +19,7 @@ export function SetupGuide({
   secret: suppliedKey,
   allowWebSearch,
   statusOf,
+  market,
   share,
 }: {
   baseUrl: string;
@@ -30,6 +32,7 @@ export function SetupGuide({
   allowWebSearch?: boolean;
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
+  market?: { models: Model[]; open: boolean; choose: (m: Model) => void; running?: boolean };
   share?: { loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
@@ -37,12 +40,75 @@ export function SetupGuide({
   const names = useStatusNames();
   const mark = (id: Api) =>
     !statusOf || statusOf(id) === "ready" ? null : <span className="font-normal text-slate-500">{names[statusOf(id)]}</span>;
-  // A tool stands for its API. These two take whichever API is selected.
-  const [free, setFree] = React.useState<"curl" | "other">();
+  // A missing tool can be previewed without changing the selected, usable API.
+  const [preview, setPreview] = React.useState<Tool>();
   const [powershell, setPowershell] = React.useState(false);
   React.useEffect(() => setPowershell(/^win/i.test(navigator.platform)), []);
-  const tools = toolsFor(apis, !share || !!(model || share.sampleModel));
-  const tool: Tool = free && tools.includes(free) ? free : toolOf(api);
+  const tools = market ? marketToolsFor(apis) : toolsFor(apis, !share || !!(model || share.sampleModel));
+  const wanted = preview && apiOf(preview);
+  const missing = wanted && !apis.includes(wanted) ? wanted : undefined;
+  const tool = preview && tools.includes(preview) && (!wanted || missing) ? preview : toolOf(api);
+  const tabs = (
+    <div role="group" aria-label={w("接入工具", "Client")} className="flex flex-wrap gap-1">
+      {tools.map((id) => {
+        const own = apiOf(id);
+        return (
+          <button
+            key={id}
+            type="button"
+            className={tab(id === tool)}
+            aria-pressed={id === tool}
+            disabled={market?.running && !!own && own !== api && apis.includes(own)}
+            onClick={() => {
+              if (own && apis.includes(own)) {
+                setApi(own);
+                setPreview(undefined);
+              } else setPreview(id);
+            }}
+          >
+            {id === "claude" || id === "codex" || id === "gemini" ? <ShareAppLogo app={id} size={14} /> : null}
+            {id === "other" ? w("其他工具", "Other clients") : toolNames[id]}
+            {own && apis.includes(own) ? mark(own) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+  if (missing && market && tool !== "other") {
+    const name = toolNames[tool];
+    const alternatives = setupAlternatives(market.models, market.open, missing);
+    return (
+      <div className="grid min-w-0 gap-3">
+        {tabs}
+        <p role="status" className="text-sm text-slate-700">
+          {w(`这个模型还不支持 ${name}。`, `This model doesn't work with ${name} yet.`)}
+        </p>
+        {alternatives.length > 0 && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className={muted}>{w("可以换用", "Try instead")}</span>
+            {alternatives.map((m) => (
+              <Button
+                key={m.model}
+                className="h-9 min-w-0 max-w-full focus-visible:outline-offset-[-2px]"
+                size="sm"
+                variant="outline"
+                isDisabled={market.running}
+                onPress={() => {
+                  setPreview(undefined);
+                  setApi(missing);
+                  market.choose(m);
+                }}
+              >
+                <span className="truncate">
+                  {modelName(m.model)}{m.model === model ? " · " + providerName(m.supplier, w) : ""}
+                </span>
+              </Button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
   const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
   const secret = connection?.secret ?? suppliedKey;
   const steps = pasteSteps(tool, {
@@ -50,27 +116,7 @@ export function SetupGuide({
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">
-      <div role="group" aria-label={w("接入工具", "Client")} className="flex flex-wrap gap-1">
-        {tools.map((id) => {
-          const own = apiOf(id);
-          return (
-            <button
-              key={id}
-              type="button"
-              className={tab(id === tool)}
-              aria-pressed={id === tool}
-              onClick={() => {
-                if (own) setApi(own);
-                setFree(id === "curl" || id === "other" ? id : undefined);
-              }}
-            >
-              {id === "claude" || id === "codex" || id === "gemini" ? <ShareAppLogo app={id} size={14} /> : null}
-              {id === "other" ? w("其他工具", "Other clients") : toolNames[id]}
-              {own ? mark(own) : null}
-            </button>
-          );
-        })}
-      </div>
+      {tabs}
       {!share && !allowWebSearch && (
         <p className={muted}>{suppliedKey ? marketSearchText(w).notice : w("此入口当前不支持联网搜索。", "Web search is unavailable on this API.")}</p>
       )}
@@ -83,6 +129,7 @@ export function SetupGuide({
               type="button"
               className={tab(id === api)}
               aria-pressed={id === api}
+              disabled={market?.running && id !== api}
               onClick={() => setApi(id)}
             >
               {apiNames[id]}
@@ -103,6 +150,11 @@ export function SetupGuide({
       ) : null}
       {tool === "other" ? (
         <>
+          {!share && !apis.includes("chat") && (
+            <p className="text-sm text-slate-700">
+              {w("多数聊天软件用 Chat Completions，这个模型还没开放。", "Most chat apps use Chat Completions. This model doesn't support it yet.")}
+            </p>
+          )}
           {!share && <CopyValue label={w("API 地址", "API address")} value={baseUrl} />}
           {model && <CopyValue label={w("模型 ID", "Model ID")} value={model} disabled={share?.loading} />}
           {!share && <p className={muted}>

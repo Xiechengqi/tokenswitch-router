@@ -3,10 +3,6 @@
     "zh": "现在至少有一个挂售模型可以接单。你可以在挂售页查看各模型的状态。",
     "en": "At least one listed model can take orders again. Open your listings to check each model."
   },
-  "finance_review": {
-    "zh": "平台正在核对账目，核对完自动恢复接单，你不用操作。",
-    "en": "The platform is checking its accounts. Orders resume automatically after the review. No action is needed."
-  },
   "suspended": {
     "zh": "站长已暂停这个 Share。平台核对后会恢复接单并通知你。",
     "en": "The site owner paused this Share. The platform will resume orders after review and notify you."

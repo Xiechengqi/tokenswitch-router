@@ -89,7 +89,9 @@ pub(super) fn can_give(
     replacing: Option<&str>,
 ) -> Result<bool> {
     let (used, held) = given(c, seller, ts, replacing)?;
-    Ok(used.saturating_add(held) < DAY_LIMIT)
+    // A reviewed seller stays in paid supply, but cannot sponsor a trial.
+    Ok(used.saturating_add(held) < DAY_LIMIT
+        && crate::market_reconcile::finance_hold_tx(c, seller)?.is_none())
 }
 
 pub(super) fn filter(
@@ -160,6 +162,16 @@ pub(super) enum Funding {
     Trial { paid_only: Vec<Offer> },
 }
 
+pub(super) fn require_finance(c: &Connection, buyer: &str) -> Result<()> {
+    use crate::market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx, is_finance_hold};
+    match ensure_finance_scopes_safe_tx(c, &[FinanceScope::User(buyer)]) {
+        Err(e) if is_finance_hold(&e) => {
+            Err(low(spend::admission_level_tx(c, buyer)?.1, None, false))
+        }
+        result => result,
+    }
+}
+
 pub(super) fn funding(
     c: &Connection,
     buyer: &str,
@@ -178,6 +190,7 @@ pub(super) fn funding(
         return Ok(Funding::Out(available));
     };
     billing::require_buyer_tx(c, buyer)?;
+    require_finance(c, buyer)?;
     let trial_offers = match supply {
         Supply::SearchDenied => None,
         Supply::Evaluated {
@@ -230,10 +243,11 @@ pub(super) fn summary(c: &Connection, buyer: &str, ts: i64) -> Result<Value> {
     if !a.enabled && a.remaining > 0 {
         return Ok(Value::Null);
     }
-    if let Err(e) = billing::require_buyer_tx(c, buyer) {
-        if crate::market_reconcile::is_finance_hold(&e)
-            || e.code() == Some("model_temporarily_unavailable")
-        {
+    if let Err(e) = billing::require_buyer_tx(c, buyer).and_then(|_| require_finance(c, buyer)) {
+        if matches!(
+            e.code(),
+            Some("token_market_balance_low" | "model_temporarily_unavailable")
+        ) {
             return Ok(Value::Null);
         }
         return Err(e);

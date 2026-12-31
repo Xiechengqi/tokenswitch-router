@@ -307,7 +307,7 @@ pub(crate) fn stage(
         return Err(changed());
     }
     let search = allow.then_some(true);
-    if targets.iter().any(|t| t.follow) && !ctx.preserve {
+    if !ctx.preserve {
         declined = left_out(c, store, &ctx.network, &items, &products, &targets, ts)?;
     }
     // The current listing keeps selling until the Client accepts this one.
@@ -328,8 +328,8 @@ pub(crate) fn stage(
     )?;
     Ok((targets, search))
 }
-/// What a "follow new models" choice does not include: every offer this Share
-/// could already sell through the same API that the seller did not tick.
+/// Keep the exclusions for "follow new models". Also remember APIs the seller
+/// left out for a model they sell, even if they removed the last tick on an API.
 fn left_out(
     c: &Connection,
     store: &crate::store::AppStore,
@@ -340,12 +340,19 @@ fn left_out(
     ts: i64,
 ) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
+    let (installation, share) = items.first().ok_or_else(changed)?;
+    let source = network.source(c, installation, share, &store.market_email)?;
     for p in products.iter().filter(|p| p.enabled) {
         for one in p.variants() {
             let api = one.api.id();
-            if !targets.iter().any(|t| t.follow && t.api == api)
-                || targets.iter().any(|t| t.api == api && t.model == p.model)
-            {
+            if targets.iter().any(|t| t.api == api && t.model == p.model) {
+                continue;
+            }
+            let supplier = source.route(share, one.api, &p.model, ts);
+            if !targets.iter().any(|t| {
+                (t.follow && t.api == api)
+                    || (t.model == p.model && supplier == Some(t.supplier.as_str()))
+            }) {
                 continue;
             }
             let view = supply::evaluate(c, store, network, items, &one, ts, supply::View::Manage)?;

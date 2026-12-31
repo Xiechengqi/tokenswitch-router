@@ -246,7 +246,7 @@ export default {
  "walletError.FINANCIAL_SIGNATURE_EXPIRED": "请求已失效，请重试。",
  "walletError.FINANCIAL_SIGNATURE_INVALID": "请求已失效，请重试。",
  "walletError.FINANCIAL_STEPUP_INVALID": "确认已过期，请重试。",
- "walletError.MARKET_FINANCE_HOLD": "账目正在核对，暂时不能付款。余额不变，不用充值。",
+ "walletError.MARKET_FINANCE_HOLD": "账目正在核对，这一步暂时不能做。余额不变，API 照常使用。",
  "walletError.WALLET_INCOMING_LIMIT": "对方今日可接收的金额不足，请减少金额。",
  "stats.inFlight": "In-flight"
 } as const;

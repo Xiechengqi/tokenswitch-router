@@ -1976,15 +1976,15 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             LocalizedCopy {
                 title_zh: "你的收入正在核对账目".into(),
                 title_en: "We’re checking your earnings".into(),
-                zh: "正在核对你的一笔收入，金额不会变。核对期间收入不会转入余额，Share、Client 和 Token 暂停卖出，买家也不能续租。充值、转账和购买不受影响。核对完会通知你。".into(),
-                en: "We’re checking some of your earnings. The amount won’t change. Until we finish, earnings won’t be added to your balance, your Share, Client and Token listings can’t be sold, and renters can’t renew. Top-ups, transfers and purchases still work. We’ll let you know when the check is complete.".into(),
+                zh: "正在核对你的一笔收入，金额不会变。核对期间收入先不转入余额，Share 和 Client 暂不接新买家。Token 照常卖，已有买家照常使用。充值、转账和购买不受影响。核对完会通知你。".into(),
+                en: "We’re checking some of your earnings. The amount won’t change. Until we finish, earnings won’t be added to your balance and your Share and Client listings won’t take new buyers. Token sales and current buyers aren’t affected. Top-ups, transfers and purchases still work. We’ll let you know when the check is complete.".into(),
             }
         } else {
             LocalizedCopy {
                 title_zh: "你的账户正在核对账目".into(),
                 title_en: "We’re checking your account".into(),
-                zh: "正在核对你账户的一笔账目，余额不会变。核对期间不能充值、转账、买卖卡密、使用 Token 市场，也不能新租或续租。已经付过的租期照常使用。不用充值，核对完会通知你。".into(),
-                en: "We’re checking a transaction on your account. Your balance won’t change. Top-ups, transfers, voucher purchases and sales, Token Market access, new rentals and renewals are paused. Paid rental periods continue as usual. No top-up is needed. We’ll let you know when the check is complete.".into(),
+                zh: "正在核对你账户的一笔账目，余额不受影响。API 照常使用，Share 照常续订，也可以充值。核对期间不能转账、买卖或兑换卡密，也不能新买 Share 或 Client。核对完会通知你。".into(),
+                en: "We’re checking a transaction on your account. Your balance isn’t affected. API calls, Share renewals and top-ups keep working. Transfers, vouchers and new Share or Client purchases are paused. We’ll let you know when the check is complete.".into(),
             }
         }),
         "share_daily_claim" | "token_claim" => claim_copy(p),
@@ -2590,6 +2590,26 @@ mod tests {
                 attempts: 1,
             };
             assert_eq!(delivery::purpose(&item), Some("finance_hold"));
+            if state != "ended" {
+                let copy = localized_copy("finance_hold", &item.payload).unwrap();
+                let field = if state == "started" {
+                    "account"
+                } else {
+                    "earnings"
+                };
+                for (catalog, text) in [
+                    (
+                        include_str!("../frontend/lib/i18n-catalogs/zh-CN/market.ts"),
+                        copy.zh,
+                    ),
+                    (
+                        include_str!("../frontend/lib/i18n-catalogs/en/market.ts"),
+                        copy.en,
+                    ),
+                ] {
+                    assert!(catalog.contains(&format!(r#""marketWallet.hold.{field}": "{text}""#)));
+                }
+            }
             let dashboard = "https://example.test/";
             let (_, telegram) = render(&item, dashboard);
             let (_, text, html) = render_email(&item, dashboard);

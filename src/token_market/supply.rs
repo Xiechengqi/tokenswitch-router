@@ -598,21 +598,8 @@ pub(super) enum View {
     Dispatch,
 }
 
-pub(super) fn seller_finance_ready(c: &Connection, seller: &str) -> Result<bool> {
-    use crate::market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx, is_finance_hold};
-    match ensure_finance_scopes_safe_tx(
-        c,
-        &[FinanceScope::Provider(seller), FinanceScope::User(seller)],
-    ) {
-        Ok(()) => Ok(true),
-        Err(e) if is_finance_hold(&e) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Never pass a free-form operator note through to a seller or route trace.
 pub(super) enum Pause {
-    Finance,
     Seller,
     Share,
     Usage(String),
@@ -621,7 +608,6 @@ pub(super) enum Pause {
 impl Pause {
     pub(super) fn reason(&self) -> &'static str {
         match self {
-            Self::Finance => "finance_review",
             Self::Usage(_) => "usage_rejected",
             Self::Seller | Self::Share => "suspended",
         }
@@ -672,15 +658,7 @@ impl Pause {
     }
 }
 
-pub(super) fn pause(
-    c: &Connection,
-    seller: &str,
-    share: &str,
-    finance_ready: bool,
-) -> Result<Option<Pause>> {
-    if !finance_ready {
-        return Ok(Some(Pause::Finance));
-    }
+pub(super) fn pause(c: &Connection, seller: &str, share: &str) -> Result<Option<Pause>> {
     Ok(c.query_row(
         "SELECT kind,reason FROM token_market_blocks WHERE (kind='seller' AND subject=?1)
          OR (kind='share' AND subject=?2) ORDER BY kind LIMIT 1",
@@ -714,15 +692,6 @@ pub(super) fn evaluate(
     let mut out = Projection::default();
     let mut pools = BTreeSet::new();
     let mut busy = BTreeSet::new();
-    // A single frozen seller must not win the cursor repeatedly and
-    // prevent a healthy seller from taking any orders. Skip the more
-    // expensive scoped checks altogether in the normal, clean state.
-    let review: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases WHERE status='open')",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut finance = HashMap::new();
     let mut sellers = HashMap::<String, Option<String>>::new();
     let mut positions = Vec::new();
     let mut identities = HashMap::new();
@@ -924,10 +893,7 @@ pub(super) fn evaluate(
             if !identities[&seller] {
                 return Ok("seller_identity");
             }
-            if review && !finance.contains_key(&seller) {
-                finance.insert(seller.clone(), seller_finance_ready(c, &seller)?);
-            }
-            if let Some(block) = pause(c, &seller, id, !review || finance[&seller])? {
+            if let Some(block) = pause(c, &seller, id)? {
                 if matches!(block, Pause::Seller | Pause::Share) {
                     block_scope = Some(block.scope());
                 }
@@ -1243,7 +1209,7 @@ pub(super) fn confirm_seller(c: &Connection, o: &Offer, now: i64) -> Result<bool
         Err(AppError::Forbidden(_)) => return Ok(false),
         result => result?,
     }
-    seller_finance_ready(c, &o.seller)
+    Ok(true)
 }
 
 #[cfg(test)]

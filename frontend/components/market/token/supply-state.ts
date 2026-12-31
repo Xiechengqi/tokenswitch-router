@@ -51,6 +51,17 @@ export function busyHint(w: Words, s: Supply) {
 export const offersOf = (list: Supply[]) => list.filter((x) => x.eligible && x.api && x.model && x.supplier && x.quote);
 export const targetId = (r: Supply) => JSON.stringify([r.api, r.supplier, r.model]);
 
+const declined = (s: Supply) => s.schedule?.declined?.some(([api, model]) => api === s.api && model === s.model);
+
+/** Only suggest an API for a model already sold by this Share through the same supplier. */
+export function extraApiOffers(rows: Supply[]) {
+  const offers = offersOf(rows);
+  return offers.filter((r) =>
+    r.authorized && r.schedule?.confirmed && !r.stopped && !r.needsConsent && !r.selected && !declined(r) &&
+    offers.some((sold) => sold.selected && sold.model === r.model && sold.supplier === r.supplier),
+  );
+}
+
 /** Keep the original quote order for submission, regardless of display or click order. */
 export function listingSelection(offers: Supply[], initial: string[], chosen: string[], follow: Supply["api"][]) {
   const choices = offers
@@ -189,7 +200,7 @@ export function listingHint(w: Words, s: Supply, list: Supply[], fix: string | u
       `最近 ${days || 7} 天没有买家用过你挂的模型和接口。`,
       `No buyers used your listed models and APIs in ${period(days || 7)}.`,
     );
-    const best = byRequests(offersOf(list).filter((r) => !r.selected))[0];
+    const best = byRequests(offersOf(list).filter((r) => !r.selected && !declined(r)))[0];
     if (best?.requests7d) {
       const model = modelName(best.model!);
       const api = apiNames[best.api!];
@@ -314,7 +325,6 @@ export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.ca
       label: w("只给自己用", "Personal use only"),
       fix: w("在 Client 的分享设置里关闭「先只给自己用」后可接单。", "Turn off “Just me for now” in the share settings of the Client to sell."),
     },
-    finance_review: { tone: "idle", label: w("平台对账中", "Platform review") },
     usage_rejected: { tone: "warn", label: w("暂停接单 · 用量越界", "Paused · Usage over limit") },
     suspended: {
       tone: "danger",

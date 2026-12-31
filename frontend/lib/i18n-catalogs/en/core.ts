@@ -246,7 +246,7 @@ export default {
  "walletError.FINANCIAL_SIGNATURE_EXPIRED": "The request expired. Try again.",
  "walletError.FINANCIAL_SIGNATURE_INVALID": "The request expired. Try again.",
  "walletError.FINANCIAL_STEPUP_INVALID": "The confirmation expired. Try again.",
- "walletError.MARKET_FINANCE_HOLD": "Payments are paused while we check the records. Your balance is unchanged. No top-up is needed.",
+ "walletError.MARKET_FINANCE_HOLD": "This step is paused while we check the records. Your balance is unchanged and API calls keep working.",
  "walletError.WALLET_INCOMING_LIMIT": "The recipient cannot receive this much today. Try a smaller amount.",
  "stats.inFlight": "In-flight"
 } as const;

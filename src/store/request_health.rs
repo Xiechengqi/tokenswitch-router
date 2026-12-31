@@ -679,7 +679,7 @@ impl AppStore {
     ) -> Result<bool, AppError> {
         let conn = self.conn.lock().await;
         conn.query_row(
-            "SELECT outcome='failure' AND (status_code=429 OR status='quota_blocked')
+            "SELECT outcome IS 'failure' AND (status_code IS 429 OR status IS 'quota_blocked')
              FROM share_model_health_slots WHERE share_id=?1 AND probe_epoch_id=?2 AND checked_at IS NOT NULL
              ORDER BY slot_start DESC LIMIT 1",
             params![share_id, epoch_id],

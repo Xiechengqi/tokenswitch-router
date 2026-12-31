@@ -1,4 +1,4 @@
-import type { Model, Words } from "./common";
+import type { Api, Model, Words } from "./common";
 import { actual } from "../actual-price";
 import { actualCost } from "./pricing";
 import { usageEstimate, type UsageView } from "./usage-view";
@@ -14,6 +14,12 @@ export function offerStatus(m: Model, open: boolean): OfferStatus {
   if (!m.price || !m.quote) return "unpriced";
   if (m.available > 0) return "ready";
   return m.busy ? "busy" : "offline";
+}
+
+/** The key dialog passes only offers within the key's scope and cap. */
+export function setupAlternatives(models: Model[], open: boolean, api: Api) {
+  const ready = models.filter((m) => (m.api ?? "responses") === api && offerStatus(m, open) === "ready");
+  return modelGroups(ready, open).slice(0, 3).map((group) => group.offers[0]);
 }
 
 export type ModelGroup = {

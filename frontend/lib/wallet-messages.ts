@@ -187,7 +187,7 @@ export const walletMessagesEn = {
   "walletError.FINANCIAL_SIGNATURE_EXPIRED": "The request expired. Try again.",
   "walletError.FINANCIAL_SIGNATURE_INVALID": "The request expired. Try again.",
   "walletError.FINANCIAL_REQUEST_REPLAY": "The request expired. Try again.",
-  "walletError.MARKET_FINANCE_HOLD": "Payments are paused while we check the records. Your balance is unchanged. No top-up is needed.",
+  "walletError.MARKET_FINANCE_HOLD": "This step is paused while we check the records. Your balance is unchanged and API calls keep working.",
   "walletError.WALLET_TRANSFER_ALREADY_CREDITED": "This transfer has already credited and cannot be withdrawn.",
   "walletError.WALLET_INCOMING_LIMIT": "The recipient cannot receive this much today. Try a smaller amount.",
 
@@ -385,7 +385,7 @@ export const walletMessagesZh: Record<keyof typeof walletMessagesEn, string> = {
   "walletError.FINANCIAL_SIGNATURE_EXPIRED": "请求已失效，请重试。",
   "walletError.FINANCIAL_SIGNATURE_INVALID": "请求已失效，请重试。",
   "walletError.FINANCIAL_REQUEST_REPLAY": "请求已失效，请重试。",
-  "walletError.MARKET_FINANCE_HOLD": "账目正在核对，暂时不能付款。余额不变，不用充值。",
+  "walletError.MARKET_FINANCE_HOLD": "账目正在核对，这一步暂时不能做。余额不变，API 照常使用。",
   "walletError.WALLET_TRANSFER_ALREADY_CREDITED": "这笔转账已经到账，无法撤回。",
   "walletError.WALLET_INCOMING_LIMIT": "对方今日可接收的金额不足，请减少金额。",
 
