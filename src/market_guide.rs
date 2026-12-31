@@ -166,6 +166,12 @@ fn actual(row: &Value, price: i64) -> (bool, i64) {
     (burn.is_some(), price * burn.unwrap_or(1000))
 }
 
+/// "Which is cheaper" compares list prices for the same use, which an offer
+/// with a usage finding does not give.
+fn comparable(row: &Value) -> bool {
+    row["burnMilli"].is_null()
+}
+
 fn token_guide(catalog: &Value) -> TokenGuide {
     let open =
         catalog["enabled"].as_bool() == Some(true) && catalog["open"].as_bool() == Some(true);
@@ -181,7 +187,7 @@ fn token_guide(catalog: &Value) -> TokenGuide {
             continue;
         };
         names.insert(model.to_owned());
-        if let Some(family) = model_family(model) {
+        if let Some(family) = model_family(model).filter(|_| comparable(row)) {
             by_family.entry(family).or_default().push(row);
         }
     }
@@ -246,7 +252,7 @@ fn share_tier(catalog: &Value) -> ShareTier {
         }
         buyable.push(item);
         let family = crate::market_alerts::worker::share_item_family(item);
-        if !family.is_empty() {
+        if !family.is_empty() && comparable(item) {
             families.entry(family.to_owned()).or_default().push(item);
         }
     }
@@ -417,10 +423,14 @@ mod tests {
         assert_eq!(got.models, 2);
         assert_eq!(got.lowest_ppm, Some(90_000));
         assert_eq!(got.families["openai"], 90_000);
-        // Only findings in this family: the cheapest in actual price, 0.6.
-        assert_eq!(got.families["xai"], 50_000);
-        let all = guide(vec![row("grok-4", 30_000, Some(4000))]);
-        assert_eq!(all.lowest_ppm, Some(30_000));
+        // Only findings in this family: nothing to compare with Share.
+        assert_eq!(got.families.get("xai"), None);
+        // Only findings: the cheapest in actual price, 0.6.
+        let all = guide(vec![
+            row("grok-4", 30_000, Some(4000)),
+            row("grok-4", 50_000, Some(1200)),
+        ]);
+        assert_eq!(all.lowest_ppm, Some(50_000));
 
         let mut cheap = share_item("openai", 1_000, true, None, false);
         cheap["burnMilli"] = json!(5000);
@@ -438,7 +448,12 @@ mod tests {
         let mut less = share_item("openai", 2_000, true, None, false);
         less["burnMilli"] = json!(1500);
         assert_eq!(low(vec![cheap.clone(), less]), (2_000, true));
-        assert_eq!(low(vec![cheap]), (1_000, true));
+        assert_eq!(low(vec![cheap.clone()]), (1_000, true));
+        assert!(
+            share_tier(&share_catalog(true, vec![cheap]))
+                .families
+                .is_empty()
+        );
     }
 
     fn share_item(
