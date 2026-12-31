@@ -1045,6 +1045,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "wallet_low_runway", "renewal_upcoming_shortfall", "contract_suspended", "contract_resumed",
   "share_quota_low", "share_quota_exhausted",
   "share_daily_quota_low", "share_daily_quota_used",
+  "share_account_failed", "share_account_ok",
   "share_daily_down", "share_daily_back", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting",
   "share_daily_renewal", "share_daily_renewal_short", "share_daily_paused",
   "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",

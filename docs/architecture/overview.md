@@ -407,6 +407,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 业务事务先在同一 libSQL 事务内写入 `client_chat_system_outbox`,后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
 
+通知服务每分钟按 Client 和供应商账号检查近期使用或挂售的 Share，两个不同半小时格出现登录或凭据错误且其后没有成功，再等 10 分钟才通知主人。同一台 Client 的失效账号合并写入 `market_notification_outbox`，投递前再次核对，限流、额度不足和模型不存在都不会触发。
+
 平台钱包的充值、扣款、余额、Provider 供应商收入不进入公开聊天室,只写入私有的 `market_notification_outbox`(站内通知、邮件与 Telegram)。收款资料与付款凭证随旧商家直付一起退役，baseline 中的 `chat_public_payment_assets` 表不再被写入。后端禁止 API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥、SSH/lease 凭据和带凭据 query/fragment 的 URL 进入 outbox，前端渲染前再次过滤。系统消息不创建 `chat_email_events`,只有真人访客消息可触发 Owner 聊天提醒邮件。
 
 ---

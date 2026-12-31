@@ -30,6 +30,7 @@ fn visible_sql(query: &str) -> String {
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
+            'share_account_failed', 'share_account_ok',
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
@@ -40,6 +41,7 @@ fn visible_sql(query: &str) -> String {
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
+        AND (event_kind!='share_account_failed' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
@@ -800,6 +802,27 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn share_account_events_are_private_service_bells() {
+        let c = memory();
+        for kind in ["share_account_failed", "share_account_ok"] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c, "provider", "seller", kind, "share_account", "desk", kind,
+                json!({"accounts":[{"providerId":"p","name":"Alpha","shares":[{"id":"one","name":"Ocean"}]}]}),
+                "2026-12-31T04:30:00Z",
+            ).unwrap();
+        }
+        let rows = feed_tx(&c, &seller(), None).unwrap().items;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.category == "service" && r.payload.get("buyerEmail").is_none())
+        );
+        assert_eq!(unread_tx(&c, &buyer()).unwrap(), 0);
+        c.execute("UPDATE market_notification_outbox SET delivered_channels='superseded' WHERE event_kind='share_account_failed'",[]).unwrap();
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 1);
     }
 
     #[test]
