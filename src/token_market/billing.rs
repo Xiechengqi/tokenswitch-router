@@ -142,15 +142,24 @@ pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn begin_tx(c: &Connection, p: &Purchase<'_>, now: i64) -> Result<String> {
-    let funding = trial::funding(c, p.buyer, now, false, false, &mut Vec::new())?;
-    begin_with_ceiling_tx(c, p, now, None, funding)
+    let funding = trial::funding(
+        c,
+        p.buyer,
+        now,
+        false,
+        trial::Supply::Evaluated {
+            offers: &mut Vec::new(),
+            required_search: false,
+        },
+    )?;
+    begin_with_ceiling_tx(c, p, now, None, &funding)
 }
 pub(super) fn begin_with_ceiling_tx(
     c: &Connection,
     p: &Purchase<'_>,
     now: i64,
     initial_cap: Option<i64>,
-    funding: trial::Funding,
+    funding: &trial::Funding,
 ) -> Result<String> {
     let cap = if p.key == "web" {
         None
@@ -165,7 +174,7 @@ pub(super) fn begin_with_ceiling_tx(
             .flatten();
         initial_cap.into_iter().chain(live).min()
     };
-    let trial = matches!(funding, trial::Funding::Trial(_));
+    let trial = matches!(funding, trial::Funding::Trial { .. });
     if !trial {
         require_buyer_tx(c, p.buyer)?;
     }
@@ -176,7 +185,7 @@ pub(super) fn begin_with_ceiling_tx(
         });
     }
     if let trial::Funding::Out(available) = funding {
-        return Err(trial::low(available, None, false));
+        return Err(trial::low(*available, None, false));
     }
     let id = format!("tm_{}", Uuid::new_v4().simple());
     let hold = if trial {

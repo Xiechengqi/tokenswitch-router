@@ -94,7 +94,7 @@ pub(super) fn filter(
     buyer: &str,
     ts: i64,
     replacing: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<Offer>> {
     let mut sellers = HashMap::new();
     for o in offers
         .iter_mut()
@@ -105,8 +105,12 @@ pub(super) fn filter(
             e.insert(can_give(c, &o.seller, ts, replacing)?);
         }
     }
-    offers.retain(|o| o.allow_trial && sellers.get(&o.seller) == Some(&true));
-    Ok(())
+    // Keep the other offers for a read-only capacity check if dispatch fails.
+    Ok(offers
+        .extract_if(.., |o| {
+            !o.allow_trial || sellers.get(&o.seller) != Some(&true)
+        })
+        .collect())
 }
 
 pub(super) fn low(available: i64, reason: Option<&str>, search: bool) -> AppError {
@@ -123,12 +127,22 @@ pub(super) fn low(available: i64, reason: Option<&str>, search: bool) -> AppErro
     }
 }
 
-#[derive(Clone, Copy)]
+pub(super) enum Supply<'a> {
+    SearchDenied,
+    Evaluated {
+        offers: &'a mut Vec<Offer>,
+        required_search: bool,
+    },
+}
+
 pub(super) enum Funding {
     Wallet,
     Busy,
     Out(i64),
-    Trial(i64),
+    Trial {
+        available: i64,
+        paid_only: Vec<Offer>,
+    },
 }
 
 pub(super) fn funding(
@@ -136,8 +150,7 @@ pub(super) fn funding(
     buyer: &str,
     ts: i64,
     overflow: bool,
-    required: bool,
-    offers: &mut Vec<Offer>,
+    supply: Supply<'_>,
 ) -> Result<Funding> {
     let (level, available) = spend::admission_level_tx(c, buyer)?;
     match level {
@@ -150,25 +163,42 @@ pub(super) fn funding(
         return Ok(Funding::Out(available));
     };
     billing::require_buyer_tx(c, buyer)?;
+    let trial_offers = match supply {
+        Supply::SearchDenied => None,
+        Supply::Evaluated {
+            offers,
+            required_search,
+        } => {
+            // Zero remaining also makes held >= remaining true.
+            if !required_search && a.remaining > 0 && a.busy {
+                return Err(AppError::RateLimited {
+                    message: "Free trial requests are still running".into(),
+                    retry_after_secs: 1,
+                });
+            }
+            // Leave restart waits, retry hints and counting to normal admission.
+            if offers.is_empty() {
+                return Ok(Funding::Out(available));
+            }
+            (!required_search).then_some(offers)
+        }
+    };
     if a.remaining == 0 {
         return Err(low(available, Some("used"), false));
     }
-    if required {
+    let Some(offers) = trial_offers else {
         return Err(low(available, None, true));
-    }
-    if a.busy {
-        return Err(AppError::RateLimited {
-            message: "Free trial requests are still running".into(),
-            retry_after_secs: 1,
-        });
-    }
+    };
     if a.enabled {
-        filter(c, offers, buyer, ts, None)?;
+        let paid_only = filter(c, offers, buyer, ts, None)?;
+        if !offers.is_empty() {
+            return Ok(Funding::Trial {
+                available,
+                paid_only,
+            });
+        }
     }
-    if !a.enabled || offers.is_empty() {
-        return Err(low(available, Some("none_available"), false));
-    }
-    Ok(Funding::Trial(available))
+    Err(low(available, Some("none_available"), false))
 }
 
 // The historical orders table has a unique, non-null hold FK. This row is

@@ -354,9 +354,10 @@ pub(crate) async fn continue_share(
     .await
 }
 
-// A busy seller still gets the ordinary queue and retry window.
-fn admission_error(error: AppError, trial_balance: Option<i64>) -> AppError {
-    match trial_balance {
+// Only suggest a top-up if a paid offer was ready. Busy trial sellers
+// still get the ordinary queue and retry window first.
+fn admission_error(error: AppError, paid_alternative: Option<i64>) -> AppError {
+    match paid_alternative {
         Some(available) if error.code() == Some("model_temporarily_unavailable") => {
             trial::low(available, Some("none_available"), false)
         }
@@ -727,7 +728,7 @@ async fn execute(
     let tag = std::cell::OnceCell::<String>::new();
     let mut waited_for_restart = false;
     let admitted = loop {
-        let mut trial_balance = None;
+        let mut paid_alternative = None;
         let mut returning = Vec::new();
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
@@ -772,7 +773,13 @@ async fn execute(
                 let required = request.search.as_ref().is_some_and(|s| s.required);
                 if required && !search_enabled {
                     // Keep the original Key/web rejection for paid callers.
-                    trial::funding(c, &b.uid, ts, b.overflow.is_some(), true, &mut Vec::new())?;
+                    trial::funding(
+                        c,
+                        &b.uid,
+                        ts,
+                        b.overflow.is_some(),
+                        trial::Supply::SearchDenied,
+                    )?;
                     if b.session.is_some() {
                         return Err(request::explain(request::search_unavailable(), zh));
                     }
@@ -853,11 +860,15 @@ async fn execute(
                     &b.uid,
                     ts,
                     b.overflow.is_some(),
-                    required,
-                    &mut projection.offers,
+                    trial::Supply::Evaluated {
+                        offers: &mut projection.offers,
+                        required_search: required,
+                    },
                 )?;
-                let free = matches!(funding, trial::Funding::Trial(_));
-                if b.session.is_some() {
+                let free = matches!(funding, trial::Funding::Trial { .. });
+                if b.session.is_some()
+                    && !(matches!(funding, trial::Funding::Out(_)) && projection.offers.is_empty())
+                {
                     check_preview_consent(h, free)?;
                 }
                 if search_enabled && !free {
@@ -916,7 +927,7 @@ async fn execute(
                     },
                     ts,
                     ceiling,
-                    funding,
+                    &funding,
                 )?;
                 if request.search.is_some() {
                     let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {
@@ -930,9 +941,15 @@ async fn execute(
                     )?;
                 }
                 evidence::create(c, &id)?;
-                if let trial::Funding::Trial(available) = funding {
-                    trial_balance = Some(available);
-                }
+                let options = scheduler::Options {
+                    prefer_pdf: request.needs_pdf(),
+                    may_wait: budget > 0,
+                    waited_ms,
+                    class: traffic(&request),
+                    trace: Some(&trace),
+                    closed,
+                    resting,
+                };
                 let attempt = scheduler::select_tx(
                     c,
                     &id,
@@ -946,17 +963,30 @@ async fn execute(
                             home,
                         }),
                     ts,
-                    scheduler::Options {
-                        prefer_pdf: request.needs_pdf(),
-                        may_wait: budget > 0,
-                        waited_ms,
-                        class: traffic(&request),
-                        trace: Some(&trace),
-                        closed,
-                        resting,
-                    },
+                    options,
                     &|offer| supply::confirm_seller(c, offer, ts),
-                )?;
+                );
+                if let Err(e) = &attempt
+                    && e.code() == Some("model_temporarily_unavailable")
+                    && let trial::Funding::Trial {
+                        available,
+                        paid_only,
+                    } = funding
+                    && !paid_only.is_empty()
+                {
+                    projection.offers.extend(paid_only);
+                    scheduler::require_paid_capacity(
+                        c,
+                        &projection.offers,
+                        &model,
+                        &b.uid,
+                        ts,
+                        ceiling,
+                        options,
+                    )?;
+                    paid_alternative = Some(available);
+                }
+                let attempt = attempt?;
                 c.execute("UPDATE token_market_attempts SET initial_sources=?2 WHERE id=?1 AND position=1",params![attempt.id,encode(&product.sources.keys().collect::<Vec<_>>())?])?;
                 Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
             });
@@ -989,7 +1019,7 @@ async fn execute(
             }
             // The failed admission (including any provisional hold) has rolled
             // back. Only diagnose a final refusal, never a restart or queue wait.
-            if trial_balance.is_none()
+            if paid_alternative.is_none()
                 && returning.is_empty()
                 && let Err(AppError::Coded {
                     code: "model_temporarily_unavailable",
@@ -1068,7 +1098,7 @@ async fn execute(
             budget = 0;
             continue;
         }
-        let result = result.map_err(|e| admission_error(e, trial_balance));
+        let result = result.map_err(|e| admission_error(e, paid_alternative));
         let seen = tag.get().map(String::as_str);
         match &result {
             Ok(Admission::New(a, ..)) => record(
@@ -2986,6 +3016,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn search_denied_before_supply_lookup_keeps_the_trial_explanation() {
+        let state = market_state();
+        let (id, key) = issue(&state).await;
+        {
+            let c = state.store.conn.lock().await;
+            c.execute("UPDATE token_market_settings SET enabled=1", [])
+                .unwrap();
+            c.execute(
+                "UPDATE token_market_keys SET allow_web_search=0 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        let req = Request::builder()
+            .uri("/v1/responses")
+            .method("POST")
+            .header("x-api-key", &key)
+            .header(header::ACCEPT_LANGUAGE, "zh-CN")
+            .body(Body::from(
+                r#"{"model":"m","input":"find it","tools":[{"type":"web_search"}]}"#,
+            ))
+            .unwrap();
+        let response = handle(state.clone(), req).await;
+        assert_eq!(response.status(), 402);
+        let body = payload(response).await;
+        assert_eq!(body["code"], "token_market_balance_low");
+        assert_eq!(body["details"]["trial"], Value::Null);
+        assert_eq!(body["details"]["trialSearchExcluded"], true);
+        assert_eq!(
+            body["message"],
+            "免费试用不含联网搜索。充值 $0.10 以上就能继续用。"
+        );
+        assert_no_search_purchase(&state).await;
+    }
+
+    #[tokio::test]
     async fn paid_web_trial_refuses_search_before_admission() {
         let state = market_state();
         let token = "market-trial-session";
@@ -3321,6 +3387,61 @@ pub(crate) mod tests {
             admission_error(error, Some(0)).code(),
             Some("token_market_price_limit")
         );
+    }
+
+    #[tokio::test]
+    async fn a_trial_keeps_the_paid_retry_advice_when_no_seller_is_ready() {
+        let c = fixtures::memory(100);
+        let config = crate::proxy::tests::proxy_test_config("trial-retry");
+        let ts = now();
+        let mut trial = fixtures::offer("trial", "a");
+        trial.allow_trial = true;
+        let mut paid = fixtures::offer("paid", "b");
+        c.execute(
+            "INSERT INTO token_market_circuits(scope,until_ms,touched_ms,reason)
+             VALUES('account/trial',?1,?2,'model_failed'),('account/paid',?3,?2,'account_busy')",
+            params![ts + 9000, ts, ts + 3000],
+        )
+        .unwrap();
+        let t = fixtures::terms(&c);
+        let check = |offers: &[scheduler::Offer]| {
+            scheduler::require_paid_capacity(
+                &c,
+                offers,
+                "gpt-6.3-astra",
+                "b",
+                ts,
+                None,
+                Default::default(),
+            )
+        };
+        for (busy, expected, seconds) in [(false, "no_supply", "3"), (true, "busy", "5")] {
+            if busy {
+                c.execute(
+                    "DELETE FROM token_market_circuits WHERE scope='account/paid'",
+                    [],
+                )
+                .unwrap();
+                paid.router_active = paid.share_limit;
+            }
+            let offers = [trial.clone(), paid.clone()];
+            let wallet = fixtures::start(&c, &t, &offers, ts).unwrap_err();
+            let error = check(&offers).unwrap_err();
+            let response = inference_error(&config, "/v1/responses", admission_error(error, None));
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()[header::RETRY_AFTER], seconds);
+            let body = payload(response).await;
+            let paid_body = payload(inference_error(&config, "/v1/responses", wallet)).await;
+            assert_eq!(body["details"], paid_body["details"]);
+            assert_eq!(body["message"], paid_body["message"]);
+            assert_eq!(body["code"], "model_temporarily_unavailable");
+            assert_eq!(body["details"]["reason"], expected);
+            if !busy {
+                assert_eq!(body["details"]["limited"], true);
+            }
+        }
+        paid.router_active = 0;
+        assert!(check(&[trial, paid]).is_ok());
     }
 
     #[test]

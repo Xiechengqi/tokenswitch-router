@@ -50,7 +50,16 @@ fn buy_tx(
     for o in &mut offers {
         o.binding.api = api;
     }
-    let funding = trial::funding(c, buyer, ts, false, false, &mut offers)?;
+    let funding = trial::funding(
+        c,
+        buyer,
+        ts,
+        false,
+        trial::Supply::Evaluated {
+            offers: &mut offers,
+            required_search: false,
+        },
+    )?;
     let id = begin_with_ceiling_tx(
         c,
         &Purchase {
@@ -66,7 +75,7 @@ fn buy_tx(
         },
         ts,
         None,
-        funding,
+        &funding,
     )?;
     let a = allocate_tx(c, &id, &offers, None, ts, &any)?;
     c.execute(
@@ -98,6 +107,101 @@ fn low(r: Result<Attempt>, why: Value) {
     assert_eq!(code, "token_market_balance_low");
     assert_eq!(status, axum::http::StatusCode::PAYMENT_REQUIRED);
     assert_eq!(details["trial"], why);
+}
+
+#[tokio::test]
+async fn no_supply_counts_once_per_request_before_and_after_using_the_trial() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use axum::{body::Body, extract::Request, http::header};
+
+    let state = proxy_test_state(&proxy_test_config("trial-shortage"), Default::default());
+    let c = fresh();
+    let (_, key) = keys::create_tx(
+        &c,
+        &state.store.token_market_keys,
+        "b",
+        rules(None, "day"),
+        now(),
+    )
+    .unwrap();
+    *state.store.conn.lock().await = c;
+    for count in 1..=2 {
+        let req = Request::builder()
+            .uri("/v1/responses")
+            .method("POST")
+            .header("x-api-key", &key)
+            .header(header::ACCEPT_LANGUAGE, "zh-CN")
+            .body(Body::from(
+                json!({"model": MODEL, "input":"hi"}).to_string(),
+            ))
+            .unwrap();
+        let response = inference::handle(state.clone(), req).await;
+        assert_eq!(response.status(), 503);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "model_temporarily_unavailable");
+        assert_eq!(body["details"], json!({"reason":"no_supply"}));
+        assert_eq!(body["message"], format!("目前没有卖家能提供 {MODEL}。"));
+        let c = state.store.conn.lock().await;
+        let refusals: i64 = c.query_row(
+            "SELECT sum(requests) FROM token_market_refusals WHERE model=?1 AND reason='model_temporarily_unavailable'",
+            params![MODEL], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(refusals, count);
+        if count == 1 {
+            let ts = now();
+            let a = buy(&c, Api::Responses, "web", &[willing("a")], ts).unwrap();
+            settle_tx(&c, &a.order, complete(25000), ts + 1).unwrap();
+            assert_eq!(value(&c, &a.order), trial::LIMIT);
+        }
+    }
+}
+
+#[test]
+fn checked_empty_supply_skips_search_payment_but_keeps_the_in_flight_limit() {
+    let c = fresh();
+    let check = |required_search| {
+        trial::funding(
+            &c,
+            "b",
+            T,
+            false,
+            trial::Supply::Evaluated {
+                offers: &mut Vec::new(),
+                required_search,
+            },
+        )
+    };
+    assert!(matches!(check(true), Ok(trial::Funding::Out(0))));
+    for pool in ["a", "b"] {
+        buy(&c, Api::Responses, "web", &[willing(pool)], T).unwrap();
+    }
+    assert!(matches!(
+        check(false),
+        Err(AppError::RateLimited {
+            retry_after_secs: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paid_only_supply_distinguishes_unavailable_and_used_trials() {
+    let c = fresh();
+    let paid_only = [offer("paid", "paid")];
+    low(
+        buy(&c, Api::Responses, "web", &paid_only, T),
+        json!("none_available"),
+    );
+    let a = buy(&c, Api::Responses, "web", &[willing("a")], T).unwrap();
+    settle_tx(&c, &a.order, complete(25000), T + 1).unwrap();
+    low(
+        buy(&c, Api::Responses, "web", &paid_only, T + 2),
+        json!("used"),
+    );
 }
 
 #[test]
@@ -360,8 +464,20 @@ fn disabled_unverified_blocked_and_search_only_cannot_start_a_trial() {
     }
     let mut offers = vec![willing("a")];
     offers[0].search = Some(10);
-    assert!(trial::funding(&c, "b", T, false, true, &mut offers).is_err());
-    trial::funding(&c, "b", T, false, false, &mut offers).unwrap();
+    let mut funding = |required_search| {
+        trial::funding(
+            &c,
+            "b",
+            T,
+            false,
+            trial::Supply::Evaluated {
+                offers: &mut offers,
+                required_search,
+            },
+        )
+    };
+    assert!(funding(true).is_err());
+    funding(false).unwrap();
     assert!(offers[0].search.is_none());
     assert_eq!(
         c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
