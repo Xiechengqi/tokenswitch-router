@@ -143,22 +143,27 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
         const payableOrder = isDirectTopup(current) && current.status === "pending" && !current.buyerAbandonedAt
           && current.hasPaymentInstructions !== false;
         if (payableOrder) {
-          const next = await getMarketWalletTopupPaymentInstructions(topupId);
+          const next = await getMarketWalletTopupPaymentInstructions(topupId).catch((cause: unknown) => {
+            if (cause instanceof ApiError && cause.status === 409) return null;
+            throw cause;
+          });
           if (!active) return;
-          // A cancel may have landed while this request was in flight.
-          if (orderRef.current.buyerAbandonedAt || CLOSED_STATUS.has(orderRef.current.status)) {
-            setInstructions(null);
-          } else {
-            setInstructions(next);
+          if (next) {
+            // A cancel may have landed while this request was in flight.
+            const latest = orderRef.current;
+            setInstructions(latest.buyerAbandonedAt || CLOSED_STATUS.has(latest.status) ? null : next);
+            const offset = Date.parse(next.serverNow) - Date.now();
+            if (Number.isFinite(offset)) setServerOffsetMs(offset);
           }
-          const offset = Date.parse(next.serverNow) - Date.now();
-          if (Number.isFinite(offset)) setServerOffsetMs(offset);
-          if (!next.canPay && !["pending", "awaiting_payment", "confirming"].includes(next.gatewayStatus)) {
-            // The gateway order is ending; pick up the local outcome promptly.
-            current = await refreshOrder();
+          if (!next || (!next.canPay && !["pending", "awaiting_payment", "confirming"].includes(next.gatewayStatus))) {
+            // A 409 may mean the payment just landed. Keep the current view until this one read settles.
+            try {
+              current = await refreshOrder();
+            } finally {
+              if (active && !next) setInstructions(null);
+            }
             if (!active) return;
             if (CLOSED_STATUS.has(current.status)) {
-              setInstructions(null);
               setPollState("live");
               return;
             }
@@ -175,7 +180,7 @@ function useDirectCheckout(topupId: string, initialOrder: MarketWalletTopup, onO
           setPollState("rate_limited");
           delayMs = retryAfterMs(cause) ?? Math.min(delayMs * 2, MAX_BACKOFF_MS);
         } else if (cause instanceof ApiError && cause.status === 409) {
-          // A review or settlement can land while instructions are in flight.
+          // A conflict on the order read itself waits for the next scheduled poll.
           setInstructions(null);
           tick = ORDER_REFRESH_EVERY - 1;
         } else if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) {
