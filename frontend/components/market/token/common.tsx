@@ -14,7 +14,7 @@ import type { OfferStatus } from "./model-groups";
 export { modelName, requestText } from "./model-groups";
 import { officialPriceText, priceError, rate, type EstimateMixes, type OfficialChange } from "./pricing";
 import { providerName, supplierIcon } from "./suppliers";
-import { lowRunwayText } from "./spend-copy";
+import { lowRunwayText, trialText } from "./spend-copy";
 import { maskKey } from "./setup";
 export { providerName } from "./suppliers";
 
@@ -66,6 +66,7 @@ export type Api = "responses" | "messages" | "chat" | "gemini";
 /** The buyer APIs each supplier accepts. */
 export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
+  trialAvailable?: boolean;
   officialChange?: OfficialChange | null;
   searchPicos?: string | null;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
@@ -156,6 +157,7 @@ export type Supply = {
   passthrough: boolean;
 };
 export type Spend = {
+  trial?: { remainingUnits: string; expiresMs: number | null; used: boolean } | null;
   level: "ok" | "low" | "busy" | "out";
   availableUnits: string;
   perDayUnits: string;
@@ -215,6 +217,7 @@ export type Summary = {
   unsettledSince?: number;
 };
 export type Order = {
+  trialValueUnits?: string | null;
   searchCount?: number;
   searchState?: number;
   routerEstimate?: import("../usage-comparison").RouterEstimate | null;
@@ -338,6 +341,7 @@ export type SchedulingStats = {
   attempts: number;
   finished: number;
   successful: number;
+  sales?: number;
   firstSuccess: number;
   retried: number;
   rescued: number;
@@ -730,6 +734,12 @@ export function Provider({ id, logoOnly = false }: { id: string; logoOnly?: bool
 }
 /** Each supplier once, in the order of the list. */
 export const suppliersOf = (rows: { supplier: string }[]) => [...new Set(rows.map((r) => r.supplier))];
+export function TrialGiven({ units }: { units?: string }) {
+  const w = useWords();
+  if (units == null) return null;
+  return <span className="text-xs tabular-nums text-slate-600">{w("试用：今天送出 ", "Trials today ") + money2(units) + " / $1"}</span>;
+}
+
 export function LowBalance({
   view = "catalog",
   spend,
@@ -748,6 +758,15 @@ export function LowBalance({
     </a>
   );
   const topup = topupLink(w("充值", "Top up"));
+  if (spend?.level === "out" && spend.trial) {
+    return (
+      <Alert status={spend.trial.used ? "warning" : "accent"}>
+        <span className="text-sm leading-5">
+          {trialText(w, spend.trial)} {spend.trial.used ? topup : null}
+        </span>
+      </Alert>
+    );
+  }
   let text: React.ReactNode;
   if (spend?.level === "out" && BigInt(spend.perDayUnits) > 0n) {
     text = w(

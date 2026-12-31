@@ -271,8 +271,8 @@ async fn api(
         }
         if parts.method == Method::GET {
             verify(&c, &b, now())?;
-            let v=c.query_row("SELECT id,status,reason,paid_units FROM token_market_orders WHERE buyer=?1 AND id=?2 AND key_id=?3",
-                params![b.uid,rest,b.key],|r|Ok(json!({"orderId":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"reason":r.get::<_,Option<String>>(2)?,"paidUnits":r.get::<_,i64>(3)?.to_string()})))
+            let v=c.query_row("SELECT id,status,reason,paid_units,cast(trial_value_units AS TEXT) FROM token_market_orders WHERE buyer=?1 AND id=?2 AND key_id=?3",
+                params![b.uid,rest,b.key],|r|Ok(json!({"orderId":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"reason":r.get::<_,Option<String>>(2)?,"paidUnits":r.get::<_,i64>(3)?.to_string(),"trialValueUnits":r.get::<_,Option<String>>(4)?})))
                 .optional()?.ok_or_else(||AppError::NotFound("order not found".into()))?;
             return Ok(Json(v).into_response());
         }
@@ -352,6 +352,45 @@ pub(crate) async fn continue_share(
         endpoint,
     )
     .await
+}
+
+// Only a failed selection *after* finding trial sellers sets paid_ready.
+// Keep the scheduler's retry hint even when a paid seller could take the call.
+fn admission_error(mut error: AppError, paid_ready: Option<bool>, zh: bool) -> AppError {
+    if let Some(ready) = paid_ready
+        && let AppError::Coded {
+            code: "model_temporarily_unavailable",
+            message,
+            details,
+            ..
+        } = &mut error
+    {
+        details["trial"] = json!("busy");
+        if !details["retryAfterSeconds"].is_u64() {
+            details["retryAfterSeconds"] = json!(5);
+        }
+        *message = match (zh, ready) {
+            (true, true) => "能免费试用的卖家都在忙，请稍后重试。充值 $0.10 以上可以使用其他卖家。",
+            (true, false) => "能免费试用的卖家都在忙，请稍后重试。",
+            (false, true) => "Sellers offering the free trial are busy. Try again shortly, or top up $0.10 to use other sellers.",
+            (false, false) => "Sellers offering the free trial are busy. Try again shortly.",
+        }.into();
+    }
+    error
+}
+
+fn check_preview_consent(h: &HeaderMap, free: bool) -> Result<()> {
+    if !free
+        && h.get("x-token-market-consent")
+            .is_some_and(|v| v == "trial")
+    {
+        return Err(AppError::coded_conflict(
+            "token_quote_changed",
+            "Refresh before confirming a paid request",
+            json!({}),
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -508,7 +547,10 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
             Some("supplier_scope") => "token_market_supplier_scope",
             _ => "model_temporarily_unavailable",
         },
-        AppError::RateLimited { .. } => "rate_limited",
+        AppError::RateLimited { .. }
+        | AppError::Coded {
+            code: trial::BUSY, ..
+        } => "rate_limited",
         _ => error.code().unwrap_or("rejected"),
     }
 }
@@ -637,7 +679,7 @@ async fn execute(
                 code: "model_temporarily_unavailable",
                 details,
                 ..
-            } if details["reason"] != "supplier_scope" => {
+            } if details["reason"] != "supplier_scope" && details["trial"] != "busy" => {
                 return availability_error(&model, details, zh);
             }
             _ => {}
@@ -703,6 +745,7 @@ async fn execute(
     let tag = std::cell::OnceCell::<String>::new();
     let mut waited_for_restart = false;
     let admitted = loop {
+        let mut trial_paid_ready = None;
         let mut returning = Vec::new();
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
@@ -744,7 +787,16 @@ async fn execute(
                     None => Some(keys::usable_tx(c, &b.key, ts)?),
                 };
                 search_enabled &= rules.as_ref().and_then(|r| r.allow_web_search) == Some(true);
-                if request.search.as_ref().is_some_and(|s| s.required) && !search_enabled {
+                let required = request.search.as_ref().is_some_and(|s| s.required);
+                if required && !search_enabled {
+                    // Keep the original Key/web rejection for paid callers.
+                    trial::funding(
+                        c,
+                        &b.uid,
+                        ts,
+                        b.overflow.is_some(),
+                        trial::Supply::SearchDenied,
+                    )?;
                     if b.session.is_some() {
                         return Err(request::explain(request::search_unavailable(), zh));
                     }
@@ -820,7 +872,23 @@ async fn execute(
                     ts,
                     supply::View::Dispatch,
                 )?;
-                if search_enabled {
+                let funding = trial::funding(
+                    c,
+                    &b.uid,
+                    ts,
+                    b.overflow.is_some(),
+                    trial::Supply::Evaluated {
+                        offers: &mut projection.offers,
+                        required_search: required,
+                    },
+                )?;
+                let free = matches!(funding, trial::Funding::Trial { .. });
+                if b.session.is_some()
+                    && !(matches!(funding, trial::Funding::Out(_)) && projection.offers.is_empty())
+                {
+                    check_preview_consent(h, free)?;
+                }
+                if search_enabled && !free {
                     let prices =
                         crate::store::share_value_quotas::owner_prices::market_resources(c)?;
                     if let Some(rate) = search::rate(prices.as_deref(), &model) {
@@ -835,7 +903,7 @@ async fn execute(
                 let search_result = search::prepare(
                     &mut projection.offers,
                     request.search.as_ref(),
-                    search_enabled,
+                    search_enabled && !free,
                     &model,
                     zh,
                 );
@@ -876,6 +944,7 @@ async fn execute(
                     },
                     ts,
                     ceiling,
+                    &funding,
                 )?;
                 if request.search.is_some() {
                     let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {
@@ -889,6 +958,15 @@ async fn execute(
                     )?;
                 }
                 evidence::create(c, &id)?;
+                let options = scheduler::Options {
+                    prefer_pdf: request.needs_pdf(),
+                    may_wait: budget > 0,
+                    waited_ms,
+                    class: traffic(&request),
+                    trace: Some(&trace),
+                    closed,
+                    resting,
+                };
                 let attempt = scheduler::select_tx(
                     c,
                     &id,
@@ -902,33 +980,59 @@ async fn execute(
                             home,
                         }),
                     ts,
-                    scheduler::Options {
-                        prefer_pdf: request.needs_pdf(),
-                        may_wait: budget > 0,
-                        waited_ms,
-                        class: traffic(&request),
-                        trace: Some(&trace),
-                        closed,
-                        resting,
-                    },
+                    options,
                     &|offer| supply::confirm_seller(c, offer, ts),
-                )?;
+                );
+                if let Err(e) = &attempt
+                    && e.code() == Some("model_temporarily_unavailable")
+                    && let trial::Funding::Trial { paid_only } = funding
+                    // A blocked buyer or a permanent exclusion is not a
+                    // seller whose capacity can return while we wait.
+                    && trace.borrow().iter().any(|x| {
+                        x.state == "busy" || (x.state == "cooldown" && x.until.is_some())
+                    })
+                {
+                    trial_paid_ready = Some(false);
+                    if !paid_only.is_empty() {
+                        projection.offers.extend(paid_only);
+                        scheduler::require_paid_capacity(
+                            c,
+                            &projection.offers,
+                            &model,
+                            &b.uid,
+                            ts,
+                            ceiling,
+                            options,
+                        )?;
+                        trial_paid_ready = Some(true);
+                    }
+                }
+                let attempt = attempt?;
                 c.execute("UPDATE token_market_attempts SET initial_sources=?2 WHERE id=?1 AND position=1",params![attempt.id,encode(&product.sources.keys().collect::<Vec<_>>())?])?;
                 Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
             });
             // Register after rollback, before a finisher can take the lock.
-            if !closed
-                && result
-                    .as_ref()
-                    .is_err_and(|e| refusal_reason(e) == "market_busy")
-            {
-                if let Some(slot) = &ticket {
-                    slot.still_busy();
+            let wait_for = match &result {
+                Err(e) if e.code() == Some(trial::BUSY) => {
+                    Some(queue::Capacity::Trial(b.uid.clone()))
+                }
+                Err(e)
+                    if refusal_reason(e) == "market_busy"
+                        || (trial_paid_ready.is_some()
+                            && e.code() == Some("model_temporarily_unavailable")) =>
+                {
+                    Some(queue::Capacity::Model(model.clone()))
+                }
+                _ => None,
+            };
+            if !closed && let Some(capacity) = wait_for {
+                if let Some(slot) = &mut ticket {
+                    slot.still_busy(capacity);
                 } else {
                     ticket = queue::QUEUE.join(
                         &state.metrics.run_health.drain.stop,
                         &b.uid,
-                        &model,
+                        capacity,
                         deadline - now(),
                     );
                     if let Some(slot) = &mut ticket
@@ -945,7 +1049,8 @@ async fn execute(
             }
             // The failed admission (including any provisional hold) has rolled
             // back. Only diagnose a final refusal, never a restart or queue wait.
-            if returning.is_empty()
+            if trial_paid_ready.is_none()
+                && returning.is_empty()
                 && let Err(AppError::Coded {
                     code: "model_temporarily_unavailable",
                     details,
@@ -1023,6 +1128,7 @@ async fn execute(
             budget = 0;
             continue;
         }
+        let result = result.map_err(|e| admission_error(e, trial_paid_ready, zh));
         let seen = tag.get().map(String::as_str);
         match &result {
             Ok(Admission::New(a, ..)) => record(
@@ -1051,7 +1157,8 @@ async fn execute(
             if matches!(
                 e.code(),
                 Some("token_market_balance_low" | "token_market_key_limit")
-            ) {
+            ) && !matches!(e,AppError::Coded{details,..} if details["trial"].is_string() || details["trialSearchExcluded"]==true)
+            {
                 state.store.token_market_rejections.record(&b.uid, &b.key);
             }
             let reason = refusal_reason(e);
@@ -2939,6 +3046,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn search_denied_before_supply_lookup_keeps_the_trial_explanation() {
+        let state = market_state();
+        let (id, key) = issue(&state).await;
+        {
+            let c = state.store.conn.lock().await;
+            c.execute("UPDATE token_market_settings SET enabled=1", [])
+                .unwrap();
+            c.execute(
+                "UPDATE token_market_keys SET allow_web_search=0 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        let req = Request::builder()
+            .uri("/v1/responses")
+            .method("POST")
+            .header("x-api-key", &key)
+            .header(header::ACCEPT_LANGUAGE, "zh-CN")
+            .body(Body::from(
+                r#"{"model":"m","input":"find it","tools":[{"type":"web_search"}]}"#,
+            ))
+            .unwrap();
+        let response = handle(state.clone(), req).await;
+        assert_eq!(response.status(), 402);
+        let body = payload(response).await;
+        assert_eq!(body["code"], "token_market_balance_low");
+        assert_eq!(body["details"]["trial"], Value::Null);
+        assert_eq!(body["details"]["trialSearchExcluded"], true);
+        assert_eq!(
+            body["message"],
+            "免费试用不含联网搜索。充值 $0.10 以上就能继续用。"
+        );
+        assert_no_search_purchase(&state).await;
+    }
+
+    #[tokio::test]
     async fn paid_web_trial_refuses_search_before_admission() {
         let state = market_state();
         let token = "market-trial-session";
@@ -3252,6 +3395,185 @@ pub(crate) mod tests {
                         "/v1/responses" => assert_eq!(body["error"]["type"], "api_error"),
                         _ => assert_eq!(body["error"]["status"], "UNAVAILABLE"),
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_queue_never_turns_busy_trial_sellers_into_a_balance_error() {
+        for busy in [true, false] {
+            let error = admission_error(unavailable("m", busy), Some(true), false);
+            assert!(matches!(error, AppError::Coded {
+                status: StatusCode::SERVICE_UNAVAILABLE, code:"model_temporarily_unavailable",
+                details, message,
+            } if details["trial"] == "busy" && details["retryAfterSeconds"] == 5
+                && message.contains("top up $0.10")));
+            assert_eq!(
+                admission_error(unavailable("m", busy), None, false).code(),
+                Some("model_temporarily_unavailable")
+            );
+        }
+        let error = billing::require_price(Some(1000), 1001).unwrap_err();
+        assert_eq!(
+            admission_error(error, Some(true), false).code(),
+            Some("token_market_price_limit")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trial_keeps_the_paid_retry_advice_when_no_seller_is_ready() {
+        let c = fixtures::memory(100);
+        let config = crate::proxy::tests::proxy_test_config("trial-retry");
+        let ts = now();
+        let mut trial = fixtures::offer("trial", "a");
+        trial.allow_trial = true;
+        let mut paid = fixtures::offer("paid", "b");
+        c.execute(
+            "INSERT INTO token_market_circuits(scope,until_ms,touched_ms,reason)
+             VALUES('account/trial',?1,?2,'model_failed'),('account/paid',?3,?2,'account_busy')",
+            params![ts + 9000, ts, ts + 3000],
+        )
+        .unwrap();
+        let t = fixtures::terms(&c);
+        let check = |offers: &[scheduler::Offer]| {
+            scheduler::require_paid_capacity(
+                &c,
+                offers,
+                "gpt-6.3-astra",
+                "b",
+                ts,
+                None,
+                Default::default(),
+            )
+        };
+        for (busy, expected, seconds) in [(false, "no_supply", "3"), (true, "busy", "5")] {
+            if busy {
+                c.execute(
+                    "DELETE FROM token_market_circuits WHERE scope='account/paid'",
+                    [],
+                )
+                .unwrap();
+                paid.router_active = paid.share_limit;
+            }
+            let offers = [trial.clone(), paid.clone()];
+            let wallet = fixtures::start(&c, &t, &offers, ts).unwrap_err();
+            let error = check(&offers).unwrap_err();
+            let response = inference_error(
+                &config,
+                "/v1/responses",
+                admission_error(error, Some(false), false),
+            );
+            assert_eq!(response.status(), 503);
+            assert_eq!(response.headers()[header::RETRY_AFTER], seconds);
+            let body = payload(response).await;
+            let paid_body = payload(inference_error(&config, "/v1/responses", wallet)).await;
+            let mut details = paid_body["details"].clone();
+            details["trial"] = json!("busy");
+            assert_eq!(body["details"], details);
+            assert_eq!(
+                body["message"],
+                "Sellers offering the free trial are busy. Try again shortly."
+            );
+            assert_eq!(body["code"], "model_temporarily_unavailable");
+            assert_eq!(body["details"]["reason"], expected);
+            if !busy {
+                assert_eq!(body["details"]["limited"], true);
+            }
+        }
+        paid.router_active = 0;
+        assert!(check(&[trial, paid]).is_ok());
+    }
+
+    #[test]
+    fn a_stale_free_preview_can_never_authorize_a_wallet_debit() {
+        let mut h = HeaderMap::new();
+        h.insert("x-token-market-consent", "trial".parse().unwrap());
+        assert!(check_preview_consent(&h, false).is_err());
+        assert!(check_preview_consent(&h, true).is_ok());
+        h.insert("x-token-market-consent", "paid".parse().unwrap());
+        assert!(check_preview_consent(&h, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn free_trial_errors_reach_every_protocol_in_both_languages() {
+        let state = market_state();
+        for path in ["/v1/messages", "/v1/responses", "/v1/chat/completions"] {
+            for (why, search, zh, en) in [
+                (Some("used"), false, "免费试用已用完", "used up"),
+                (
+                    Some("none_available"),
+                    false,
+                    "这个模型现在没有卖家提供免费试用。可以换标有「可试用」的模型，或充值 $0.10 以上继续用。",
+                    "No seller offers a free trial for this model right now. Try a model marked “Free trial”, or top up $0.10 to continue.",
+                ),
+                (None, true, "试用不含联网搜索", "web search"),
+            ] {
+                for (lang, keyword) in [("zh-CN", zh), ("en", en)] {
+                    let mut h = HeaderMap::new();
+                    h.insert(header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+                    let error =
+                        spend::request_error(&state, &h, "secret", "m", trial::low(0, why, search));
+                    let response = inference_error(&state.config, path, error);
+                    assert_eq!(response.status(), 402);
+                    let v = payload(response).await;
+                    assert_eq!(v["details"]["trial"], json!(why));
+                    assert_eq!(v["code"], "token_market_balance_low");
+                    assert_eq!(v["error"]["code"], v["code"]);
+                    assert_eq!(v["error"]["message"], v["message"]);
+                    if why == Some("none_available") {
+                        assert_eq!(v["message"], keyword);
+                    } else {
+                        assert!(v["message"].as_str().unwrap().contains(keyword));
+                    }
+                    assert!(!v.to_string().contains("secret"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trial_capacity_errors_are_localized_and_retryable_in_every_protocol() {
+        let state = market_state();
+        for path in ["/v1/messages", "/v1/responses", "/v1/chat/completions"] {
+            for (lang, buyer, sellers, alternative) in [
+                (
+                    "zh-CN",
+                    "前面的免费试用请求还没结束，请稍等几秒再试。",
+                    "能免费试用的卖家都在忙，请稍后重试。",
+                    "能免费试用的卖家都在忙，请稍后重试。充值 $0.10 以上可以使用其他卖家。",
+                ),
+                (
+                    "en",
+                    "Earlier free trial requests are still running. Try again in a few seconds.",
+                    "Sellers offering the free trial are busy. Try again shortly.",
+                    "Sellers offering the free trial are busy. Try again shortly, or top up $0.10 to use other sellers.",
+                ),
+            ] {
+                let mut h = HeaderMap::new();
+                h.insert(header::ACCEPT_LANGUAGE, lang.parse().unwrap());
+                let error = spend::request_error(&state, &h, "key", "m", trial::busy(false));
+                let response = inference_error(&state.config, path, error);
+                assert_eq!(response.status(), 429);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+                let body = payload(response).await;
+                assert_eq!(body["code"], "token_market_trial_busy");
+                assert_eq!(body["message"], buyer);
+                assert_eq!(body["error"]["type"], "rate_limit_error");
+                assert_eq!(body["error"]["code"], body["code"]);
+                assert_eq!(body["error"]["message"], buyer);
+                for (ready, expected) in [(false, sellers), (true, alternative)] {
+                    let error =
+                        admission_error(unavailable("m", true), Some(ready), lang == "zh-CN");
+                    let response = inference_error(&state.config, path, error);
+                    assert_eq!(response.status(), 503);
+                    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+                    let body = payload(response).await;
+                    assert_eq!(body["details"]["trial"], "busy");
+                    assert_eq!(body["code"], "model_temporarily_unavailable");
+                    assert_eq!(body["error"]["code"], body["code"]);
+                    assert_eq!(body["message"], expected);
+                    assert_eq!(body["error"]["message"], expected);
                 }
             }
         }
@@ -3675,7 +3997,7 @@ pub(super) fn cancel_report(
 ) -> Result<Value> {
     let accepted = billing::cancel_tx(c, buyer, key, id, ts)?;
     let raw:String=c.query_row("SELECT json_object('orderId',o.id,'status',o.status,'reason',o.reason,
-     'paidUnits',cast(o.paid_units as text),'feePolicyVersion',CASE WHEN t.order_id IS NULL THEN 1 ELSE 2 END,
+     'paidUnits',cast(o.paid_units as text),'trialValueUnits',cast(o.trial_value_units AS TEXT),'feePolicyVersion',CASE WHEN t.order_id IS NULL THEN 1 ELSE 2 END,
      'revision',coalesce(r.revision,0),'stopCeilingUnits',cast(t.stop_limit as text),
      'chargeSource',json_extract(t.stop_json,'$.basis'),'stopState',CASE
        WHEN o.cancel_ms IS NOT NULL AND (o.status IN ('active','buyer_cancelled') OR t.stop_json IS NOT NULL) THEN 'accepted'
@@ -3713,14 +4035,17 @@ pub(super) fn intent_tx(
             return cancel_report(c, buyer, Some(key), &id, ts);
         }
         let accepted = false;
-        let (status, paid): (String, i64) = c.query_row(
-            "SELECT status,paid_units FROM token_market_orders WHERE id=?1",
+        let (status, paid, trial): (String, i64, Option<i64>) = c.query_row(
+            "SELECT status,paid_units,trial_value_units FROM token_market_orders WHERE id=?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        return Ok(
-            json!({"orderId":id,"status":status,"accepted":accepted,"paidUnits":paid.to_string()}),
-        );
+        let mut v =
+            json!({"orderId":id,"status":status,"accepted":accepted,"paidUnits":paid.to_string()});
+        if let Some(value) = trial {
+            v["trialValueUnits"] = json!(value.to_string());
+        }
+        return Ok(v);
     }
     let mut stopped = cancelled(c, buyer, key, &idem)?;
     if !stopped && action == "cancel" {

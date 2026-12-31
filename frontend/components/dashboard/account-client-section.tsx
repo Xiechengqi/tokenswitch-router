@@ -65,7 +65,7 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
   const billedTime = useBilledTime();
   const date = (sec: number | null | undefined) => sec ? new Date(sec * 1000).toLocaleString(locale) : "—";
   const status = (entry: SellerItem) => entry.reclaimEffectiveAt != null && ["starting", "active"].includes(entry.state)
-    ? t("clientMarket.reclaim.scheduledShort", { date: date(entry.reclaimEffectiveAt) })
+    ? t(entry.reclaimMode === "idle" ? "clientMarket.idle.scheduled" : "clientMarket.reclaim.scheduledShort", { date: date(entry.reclaimEffectiveAt) })
     : t(sellerStatusKey(entry.state, { paused: entry.paused && entry.state !== "released" }));
   async function cancelReclaim(entry: SellerItem) {
     if (cancelling) return;
@@ -122,15 +122,15 @@ export function AccountClientSection({ listings }: { listings: ReturnType<typeof
             />
             {entry.reclaimEffectiveAt != null || entry.reclaimable ? (
               <div className="flex flex-wrap gap-2">
-                {entry.reclaimEffectiveAt != null && entry.reclaimEffectiveAt * 1000 > Date.now() ? (
+                {entry.reclaimMode !== "idle" && entry.reclaimEffectiveAt != null && entry.reclaimEffectiveAt * 1000 > Date.now() ? (
                   <Button size="sm" className="h-9" variant="outline" isDisabled={cancelling} onPress={() => void cancelReclaim(entry)}>
                     {t("clientMarket.reclaim.cancel")}
                   </Button>
                 ) : null}
                 {entry.reclaimable && entry.reclaimMode !== "immediate" ? (
-                  <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimEffectiveAt != null, starting: entry.state === "starting",
+                  <Button size="sm" className="h-9" variant="outline" onPress={() => setReclaiming({ leaseId: entry.id, name: clientDisplayName(entry), escalate: entry.reclaimMode !== "idle" && entry.reclaimEffectiveAt != null, canReclaimUnused: entry.idle?.canReclaimUnused, starting: entry.state === "starting",
                     ownEnd: rentalOwnEnd(entry, Math.floor(Date.now() / 1000)), reclaimed: page?.rentalRecord?.reclaimed, compensation: entry.reclaimCompensation })}>
-                    {t(entry.reclaimEffectiveAt != null ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
+                    {t(entry.reclaimMode !== "idle" && entry.reclaimEffectiveAt != null ? "clientMarket.reclaim.escalate" : "clientMarket.reclaim.action")}
                   </Button>
                 ) : null}
               </div>

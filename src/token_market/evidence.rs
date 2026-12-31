@@ -255,13 +255,23 @@ pub(super) fn deliver(
     obs: &delivery::Observer,
     ts: i64,
 ) -> Result<()> {
-    let wait: i64 = c.query_row(
-        "SELECT wait_ms FROM token_market_contracts WHERE order_id=?1",
+    let (wait, trial_buyer): (i64, Option<String>) = c.query_row(
+        "SELECT t.wait_ms,CASE WHEN o.trial_value_units IS NOT NULL THEN o.buyer END
+         FROM token_market_contracts t JOIN token_market_orders o ON o.id=t.order_id
+         WHERE t.order_id=?1",
         params![a.order],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     obs.search.record(c, a)?;
     let mut fact = terminal(obs, &a.model)?;
+    // Only the response's own counters can raise this reservation. A missing
+    // terminal usage must not turn a delivery estimate into a new charge.
+    if let Some(buyer) = &trial_buyer
+        && fact.state == "observed"
+        && let Some(tokens) = fact.tokens
+    {
+        billing::reserve_trial_usage_tx(c, &a.order, buyer, tokens)?;
+    }
     let metered: bool = c.query_row(
         "SELECT coalesce(json_extract(permit_source,'$.metered'),0) FROM token_market_attempts WHERE id=?1",
         params![a.id],
@@ -283,6 +293,9 @@ pub(super) fn deliver(
             HARD_MS
         };
     c.execute("UPDATE token_market_contracts SET delivered_ms=?2,due_ms=?3,session_json=?4 WHERE order_id=?1",params![a.order,ts,deadline,scheduler::pending_session(a)?])?;
+    if let Some(buyer) = trial_buyer {
+        queue::QUEUE.trial_released(&buyer);
+    }
     // Release capacity, retaining the generation fence on any half-open probe.
     scheduler::release_tx(
         c,

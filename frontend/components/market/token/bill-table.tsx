@@ -40,6 +40,7 @@ export function BillTable({
           ] as [string, bigint],
         ]
       : []),
+    ...(o.trialValueUnits != null ? [[w("卖家承担", "Covered by seller"), -microsOf(o.trialValueUnits)] as [string, bigint]] : []),
     ...(missing > 0n ? [[w("余额不足未收", "Not collected"), -missing] as [string, bigint]] : []),
     [w("实付", "Paid"), microsOf(paid), !seller],
     ...(seller || admin

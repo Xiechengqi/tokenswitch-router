@@ -3514,3 +3514,14 @@ fn account_unavailable_messages_follow_consent_without_an_eta_or_private_diagnos
         }
     }
 }
+
+#[test]
+fn idle_warning_opens_my_client_without_starting_an_export() {
+    let i = item(
+        "client_lease_expiring",
+        json!({"term":"idle","idleDays":3,"leaseId":"abc","endsAt":1800000000}),
+    );
+    let (_, _, text) = render_email(&i, "https://router.example");
+    assert!(text.contains("scope=mine") && text.contains("recordId=lease%3Aabc"));
+    assert!(text.contains("继续保留") && !text.contains("leaseAction=backup"));
+}

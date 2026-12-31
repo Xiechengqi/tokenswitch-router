@@ -1002,6 +1002,7 @@ pub(super) fn evaluate(
                 return Ok("source_mismatch");
             }
             let offer = Offer {
+                allow_trial: source.listing.allow_trial && selected,
                 quote: quote.cloned(),
                 search: if source.listing.allow_web_search && selected {
                     source.search.price(c, s, p.api, &p.model).ok()

@@ -41,7 +41,7 @@ function ratesOf(price: Price, tier: string, input: number): [Rates | undefined,
  * How the amount due came about: tokens times the price when ordered. The lines
  * and the adjustment always add up to the amount due. Null when nothing was metered.
  */
-export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits" | "searchCount">): Bill | null {
+export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits" | "trialValueUnits" | "searchCount">): Bill | null {
   const used = FIELDS.map((field) => ({ field, tokens: o.usage?.[field] ?? 0 })).filter((x) => x.tokens > 0);
   const searches = o.searchCount ?? 0;
   if (!used.length && !searches) return null;
@@ -70,7 +70,7 @@ export function billOf(o: Pick<Order, "usage" | "price" | "dueUnits" | "searchCo
       amount: (BigInt(unit) * BigInt(ppm) * BigInt(searches)) / 1_000_000_000_000n,
     });
   }
-  const rest = microsOf(o.dueUnits) - lines.reduce((n, x) => n + x.amount, 0n);
+  const rest = microsOf(o.trialValueUnits ?? o.dueUnits) - lines.reduce((n, x) => n + x.amount, 0n);
   // Dropped fractions belong to the largest line. Anything more is a rule.
   if (rest >= -2n && rest <= BigInt(lines.length) + 1n) {
     const largest = lines.reduce((a, b) => (b.amount > a.amount ? b : a));

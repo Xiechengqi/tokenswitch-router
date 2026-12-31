@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Supply } from "./common";
 import type { RouteTable } from "./route-table-model";
-import { sellingModels, soldModels } from "./selling-models";
+import { trialDefault, sellingModels, soldModels } from "./selling-models";
 
 const row = (shareId: string, model: string | undefined, patch: Partial<Supply> = {}) =>
   ({ shareId, model, reason: "ready", available: true, ...patch }) as Supply;
@@ -55,4 +55,11 @@ test("busier Shares come first among those ready to list, and a stopped one is n
   ];
   const one = sellingModels(groups, [table("one", "a")])[0];
   assert.deepEqual([ids(one.open), ids(one.blocked)], ["c,b", ""]);
+});
+
+test("only a new listing starts with free trials selected", () => {
+  assert.equal(trialDefault(row("s", "m", { authorized: false })), true);
+  assert.equal(trialDefault(row("s", "m", on)), false);
+  assert.equal(trialDefault(row("s", "m", { ...on, schedule: { allowTrial: true } as Supply["schedule"] })), true);
+  assert.equal(trialDefault(row("s", "m", { ...on, needsConsent: true })), false);
 });

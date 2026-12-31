@@ -270,10 +270,12 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             "client_lease_exit_free" | "client_lease_changed"
         ) {
             url.query_pairs_mut().append_pair("leaseAction", "end");
-        } else if matches!(
-            item.event_kind.as_str(),
-            "client_lease_expiring" | "client_price_increase"
-        ) {
+        } else if item.payload["term"] != "idle"
+            && matches!(
+                item.event_kind.as_str(),
+                "client_lease_expiring" | "client_price_increase"
+            )
+        {
             let renew = item.event_kind == "client_price_increase"
                 || matches!(
                     field(&item.payload, "term"),

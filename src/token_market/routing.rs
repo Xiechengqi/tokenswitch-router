@@ -236,6 +236,20 @@ fn tables(
         .map(|(_, s)| (s.share_id.as_str(), s))
         .collect();
     let history = History::read(c, ts)?;
+    let mut trial_shares = HashMap::new();
+    let mut totals = HashMap::new();
+    for (install, s) in items {
+        let source = network.source(c, install, s, &state.store.market_email)?;
+        let listing = &source.listing;
+        if listing.allow_trial && seller.is_none_or(|(uid, _)| uid == listing.seller) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                totals.entry(listing.seller.clone())
+            {
+                e.insert(trial::given(c, &listing.seller, ts, None)?.0.to_string());
+            }
+            trial_shares.insert(&s.share_id, totals[&listing.seller].clone());
+        }
+    }
     let (mut models, mut unlisted) = (Vec::new(), BTreeSet::new());
     for p in supply::products(c)?.iter().filter(|p| p.enabled) {
         let (mut offers, mut excluded) = (Vec::new(), Vec::new());
@@ -283,7 +297,13 @@ fn tables(
                 let s = shares.get(row.best.share.as_str())?;
                 seller
                     .is_none_or(|(_, email)| s.owner_email.as_deref() == Some(email))
-                    .then(|| view(row, i + 1, next == Some(i), s, p, &history))
+                    .then(|| {
+                        let mut v = view(row, i + 1, next == Some(i), s, p, &history);
+                        if let Some(given) = trial_shares.get(&s.share_id) {
+                            v["trialTodayUnits"] = json!(given);
+                        }
+                        v
+                    })
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {

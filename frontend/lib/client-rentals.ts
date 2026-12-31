@@ -1,3 +1,4 @@
+import { knownReclaimReason, type ClientIdle, type ReclaimReason } from "./online-client-market";
 import { authFetch } from "./auth";
 import { parseJson } from "./api";
 import { validReclaimCompensation } from "./client-termination";
@@ -14,6 +15,7 @@ export type ClientRentalRecord = Pick<AuditRecord,
   "createdAt" | "activatedAt" | "endedAt" | "cleanupConfirmedAt" | "contractId" | "status" | "cleanupStatus" |
   "attention" | "terminationId" | "pricingModel" | "cyclePriceMinor" | "dailyRateMinor" | "offerRevision" |
   "trialSecondsRemaining" | "renewalPolicy"> & {
+    idleDays?: number | null;
     canOpen?: boolean;
     group: ClientRentalView; periodEnd: string | null; expiresAt: string | null;
     freeDurationDays: number | null; contractStatus: string | null; money: ClientRentalMoney | null;
@@ -47,7 +49,8 @@ export type ClientRentalDetail = {
     maintenance?: import("./market-maintenance").Maintenance | null;
     outage?: import("./online-client-market").ClientLeaseOutage | null;
     outageUnchargedSeconds?: number;
-    reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | null; reclaimReason?: "need_machine" | "tenant_violation" | "other" | null;
+    idle?: ClientIdle;
+    reclaimEffectiveAt?: number | null; reclaimMode?: "notice" | "immediate" | "idle" | null; reclaimReason?: ReclaimReason | null;
     afterTrial?: "continue" | "end" | null; contractStatus?: string | null;
     reclaimNote?: string | null;
     reclaimCompensation?: import("./online-client-market").ClientReclaimEstimate | null;
@@ -85,8 +88,9 @@ function validLiveRental(v: unknown, record: ClientRentalRecord): boolean {
     && (v.egressDiffers === undefined || typeof v.egressDiffers === "boolean")
     && (v.aiReach === undefined || validAiReach(v.aiReach))
     && (v.reclaimEffectiveAt == null || integer(v.reclaimEffectiveAt))
-    && (v.reclaimMode == null || ["notice", "immediate"].includes(String(v.reclaimMode)))
-    && (v.reclaimReason == null || ["need_machine", "tenant_violation", "other"].includes(String(v.reclaimReason)))
+    && (v.reclaimMode == null || ["notice", "immediate", "idle"].includes(String(v.reclaimMode)))
+    && (v.reclaimReason == null || text(v.reclaimReason))
+    && (v.idle == null || object(v.idle) && integer(v.idle.days) && integer(v.idle.elapsedDays))
     && (v.afterTrial == null || ["continue", "end"].includes(String(v.afterTrial)))
     && ["availableSeconds", "unavailableSeconds", "outageUnchargedSeconds"].every(k => v[k] === undefined || integer(v[k]))
     && (v.settledThrough == null || time(v.settledThrough))
@@ -134,6 +138,9 @@ export function parseClientRentalDetail(v: unknown, id: string): ClientRentalDet
     || !(v.settlement === null || object(v.settlement) && ["heldUnits", "returnedUnits", "compensationUnits"].every(k => units((v.settlement as Record<string, unknown>)[k]))
       && validChangeWaiver(v.settlement.changeWaiver) && validReclaimCompensation(v.settlement.reclaimCompensation)
       && text(v.settlement.reason) && text(v.settlement.responsibility) && time(v.settlement.cutoffAt) && nullableTime(v.settlement.cleanupConfirmedAt))) throw new Error("Invalid personal rental detail");
+  if (object(v.rental) && v.rental.reclaimReason != null && !knownReclaimReason(v.rental.reclaimReason)) {
+    return { ...v, rental: { ...v.rental, reclaimReason: null } } as ClientRentalDetail;
+  }
   return v as ClientRentalDetail;
 }
 const ROOT = "/v1/client-market/me/rentals";

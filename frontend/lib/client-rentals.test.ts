@@ -153,3 +153,13 @@ test("personal records have complete bilingual copy", () => {
   assert.deepEqual(Object.keys(clientRentalsMessagesEn).sort(), Object.keys(clientRentalsMessagesZh).sort());
   for (const text of [...Object.values(clientRentalsMessagesEn), ...Object.values(clientRentalsMessagesZh)]) assert.ok(text.trim());
 });
+
+test("idle notices and future reason codes leave the rental usable", () => {
+  const current = { ...record(), group: "current", status: "paid", endedAt: null };
+  for (const reason of ["idle", "need_machine", "tenant_violation", "other", "future"]) {
+    const rental = { leaseId: current.installationId, contractId: current.contractId, canDispute: false, openDispute: false,
+      reclaimMode: reason === "idle" ? "idle" : "notice", reclaimReason: reason, reclaimEffectiveAt: 123 };
+    const parsed = parseClientRentalDetail({ ...detail(), record: current, rental }, current.id);
+    assert.equal(parsed.rental?.reclaimReason, reason === "future" ? null : reason);
+  }
+});

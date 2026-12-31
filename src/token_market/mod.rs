@@ -45,6 +45,7 @@ mod speed;
 pub(crate) mod spend;
 mod suggest;
 mod supply;
+mod trial;
 pub(crate) mod usage_check;
 
 pub(crate) use estimates::EstimateBook;

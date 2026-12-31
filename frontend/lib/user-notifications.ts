@@ -193,6 +193,7 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
   const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
   if (eventKind === "client_lease_expiring" || eventKind === "client_price_increase") {
+    if (payload.term === "idle") return [{ label: "clientMarket.idle.keep", href }];
     const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
     if (payload.term === "price" || eventKind === "client_price_increase") return [
       { label: "clientMarket.price.review", href: href + "&leaseAction=renew" }, backup, shop,

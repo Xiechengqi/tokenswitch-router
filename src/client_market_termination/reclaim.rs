@@ -679,7 +679,7 @@ pub(crate) fn upcoming_tx(
             "SELECT c.id,r.reclaim_reason IS 'tenant_violation' FROM online_client_leases r
              JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
              JOIN market_platform_periods p ON p.contract_id=c.id AND p.sequence=c.current_period_sequence
-             WHERE r.id=?1 AND r.reclaim_effective_at<unixepoch(p.period_end)",
+             WHERE r.id=?1 AND r.reclaim_reason IS NOT 'idle' AND r.reclaim_effective_at<unixepoch(p.period_end)",
             params![lease],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

@@ -19,6 +19,8 @@ export type SellerImpact = {
   stopped: Affected;
 };
 export type Config = Policy & {
+  trialsEnabled?: boolean;
+  trialStats?: { buyers: number; orders: number; converted: number };
   suppliers: Suppliers;
   apiCapabilities: ApiRulesMap;
   apiRules: ApiRulesMap;

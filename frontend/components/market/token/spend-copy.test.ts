@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { priceNote, stateText, keyExhaustedText, lowRunwayText, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
+import { trialText, priceNote, stateText, keyExhaustedText, lowRunwayText, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { suggestedTokenTopupUnits } from "@/lib/market-wallet-money";
 import type { Spend } from "./common";
 
@@ -56,4 +56,18 @@ test("exhausted key copy explains refusal and recovery bilingually", () => {
     keyExhaustedText(en, 0n, "5 days"),
     "New requests are refused until it resets in 5 days. Raise the limit to resume now.",
   );
+});
+
+test("only an available trial clears the balance block and shows a neutral amount", () => {
+  const trial = { remainingUnits: "604800", expiresMs: Date.UTC(2027, 0, 7), used: false };
+  const active = spend({ level: "out", trial });
+  assert.equal(spendBlocksRequests(active), false);
+  assert.equal(spendShowsBalanceWarning(active), false);
+  assert.equal(trialText(zh, trial), "免费试用还剩 $0.07，到1月7日");
+  assert.match(trialText(en, trial), /\$0.07.*Jan 7/);
+  assert.equal(spendBlocksRequests({ ...active, level: "busy" }), true);
+  const used = { ...trial, remainingUnits: "0", used: true };
+  assert.equal(spendBlocksRequests({ ...active, trial: used }), true);
+  assert.match(trialText(zh, used), /已用完/);
+  assert.equal(trialText(zh, { ...trial, expiresMs: null }).includes("7天"), true);
 });

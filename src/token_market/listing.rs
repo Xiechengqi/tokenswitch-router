@@ -21,6 +21,7 @@ pub(crate) struct Intent<'a> {
     selected: Vec<Selection>,
     preserve: bool,
     allow_web_search: Option<bool>,
+    allow_trial: Option<bool>,
     network: supply::Snapshot,
     pub(crate) fingerprint: String,
 }
@@ -34,6 +35,7 @@ pub(super) struct Listing {
     pub declined: Vec<(String, String)>,
     pub current: bool,
     pub allow_web_search: bool,
+    pub allow_trial: bool,
 }
 // Keep pre-search scopes and pending acknowledgements byte-for-byte readable.
 #[derive(Deserialize)]
@@ -55,12 +57,13 @@ fn scope(targets: &[MarketTarget], allow: Option<bool>) -> Result<String> {
 }
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
-        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller FROM token_market_listings l
+        let row=c.query_row("SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller,l.allow_trial FROM token_market_listings l
          JOIN users u ON u.id=l.seller AND u.email_normalized=l.owner AND u.status='active' AND u.email_verified_at IS NOT NULL
          WHERE l.share_id=?1 AND l.installation=?2 AND l.owner=?3 AND l.market=?4 AND l.pool=?5 AND l.retired_ms IS NULL
          ORDER BY l.applied_ms IS NULL LIMIT 1",
-         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
-        let Some((op, raw, rev, applied, consent, expires, declined, seller)) = row else {
+         params![s.share_id,i,s.owner_email,market,s.capacity_pool_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<u64>>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,bool>(8)?))).optional()?;
+        let Some((op, raw, rev, applied, consent, expires, declined, seller, allow_trial)) = row
+        else {
             return Ok(Self::default());
         };
         let current = applied.is_some()
@@ -85,6 +88,7 @@ impl Listing {
             current,
             targets,
             allow_web_search,
+            allow_trial: current && allow_trial,
             declined: decode(&declined)?,
         })
     }
@@ -153,10 +157,19 @@ impl<'a> Intent<'a> {
         selected: Vec<Selection>,
         preserve: bool,
         allow_web_search: Option<bool>,
+        allow_trial: Option<bool>,
         revision: i64,
         hours: Option<schedule::Edit>,
     ) -> Result<Self> {
-        let fingerprint = if let Some(allow) = allow_web_search {
+        let fingerprint = if let Some(trial) = allow_trial {
+            hash(encode(&(
+                revision,
+                preserve,
+                &selected,
+                allow_web_search,
+                trial,
+            ))?)
+        } else if let Some(allow) = allow_web_search {
             hash(encode(&(revision, preserve, &selected, allow))?)
         } else {
             hash(encode(&(revision, preserve, &selected))?)
@@ -167,6 +180,7 @@ impl<'a> Intent<'a> {
             selected,
             preserve,
             allow_web_search,
+            allow_trial,
             revision,
             hours,
             fingerprint,
@@ -211,6 +225,12 @@ pub(crate) fn stage(
     let mut declined = Vec::new();
     let prior = Listing::read(c, i, s, market)?;
     let previous = prior.current && prior.allow_web_search;
+    let trial = ctx.allow_trial.unwrap_or(prior.allow_trial);
+    // A withdrawal applies to the current listing even while the Client
+    // is still reviewing an unrelated change of scope.
+    if prior.allow_trial && !trial {
+        c.execute("UPDATE token_market_listings SET allow_trial=0 WHERE seller=?1 AND share_id=?2 AND retired_ms IS NULL",params![ctx.user.user_id,share])?;
+    }
     let allow = if ctx.preserve {
         previous
     } else {
@@ -296,14 +316,14 @@ pub(crate) fn stage(
          WHERE share_id=?1 AND retired_ms IS NULL AND applied_ms IS NULL",
         params![share, ts],
     )?;
-    c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,declined,created_ms)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,scope(&targets,search)?,encode(&declined)?,ts])?;
+    c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,declined,created_ms,allow_trial)
+ VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![op,share,i,ctx.user.email,ctx.user.user_id,market,s.capacity_pool_id,scope(&targets,search)?,encode(&declined)?,ts,trial])?;
     audit(
         c,
         &ctx.user.user_id,
         "listing_requested",
         share,
-        json!({"operation":op,"targets":targets.len(),"revision":ctx.revision}),
+        json!({"operation":op,"targets":targets.len(),"revision":ctx.revision,"allowTrial":trial}),
         ts,
     )?;
     Ok((targets, search))
@@ -383,5 +403,28 @@ pub(crate) fn acknowledge(c: &Connection, edit: &ShareEditView, market: &str) ->
  params![edit.id,g.revision,ts,s.share_id,i,s.owner_email,market,s.capacity_pool_id,scope(&ctx.market_targets,ctx.market_web_search)?,consent,g.policy.expires_at])?==1{
     audit(c,&edit.created_by_email,"listing_confirmed",&s.share_id,json!({"operation":edit.id,"revision":g.revision}),ts)?;
  }
+    Ok(())
+}
+
+/// Only Router-local consent changes. A replay of an old 'on' must never
+/// undo a later 'off', even if the Client grant revision is unchanged.
+pub(super) fn set_trial(
+    c: &Connection,
+    seller: &str,
+    share: &str,
+    grant: u64,
+    op: &str,
+    allow: bool,
+    ts: i64,
+) -> Result<()> {
+    let facts = json!({"shareId":share,"grantRevision":grant,"allowTrial":allow});
+    if let Some((who,raw))=c.query_row("SELECT actor,details_json FROM token_market_audit WHERE subject=?1 AND action='listing_trial'",
+        params![op],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+        if who!=seller || decode::<Value>(&raw)?!=facts {return Err(changed())}
+        return Ok(());
+    }
+    if c.execute("UPDATE token_market_listings SET allow_trial=?4 WHERE share_id=?1 AND seller=?2 AND grant_revision=?3
+        AND retired_ms IS NULL AND applied_ms IS NOT NULL",params![share,seller,grant,allow])?!=1 {return Err(changed());}
+    audit(c, seller, "listing_trial", op, facts, ts)?;
     Ok(())
 }

@@ -709,6 +709,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
         234,
         include_str!("../schema/0234_client_reclaim_compensation.sql"),
     ),
+    (235, include_str!("../schema/0235_token_market_trials.sql")),
+    (236, include_str!("../schema/0236_client_idle_release.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1255,6 +1257,13 @@ fn migration_checksum(sql: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn install_previous_for_test(conn: &Connection) -> i64 {
+    let latest = MIGRATIONS.last().unwrap().0;
+    tests::install_schema_through(conn, latest - 1);
+    latest
+}
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -1302,6 +1311,61 @@ mod tests {
             'client_binary_preparations','client_market_provider_terminal_authorizations',
             'client_market_host_import_jobs','subdomain_reservations','router_ssh_hosts','client_market_subscriptions',
             'client_market_batches','client_market_allocation_quotes','provisioning_jobs')"), 0);
+    }
+
+    #[test]
+    fn migration_236_keeps_old_quotes_and_seller_reclaims() {
+        let c = memory_connection();
+        install_schema_through(&c, 235);
+        crate::test_support::online_listing(&c, "host", "seller", "seller@example.org");
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "host",
+            "seller",
+            "buyer",
+            "2026-01-01T00:00:00Z",
+        );
+        c.execute("UPDATE online_client_leases SET reclaim_mode='notice',reclaim_reason='other',reclaim_requested_at=1,reclaim_effective_at=86401",[]).unwrap();
+        upgrade_schema_through(&c, 236);
+        assert!(c.query_row("SELECT l.idle_release=1 AND q.idle_release=0 AND r.last_used_at IS NULL
+            AND r.reclaim_mode='notice' AND r.reclaim_reason='other' FROM online_client_leases r
+            JOIN online_client_quotes q ON q.id=r.quote_id JOIN online_client_listings l ON l.installation_id=r.installation_id",[],|r| r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute(
+                "UPDATE online_client_leases SET reclaim_mode='immediate'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "UPDATE online_client_leases SET reclaim_mode='idle',reclaim_reason='idle'",
+                []
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_235_preserves_prior_orders_and_never_opts_a_seller_in() {
+        let c = memory_connection();
+        install_schema_through(&c, 234);
+        c.execute_batch("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms)
+          VALUES('op','s','i','owner','seller','market','pool','[]',10);
+          INSERT INTO market_wallet_holds(id,user_id,asset_code,source_kind,source_id,purpose,amount_units,remaining_units,status,created_at,updated_at)
+          VALUES('h','b','USD','token_order','old','generation',864000,864000,'active','now','now');
+          INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,status,input_estimate,input_cap,output_cap,reserve_units)
+          VALUES('old','b','web','k','hash','m','{}','h',1,2,'active',1,2,3,864000);").unwrap();
+        upgrade_schema_through(&c, 235);
+        assert!(c.query_row("SELECT trials_enabled AND NOT allow_trial AND trial_value_units IS NULL
+          FROM token_market_settings,token_market_listings,token_market_orders o JOIN token_market_verified_orders v ON v.id=o.id
+          WHERE o.id='old'", [], |r|r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute("UPDATE token_market_orders SET trial_value_units=0", [])
+                .is_err()
+        );
+        assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get::<_,i64>(0)).unwrap(),CURRENT_SCHEMA_TABLE_COUNT);
     }
 
     #[test]
@@ -1958,6 +2022,7 @@ mod tests {
     // Migration 231 adds supplier prices, history, candidates, usage, state and overlays.
     // Migration 232 adds the hand-set order of Shares per Token Market model.
     // Migration 234 adds what a seller owes for taking a Client back early.
+    // Migration 235 adds trial columns and replaces two views without adding tables.
     const CURRENT_SCHEMA_TABLE_COUNT: i64 = 446;
 
     /// The C2C reservation evidence view still proves the order's hold.
@@ -4502,7 +4567,7 @@ mod tests {
         assert_eq!(revision, 1);
     }
 
-    fn install_schema_through(conn: &Connection, version: i64) {
+    pub(super) fn install_schema_through(conn: &Connection, version: i64) {
         let latest = MIGRATIONS.last().map(|(version, _)| *version).unwrap_or(1);
         assert!((1..=latest).contains(&version));
         install_baseline(conn, &migration_checksum(BASELINE_SQL)).expect("install baseline");

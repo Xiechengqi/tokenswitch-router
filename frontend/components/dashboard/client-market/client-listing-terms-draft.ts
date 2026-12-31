@@ -12,6 +12,7 @@ import {
 /** An empty `freeDays` means no limit; an empty `trialHours` means no trial. */
 export type ListingTermsDraft = {
   mode: "free" | "monthly";
+  idleRelease: boolean;
   price: string;
   freeDays: string;
   trialHours: string;
@@ -19,7 +20,7 @@ export type ListingTermsDraft = {
   accessPolicy: "open" | "approval";
 };
 
-export const EMPTY_LISTING_TERMS: ListingTermsDraft = { mode: "free", price: "", freeDays: "", trialHours: "", title: "", accessPolicy: "open" };
+export const EMPTY_LISTING_TERMS: ListingTermsDraft = { mode: "free", idleRelease: true, price: "", freeDays: "", trialHours: "", title: "", accessPolicy: "open" };
 const MAX_FREE_DAYS = 365;
 const MAX_TRIAL_HOURS = 720;
 
@@ -38,10 +39,11 @@ export function mergeLoadedAccessPolicy(
 }
 
 export function draftFromListing(
-  listing: Pick<OnlineListing, "cyclePriceMinor" | "freeDays" | "trialHours" | "title" | "accessPolicy">,
+  listing: Pick<OnlineListing, "cyclePriceMinor" | "idleRelease" | "freeDays" | "trialHours" | "title" | "accessPolicy">,
 ): ListingTermsDraft {
   const paid = listing.cyclePriceMinor > 0;
   return {
+    idleRelease: listing.idleRelease ?? true,
     mode: paid ? "monthly" : "free",
     price: paid ? (listing.cyclePriceMinor / 100).toFixed(2) : "",
     freeDays: !paid && listing.freeDays ? String(listing.freeDays) : "",
@@ -65,6 +67,7 @@ export function listingTermsFrom(draft: ListingTermsDraft) {
     validTerm && validPrice && validTitle && minor !== null
       ? {
           cyclePriceMinor: minor,
+          ...(!paid && { idleRelease: draft.idleRelease }),
           freeDays: !paid && term ? Number(term) : null,
           trialHours: paid && term ? Number(term) : 0,
           title: draft.title.trim() || null,

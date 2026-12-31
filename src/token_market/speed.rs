@@ -142,7 +142,7 @@ async fn collect(conn: &crate::database_lock::DatabaseLock, at: i64) -> Result<S
                     a.finished_ms-a.output_ms,
                     coalesce(t.decision_json->>'$.usage.output',
                         CASE WHEN json_valid(o.usage_json) THEN CAST(json_extract(o.usage_json,'$.output') AS INTEGER) END),
-                    o.status IS 'success', a.decision_json->>'coefficientPpm',
+                    o.status IS 'success' AND o.trial_value_units IS NULL, a.decision_json->>'coefficientPpm',
                     CASE WHEN o.status='success' THEN CAST(json_extract(o.terms_json,'$.price.rates.\"standard/base\".output') AS INTEGER) END
              FROM token_market_attempts a LEFT JOIN token_market_orders o
                ON o.id=a.order_id AND o.attempt_id=a.id AND (o.status='success' OR a.effect='success')
@@ -269,6 +269,34 @@ mod tests {
             summary(3),
             json!({"firstMsP50":2100,"sourceFirstMsP50":1200})
         );
+    }
+
+    #[tokio::test]
+    async fn free_calls_measure_speed_without_creating_market_demand() {
+        let c = crate::test_support::database().unwrap();
+        c.execute_batch("CREATE TEMP TABLE token_market_attempts AS SELECT * FROM main.token_market_attempts LIMIT 0;
+           CREATE TEMP TABLE token_market_orders AS SELECT * FROM main.token_market_orders LIMIT 0;
+           WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5)
+           INSERT INTO token_market_attempts(seq,id,order_id,model,seller,share_id,started_ms,output_ms,finished_ms,effect)
+           SELECT i,i,i,'m','s','share',1000,1200,2200,'success' FROM n;
+           INSERT INTO token_market_orders(id,attempt_id,supplier,api,usage_json,status,trial_value_units)
+           SELECT id,id,'one','chat',json_object('output',85),'success',100 FROM token_market_attempts;").unwrap();
+        let conn = crate::database_lock::DatabaseLock::new(c);
+        let book = collect(&conn, 3000).await.unwrap();
+        assert_eq!(
+            book.public("m", "one", Api::Chat, 3000).unwrap()["tokensPerSecP50"],
+            85.0
+        );
+        let mut rows = [json!({"model":"m","api":"chat"})];
+        book.add_demand(
+            &conn.into_inner(),
+            "s",
+            &mut rows,
+            &mut Default::default(),
+            3000,
+        )
+        .unwrap();
+        assert_eq!(rows[0]["requests7d"], 0);
     }
 
     #[tokio::test]

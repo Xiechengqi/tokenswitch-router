@@ -49,6 +49,7 @@ export type RouteItem = {
   reason: string | null;
   attempts: Hop[];
   paidUnits?: string;
+  trialValueUnits?: string | null;
   completedMs?: number | null;
   /** Refusals only: the same one within a minute is one row. */
   requests?: number;

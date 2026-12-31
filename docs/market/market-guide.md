@@ -5,7 +5,7 @@
 ## 页面行为
 
 - 三张卡按用法命名，整张卡链接到对应市场：
-  - 「偶尔用，或给程序调用」→ `/token-market/?use=calls`，打开就是[程序调用的估价](../architecture/token-market.md#买家与接口)
+  - 「偶尔用，或给程序调用」→ `/token-market/?use=calls`，打开就是[程序调用的估价](../architecture/token-market.md#买家与接口)。有卖家提供[新买家免费试用](../architecture/token-market.md#新买家免费试用)时，符合条件的买家可先接入工具，免费试 $0.10。首次使用起 7 天有效，网页体验和所有 Key 共用
   - 「每天都用 AI 写代码」→ `/share-market/`
   - 「已有订阅，想要一台固定的机器」→ `/client-market/`
 - 三张卡下方的「有闲置账号或机器？挂出来卖」随指引收起。按量卖 Token、按天卖额度、出租 Client 分别进入 `/token-market/?view=selling`、`/share-market/?view=selling`、`/client-market/?view=selling`。
@@ -19,6 +19,14 @@
 - 首页的价格和对比不分工具。买家进商店后用「我用的工具」筛选，见[适用工具](../share-market/daily-quota.md#适用工具--tools)。想直接带上工具，链接可加 `tool=<工具>`，例如 `/share-market/?tool=claude-code`。
 - 对比结果保留 `aria-live`，底部说明固定为「用量按官方 API 价格折算；Token 按实际用量计费，这里是估算。」
 
+## 在模型广场找免费试用
+
+模型只要有一家供应商的任一接口可试用，访客和仍有试用资格的买家就能在卡片上看到「可试用 / Free trial」。它和「可联网搜索」并列，窄屏可换行。已经付过费、余额足够调用或试用已结束的买家看不到这个标签。
+
+有试用时，首次调用引导提示买家点开标有「可试用」的模型。访客先登录，已登录的买家点「获取 API Key」。首次打开模型时，默认供应商若不提供试用，抽屉优先选能试用的供应商。手动选择的供应商和链接中明确指定的供应商保持不变。由此创建的 Key 默认只允许所选供应商的这个模型。
+
+每个账号最多同时执行 2 个试用请求。回答结束就让出执行名额，等回执的订单仍计入 6 个未结算名额。名额占满或试用卖家暂时忙时会先排队。只有模型确实没有可提供试用的挂售时，才会提示换一个标有「可试用」的模型。详见[试用额度与排队](token-balance-notifications.md#免费试用额度与排队)。
+
 ## 开始挂售
 
 三个市场都显示「挂售」页签。游客可以看步骤，点「登录后开始」登录。Client 市场的「管理」仍需审计权限。
@@ -30,7 +38,7 @@
 | Client 全部离线 | 启动 Client 或检查网络，无需重新安装 |
 | Client 在线，还没有 Share | Token 和 Share 卖家可以打开自有 Client，登录账号并建 Share。最多列出三台，更多机器点「查看全部」 |
 | 已有 Share | 回到市场查看挂售条件、不可售原因或定价表单 |
-| 出租 Client | 安装上线后直接选择 Client 定价，无需建 Share |
+| 出租 Client | 安装上线后直接选择 Client 定价，无需建 Share。免费挂售默认开启[闲置收回](../client-market/client-market-online-client-leasing-plan.md#免费-client-闲置收回)，提前 24 小时通知租客。租客可在「我租的 Client」点「继续保留」 |
 
 引导只展开当前步骤，有人等待时在下方显示「买家在等」。服务费取自当前市场报价或 `GET /v1/market-wallet/commission-policy`。已有挂售或收益记录的卖家继续使用原工作区。Token 新卖家看不到空收益卡，仍可展开「额度与收益怎么算」。
 
@@ -45,7 +53,7 @@
 
 在通知设置的「通知类型」中可分别关闭以下两项。开启时，卖家可在铃铛的「钱包与交易」中查看，也可通过邮件和已绑定的 Telegram 接收。
 
-- **卖出通知**（`market_sold`）。Client 租约首次生效时通知卖家，标明付费、试用或免费，点开可在「挂售」定位该 Client。通知不含租客身份，续租和重启不重复发送。付费收入按服务分段计算，每段在扣款和履约两者中较晚的一刻起算 7 天后自动进入平台余额。Token 市场每个 Share 仅在首笔实付订单结算时通知，显示扣费后所得并链接到该 Share，收入从结算时起算 7 天。Share 每日额度仍按原规则通知。
+- **卖出通知**（`market_sold`）。Client 租约首次生效时通知卖家，标明付费、试用或免费，点开可在「挂售」定位该 Client。通知不含租客身份，续租和重启不重复发送。付费收入按服务分段计算，每段在扣款和履约两者中较晚的一刻起算 7 天后自动进入平台余额。Token 市场每个 Share 仅在首笔实付订单结算时通知，显示扣费后所得并链接到该 Share，收入从结算时起算 7 天。卖家自愿承担的试用没有收入，不算首笔成交。Share 每日额度仍按原规则通知。
 - **每周收入汇总**（`seller_income_week`）。从每周一 06:00 UTC 起发送，周四 00:00 UTC 前可补发。按「收入」页汇总上一个完整 UTC 周（周一至周日）的净收入、市场分项、与前一周的差额、收入最高的来源、已到账和待到账金额及最早到账日。每位卖家每周最多一条，净收入低于 $0.01 时不发送。点开可到「收入」页核对明细。
 
 ## 公开接口
@@ -74,7 +82,7 @@
 
 ## 口径
 
-- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。
+- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。一次性试用不改变目录标价或月花费估算。
 - Token 产品归类只看最后一个 `/` 后的模型名：`claude-` → `anthropic`，`gpt-`、`codex-`、`o`+数字 → `openai`，`gemini-` → `google`，`grok-` → `xai`。其他模型不参与对比。
 - Share：复用 `share_daily::views::catalog(c, None, daily, None, now)`，`daily` 为 15/30/60/120。排除整租；可买是 `blockedReason` 为 `null`。`offers` 是每天 30 美元档全部可买数。价格沿用商店的 `views::comparable()`：先去掉报的用量偏高的项，再只看 `steady` 项；某一步去掉后一个不剩时跳过这一步。返回标价。`monthlyUnits` 用共享函数换算为整数分。
 - Share 的 `steady30` 表示 `from30` 是否来自稳定库存；`families[].steady` 对每一档表示该档价格是否来自稳定库存。没有价格的档为 `null`。卡片目前不显示 `steady30`；对比区只在价格为 `false` 时显示「常中断」标签。

@@ -16,6 +16,7 @@ export type ClientReclaimTarget = {
   paidThrough?: number | null;
   withdrawsPrice?: boolean;
   escalate?: boolean;
+  canReclaimUnused?: boolean;
   /** Not yet opened: there is no workspace to hand over, so it ends at once. */
   starting?: boolean;
   /** When the rental would end without the seller; null while it is open-ended. */
@@ -38,12 +39,15 @@ export function ClientReclaimDialog({
   const { locale, t } = useLocaleText();
   const now = Math.floor(Date.now() / 1000);
   const choices = reclaimChoices(target?.paidThrough, now);
-  const [choice, setMode] = React.useState<ReclaimRequest["mode"] | null>(null);
-  const mode = choice ?? (target?.escalate ? "immediate" : choices[0]);
+  type Choice = ReclaimRequest["mode"] | "unused";
+  const [choice, setMode] = React.useState<Choice | null>(null);
+  const selected = choice ?? (target?.canReclaimUnused ? "unused" : target?.escalate ? "immediate" : choices[0]);
+  const unused = selected === "unused";
+  const mode = selected === "unused" ? "immediate" : selected;
   const [reason, setReason] = React.useState<ReclaimReason>("need_machine");
   const [note, setNote] = React.useState("");
   const [deny, setDeny] = React.useState(false);
-  const [unlist, setUnlist] = React.useState(true);
+  const [unlist, setUnlist] = React.useState<boolean>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   React.useEffect(() => {
@@ -51,16 +55,15 @@ export function ClientReclaimDialog({
     setReason("need_machine");
     setNote("");
     setDeny(false);
-    setUnlist(true);
+    setUnlist(undefined);
     setBusy(false);
     setError("");
-  }, [target?.leaseId, target?.escalate]);
+  }, [target?.leaseId, target?.escalate, target?.canReclaimUnused]);
   const immediate = mode === "immediate";
-  // Reclaiming at once is only for a documented violation.
-  const effectiveReason: ReclaimReason = immediate ? "tenant_violation" : reason;
-  const onRecord = target ? reclaimEffectText(target, mode, now, t) : "";
+  const effectiveReason: ReclaimReason = unused ? "idle" : immediate ? "tenant_violation" : reason;
+  const onRecord = target && !unused ? reclaimEffectText(target, mode, now, t) : "";
   const noteLength = [...note.trim()].length;
-  const valid = choices.includes(mode) && noteLength <= 2000 && (!immediate || noteLength > 0);
+  const valid = unused ? target?.canReclaimUnused === true : choices.includes(mode) && noteLength <= 2000 && (!immediate || noteLength > 0);
   async function submit() {
     if (!target || busy || !valid) return;
     setBusy(true);
@@ -69,9 +72,9 @@ export function ClientReclaimDialog({
       await reclaimOnlineLease(target.leaseId, {
         mode,
         reason: effectiveReason,
-        note: note.trim(),
-        denyFutureAccess: deny,
-        unlistAfter: unlist,
+        note: unused ? "" : note.trim(),
+        denyFutureAccess: !unused && deny,
+        unlistAfter: unlist ?? !unused,
       });
       onDone();
       onClose();
@@ -81,13 +84,13 @@ export function ClientReclaimDialog({
       setBusy(false);
     }
   }
-  const cost = (value: ReclaimRequest["mode"]) => (target ? reclaimCostText(target, value, reason, now, locale, t) : "");
-  const option = (value: ReclaimRequest["mode"], label: string, hint: string) => (
+  const cost = (value: Choice) => (target && value !== "unused" ? reclaimCostText(target, value, reason, now, locale, t) : "");
+  const option = (value: Choice, label: string, hint: string) => (
     <label
       key={value}
       className={cn(
         "grid min-h-11 cursor-pointer content-start gap-0.5 rounded-xl border px-3 py-2.5 transition-colors duration-200 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent has-[:focus-visible]:ring-inset",
-        mode === value
+        selected === value
           ? value === "immediate"
             ? "border-rose-300 bg-rose-50"
             : "border-accent bg-accent/5"
@@ -100,11 +103,11 @@ export function ClientReclaimDialog({
         className="sr-only"
         name="client-reclaim-mode"
         value={value}
-        checked={mode === value}
+        checked={selected === value}
         disabled={busy}
-        onChange={() => setMode(value)}
+        onChange={() => { setMode(value); if (unused || value === "unused") setUnlist(undefined); }}
       />
-      <span className={cn("text-sm font-semibold", mode === value && (value === "immediate" ? "text-rose-700" : "text-accent"))}>{label}</span>
+      <span className={cn("text-sm font-semibold", selected === value && (value === "immediate" ? "text-rose-700" : "text-accent"))}>{label}</span>
       <span className="text-xs leading-5 text-muted-foreground">{hint}</span>
       {cost(value) ? <span className="text-xs font-medium leading-5 text-slate-900">{cost(value)}</span> : null}
     </label>
@@ -134,6 +137,7 @@ export function ClientReclaimDialog({
             <fieldset className="grid gap-2" disabled={busy}>
               <legend className="mb-2 text-xs font-medium text-muted-foreground">{t("clientMarket.reclaim.mode")}</legend>
               <div className="grid min-w-0 gap-2">
+                {target?.canReclaimUnused && option("unused", t("clientMarket.idle.unused"), t("clientMarket.idle.unusedHint"))}
                 {!target?.escalate && target?.paidThrough && choices.includes("period_end") &&
                   option("period_end", t("clientMarket.reclaim.periodEnd"), t("clientMarket.reclaim.periodHint", { date: priceDate(target.paidThrough, locale) }))}
                 {target?.escalate
@@ -160,7 +164,7 @@ export function ClientReclaimDialog({
                 />
               </div>
             ) : null}
-            <label className="grid gap-1.5">
+            {!unused && <label className="grid gap-1.5">
               <span className="flex items-baseline justify-between gap-2 text-xs font-medium text-muted-foreground">
                 {t(immediate ? "clientMarket.reclaim.noteRequired" : "clientMarket.reclaim.note")}
                 <span className="tabular-nums">{noteLength}/2000</span>
@@ -174,17 +178,17 @@ export function ClientReclaimDialog({
                 placeholder={t("clientMarket.reclaim.notePlaceholder")}
                 onChange={(event) => setNote(event.target.value)}
               />
-            </label>
+            </label>}
             <div className="grid gap-2">
-              {check(deny, setDeny, t("clientMarket.reclaim.deny"))}
-              {check(unlist, setUnlist, t("clientMarket.reclaim.unlist"))}
+              {!unused && check(deny, setDeny, t("clientMarket.reclaim.deny"))}
+              {check(unlist ?? !unused, setUnlist, t("clientMarket.reclaim.unlist"))}
             </div>
-            <div className="grid gap-1 rounded-lg bg-muted/60 px-3 py-2 text-xs leading-5 text-muted-foreground">
+            {!unused && <div className="grid gap-1 rounded-lg bg-muted/60 px-3 py-2 text-xs leading-5 text-muted-foreground">
               <p>{mode === "period_end"
                 ? t(target?.withdrawsPrice ? "clientMarket.reclaim.withdraw" : "clientMarket.reclaim.noRenew")
                 : t("clientMarket.reclaim.refund")}</p>
               {onRecord ? <p className="font-medium text-slate-900" aria-live="polite">{onRecord}</p> : null}
-            </div>
+            </div>}
             {error ? <p role="alert" className="text-destructive">{error}</p> : null}
           </Modal.Body>
           <Modal.Footer className="flex-wrap justify-between gap-2 border-t border-border pt-3">

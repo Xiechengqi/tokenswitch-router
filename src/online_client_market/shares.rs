@@ -82,11 +82,21 @@ pub(crate) fn bind_share(
         if share.subdomain.split_once("--").map(|v| v.1) != Some(alias.as_str()) {
             return Err(conflict("Share alias belongs to another workspace"));
         }
-        c.execute(
+        let bound = c.execute(
             "INSERT OR IGNORE INTO online_client_share_bindings(share_id,lease_id) VALUES(?1,?2)",
             params![share.share_id, lease],
         )
         .market()?;
+        if bound == 1 {
+            let buyer: String = c
+                .query_row(
+                    "SELECT buyer_id FROM online_client_leases WHERE id=?1",
+                    params![lease],
+                    |r| r.get(0),
+                )
+                .market()?;
+            idle::touch_tx(c, &lease, &buyer, stamp())?;
+        }
     }
     Ok(())
 }

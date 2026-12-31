@@ -63,3 +63,10 @@ test("policy save failures use localized market copy and a policy-specific confl
     assert.match(source, /clientMarket\.listing\.accessConflict/, file.href);
   }
 });
+
+test("only free offers submit the idle release choice, defaulting on", () => {
+  assert.equal(listingTermsFrom(EMPTY_LISTING_TERMS).payload?.idleRelease, true);
+  const off = draftFromListing({ cyclePriceMinor: 0, freeDays: null, trialHours: 0, idleRelease: false });
+  assert.equal(listingTermsFrom(off).payload?.idleRelease, false);
+  assert.equal(listingTermsFrom({ ...off, mode: "monthly", price: "1" }).payload?.idleRelease, undefined);
+});

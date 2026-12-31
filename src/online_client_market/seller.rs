@@ -152,11 +152,7 @@ pub(super) struct Reclaim {
     note: String,
     #[serde(default)]
     deny_future_access: bool,
-    #[serde(default = "default_true")]
-    unlist_after: bool,
-}
-fn default_true() -> bool {
-    true
+    unlist_after: Option<bool>,
 }
 
 pub(super) async fn reclaim(
@@ -166,8 +162,31 @@ pub(super) async fn reclaim(
     Json(v): Json<Reclaim>,
 ) -> Reply {
     let a = actor(&s, &h).await?;
+    if v.reason == "idle" {
+        // A direct workspace may not have posted its provider milestone yet.
+        // Check live counts outside the writer, then recheck the durable history in it.
+        let host: String = {
+            let c = s.store.conn.lock().await;
+            let host = c
+                .query_row(
+                    "SELECT installation_id FROM online_client_leases
+                WHERE id=?1 AND seller_id=?2 AND released_at IS NULL",
+                    params![lease, a.user_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .market()?
+                .ok_or_else(missing)?;
+            idle::require_unused_tx(&c, &lease, stamp())?;
+            host
+        };
+        let status = rpc(&s, &host, "/_ctl/market/status", json!({})).await?;
+        idle::verify_empty(&status, &lease)?;
+    }
     let c = s.store.conn.lock().await;
-    let tx = c.transaction().market()?;
+    let tx = c
+        .transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
+        .market()?;
     let result = schedule_tx(&tx, &lease, &a.user_id, &v, stamp())?;
     tx.commit().market()?;
     s.dashboard_cache.invalidate();
@@ -182,16 +201,18 @@ pub(super) fn schedule_tx(
     now: i64,
 ) -> Reply {
     let note = v.note.trim();
+    let unused = v.reason == "idle";
     if !matches!(v.mode.as_str(), "period_end" | "notice" | "immediate")
         || !matches!(
             v.reason.as_str(),
-            "need_machine" | "tenant_violation" | "other"
+            "need_machine" | "tenant_violation" | "other" | "idle"
         )
+        || unused && (v.mode != "immediate" || !note.is_empty() || v.deny_future_access)
         || note.chars().count() > 2000
     {
         return Err(AppError::BadRequest("invalid reclaim request".into()));
     }
-    if v.mode == "immediate" && (v.reason != "tenant_violation" || note.is_empty()) {
+    if v.mode == "immediate" && !unused && (v.reason != "tenant_violation" || note.is_empty()) {
         return Err(AppError::coded_bad_request(
             "CLIENT_RECLAIM_EXPLANATION_REQUIRED",
             "an immediate reclaim needs a documented tenant violation",
@@ -205,7 +226,7 @@ pub(super) fn schedule_tx(
     let (installation, state, buyer, cutoff, pending, paid_end, paused): (String, String, String, Option<i64>, bool, Option<i64>, bool) = tx
         .query_row(
             "SELECT r.installation_id,r.state,r.buyer_id,r.cutoff_at,
-                    r.reclaim_effective_at IS NOT NULL AND r.reclaim_cancelled_at IS NULL,
+                    r.reclaim_effective_at IS NOT NULL AND r.reclaim_cancelled_at IS NULL AND r.reclaim_mode IS NOT 'idle',
                     CASE WHEN c.id IS NULL AND q.free_days IS NOT NULL THEN r.grant_until
                          WHEN c.status IN ('pending_activation','trialing') AND c.paid_started_at IS NULL
                               AND c.trial_seconds_remaining>0 THEN unixepoch()+c.trial_seconds_remaining
@@ -237,6 +258,9 @@ pub(super) fn schedule_tx(
             "this rental is already ending",
             json!({}),
         ));
+    }
+    if unused {
+        idle::require_unused_tx(tx, lease, now)?;
     }
     // Escalating a pending notice to an immediate reclaim is allowed; a second
     // notice would only move the date.
@@ -283,11 +307,11 @@ pub(super) fn schedule_tx(
         == 1;
     tx.execute(
         "UPDATE online_client_leases SET reclaim_requested_at=?2,reclaim_effective_at=?3,reclaim_mode=?4,
-             reclaim_reason=?5,reclaim_note=?6,reclaim_deny_buyer=?7,reclaim_unlist_after=?8,reclaim_cancelled_at=NULL,
+             reclaim_reason=?5,idle_days=NULL,reclaim_note=?6,reclaim_deny_buyer=?7,reclaim_unlist_after=?8,reclaim_cancelled_at=NULL,
              reclaim_restore_auto_renew=CASE WHEN ?9 THEN reclaim_restore_auto_renew ELSE ?10 END,
              reclaim_restore_continue=CASE WHEN ?9 THEN reclaim_restore_continue ELSE ?11 END
          WHERE id=?1",
-        params![lease, now, effective, if at_end {"notice"} else {v.mode.as_str()}, v.reason, note, v.deny_future_access, v.unlist_after, pending, auto_renew, trial_continue],
+        params![lease, now, effective, if at_end {"notice"} else {v.mode.as_str()}, v.reason, note, v.deny_future_access, v.unlist_after.unwrap_or(!unused), pending, auto_renew, trial_continue],
     )
     .market()?;
     tx.execute(
@@ -296,13 +320,15 @@ pub(super) fn schedule_tx(
         params![lease, at],
     )
     .market()?;
-    lease_event_tx(
-        tx,
-        lease,
-        &format!("reclaim:{now}:scheduled"),
-        "reclaim_scheduled",
-        now,
-    )?;
+    if !unused {
+        lease_event_tx(
+            tx,
+            lease,
+            &format!("reclaim:{now}:scheduled"),
+            "reclaim_scheduled",
+            now,
+        )?;
+    }
     if effective <= now {
         // "Don't accept this tenant again" takes effect when the reclaim
         // happens, so a cancelled notice leaves the buyer's access untouched.
@@ -311,12 +337,16 @@ pub(super) fn schedule_tx(
             tx,
             lease,
             &format!("reclaim:{now}:executed"),
-            "reclaim_executed",
+            if unused {
+                "unused_released"
+            } else {
+                "reclaim_executed"
+            },
             now,
         )?;
         reconcile::fence(tx, &installation, lease, now)?;
     } else if at_end {
-        expiry::scheduled_tx(tx, lease, &buyer, effective, now)?;
+        expiry::scheduled_tx(tx, lease, &buyer, effective, now, None)?;
     } else if expiry::queue_tx(tx, now, Some(lease))? == 0 {
         notify_tenant_tx(
             tx,
@@ -351,7 +381,7 @@ pub(super) fn cancel_tx(tx: &Connection, lease: &str, seller_id: &str, now: i64)
         .execute(
             "UPDATE online_client_leases SET reclaim_cancelled_at=?3
              WHERE id=?1 AND seller_id=?2 AND state IN ('starting','active') AND cutoff_at IS NULL
-               AND reclaim_effective_at>?3 AND reclaim_cancelled_at IS NULL",
+               AND reclaim_effective_at>?3 AND reclaim_cancelled_at IS NULL AND reclaim_mode IS NOT 'idle'",
             params![lease, seller_id, now],
         )
         .market()?;
@@ -409,6 +439,7 @@ pub(super) fn cancel_tx(tx: &Connection, lease: &str, seller_id: &str, now: i64)
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ListingUpdate {
     price_change: Option<price_changes::Proposal>,
+    idle_release: Option<bool>,
     cycle_price_minor: i64,
     free_days: Option<u32>,
     #[serde(default)]
@@ -435,12 +466,12 @@ pub(super) async fn update_listing(
     } else {
         tx
     };
-    let current: (i64, Option<u32>, u32) = tx
+    let current: (i64, Option<u32>, u32, bool) = tx
         .query_row(
-            "SELECT cycle_price_minor,free_days,trial_hours FROM online_client_listings
+            "SELECT cycle_price_minor,free_days,trial_hours,idle_release FROM online_client_listings
              WHERE installation_id=?1 AND seller_id=?2 AND state='listed'",
             params![id, a.user_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .market()?
@@ -448,12 +479,19 @@ pub(super) async fn update_listing(
     if let Some(change) = &v.price_change {
         price_changes::propose_tx(&tx, &id, &a.user_id, change, v.cycle_price_minor, stamp())?;
     }
-    let terms_changed = current != (v.cycle_price_minor, v.free_days, v.trial_hours);
+    let idle_release = v.idle_release.unwrap_or(current.3);
+    let terms_changed = current
+        != (
+            v.cycle_price_minor,
+            v.free_days,
+            v.trial_hours,
+            idle_release,
+        );
     tx.execute(
         "UPDATE online_client_listings SET cycle_price_minor=?3,free_days=?4,trial_hours=?5,title=?6,
-             revision=revision+?7,updated_at=unixepoch()
+             revision=revision+?7,idle_release=?8,updated_at=unixepoch()
          WHERE installation_id=?1 AND seller_id=?2 AND state='listed'",
-        params![id, a.user_id, v.cycle_price_minor, v.free_days, v.trial_hours, title, i64::from(terms_changed)],
+        params![id, a.user_id, v.cycle_price_minor, v.free_days, v.trial_hours, title, i64::from(terms_changed),idle_release],
     )
     .market()?;
     tx.commit().market()?;

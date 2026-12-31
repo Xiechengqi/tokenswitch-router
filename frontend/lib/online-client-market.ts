@@ -28,6 +28,7 @@ export type SellerRentalRecord = {
 };
 
 export type OnlineListing = {
+  idleRelease?: boolean;
   maintenance?: import("@/lib/market-maintenance").Maintenance | null;
   installationId: string;
   providerId: string | null;
@@ -198,8 +199,11 @@ export type OnlineLease = {
   egressIp?: string | null;
   aiReach?: ClientAiReach;
   reclaimEffectiveAt?: number | null;
-  reclaimMode?: "notice" | "immediate" | null;
+  reclaimMode?: "notice" | "immediate" | "idle" | null;
   reclaimReason?: ReclaimReason | null;
+  idle?: ClientIdle;
+  idleDays?: number | null;
+  endReason?: string | null;
   contractId?: string | null;
   afterTrial?: "continue" | "end" | null;
   contractStatus?: string | null;
@@ -217,8 +221,13 @@ export type OnlineLease = {
   reclaimed?: boolean;
   egressDiffers?: boolean;
 } & ClientLeaseTermFields;
-export type ReclaimReason = "need_machine" | "tenant_violation" | "other";
+export type ClientIdle = { days: number; elapsedDays: number };
+export type ReclaimReason = "need_machine" | "tenant_violation" | "other" | "idle";
+export function knownReclaimReason(value: unknown): ReclaimReason | null {
+  return value === "need_machine" || value === "tenant_violation" || value === "other" || value === "idle" ? value : null;
+}
 export type OnlineSellerItem = {
+  idle?: { elapsedDays: number; neverUsed: boolean; canReclaimUnused: boolean };
   interrupted?: boolean;
   change?: ClientLeaseChange | null;
   changeWaiver?: ClientLeaseChange | null;
@@ -235,7 +244,7 @@ export type OnlineSellerItem = {
   hostSyncPending?: boolean;
   syncRetryAvailable?: boolean;
   reclaimEffectiveAt?: number | null;
-  reclaimMode?: "notice" | "immediate" | null;
+  reclaimMode?: "notice" | "immediate" | "idle" | null;
   reclaimable?: boolean;
   /** Absent for a trial, a free rental and one signed under the older terms. */
   reclaimCompensation?: ClientReclaimEstimate | null;
@@ -333,6 +342,7 @@ export type OnlineQuote = {
   terms: {
     cyclePriceMinor: number;
     selfRental?: boolean;
+    idleRelease?: boolean;
     listingPriceMinor?: number;
     autoRenew: boolean;
     trialSeconds: number;
@@ -356,6 +366,9 @@ const workspaceErrorMessages = new Map<string, MessageKey>([
   ["CLIENT_PRICE_CHANGED", "clientMarket.price.stale"],
   ["CLIENT_PRICE_UNAVAILABLE", "clientMarket.price.afterPaid"],
   ["CLIENT_PRICE_AGREED", "clientMarket.price.fixed"],
+  ["CLIENT_UNUSED_UNAVAILABLE", "clientMarket.idle.unavailable"],
+  ["CLIENT_UNUSED_TOO_SOON", "clientMarket.idle.early"],
+  ["CLIENT_UNUSED_IN_USE", "clientMarket.idle.inUse"],
   ["CLIENT_RECLAIM_PENDING", "clientMarket.reclaim.pending"],
   ["CLIENT_RECLAIM_EXPLANATION_REQUIRED", "clientMarket.reclaim.explanationRequired"],
   ["CLIENT_RENTAL_ENDING", "clientMarket.reclaim.ending"],
@@ -434,6 +447,7 @@ export async function getOwnedOnlineListings(signal?: AbortSignal) {
 }
 
 export type ListingTermsPayload = {
+  idleRelease?: boolean;
   priceChange?: { leaseId: string; effectiveAt: number; expectedVersion: string | null };
   cyclePriceMinor: number;
   freeDays: number | null;
@@ -470,6 +484,10 @@ export function reclaimOnlineLease(leaseId: string, request: ReclaimRequest) {
     "POST",
     request,
   );
+}
+
+export function keepOnlineLease(leaseId: string) {
+  return onlineRequest<{ kept: boolean }>(`leases/${encodeURIComponent(leaseId)}/keep`, "POST");
 }
 
 export function cancelOnlineReclaim(leaseId: string) {

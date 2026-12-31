@@ -5,7 +5,7 @@
  * "add listing" and "change terms". A running rental requires a separate choice.
  */
 import * as React from "react";
-import { Button, Modal, toast } from "@heroui/react";
+import { Button, Checkbox, Modal, toast } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -172,7 +172,16 @@ export function ListingTermsFields({
               </span>
             ) : null}
           </label>
-          {paid ? <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.reclaimRule")}</p> : null}
+          {paid ? <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.reclaimRule")}</p> : (
+            <Checkbox className="min-h-9 items-start" isSelected={draft.idleRelease} isDisabled={disabled}
+              onChange={(idleRelease) => set({ idleRelease })}>
+              <Checkbox.Control className="mt-0.5 border border-input bg-white shadow-none"><Checkbox.Indicator /></Checkbox.Control>
+              <Checkbox.Content className="min-w-0">
+                <span className="text-sm font-medium">{t("clientMarket.idle.toggle")}</span>
+                <span className="block text-xs leading-5 text-muted-foreground">{t("clientMarket.idle.terms")}</span>
+              </Checkbox.Content>
+            </Checkbox>
+          )}
         </>
       ) : null}
     </div>

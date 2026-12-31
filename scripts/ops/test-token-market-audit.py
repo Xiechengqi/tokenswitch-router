@@ -79,6 +79,12 @@ def verify(source):
                 ("listingPermit", "token_market_verifications", "UPDATE token_market_verifications SET apis='[]'"),
                 ("listingPermit", "token_market_attempts", """UPDATE token_market_attempts SET permit_source=json_set(permit_source,'$.api','messages')"""),
             ])
+        if clean["migration"] >= 235:
+            cases.extend([
+                ("movementCount", "token_market_orders", "UPDATE token_market_orders SET trial_value_units=0 WHERE paid_units>0"),
+                ("trialMoney", "token_market_orders", "UPDATE token_market_orders SET trial_value_units=due_units WHERE paid_units>0"),
+                ("price", "token_market_orders", "UPDATE token_market_orders SET trial_value_units=due_units+1 WHERE status='success'"),
+            ])
         for alarm, table, change in cases:
             db.execute("SAVEPOINT fault")
             try:

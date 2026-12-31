@@ -14,6 +14,8 @@ export type OfferChange = {
 };
 export type Schedule = {
   allowWebSearch?: boolean;
+  allowTrial?: boolean;
+  trialTodayUnits?: string;
   confirmed?: boolean;
   offerChanges?: OfferChange[];
   officialChanges?: Record<string, import("./pricing").OfficialChange>;

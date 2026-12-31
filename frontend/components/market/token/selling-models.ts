@@ -3,6 +3,11 @@ import type { Supply } from "./common";
 import type { RouteTable } from "./route-table-model";
 import { byAvailableRequests, isListed } from "./supply-state";
 
+export function trialDefault(s: Supply) {
+  if (s.authorized || s.needsConsent || s.stopped || s.schedule?.ended) return s.schedule?.allowTrial === true;
+  return true;
+}
+
 export type SellingModel = {
   model: string;
   /** Missing until the market has a place for one of the Shares. */

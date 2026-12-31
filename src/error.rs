@@ -134,6 +134,7 @@ impl AppError {
             AppError::Coded {
                 code:
                     "model_temporarily_unavailable"
+                    | "token_market_trial_busy"
                     | "PERPAY_AMOUNT_BUSY"
                     | "PERPAY_UNAVAILABLE"
                     | "PERPAY_RATE_LIMIT"

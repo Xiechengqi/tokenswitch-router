@@ -65,6 +65,7 @@ export function TokenMarketSettings({
   const w = useWords();
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
+  const trials = useAction();
   React.useEffect(() => {
     if (stored && window.location.hash === "#tm-products")
       document.getElementById("tm-products")?.scrollIntoView({ block: "start" });
@@ -198,6 +199,7 @@ export function TokenMarketSettings({
               )}
             </Alert>
           ) : null}
+          {trials.error && <Alert status="danger">{trials.error}</Alert>}
           <section aria-labelledby="tm-market" className="grid min-w-0 gap-2">
             <h3 id="tm-market" className={heading}>
               {w("市场", "Market")}
@@ -224,6 +226,35 @@ export function TokenMarketSettings({
                 }
                 action={switchButton}
               />
+              {stored.trialStats && (
+                <DetailRow
+                  icon={Power}
+                  title={w("新买家免费试用", "Free trials for new buyers")}
+                  hint={w(
+                    `最近7天试用${stored.trialStats.buyers}人、${stored.trialStats.orders}单，其中${stored.trialStats.converted}人后来付费`,
+                    `Last 7 days · ${stored.trialStats.buyers} buyers, ${stored.trialStats.orders} trials, ${stored.trialStats.converted} later paid`,
+                  )}
+                  action={
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-9"
+                      aria-pressed={!!stored.trialsEnabled}
+                      isDisabled={trials.busy}
+                      onPress={() => trials.run(async () => {
+                        const { revision } = await api<{ revision: number }>("admin/settings/trials", "PUT", {
+                          enabled: !stored.trialsEnabled, revision: stored.revision,
+                        });
+                        if (draft?.base === stored.revision) setDraft({ ...draft, base: revision });
+                        refresh();
+                        onChanged?.();
+                      })}
+                    >
+                      {stored.trialsEnabled ? w("关闭试用", "Turn trials off") : w("开启试用", "Turn trials on")}
+                    </Button>
+                  }
+                />
+              )}
               <DetailRow
                 icon={Percent}
                 title={w("平台服务费", "Platform fee") + " · " + data.commissionBps / 100 + "%"}

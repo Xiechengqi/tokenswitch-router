@@ -35,6 +35,7 @@ pub(super) async fn start(
     let id = {
         let c = s.store.conn.lock().await;
         let id = installation(&c, &lease, &buyer)?;
+        idle::touch_tx(&c, &lease, &buyer.user_id, stamp())?;
         let known: bool = c
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM installation_upgrade_tasks

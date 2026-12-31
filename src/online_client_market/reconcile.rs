@@ -47,6 +47,8 @@ pub(super) fn fence(
 pub(super) fn automatic_exit_tx(c: &Connection, id: &str, cutoff: i64) -> Result<(), AppError> {
     let (seller, reason): (String, String) = c.query_row(
         &format!("SELECT r.seller_id, CASE
+           WHEN r.reclaim_effective_at<=?2 AND r.reclaim_cancelled_at IS NULL AND r.reclaim_reason='idle'
+             THEN CASE WHEN r.reclaim_mode='immediate' THEN 'unused' ELSE 'idle' END
            WHEN r.reclaim_effective_at<=?2 AND r.reclaim_cancelled_at IS NULL THEN 'provider_reclaim'
            WHEN c.renewal_policy='automatic' AND pc.lease_id IS NOT NULL AND ({}) IS NULL
              AND unixepoch(p.period_end)<=?2 THEN 'client_price_unconfirmed'
@@ -240,7 +242,12 @@ fn record(c: &Connection, lease: &Rental, events: &[AccessEvent]) -> Result<(), 
         {
             return Err(conflict("invalid workspace access receipt"));
         }
-        c.execute("INSERT OR IGNORE INTO online_client_events(lease_id,event_key,kind,recorded_at,occurrences) VALUES(?1,?2,?3,?4,?5)",params![lease.id,e.id,e.kind,e.at,e.occurrences.unwrap_or(1)]).market()?;
+        let inserted = c.execute("INSERT OR IGNORE INTO online_client_events(lease_id,event_key,kind,recorded_at,occurrences) VALUES(?1,?2,?3,?4,?5)",params![lease.id,e.id,e.kind,e.at,e.occurrences.unwrap_or(1)]).market()?;
+        // Use the first receipt time. A delayed receipt must protect the tenant
+        // even if the machine clock is behind. Replays do not count again.
+        if inserted == 1 && e.kind.starts_with("tenant_") {
+            idle::touch_tx(c, &lease.id, &lease.buyer, stamp())?;
+        }
         c.execute("INSERT OR IGNORE INTO user_notification_events(id,scope,recipient_email,category,event_kind,object_kind,object_id,payload_json,created_at_ms)
             VALUES(?1,'user',?2,'client',?6,'client',?3,?4,?5)",
             params![format!("lease:{}:{}",lease.id,e.id),lease.email,lease.id,json!({"clientLabel":lease.label,"action":e.kind,"count":e.occurrences.unwrap_or(1)}).to_string(),e.at.saturating_mul(1000), if e.kind.starts_with("tenant_") { "client_workspace_management" } else { "client_workspace_access" }]).market()?;
@@ -562,6 +569,12 @@ fn apply_status(
                 release(c, &l, now)?;
             }
             "active" if management_ready && same && running == Some(&l.id) && !st.fenced => {
+                if st.move_accounts > Some(0) || st.move_providers > Some(0) {
+                    idle::observe_account_tx(c, &l.id, &l.buyer, now)?;
+                }
+                if st.move_shares > Some(0) {
+                    idle::observe_share_tx(c, &l.id, &l.buyer, now)?;
+                }
                 let expected:Option<i64>=c.query_row("SELECT json_extract(request_json,'$.action.expiresAt') FROM online_client_operations WHERE installation_id=?1 AND sequence=?2",params![id,seq],|r|r.get(0)).optional().market()?.flatten();
                 let expires = grant.unwrap().expires_at;
                 if expires != expected.unwrap_or(l.until) {
@@ -747,8 +760,16 @@ async fn probe(s: &ServerState, id: String) -> Result<bool, AppError> {
         && st.as_ref().is_ok_and(|status| {
             status.grant.is_some() || !status.upgrade_busy && status.awaiting_return.is_none()
         });
-    if let Some(lease) = sample(&tx, &id, available, now)? {
-        entry::mark_tx(&tx, &s.store, &s.proxy, &id, &lease, now)?;
+    if let Some(lease) = sample(&tx, &id, available, now)?
+        && !entry::mark_tx(&tx, &s.store, &s.proxy, &id, &lease, now)?
+    {
+        seller::lease_event_tx(
+            &tx,
+            &lease,
+            &format!("probe_skipped:{}", now / 300),
+            "probe_skipped",
+            now,
+        )?;
     }
     let changed = before != dashboard_permissions(&tx)?;
     tx.commit().market()?;
@@ -844,14 +865,23 @@ pub(crate) async fn run(s: ServerState) -> anyhow::Result<()> {
         }
         moves::resume_due(&s).await;
         let prune = now >= next_prune;
-        match cycle(&s, prune, &mut ending_cursor).await {
+        match cycle(&s, prune, &mut ending_cursor, &connected).await {
             Ok(()) if prune => next_prune = now + Delay::from_secs(900),
             Ok(()) => {}
             Err(e) => tracing::warn!(error=%e,"online Client market reconciliation delayed"),
         }
     }
 }
+#[cfg(test)]
 pub(super) fn lease_cycle_tx(tx: &Connection, now: i64) -> Result<bool, AppError> {
+    lease_cycle_with_routes_tx(tx, now, &[])
+}
+
+pub(super) fn lease_cycle_with_routes_tx(
+    tx: &Connection,
+    now: i64,
+    connected: &[String],
+) -> Result<bool, AppError> {
     let extensions = {
         // A late suspension can begin near the end of the original grant.
         // Cover it with a full offline margin, independent of the wallet timeout.
@@ -898,26 +928,46 @@ pub(super) fn lease_cycle_tx(tx: &Connection, now: i64) -> Result<bool, AppError
     let reclaims = {
         let mut stmt = tx
                 .prepare(
-                    "SELECT installation_id,id FROM online_client_leases
+                    "SELECT installation_id,id,reclaim_reason IS 'idle' OR reclaim_mode IS 'idle' FROM online_client_leases
                      WHERE reclaim_effective_at<=?1 AND reclaim_cancelled_at IS NULL AND released_at IS NULL
                        AND state IN ('starting','active') AND cutoff_at IS NULL LIMIT 100",
                 )
                 .market()?;
         stmt.query_map(params![now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
         })
         .market()?
         .collect::<crate::db::Result<Vec<_>>>()
         .market()?
     };
-    let reclaimed = !reclaims.is_empty();
-    for (installation, id) in reclaims {
-        super::seller::deny_buyer_if_requested_tx(tx, &id)?;
+    let mut reclaimed = false;
+    for (installation, id, is_idle) in reclaims {
+        if is_idle {
+            match idle::check_tx(tx, &id, now, connected, true) {
+                Ok(true) => (),
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(lease_id=id,%error,"idle release check deferred");
+                    continue;
+                }
+            }
+        } else {
+            super::seller::deny_buyer_if_requested_tx(tx, &id)?;
+        }
+        reclaimed = true;
         super::seller::lease_event_tx(
             tx,
             &id,
             &format!("reclaim:{now}:executed"),
-            "reclaim_executed",
+            if is_idle {
+                "idle_released"
+            } else {
+                "reclaim_executed"
+            },
             now,
         )?;
         fence(tx, &installation, &id, now)?;
@@ -953,16 +1003,47 @@ pub(super) fn lease_cycle_tx(tx: &Connection, now: i64) -> Result<bool, AppError
     };
     let fenced = reclaimed || !expired.is_empty();
     for (installation, id, cutoff) in expired {
+        // A fixed free term can run out while an idle notice is deferred.
+        tx.execute(
+            "UPDATE online_client_leases SET reclaim_cancelled_at=?2 WHERE id=?1
+            AND state='active' AND reclaim_mode='idle' AND reclaim_cancelled_at IS NULL",
+            params![id, now],
+        )
+        .market()?;
         fence(tx, &installation, &id, cutoff)?;
     }
     Ok(fenced)
 }
 
-async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Result<(), AppError> {
+async fn cycle(
+    s: &ServerState,
+    prune: bool,
+    ending_cursor: &mut String,
+    connected: &[String],
+) -> Result<(), AppError> {
     let ids = {
         let c = s.store.conn.lock().await;
-        let tx = c.transaction().market()?;
         let now = stamp();
+        let due: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM online_client_leases
+            WHERE reclaim_effective_at<=?1 AND reclaim_cancelled_at IS NULL AND released_at IS NULL
+              AND state='active' AND reclaim_mode='idle')",
+                params![now],
+                |r| r.get(0),
+            )
+            .market()?;
+        let busy = if due {
+            Some(s.proxy.inflight_by_share().await)
+        } else {
+            None
+        };
+        let tx = c
+            .transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
+            .market()?;
+        if let Some(busy) = busy {
+            idle::defer_busy_tx(&tx, now, &busy)?;
+        }
         tx.execute("UPDATE online_client_listings SET state='unlisted',challenge=NULL WHERE state='locking' AND check_json IS NULL AND challenge_until<unixepoch()-30",[]).market()?;
         if prune {
             tx.execute("DELETE FROM online_client_quotes WHERE expires_at<unixepoch() AND NOT EXISTS(SELECT 1 FROM online_client_leases r WHERE r.quote_id=online_client_quotes.id)",[]).market()?;
@@ -971,8 +1052,14 @@ async fn cycle(s: &ServerState, prune: bool, ending_cursor: &mut String) -> Resu
                 [],
             )
             .market()?;
+            tx.execute_batch("SAVEPOINT idle_scan").market()?;
+            if let Err(error) = idle::scan_tx(&tx, now, connected) {
+                tx.execute_batch("ROLLBACK TO idle_scan").market()?;
+                tracing::warn!(%error,"idle release scan deferred");
+            }
+            tx.execute_batch("RELEASE idle_scan").market()?;
         }
-        let fenced = lease_cycle_tx(&tx, now)?;
+        let fenced = lease_cycle_with_routes_tx(&tx, now, connected)?;
         let endings = next_exiting_batch(&tx, ending_cursor)?;
         // A disconnected Client must not keep a third-party listing on sale.
         // A disputed child cannot roll back an already-committed parent fence.
@@ -1478,8 +1565,180 @@ mod tests {
         .unwrap();
         quote["id"].as_str().unwrap().to_owned()
     }
+    #[test]
+    fn idle_release_is_frozen_and_a_switch_change_invalidates_the_quote() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        listed(&tx);
+        let buyer = actor("buyer");
+        let quote = offer(&tx, &buyer);
+        assert!(tx.query_row("SELECT idle_release AND json_extract(projection_json,'$.idleRelease') FROM online_client_quotes WHERE id=?1",params![quote],|r| r.get::<_,bool>(0)).unwrap());
+        tx.execute("UPDATE online_client_listings SET idle_release=0", [])
+            .unwrap();
+        assert!(commit_quote(&tx, &quote, &buyer, false).is_err());
+        let off = offer(&tx, &buyer);
+        assert!(
+            !tx.query_row(
+                "SELECT idle_release FROM online_client_quotes WHERE id=?1",
+                params![off],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn seller_receipts_do_not_refresh_a_tenants_idle_clock() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "physical",
+            "owner",
+            "buyer",
+            "2026-01-01T00:00:00Z",
+        );
+        c.execute("UPDATE online_client_quotes SET idle_release=1", [])
+            .unwrap();
+        let l = current(&c, "physical").unwrap().unwrap();
+        for kind in ["restart", "tenant_restart"] {
+            record(
+                &c,
+                &l,
+                &[AccessEvent {
+                    id: Uuid::new_v4().simple().to_string(),
+                    kind: kind.into(),
+                    at: stamp(),
+                    occurrences: None,
+                }],
+            )
+            .unwrap();
+            let used: bool = c
+                .query_row(
+                    "SELECT last_used_at IS NOT NULL FROM online_client_leases",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(used, kind == "tenant_restart");
+        }
+    }
+
+    #[test]
+    fn live_account_or_wrong_workspace_blocks_immediate_unused_reclaim() {
+        let c = crate::test_support::database().unwrap();
+        listed(&c);
+        crate::test_support::online_lease(
+            &c,
+            "lease",
+            "physical",
+            "owner",
+            "buyer",
+            "2026-01-01T00:00:00Z",
+        );
+        let l = current(&c, "physical").unwrap().unwrap();
+        let mut st = status(2, Some(&l));
+        assert!(idle::verify_empty(&st, "lease").is_ok());
+        assert!(idle::verify_empty(&st, "another").is_err());
+        st.move_providers = None;
+        assert!(idle::verify_empty(&st, "lease").is_err());
+        st.move_providers = Some(1);
+        assert!(idle::verify_empty(&st, "lease").is_err());
+    }
+
+    #[test]
+    fn positive_workspace_share_count_protects_a_share_before_sync() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        listed(&tx);
+        let buyer = actor("buyer");
+        let quote = offer(&tx, &buyer);
+        commit_quote(&tx, &quote, &buyer, false).unwrap();
+        let l = current(&tx, "physical").unwrap().unwrap();
+        let now = stamp();
+        let mut st = status(2, Some(&l));
+        assert!(apply_status(&tx, "physical", 2, &st, now).unwrap());
+        st.move_shares = Some(1);
+        for at in [now + 1, now + 2] {
+            assert!(apply_status(&tx, "physical", 2, &st, at).unwrap());
+        }
+        let mut data = json!({});
+        idle::attach_tx(&tx, &l.id, now + 2, &mut data);
+        assert_eq!(data["idle"]["days"], 7);
+        assert_eq!(
+            tx.query_row("SELECT last_used_at FROM online_client_leases", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            now + 1
+        );
+        assert!(idle::require_unused_tx(&tx, &l.id, now + 86400).is_err());
+    }
+
+    #[test]
+    fn idle_release_waits_for_cleanup_then_notifies_both_and_allows_rebooking() {
+        let c = crate::test_support::database().unwrap();
+        let tx = c.transaction().unwrap();
+        listed(&tx);
+        let buyer = actor("buyer");
+        let quote = offer(&tx, &buyer);
+        commit_quote(&tx, &quote, &buyer, false).unwrap();
+        let l = current(&tx, "physical").unwrap().unwrap();
+        let now = stamp();
+        let mut st = status(2, Some(&l));
+        assert!(apply_status(&tx, "physical", 2, &st, now).unwrap());
+        let due = now + 3 * 86400;
+        for at in [due - 86400, due] {
+            tx.execute("WITH RECURSIVE slots(b) AS (SELECT ?1/300 UNION ALL SELECT b+1 FROM slots WHERE b<?2/300)
+                INSERT OR IGNORE INTO online_client_probes SELECT 'physical',?3,b,b*300,1,'owner' FROM slots",params![now,at,l.id]).unwrap();
+            tx.execute(
+                "UPDATE online_client_listings SET healthy=1,observed_at=?1",
+                params![at],
+            )
+            .unwrap();
+            tx.execute("INSERT INTO installation_health_checks(installation_id,checked_at,is_healthy,status,reason)
+                VALUES('physical',?1,1,'healthy','probe_succeeded')",params![at]).unwrap();
+            if at < due {
+                idle::scan_tx(&tx, at, &["physical".into()]).unwrap();
+                tx.execute("INSERT INTO market_notification_deliveries
+                    (id,event_id,recipient_user_id,channel,purpose,semantic_key,status,envelope_json,idempotency_key,next_attempt_at,created_at,sent_at)
+                    SELECT id,id,recipient_user_id,'email',event_kind,dedupe_key,'sent','{}',id,created_at,created_at,created_at
+                    FROM market_notification_outbox WHERE event_kind='client_lease_expiring'",[]).unwrap();
+            }
+        }
+        assert!(lease_cycle_with_routes_tx(&tx, due, &["physical".into()]).unwrap());
+        assert!(!record::reclaimed_early_tx(&tx, &l.id).unwrap());
+        st.fenced = true;
+        st.sequence = 3;
+        assert!(apply_status(&tx, "physical", 3, &st, due + 1).unwrap());
+        let receipts = || {
+            tx.query_row("SELECT count(*) FROM market_notification_outbox
+            WHERE event_kind='client_termination_settled' AND json_extract(payload_json,'$.reason')='idle'
+              AND json_extract(payload_json,'$.idleDays')=3",[],|r|r.get::<_,i64>(0)).unwrap()
+        };
+        assert_eq!(receipts(), 0);
+        assert!(apply_status(&tx, "physical", 4, &status(4, None), due + 2).unwrap());
+        crate::client_market_termination::record_cleanup_confirmed_tx(
+            &tx,
+            &l.id,
+            "physical",
+            &iso(due + 3).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipts(), 2);
+        assert!(current(&tx, "physical").unwrap().is_none());
+        sample(&tx, "physical", true, stamp()).unwrap();
+        let again = offer(&tx, &buyer);
+        assert!(commit_quote(&tx, &again, &buyer, false).is_ok());
+    }
+
     fn status(seq: i64, rental: Option<&Rental>) -> ClientStatus {
         ClientStatus {
+            move_accounts: Some(0),
+            move_providers: Some(0),
+            move_shares: Some(0),
             exclusive_management: true,
             upgrade_busy: false,
             awaiting_return: None,
