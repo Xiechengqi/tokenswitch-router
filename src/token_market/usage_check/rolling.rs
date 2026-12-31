@@ -79,11 +79,22 @@ impl Totals {
     }
     /// What the reported Tokens cost, and the part that stays within the limits
     /// `scores` decides by. Only a finding cuts anything, and always to the
-    /// seller's advantage: extra input is allowed at the full input price.
+    /// seller's advantage: what is allowed is the dearest input they reported.
     fn cost(&self, rates: &Rates, median: Option<f64>, input: bool, output: bool) -> (f64, f64) {
         let paid = self.fresh * rates.fresh + self.read * rates.read + self.write * rates.write;
         let allowed = if input {
-            paid.min(self.input_limit() * rates.fresh)
+            let mut kinds = [
+                (rates.fresh, self.fresh),
+                (rates.read, self.read),
+                (rates.write, self.write),
+            ];
+            kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut left = self.input_limit();
+            kinds.iter().fold(0., |sum, (rate, tokens)| {
+                let part = tokens.min(left);
+                left -= part;
+                sum + part * rate
+            })
         } else {
             paid
         };
@@ -730,11 +741,17 @@ mod tests {
         assert_eq!(cached.input.ratio(), Some(3.));
         let cached = found(&cached, None).unwrap();
         assert!((1. ..1.1).contains(&cached), "{cached}");
-        // So cheap that nothing is left over: a finding, yet no factor.
-        assert_eq!(
-            found(&traffic(100_000, usage(50_000, 250_000), 490, false), None),
-            Some(1.)
-        );
+        let most = found(&traffic(100_000, usage(50_000, 250_000), 490, false), None).unwrap();
+        assert!((1.2..1.3).contains(&most), "{most}");
+        // Cheap or not, five times the cache reads are paid for: an allowance at
+        // the full input price would hide them all.
+        let read = found(&traffic(100_000, usage(10_000, 490_000), 490, false), None).unwrap();
+        assert!((2.2..2.4).contains(&read), "{read}");
+        // A few cheap Tokens beside a long answer change nothing.
+        let mut long = usage(3_000, 6_000);
+        long.output = 20_000;
+        let long = found(&traffic(100, long, 20_000, false), None).unwrap();
+        assert!((1. ..1.01).contains(&long), "{long}");
     }
 
     #[test]
