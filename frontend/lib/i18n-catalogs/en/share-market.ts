@@ -963,6 +963,7 @@ export default {
  "shareRent.topup.balanceLine": "Available {balance} · still missing {missing}",
  "shareRent.topup.funded": "Your balance arrived. You can rent now.",
  "shareRent.topup.note": "Payment opens in a new tab. Come back here once you've paid.",
+ "shareRent.topup.noteHere": "Stay here after you pay. This updates by itself.",
  "shareRent.topup.purpose": "Seat #{position} needs {missing} more",
  "shareRent.topup.title": "Top up balance",
  "shareRent.topup.waiting": "Waiting for the payment. This updates by itself.",
