@@ -364,7 +364,8 @@ fn claimed_replies_recheck_read_state_participation_owner_and_preferences() {
         "UPDATE users SET status='disabled' WHERE id='asker'",
         "UPDATE chat_messages SET status='deleted' WHERE author_user_id='asker'",
         "UPDATE chat_rooms SET status='archived'",
-        "UPDATE installations SET owner_email='other@example.test'",
+        "UPDATE online_client_listings SET state='unlisted',unlist_pending=0 WHERE installation_id='desk-a';
+         UPDATE installations SET owner_email='other@example.test' WHERE id='desk-a'",
         "UPDATE chat_rooms SET owner_generation=owner_generation+1",
     ] {
         let c = fixture();
@@ -564,9 +565,10 @@ async fn mock_channels_respect_reads_and_opt_out_and_survive_restart() {
         let c = state.store.conn.lock().await;
         room(&c, "a", "owner");
         test_session(&c, "visitor");
+        let asker = test_session(&c, "asker");
         c.execute_batch("INSERT INTO user_notification_channels(user_id,channel,enabled,state,target,created_at,updated_at)
             VALUES('asker','telegram',1,'ready','42','a','a')").unwrap();
-        (test_session(&c, "asker"), test_session(&c, "owner"))
+        (asker, test_session(&c, "owner"))
     };
     state
         .store
@@ -634,6 +636,7 @@ async fn mock_channels_respect_reads_and_opt_out_and_survive_restart() {
             };
             assert_eq!(again.id, item.id);
             let replay = delivery::deliver(&state, &http, &again).await;
+            assert_eq!(replay.as_ref().unwrap(), result.as_ref().unwrap());
             let c = state.store.conn.lock().await;
             finish_tx(&c, &again, &replay, &Utc::now().to_rfc3339()).unwrap();
             assert!(
@@ -730,9 +733,13 @@ fn ownership_change_never_combines_different_speakers_or_sends_an_old_owners_pre
     reply(&c, "a", "owner", "old owner", at(0));
     let stale = claim(&c, at(120));
     test_session(&c, "next");
-    c.execute_batch("UPDATE installations SET owner_email='next@example.test';
+    c.execute_batch(
+        "UPDATE online_client_listings SET state='unlisted',unlist_pending=0 WHERE installation_id='desk-a';
+        UPDATE installations SET owner_email='next@example.test' WHERE id='desk-a';
         UPDATE chat_rooms SET owner_email_snapshot='next@example.test',owner_user_id_snapshot='next',
-            owner_generation=owner_generation+1").unwrap();
+            owner_generation=owner_generation+1 WHERE id='a'",
+    )
+    .unwrap();
     assert!(!notice_current_tx(&c, &stale, &at(121).to_rfc3339()).unwrap());
     let former = post(&c, "a", "owner", "also a visitor", at(122));
     assert!(audience(&c, former).is_empty());
