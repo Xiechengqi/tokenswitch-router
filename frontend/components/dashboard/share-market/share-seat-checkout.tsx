@@ -534,7 +534,7 @@ export function useShareSeatCheckout({
               </ol>
 
               {showAutoRenew ? (
-                <label className={cn("flex min-h-11 items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm", busy || unknown ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
+                <label className={cn("flex min-h-11 shrink-0 items-center justify-between gap-3 rounded-xl border border-border px-3 py-2.5 text-sm", busy || unknown ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
                   <span className="min-w-0">
                     <strong className="block font-medium">{t("marketWallet.autoRenew")}</strong>
                     <span className="block truncate text-xs text-muted-foreground">{t("marketWallet.autoRenewAtDue")}</span>
