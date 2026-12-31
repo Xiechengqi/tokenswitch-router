@@ -253,11 +253,11 @@ export function Block({ total, sold, mine = 0, big, target, peak = 0 }: { total:
   );
 }
 
-export function Uptime({ days, average, children }: { days: (number | null)[]; average: number | null; children?: React.ReactNode }) {
+export function Uptime({ days, average, inline, children }: { days: (number | null)[]; average: number | null; inline?: boolean; children?: React.ReactNode }) {
   const w = useWords();
   const text = average === null ? w("刚上架", "New") : percent(average);
   return (
-    <div className="grid gap-1">
+    <div className={inline ? "flex min-w-0 items-center gap-1.5" : "grid gap-1"}>
       <div role="img" aria-label={w(`近 7 天可用率 ${text}`, `Uptime over 7 days: ${text}`)} className="flex gap-0.5">
         {days.map((day, index) => (
           <i
@@ -268,7 +268,7 @@ export function Uptime({ days, average, children }: { days: (number | null)[]; a
               (day === null ? w("还没有数据", "no data yet") : percent(day))
             }
             className={cn(
-              "size-3.5 rounded-[3px]",
+              inline ? "size-3 rounded-[3px]" : "size-3.5 rounded-[3px]",
               day === null ? "border border-slate-300 bg-white" : day < 900 ? "bg-rose-500" : day < 980 ? "bg-amber-500" : "bg-emerald-500",
             )}
           />
@@ -298,7 +298,7 @@ export function Stepper({
   min?: number;
   max?: number;
   options?: number[];
-  size?: "sm" | "md";
+  size?: "sm" | "md" | "shop";
 }) {
   const w = useWords();
   const [text, setText] = React.useState(String(value));
@@ -321,20 +321,20 @@ export function Stepper({
   };
   const button =
     "grid h-full shrink-0 place-items-center rounded-md text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:text-slate-300 disabled:hover:bg-transparent " +
-    (size === "sm" ? "w-9" : "w-11");
+    (size === "sm" ? "w-9" : size === "shop" ? "w-9 lg:w-11" : "w-11");
   return (
     <div
       role="group"
       aria-label={name}
       className={cn(
         "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-inset has-[input:focus-visible]:ring-ring",
-        size === "sm" ? "h-10" : "h-12",
+        size === "sm" ? "h-10" : size === "shop" ? "h-[42px] shrink-0 lg:h-12" : "h-12",
       )}
     >
       <button type="button" className={button} aria-label={w("减少", "Less")} disabled={value <= low} onClick={() => step(-1)}>
         <Minus aria-hidden className="size-4" />
       </button>
-      <label htmlFor={id} className={cn("flex min-w-0 cursor-text items-baseline justify-center font-semibold tabular-nums text-slate-900", size === "sm" ? "px-1 text-base" : "px-2 text-2xl")}>
+      <label htmlFor={id} className={cn("flex min-w-0 cursor-text items-baseline justify-center font-semibold tabular-nums text-slate-900", size === "sm" ? "px-1 text-base" : size === "shop" ? "px-1 text-base lg:px-2 lg:text-2xl" : "px-2 text-2xl")}>
         <span className="sr-only">{name}</span>$
         <input
           id={id}

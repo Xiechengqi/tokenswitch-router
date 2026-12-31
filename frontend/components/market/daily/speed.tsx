@@ -62,6 +62,7 @@ export function SpeedDetails({ speed }: Props) {
       <h4 className={label}>{w("请求表现", "Request performance")}</h4>
       {performance && <p>{performance}</p>}
       <p>{[
+        !performance && speed?.successMilli != null && w(`成功 ${speed.successMilli / 10}%`, `${speed.successMilli / 10}% success`),
         speed?.model && w(`最常用模型 ${modelName(speed.model)}`, `Most used model ${modelName(speed.model)}`),
         first == null ? noSpeed(speed, w)
           : w(`首字中位数 ${seconds(t, first)}`, `Median first token ${seconds(t, first)}`),

@@ -185,7 +185,7 @@ struct Head {
 }
 
 // share_name defaults to an email. Use the subdomain in that case.
-pub(super) fn share_label(name: &str, subdomain: &str) -> String {
+pub(crate) fn share_label(name: &str, subdomain: &str) -> String {
     [name, subdomain]
         .into_iter()
         .find(|s| !s.trim().is_empty() && !s.contains('@') && !s.contains(char::is_control))

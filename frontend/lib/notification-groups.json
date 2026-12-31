@@ -2,7 +2,10 @@
   {
     "id": "outage",
     "bell": false,
+    "keepBell": ["share_account_failed"],
+    "inAppOnly": ["share_account_ok"],
     "kinds": [
+      "share_account_failed",
       "share_daily_down", "share_daily_back", "share_daily_refunded",
       "client_lease_down", "client_lease_back", "client_lease_exit_free", "market_maintenance"
     ]

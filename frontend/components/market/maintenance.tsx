@@ -18,20 +18,30 @@ export function MaintenanceLine({ plan, shop = false }: { plan?: Maintenance | n
   return plan ? <Status plan={plan} shop={shop} /> : null;
 }
 
+export function maintenanceText(
+  plan: Maintenance | null | undefined, shop: boolean, now: number,
+  clock: ReturnType<typeof useClock>, t: ReturnType<typeof useLocaleText>["t"],
+) {
+  if (!plan) return null;
+  const { startMs, endMs, overdue } = plan;
+  if (overdue) return t("maintenance.overdue", { minutes: Math.max(1, Math.floor((now - endMs) / minute)) });
+  if (now >= endMs || (shop && startMs - now > 72 * 60 * minute)) return null;
+  const end = clock.day(startMs) === clock.day(endMs) ? clock.time(endMs) : clock.at(endMs);
+  return !shop && startMs <= now ? t("maintenance.active", { end }) : t("maintenance.window", { start: clock.at(startMs), end });
+}
+
 function Status({ plan, shop }: { plan: Maintenance; shop: boolean }) {
   const { t } = useLocaleText();
   const clock = useClock();
   const now = useNow();
-  const { startMs, endMs, overdue, switched } = plan;
-  if (overdue) return <span className="text-xs font-medium leading-5 text-amber-800">
-    {t("maintenance.overdue", { minutes: Math.max(1, Math.floor((now - endMs) / minute)) })}
-  </span>;
-  if (now >= endMs || (shop && startMs - now > 72 * 60 * minute)) return null;
-  const end = clock.day(startMs) === clock.day(endMs) ? clock.time(endMs) : clock.at(endMs);
+  const text = maintenanceText(plan, shop, now, clock, t);
+  if (text === null) return null;
+  if (plan.overdue) return <span className="text-xs font-medium leading-5 text-amber-800">{text}</span>;
+  const { startMs, switched } = plan;
   const active = !shop && startMs <= now;
   return (
     <span className="block min-w-0 break-words text-xs leading-5 text-amber-800">
-      {active ? t("maintenance.active", { end }) : t("maintenance.window", { start: clock.at(startMs), end })}
+      {text}
       {!shop && <> · {t(`maintenance.reason.${plan.reason}`)}</>}
       {active && switched != null && <> · {t(switched ? "maintenance.switched" : "maintenance.notSwitched")}</>}
     </span>

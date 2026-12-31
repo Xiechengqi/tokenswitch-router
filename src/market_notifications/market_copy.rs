@@ -614,6 +614,9 @@ pub(super) fn voucher_rate_copy(p: &Value) -> Option<LocalizedCopy> {
 }
 
 pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    if item.event_kind == "share_account_failed" {
+        return account_notice(item, dashboard, 10);
+    }
     let event = item.event_kind.as_str();
     let p = &item.payload;
     let mut n = Notice::default();
@@ -745,6 +748,123 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             }
             _ => None,
         }
+    }
+    Some(n)
+}
+
+// Keep the repair steps and links when a push would otherwise be cut mid-list.
+pub(super) fn account_push(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    for limit in (1..=10).rev() {
+        let notice = account_notice(item, dashboard, limit)?;
+        if notice.text(false).encode_utf16().count() <= 4096 {
+            return Some(notice);
+        }
+    }
+    None
+}
+
+fn account_notice(item: &Claimed, dashboard: &str, limit: usize) -> Option<Notice> {
+    let p = &item.payload;
+    let client = display(p, "clientLabel").filter(|s| !s.contains('@'))?;
+    let accounts = p["accounts"].as_array()?;
+    let count = accounts.len();
+    let name = |v: &Value| {
+        let name = display(v, "name")
+            .filter(|s| !s.contains('@'))
+            .unwrap_or_else(|| "Share".into());
+        if limit == 1 && name.chars().count() > 24 {
+            format!("{}…", name.chars().take(24).collect::<String>())
+        } else {
+            name
+        }
+    };
+    let first = name(accounts.first()?);
+    let mut n = Notice::default();
+    let (mut zh, mut en) = (String::new(), String::new());
+    if count == 1 {
+        n.title = format!("账号需要重新登录：{first} / Sign in again: {first}");
+    } else {
+        let second = name(&accounts[1]);
+        let (more, more_en) = if count > 2 {
+            (" 等", " and more")
+        } else {
+            ("", "")
+        };
+        n.title = format!(
+            "{count} 个账号需要重新登录：{first}、{second}{more} / {count} accounts need a new sign-in: {first}, {second}{more_en}"
+        );
+        zh = format!("Client（{client}）上有 {count} 个账号被上游拒绝，通常是登录已失效。");
+        en = format!(
+            "The upstream refuses {count} accounts on the Client ({client}), usually because their sign-ins expired."
+        );
+    }
+    for a in accounts.iter().take(limit) {
+        let label = name(a);
+        let at =
+            DateTime::from_timestamp_millis(a["sinceMs"].as_i64()?)?.format("%Y-%m-%d %H:%M UTC");
+        let shares = a["shares"].as_array()?;
+        let listed = shares
+            .iter()
+            .take(limit.min(5))
+            .map(name)
+            .collect::<Vec<_>>();
+        let (mut names, mut names_en) = (listed.join("、"), listed.join(", "));
+        let omitted = shares.len() - listed.len();
+        if omitted > 0 {
+            names.push_str(&format!(" 等 {} 份", shares.len()));
+            names_en.push_str(&format!(" and {omitted} more"));
+        }
+        if count == 1 {
+            zh = format!(
+                "从 {at} 起，上游一直拒绝「{label}」，通常是登录已失效。用它的 Share 现在都用不了：{names}。"
+            );
+            en = format!(
+                "The upstream has refused \"{label}\" since {at}, usually because its sign-in expired. Shares that use it do not work now: {names_en}. "
+            );
+        } else {
+            zh.push_str(&format!("\n\n{label}，从 {at} 起，影响的 Share：{names}。"));
+            en.push_str(&format!(
+                "\n\n{label} since {at}. Affected Shares: {names_en}."
+            ));
+        }
+    }
+    if count > limit {
+        let omitted = count - limit;
+        zh.push_str(&format!("\n\n另有 {omitted} 个账号没有列出。"));
+        if omitted == 1 {
+            en.push_str("\n\n1 more account is not listed.");
+        } else {
+            en.push_str(&format!("\n\n{omitted} more accounts are not listed."));
+        }
+    }
+    if count > 1 {
+        zh.push_str("\n\n");
+        en.push_str("\n\n");
+    }
+    let (account, account_en) = if count == 1 {
+        ("这个账号", "this account")
+    } else {
+        ("这些账号", "these accounts")
+    };
+    zh.push_str(&format!("请打开 Client（{client}），在供应商里重新登录{account}；用 API Key 的请检查 Key。通常要重新登录才会恢复。"));
+    en.push_str(&format!(
+        "Open the Client ({client}) and sign in to {account_en} again under Providers. "
+    ));
+    en.push_str(if count == 1 {
+        "If it uses an API key, check the key. It usually stays this way until you do."
+    } else {
+        "For API keys, check the keys. The accounts usually stay this way until you do."
+    });
+    n.body(&zh, &en);
+    n.url = email::destination(item, dashboard);
+    let view = "查看 Share / View the Share";
+    n.cta = view;
+    if let Some(url) = &n.url
+        && let Some(share) = email::account_share_url(p, dashboard)
+        && share != *url
+    {
+        n.cta = "打开 Client / Open the Client";
+        n.extra = Some((view, share));
     }
     Some(n)
 }

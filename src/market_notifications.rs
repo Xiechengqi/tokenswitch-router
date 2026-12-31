@@ -49,6 +49,7 @@ mod safety;
 #[cfg(test)]
 mod safety_tests;
 mod seller;
+mod share_account;
 mod topup;
 mod tracking;
 pub(crate) mod updates;
@@ -78,6 +79,7 @@ const fn receipt(kind: crate::notification_kinds::NoticeKind) -> NotificationKin
 }
 
 const IN_APP_ONLY: &[&str] = &[
+    "share_account_ok",
     "share_daily_started",
     "share_daily_sold",
     "topup_closed_unpaid",
@@ -276,6 +278,18 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         mandatory: true,
         subject_en: "Daily quota claim updated",
         subject_zh: "每日额度申诉有更新",
+    },
+    NotificationKind {
+        kind: "share_account_failed",
+        mandatory: false,
+        subject_en: "Upstream account sign-in expired",
+        subject_zh: "上游账号登录失效",
+    },
+    NotificationKind {
+        kind: "share_account_ok",
+        mandatory: false,
+        subject_en: "Upstream account works again",
+        subject_zh: "上游账号已恢复",
     },
     NotificationKind {
         kind: "share_daily_down",
@@ -846,6 +860,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
                     read_at, created_at
              FROM market_notification_outbox WHERE recipient_user_id = ?1
                AND event_kind NOT IN ('email_check','owner_alert')
+               AND (event_kind!='share_account_failed' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
                AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
@@ -885,6 +900,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
             "SELECT COUNT(*) FROM market_notification_outbox
              WHERE recipient_user_id = ?1 AND read_at IS NULL
                AND event_kind NOT IN ('email_check','owner_alert')
+               AND (event_kind!='share_account_failed' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
                AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
                AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)",
             params![user_id],
@@ -2442,6 +2458,7 @@ pub async fn run_service(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reminders = tokio::time::interval(Duration::from_secs(3_600));
     reminders.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut accounts = share_account::Monitor::default();
     let mut digests = tokio::time::interval(Duration::from_secs(60));
     digests.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2455,6 +2472,9 @@ pub async fn run_service(
                         tx.commit().map_err(db_error("commit service digests"))
                     });
                 if result.is_err() { tracing::warn!("service digest queue deferred"); }
+                if accounts.tick(&conn, Utc::now()).is_err() {
+                    tracing::warn!("Share account notice check deferred");
+                }
             }
             _ = reminders.tick() => {
                 let conn = state.store.conn.lock().await;

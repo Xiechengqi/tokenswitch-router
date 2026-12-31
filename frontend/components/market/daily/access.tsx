@@ -8,12 +8,13 @@ import { loginRequested, sub, useTask } from "./common";
 import { accessMessage } from "./messages";
 import type { DailyAccess } from "./model";
 
-export function BuyerAccess({ access, targetKind, targetId, refresh, expired }: {
+export function BuyerAccess({ access, targetKind, targetId, refresh, expired, actionOnly }: {
   access: DailyAccess;
   targetKind: "share_daily_offer" | "share_daily_pool";
   targetId: string;
   refresh: () => void;
   expired?: boolean;
+  actionOnly?: boolean;
 }) {
   const { session } = useAuth();
   const { t } = useLocaleText();
@@ -32,15 +33,15 @@ export function BuyerAccess({ access, targetKind, targetId, refresh, expired }: 
     });
   };
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <span className={sub}>{message.text}</span>
+    <div className={actionOnly ? "contents" : "flex min-w-0 flex-wrap items-center gap-2"}>
+      {!actionOnly && <span className={sub}>{message.text}</span>}
       {message.button && (
         <Button size="sm" variant={message.variant} className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           isDisabled={task.busy || (expired && access.status === "apply")} onPress={submit}>
           {message.button}
         </Button>
       )}
-      {task.error && <Alert status="danger">{task.error}</Alert>}
+      {task.error && <Alert status="danger" className={actionOnly ? "col-span-full" : undefined}>{task.error}</Alert>}
     </div>
   );
 }

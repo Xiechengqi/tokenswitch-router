@@ -85,7 +85,7 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
       }, DASHBOARD_REFRESH_TIMEOUT_MS);
       try {
         const next = await getDashboard(controller.signal);
-        if (seq !== requestSeq.current) return;
+        if (controller.signal.aborted || seq !== requestSeq.current || actor !== loginContextKey(readAuthState())) return;
         dataRef.current = next;
         setData(next);
         setStale(false);

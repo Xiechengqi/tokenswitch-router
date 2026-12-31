@@ -951,3 +951,26 @@ test("an idle release warning opens the exact rental without a backup action", (
   const actions = clientLeaseActions({ ...item, eventKind: "client_lease_expiring", payload: { leaseId: "a/b", term: "idle" } });
   assert.deepEqual(actions, [{ label: "clientMarket.idle.keep", href: "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2Fb" }]);
 });
+
+test("upstream account service bells use the first current Share and count accounts in both languages", () => {
+  for (const eventKind of ["share_account_failed", "share_account_ok"] as const) {
+    const failed = eventKind === "share_account_failed";
+    const account = { name: "Blue<Sea>", shares: [{ id: "alpha/b&c" }, { id: "birch" }] };
+    const entry: UserNotification = { ...item, category: "service", eventKind, objectKind: "share_account",
+      payload: { accounts: [account], href: "https://untrusted.test" } };
+    assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+    assert.equal(notificationCategoryKey(entry), "notificationCenter.category.service");
+    assert.equal(notificationHref(entry), "/?focusKind=share&focusId=alpha%2Fb%26c");
+    assert.equal(localizedNotice(entry, "zh-CN")?.title, failed ? "账号需要重新登录：Blue<Sea>" : "账号已恢复：Blue<Sea>");
+    assert.equal(localizedNotice(entry, "en")?.title, failed ? "Sign in again: Blue<Sea>" : "Account works again: Blue<Sea>");
+    for (const key of [notificationKindKey(eventKind), notificationTypeKey(eventKind)]) {
+      assert.equal(messages["zh-CN"][key], failed ? "上游账号登录失效" : "上游账号已恢复");
+      assert.equal(messages.en[key], failed ? "Upstream account sign-in expired" : "Upstream account works again");
+    }
+    const group = { ...entry, payload: { accounts: [account, account, account] } };
+    assert.equal(localizedNotice(group, "zh-CN")?.title, failed ? "3 个账号需要重新登录" : "3 个账号已恢复");
+    assert.equal(localizedNotice(group, "en")?.title, failed ? "3 accounts need a new sign-in" : "3 accounts work again");
+    assert.equal(notificationHref({ ...entry, payload: {} }), "/");
+    assert.equal(localizedNotice({ ...entry, payload: { accounts: [{ name: "private@example.test" }] } }, "en"), null);
+  }
+});

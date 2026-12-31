@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, Button, Card, Chip, Input } from "@heroui/react";
+import { Alert, Button, Card, Chip, Input, Tooltip } from "@heroui/react";
 import {
   BellOff,
   BellRing,
@@ -32,6 +32,7 @@ import type {
   AlertDelivery,
   AlertIncident,
   AlertingOverview,
+  ClientMetricsItem,
   ClientMetricsSnapshot,
   MetricsSeriesResponse,
 } from "@/lib/types";
@@ -125,7 +126,7 @@ export function ClientsTab({
                 <div className="font-medium">{item.clientLabel}</div>
                 <div className="font-mono text-[11px] text-muted-foreground">{item.installationId}</div>
               </div>,
-              <ClientStatusChip key="status" status={item.status} monitoringEnabled={item.monitoringEnabled} />,
+              <ClientStatusChip key="status" item={item} now={clients?.timestamp ?? 0} t={t} />,
               <div key="platform" className="min-w-[110px]">
                 <div>{item.platform || "-"}</div>
                 <div className="text-xs text-muted-foreground">{item.appVersion || "-"}</div>
@@ -341,11 +342,35 @@ export function AlertsTab({
   }
 }
 
-function ClientStatusChip({ status, monitoringEnabled }: { status: string; monitoringEnabled: boolean }) {
-  const { t } = useLocaleText();
+export function ClientStatusChip({ item, now, t }: {
+  item: ClientMetricsItem;
+  now: number;
+} & Pick<ReturnType<typeof useLocaleText>, "t">) {
+  const { status, monitoringEnabled, clockOffsetMs: offset, entryFailingSince: since } = item;
   const color = status === "online" ? "success" : status === "recovering" ? "warning" : status === "offline" ? "danger" : "default";
   const label = monitoringEnabled ? t(`metrics.clients.status.${status}` as MessageKey) : t("metrics.clients.notMonitored");
-  return <Chip color={color} size="sm" variant="soft">{label}</Chip>;
+  const chip = <Chip color={color} size="sm" variant="soft">{label}</Chip>;
+  if (!monitoringEnabled || status !== "online") return chip;
+  const clock = offset != null && Math.abs(offset) >= 2000 && Math.abs(offset) <= 60000
+    ? t(offset < 0 ? "metrics.clients.clockSlow" : "metrics.clients.clockFast", { seconds: Math.round(Math.abs(offset) / 100) / 10 })
+    : null;
+  const minutes = since == null ? 0 : Math.floor((now - since) / 60);
+  if (!clock && minutes < 10) return chip;
+  return (
+    <div className="grid max-w-36 gap-1 wrap-anywhere text-xs text-amber-700">
+      {chip}
+      {clock ? (
+        <Tooltip>
+          <Tooltip.Trigger role="note" tabIndex={0} aria-description={t("metrics.clients.clockHint")}
+            className="-mx-1 px-1 cursor-help rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+            {clock}
+          </Tooltip.Trigger>
+          <Tooltip.Content className="max-w-[min(18rem,90vw)]">{t("metrics.clients.clockHint")}</Tooltip.Content>
+        </Tooltip>
+      ) : null}
+      {minutes >= 10 ? <span>{t("metrics.clients.unreachable", { minutes })}</span> : null}
+    </div>
+  );
 }
 
 function ChannelRow({ channel }: { channel: AlertChannelState }) {

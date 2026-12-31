@@ -291,36 +291,36 @@ export const ShareCard = React.memo(function ShareCard({
     >
       <Card.Content className="grid min-h-[150px] min-w-0 cursor-pointer select-text grid-rows-[auto_auto_1fr] gap-2.5 p-3">
         <div className="grid min-w-0 gap-1">
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 basis-24 items-center gap-1.5">
+          <div className="-mx-1.5 flex min-w-0 flex-wrap items-center gap-x-0.5 gap-y-1">
+            <div className="flex min-w-0 basis-full items-start gap-1.5">
               <span
                 role="img"
                 aria-label={dotTitle}
-                className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`}
+                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusDot}`}
                 title={dotTitle}
               />
               <strong
-                className="min-w-0 truncate text-sm font-semibold text-foreground"
+                className="min-w-0 wrap-anywhere text-sm font-semibold text-foreground"
                 title={title}
               >
                 {title}
               </strong>
-              <VerificationBadge value={share.marketVerification} />
-              <ShareCardLinkButton shareId={share.shareId} />
-              {providerLogos.length > 0 ? (
-                <span className="inline-flex shrink-0 items-center gap-1">
-                  {providerLogos.map((entry) => (
-                    <ShareProviderLogo
-                      key={entry.key}
-                      provider={entry.provider}
-                      fallbackApp={entry.app}
-                      size={16}
-                    />
-                  ))}
-                </span>
-              ) : null}
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-1">
+            <VerificationBadge value={share.marketVerification} />
+            {providerLogos.length > 0 ? (
+              <span className="inline-flex shrink-0 items-center gap-1">
+                {providerLogos.map((entry) => (
+                  <ShareProviderLogo
+                    key={entry.key}
+                    provider={entry.provider}
+                    fallbackApp={entry.app}
+                    size={16}
+                  />
+                ))}
+              </span>
+            ) : null}
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+              <ShareCardLinkButton shareId={share.shareId} />
               {canConnectShare(share) && (
                 <button
                   type="button"
@@ -349,7 +349,7 @@ export const ShareCard = React.memo(function ShareCard({
                       t("dashboard.applyFailedFallback")
                     : editLabel
                 }
-                className={editShowsText ? cn(secondaryActionClass, "px-2") : iconActionClass}
+                className={editShowsText ? cn(secondaryActionClass, "shrink px-2") : iconActionClass}
                 onClick={(event) => {
                   event.stopPropagation();
                   if (!editPending) onEdit(share);

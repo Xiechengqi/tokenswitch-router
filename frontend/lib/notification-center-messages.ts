@@ -1,5 +1,9 @@
 export const notificationCenterMessagesEn = {
   "notificationCenter.title": "Notification center",
+  "notificationCenter.accountFailed": "Sign in again: {account}",
+  "notificationCenter.accountOk": "Account works again: {account}",
+  "notificationCenter.accountsFailed": "{count} accounts need a new sign-in",
+  "notificationCenter.accountsOk": "{count} accounts work again",
   "notificationCenter.bell": "Notifications",
   "notificationCenter.bellUnread": "Notifications, {count} unread",
   "notificationCenter.category.wallet": "Wallet & trading",
@@ -26,6 +30,8 @@ export const notificationCenterMessagesEn = {
   "notificationCenter.kind.share_daily_refunded": "Downtime refunded",
   "notificationCenter.kind.share_daily_claim": "Share claim updated",
   "notificationCenter.kind.share_daily_down": "Share subscription interrupted",
+  "notificationCenter.kind.share_account_failed": "Upstream account sign-in expired",
+  "notificationCenter.kind.share_account_ok": "Upstream account works again",
   "notificationCenter.kind.share_daily_back": "Share subscription restored",
   "notificationCenter.kind.share_daily_quota_low": "Daily quota is running low",
   "notificationCenter.kind.share_daily_quota_used": "Today's daily quota is used up",
@@ -68,6 +74,10 @@ export const notificationCenterMessagesEn = {
 
 export const notificationCenterMessagesZh: Record<keyof typeof notificationCenterMessagesEn, string> = {
   "notificationCenter.title": "通知中心",
+  "notificationCenter.accountFailed": "账号需要重新登录：{account}",
+  "notificationCenter.accountOk": "账号已恢复：{account}",
+  "notificationCenter.accountsFailed": "{count} 个账号需要重新登录",
+  "notificationCenter.accountsOk": "{count} 个账号已恢复",
   "notificationCenter.bell": "通知",
   "notificationCenter.bellUnread": "通知，{count} 条未读",
   "notificationCenter.category.wallet": "钱包与交易",
@@ -94,6 +104,8 @@ export const notificationCenterMessagesZh: Record<keyof typeof notificationCente
   "notificationCenter.kind.share_daily_refunded": "Share 中断已退款",
   "notificationCenter.kind.share_daily_claim": "Share 申诉有新进展",
   "notificationCenter.kind.share_daily_down": "Share 订阅停服",
+  "notificationCenter.kind.share_account_failed": "上游账号登录失效",
+  "notificationCenter.kind.share_account_ok": "上游账号已恢复",
   "notificationCenter.kind.share_daily_back": "Share 订阅已恢复",
   "notificationCenter.kind.share_daily_quota_low": "每日额度快用完",
   "notificationCenter.kind.share_daily_quota_used": "今日额度已用完",

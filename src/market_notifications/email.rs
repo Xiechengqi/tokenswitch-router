@@ -138,6 +138,16 @@ fn review_receipt(item: &Claimed) -> bool {
         || (item.event_kind == "topup_reversed" && item.payload["fromWalletMinor"].is_i64())
 }
 
+pub(super) fn account_share_url(p: &Value, dashboard: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(dashboard).ok()?;
+    let id = field(&p["accounts"][0]["shares"][0], "id")?;
+    url.set_path("/");
+    url.set_query(Some("focusKind=share"));
+    url.set_fragment(None);
+    url.query_pairs_mut().append_pair("focusId", id);
+    Some(url.into())
+}
+
 pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(dashboard).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -148,6 +158,12 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "share_account_failed" {
+        let subdomain = field(&item.payload, "clientSubdomain")
+            .filter(|s| super::share_account::valid_subdomain(s));
+        return crate::store::notification_client_url(dashboard, subdomain)
+            .or_else(|| account_share_url(&item.payload, dashboard));
+    }
     // Older reversal receipts keep their short text but still open the order.
     if review_receipt(item) || item.event_kind == "topup_reversed" {
         url.set_path("/wallet-checkout/");

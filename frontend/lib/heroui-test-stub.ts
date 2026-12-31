@@ -3,20 +3,31 @@
 import Module from "node:module";
 import { createElement, type ReactNode } from "react";
 
-type Props = { children?: ReactNode; "aria-label"?: string; isDisabled?: boolean };
+type Props = {
+  children?: ReactNode;
+  "aria-label"?: string;
+  "aria-description"?: string;
+  tabIndex?: number;
+  isDisabled?: boolean;
+};
 
 function part(tag: string): unknown {
-  const render = ({ children, "aria-label": label, isDisabled }: Props) =>
-    createElement(tag, { "aria-label": label, disabled: tag === "button" && isDisabled ? true : undefined }, children);
+  const render = ({ children, "aria-label": label, "aria-description": description, tabIndex, isDisabled }: Props) =>
+    createElement(tag, {
+      "aria-label": label,
+      "aria-description": description,
+      tabIndex,
+      disabled: tag === "button" && isDisabled ? true : undefined,
+    }, children);
   // Compound parts such as Modal.Header render their children the same way.
   return new Proxy(render, { get: (target, name) =>
     typeof name === "string" && /^[A-Z]/.test(name) ? part("div") : Reflect.get(target, name) });
 }
 
 const stub = {
-  Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Checkbox: part("div"), Input: part("div"),
-  Card: part("div"), Chip: part("span"), ProgressBar: part("div"), Tabs: part("div"),
-  ListBox: part("div"), Modal: part("div"), Select: part("div"), TextArea: part("div"),
+  Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Card: part("div"), Checkbox: part("div"), Chip: part("span"),
+  Input: part("div"), ListBox: part("div"), Modal: part("div"), ProgressBar: part("div"), Select: part("div"), Tabs: part("div"),
+  TextArea: part("div"), Tooltip: part("div"),
   toast: { success() {}, danger() {}, warning() {} },
 };
 const loader = Module as unknown as { _load(id: string, ...rest: unknown[]): unknown };
