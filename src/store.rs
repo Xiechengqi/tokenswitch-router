@@ -11397,9 +11397,8 @@ impl AppStore {
             }
             requested_subdomain
         };
-        {
-            let conn = self.conn.lock().await;
-            let host = crate::public_hosts::get_by_label(&conn, &subdomain)
+        let check_route = |conn: &Connection| {
+            let host = crate::public_hosts::get_by_label(conn, &subdomain)
                 .map_err(map_public_host_error)?
                 .ok_or_else(|| AppError::Conflict("public host is not claimed".into()))?;
             if host.lifecycle != crate::public_hosts::PublicHostLifecycle::Active {
@@ -11424,29 +11423,29 @@ impl AppStore {
                     "public host identity does not match the lease".into(),
                 ));
             }
-        }
-        let requested_share_id = input.share.as_ref().map(|share| share.share_id.as_str());
-        let persisted_head = {
-            let conn = self.conn.lock().await;
-            conn.query_row(
-                "SELECT subdomain, active_generation
-                 FROM tunnel_route_heads WHERE router_id = ?1 AND route_id = ?2",
-                params![input.router_id, route_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("read route generation head failed: {e}")))?
+            let persisted_generation = conn
+                .query_row(
+                    "SELECT active_generation
+                     FROM tunnel_route_heads WHERE router_id = ?1 AND route_id = ?2",
+                    params![input.router_id, route_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("read route generation head failed: {e}")))?
+                .unwrap_or(0) as u64;
+            if persisted_generation != input.expected_generation {
+                return Err(AppError::Conflict(format!(
+                    "route generation changed: expected {}, active {}",
+                    input.expected_generation, persisted_generation
+                )));
+            }
+            Ok(persisted_generation)
         };
-        let persisted_generation = persisted_head
-            .as_ref()
-            .map(|(_, generation)| *generation)
-            .unwrap_or(0);
-        if persisted_generation != input.expected_generation {
-            return Err(AppError::Conflict(format!(
-                "route generation changed: expected {}, active {}",
-                input.expected_generation, persisted_generation
-            )));
-        }
+        let requested_share_id = input.share.as_ref().map(|share| share.share_id.as_str());
+        let persisted_generation = {
+            let conn = self.conn.lock().await;
+            check_route(&conn)?
+        };
         let runtime_generation = proxy.active_generation(&subdomain).await;
         if runtime_generation != 0 && runtime_generation != persisted_generation {
             return Err(AppError::Conflict(format!(
@@ -11516,22 +11515,23 @@ impl AppStore {
             .map_err(|e| AppError::Internal(format!("touch client tunnel failed: {e}")))?;
         }
 
-        let existing_rotation = {
-            let conn = self.conn.lock().await;
-            conn.query_row(
-                "SELECT protocol_epoch, router_id, id, installation_id, connection_id,
-                        route_id, rotation_id, generation, expected_generation, subdomain,
-                        tunnel_type, ssh_username, ssh_password, issued_at, expires_at,
-                        used_at, share_json, state
-                 FROM leases
-                 WHERE router_id = ?1 AND route_id = ?2 AND rotation_id = ?3",
-                params![input.router_id, route_id, input.rotation_id],
-                |row| Ok((map_lease_row(row)?, row.get::<_, String>(17)?)),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("query existing rotation failed: {e}")))?
-        };
-        if let Some((existing, state)) = existing_rotation {
+        let read_rotation = |conn: &Connection| {
+            let Some((existing, state)) = conn
+                .query_row(
+                    "SELECT protocol_epoch, router_id, id, installation_id, connection_id,
+                            route_id, rotation_id, generation, expected_generation, subdomain,
+                            tunnel_type, ssh_username, ssh_password, issued_at, expires_at,
+                            used_at, share_json, state
+                     FROM leases
+                     WHERE router_id = ?1 AND route_id = ?2 AND rotation_id = ?3",
+                    params![input.router_id, route_id, input.rotation_id],
+                    |row| Ok((map_lease_row(row)?, row.get::<_, String>(17)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("query existing rotation failed: {e}")))?
+            else {
+                return Ok(None);
+            };
             let same_share = serde_json::to_value(&existing.share).ok()
                 == serde_json::to_value(&normalized_share).ok();
             let same_claim = existing.protocol_epoch == input.protocol_epoch
@@ -11554,6 +11554,94 @@ impl AppStore {
                     "rotationId belongs to an expired or retired lease".into(),
                 ));
             }
+            Ok(Some((existing, state)))
+        };
+
+        let new_lease = |share| {
+            let issued_at = Utc::now();
+            let connection_id = Uuid::new_v4().to_string();
+            TunnelLease {
+                protocol_epoch: input.protocol_epoch.clone(),
+                router_id: input.router_id.clone(),
+                id: Uuid::new_v4().to_string(),
+                installation_id: installation.id.clone(),
+                connection_id: connection_id.clone(),
+                route_id: route_id.clone(),
+                rotation_id: input.rotation_id.clone(),
+                generation: input.generation,
+                expected_generation: input.expected_generation,
+                subdomain: subdomain.clone(),
+                tunnel_type: tunnel_type.clone(),
+                ssh_username: connection_id,
+                ssh_password: Alphanumeric.sample_string(&mut rand::thread_rng(), 24),
+                issued_at,
+                expires_at: issued_at + Duration::seconds(config.lease_ttl_secs),
+                used_at: None,
+                share,
+            }
+        };
+        let existing_rotation = loop {
+            let conn = self.conn.lock().await;
+            match read_rotation(&conn)? {
+                Some((old, state))
+                    if old.used_at.is_some()
+                        && matches!(state.as_str(), "authenticated" | "ready") =>
+                {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    check_route(&tx)?;
+                    let lease = new_lease(old.share);
+                    let updated = tx.execute(
+                        "UPDATE leases
+                         SET id = ?1, connection_id = ?2, ssh_username = ?2, ssh_password = ?3,
+                             issued_at = ?4, expires_at = ?5, state = 'issued',
+                             used_at = NULL, ready_at = NULL
+                         WHERE id = ?6 AND connection_id = ?7 AND state = ?8
+                           AND used_at IS NOT NULL AND expires_at > ?4",
+                        params![
+                            lease.id,
+                            lease.connection_id,
+                            lease.ssh_password,
+                            lease.issued_at.to_rfc3339(),
+                            lease.expires_at.to_rfc3339(),
+                            old.id,
+                            old.connection_id,
+                            state
+                        ],
+                    )?;
+                    if updated == 0 {
+                        tx.commit()?;
+                        break read_rotation(&conn)?;
+                    }
+                    // Only lock contention retries. Roll back and release the
+                    // database before waiting for routes, then recheck the claim.
+                    if !proxy.try_remove_candidate_if_generation(
+                        &subdomain,
+                        &old.connection_id,
+                        old.generation,
+                        persisted_generation,
+                    )? {
+                        drop(tx);
+                        drop(conn);
+                        // Queue behind readers as well as writers. The lease
+                        // already declared this route when it was first issued.
+                        proxy.declare_known_route(subdomain.clone()).await;
+                        continue;
+                    }
+                    tx.commit()?;
+                    tracing::info!(
+                        installation_id = %lease.installation_id,
+                        route_id = %lease.route_id,
+                        generation = lease.generation,
+                        old_connection_id = %old.connection_id,
+                        new_connection_id = %lease.connection_id,
+                        "reissued unactivated tunnel lease"
+                    );
+                    break Some((lease, "issued".to_string()));
+                }
+                rotation => break rotation,
+            }
+        };
+        if let Some((existing, state)) = existing_rotation {
             if state != "active" && state != "draining" {
                 proxy
                     .mark_route_pending(
@@ -11565,30 +11653,8 @@ impl AppStore {
             return Ok(issue_lease_response(config, &existing));
         }
 
-        let issued_at = Utc::now();
-        let expires_at = issued_at + Duration::seconds(config.lease_ttl_secs);
-        let connection_id = Uuid::new_v4().to_string();
-        let ssh_password = Alphanumeric.sample_string(&mut rand::thread_rng(), 24);
-        let lease = TunnelLease {
-            protocol_epoch: input.protocol_epoch.clone(),
-            router_id: input.router_id.clone(),
-            id: Uuid::new_v4().to_string(),
-            installation_id: installation.id.clone(),
-            connection_id: connection_id.clone(),
-            route_id: route_id.clone(),
-            rotation_id: input.rotation_id.clone(),
-            generation: input.generation,
-            expected_generation: input.expected_generation,
-            subdomain: subdomain.clone(),
-            tunnel_type,
-            ssh_username: connection_id.clone(),
-            ssh_password: ssh_password.clone(),
-            issued_at,
-            expires_at,
-            used_at: None,
-            share: normalized_share,
-        };
-
+        let lease = new_lease(normalized_share);
+        let issued_at = lease.issued_at;
         let conn = self.conn.lock().await;
         retire_reclaimable_route_candidates_tx(
             &conn,
@@ -11683,23 +11749,7 @@ impl AppStore {
             )
             .await;
 
-        Ok(IssueLeaseResponse {
-            protocol_epoch: lease.protocol_epoch,
-            router_id: lease.router_id,
-            lease_id: lease.id,
-            connection_id: lease.connection_id,
-            route_id: lease.route_id,
-            rotation_id: lease.rotation_id,
-            generation: lease.generation,
-            expected_generation: lease.expected_generation,
-            ssh_username: lease.ssh_username,
-            ssh_password,
-            ssh_addr: config.effective_ssh_public_addr(),
-            expires_at,
-            tunnel_url: config.tunnel_url(&subdomain),
-            subdomain,
-            ssh_host_fingerprint: None,
-        })
+        Ok(issue_lease_response(config, &lease))
     }
 
     pub async fn consume_lease(
@@ -51446,6 +51496,518 @@ pub(crate) mod tests {
         drop(conn);
 
         let _ = std::fs::remove_file(&config.database.path);
+    }
+
+    struct LeaseRetry {
+        store: AppStore,
+        config: Config,
+        proxy: ProxyRegistry,
+        key: SigningKey,
+        claim: IssueLeaseRequest,
+    }
+
+    impl LeaseRetry {
+        async fn new(kind: RouteKind) -> Self {
+            let (store, config) = setup_store("lease-retry").await;
+            let id = "inst-retry";
+            let key = insert_signed_installation(&store, id).await;
+            let (route_id, subdomain, tunnel_type, share) = if kind == RouteKind::Share {
+                let host = test_share_host("retry");
+                insert_share(&store, id, "retry", &host, "active").await;
+                let share = test_share_descriptor("retry", &host);
+                ("share:retry".into(), host, "http", Some(share))
+            } else {
+                insert_client_tunnel(&store, id, "owner@example.com", TEST_CLIENT_SUBDOMAIN).await;
+                (
+                    format!("client:{id}"),
+                    TEST_CLIENT_SUBDOMAIN.into(),
+                    "client-web-http",
+                    None,
+                )
+            };
+            let claim = IssueLeaseRequest {
+                protocol_epoch: PROTOCOL_EPOCH.into(),
+                router_id: "127.0.0.1".into(),
+                installation_id: id.into(),
+                route_id,
+                rotation_id: Uuid::new_v4().to_string(),
+                generation: 1,
+                expected_generation: 0,
+                requested_subdomain: subdomain,
+                tunnel_type: tunnel_type.into(),
+                timestamp_ms: 0,
+                nonce: String::new(),
+                signature: String::new(),
+                share,
+                signed_share: None,
+            };
+            Self {
+                store,
+                config,
+                proxy: ProxyRegistry::default(),
+                key,
+                claim,
+            }
+        }
+
+        fn signed(&self) -> IssueLeaseRequest {
+            let mut req = self.claim.clone();
+            req.timestamp_ms = Utc::now().timestamp_millis();
+            req.nonce = Uuid::new_v4().to_string();
+            req.signature = sign_issue_lease_request(&self.key, &req);
+            req
+        }
+
+        async fn issue(&self, req: IssueLeaseRequest) -> Result<IssueLeaseResponse, AppError> {
+            self.store
+                .issue_lease(
+                    &self.config,
+                    &self.proxy,
+                    req,
+                    ClientMetadata {
+                        ip: None,
+                        country_code: None,
+                    },
+                    None,
+                )
+                .await
+        }
+
+        async fn login(&self, lease: &IssueLeaseResponse) -> Result<TunnelLease, AppError> {
+            self.store
+                .consume_lease(&lease.ssh_username, &lease.ssh_password)
+                .await
+        }
+
+        async fn register(
+            &self,
+            lease: &IssueLeaseResponse,
+            backend: &str,
+        ) -> tokio::sync::watch::Receiver<bool> {
+            let (shutdown, rx) = crate::proxy::RouteShutdown::new();
+            let share = self.claim.share.as_ref();
+            self.proxy
+                .register_candidate_with_kind(
+                    lease.subdomain.clone(),
+                    backend.into(),
+                    if share.is_some() {
+                        RouteKind::Share
+                    } else {
+                        RouteKind::ClientWeb
+                    },
+                    Some(self.claim.installation_id.clone()),
+                    Some(lease.connection_id.clone()),
+                    share.map(|s| s.share_id.clone()),
+                    None,
+                    false,
+                    -1,
+                    Some(shutdown),
+                    lease.generation,
+                    lease.rotation_id.clone(),
+                )
+                .await
+                .unwrap();
+            rx
+        }
+
+        async fn ready(&self, lease: &IssueLeaseResponse) -> Result<(), AppError> {
+            self.store
+                .mark_lease_ready(&lease.connection_id, &lease.route_id, lease.generation)
+                .await
+        }
+
+        async fn activate(
+            &self,
+            lease: &IssueLeaseResponse,
+        ) -> Result<TunnelStateResponse, AppError> {
+            let activation = crate::models::TunnelActivatePayload {
+                protocol_epoch: lease.protocol_epoch.clone(),
+                router_id: lease.router_id.clone(),
+                lease_id: lease.lease_id.clone(),
+                connection_id: lease.connection_id.clone(),
+                route_id: lease.route_id.clone(),
+                rotation_id: lease.rotation_id.clone(),
+                generation: lease.generation,
+                expected_generation: lease.expected_generation,
+            };
+            let timestamp_ms = Utc::now().timestamp_millis();
+            let nonce = Uuid::new_v4().to_string();
+            let installation_id = self.claim.installation_id.clone();
+            let signature = sign_tunnel_test_payload(
+                &self.key,
+                &installation_id,
+                "tunnel_activate",
+                &activation,
+                timestamp_ms,
+                &nonce,
+            );
+            let req = TunnelActivateRequest {
+                installation_id,
+                timestamp_ms,
+                nonce,
+                signature,
+                activation,
+            };
+            self.store
+                .activate_tunnel(
+                    &self.config,
+                    &self.proxy,
+                    crate::client_web_probe::http().unwrap(),
+                    req,
+                )
+                .await
+        }
+
+        async fn snapshot(&self) -> String {
+            let conn = self.store.conn.lock().await;
+            conn.query_row(
+                "SELECT json_array(rowid, id, connection_id, ssh_username, ssh_password, state,
+                                   issued_at, expires_at, used_at, ready_at, share_json)
+                 FROM leases WHERE rotation_id = ?1",
+                params![self.claim.rotation_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        }
+
+        async fn assert_reissued(&self, old: &IssueLeaseResponse, new: &IssueLeaseResponse) {
+            assert_ne!(old.lease_id, new.lease_id);
+            assert_ne!(old.connection_id, new.connection_id);
+            assert_ne!(old.ssh_username, new.ssh_username);
+            assert!(old.ssh_password != new.ssh_password);
+            assert_eq!(new.ssh_username, new.connection_id);
+            assert_eq!(old.rotation_id, new.rotation_id);
+            assert_eq!(old.route_id, new.route_id);
+            assert_eq!(old.generation, new.generation);
+            assert_eq!(old.expected_generation, new.expected_generation);
+            assert_eq!(old.subdomain, new.subdomain);
+            assert!(new.expires_at > old.expires_at);
+            let issued: bool = self
+                .store
+                .conn
+                .lock()
+                .await
+                .query_row(
+                    "SELECT state = 'issued' AND used_at IS NULL AND ready_at IS NULL
+                 FROM leases WHERE id = ?1 AND connection_id = ?2",
+                    params![new.lease_id, new.connection_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(issued);
+            assert!(self.login(old).await.is_err());
+            assert!(
+                self.store
+                    .consume_lease(&new.ssh_username, &old.ssh_password)
+                    .await
+                    .is_err()
+            );
+            let lease = self.login(new).await.unwrap();
+            assert_eq!(lease.id, new.lease_id);
+            assert_eq!(lease.expires_at, new.expires_at);
+            assert_eq!(
+                lease.expires_at - lease.issued_at,
+                Duration::seconds(self.config.lease_ttl_secs)
+            );
+            assert_eq!(
+                self.login(new).await.unwrap_err().to_string(),
+                "lease already used"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_lease_reissues_authenticated_client_and_share_once_per_retry() {
+        for kind in [RouteKind::ClientWeb, RouteKind::Share] {
+            let f = LeaseRetry::new(kind).await;
+            let old = f.issue(f.signed()).await.unwrap();
+            let unused = f.issue(f.signed()).await.unwrap();
+            assert!(serde_json::to_value(&unused).unwrap() == serde_json::to_value(&old).unwrap());
+            f.login(&old).await.unwrap();
+
+            // Queue both signed requests before either can inspect the rotation.
+            let lock = f.store.conn.lock().await;
+            let (a, b, ()) = tokio::join!(biased;
+                f.issue(f.signed()), f.issue(f.signed()), async { drop(lock) },
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(serde_json::to_value(&a).unwrap() == serde_json::to_value(&b).unwrap());
+            f.assert_reissued(&old, &a).await;
+
+            // The previous SSH login may only ask for forwarding after reissue.
+            let late = f.register(&old, "127.0.0.1:1").await;
+            assert!(f.ready(&old).await.is_err());
+            assert!(
+                f.proxy
+                    .remove_route_target_if_generation(
+                        &old.subdomain,
+                        &old.connection_id,
+                        old.generation,
+                    )
+                    .await
+            );
+            assert!(*late.borrow());
+            let _new = f.register(&a, "127.0.0.1:2").await;
+            f.ready(&a).await.unwrap();
+            let _ = std::fs::remove_file(&f.config.database.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_lease_replaces_ready_candidate_and_rejects_late_activation() {
+        let f = LeaseRetry::new(RouteKind::ClientWeb).await;
+        let old = f.issue(f.signed()).await.unwrap();
+        f.login(&old).await.unwrap();
+        let shutdown = f.register(&old, "127.0.0.1:1").await;
+        f.ready(&old).await.unwrap();
+        let probing = f
+            .proxy
+            .candidate_for_activation(
+                &old.subdomain,
+                &old.connection_id,
+                &old.rotation_id,
+                old.generation,
+            )
+            .await
+            .unwrap();
+        let new = f.issue(f.signed()).await.unwrap();
+        assert!(*shutdown.borrow());
+        assert!(
+            f.proxy
+                .route_state(&old.subdomain)
+                .await
+                .unwrap()
+                .candidate_generations
+                .is_empty()
+        );
+        assert!(f.ready(&old).await.is_err());
+        assert_eq!(
+            f.activate(&old).await.unwrap_err().to_string(),
+            "tunnel lease identity does not match"
+        );
+        f.assert_reissued(&old, &new).await;
+
+        let (url, hits, server) = start_mock_geo(StatusCode::OK, "").await;
+        let live = f.register(&new, url.trim_start_matches("http://")).await;
+        f.ready(&new).await.unwrap();
+        // A late successful probe and the old listener's cleanup cannot take the new target.
+        assert!(
+            f.proxy
+                .promote_candidate(
+                    &old.subdomain,
+                    probing.connection_id().unwrap(),
+                    probing.rotation_id(),
+                    old.generation,
+                    old.expected_generation,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            !f.proxy
+                .remove_route_target_if_generation(
+                    &old.subdomain,
+                    &old.connection_id,
+                    old.generation,
+                )
+                .await
+        );
+        assert_eq!(f.activate(&new).await.unwrap().state, "active");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            f.proxy
+                .active_client_route(&new.subdomain)
+                .await
+                .unwrap()
+                .connection_id(),
+            Some(new.connection_id.as_str())
+        );
+        assert!(!*live.borrow());
+        server.abort();
+        let _ = std::fs::remove_file(&f.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn issue_lease_replaces_failed_share_candidate_without_interrupting_service() {
+        let mut f = LeaseRetry::new(RouteKind::Share).await;
+        let active = f.issue(f.signed()).await.unwrap();
+        f.login(&active).await.unwrap();
+        let (url, _, server) = start_mock_geo(StatusCode::OK, "").await;
+        let live = f.register(&active, url.trim_start_matches("http://")).await;
+        f.ready(&active).await.unwrap();
+        f.activate(&active).await.unwrap();
+        let before = f.snapshot().await;
+        assert_eq!(
+            f.issue(f.signed()).await.unwrap_err().to_string(),
+            "route generation changed: expected 0, active 1"
+        );
+        assert!(before == f.snapshot().await);
+
+        f.claim.expected_generation = 1;
+        f.claim.generation = 2;
+        f.claim.rotation_id = Uuid::new_v4().to_string();
+        let old = f.issue(f.signed()).await.unwrap();
+        f.login(&old).await.unwrap();
+        let (bad_url, _, bad_server) = start_mock_geo(StatusCode::INTERNAL_SERVER_ERROR, "").await;
+        let failed = f
+            .register(&old, bad_url.trim_start_matches("http://"))
+            .await;
+        f.ready(&old).await.unwrap();
+        assert!(matches!(
+            f.activate(&old).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        let serving = f.proxy.route_by_share_id("retry").await.unwrap();
+        assert_eq!(serving.connection_id(), Some(active.connection_id.as_str()));
+        let row = || async {
+            f.store
+                .conn
+                .lock()
+                .await
+                .query_row(
+                    "SELECT rowid, share_json FROM leases WHERE rotation_id = ?1",
+                    params![old.rotation_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap()
+        };
+        let original = row().await;
+        let new = f.issue(f.signed()).await.unwrap();
+        assert_eq!(row().await, original);
+        assert!(*failed.borrow());
+        f.assert_reissued(&old, &new).await;
+        let _replacement = f.register(&new, url.trim_start_matches("http://")).await;
+        f.ready(&new).await.unwrap();
+        assert!(f.proxy.current_transport(&active.subdomain, &serving).await);
+        assert!(!*live.borrow());
+        bad_server.abort();
+        server.abort();
+        let _ = std::fs::remove_file(&f.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn issue_lease_leaves_promotion_in_progress_alone() {
+        let f = LeaseRetry::new(RouteKind::ClientWeb).await;
+        let old = f.issue(f.signed()).await.unwrap();
+        f.login(&old).await.unwrap();
+        let shutdown = f.register(&old, "127.0.0.1:1").await;
+        f.ready(&old).await.unwrap();
+        let before = f.snapshot().await;
+        f.proxy
+            .promote_candidate(&old.subdomain, &old.connection_id, &old.rotation_id, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.issue(f.signed()).await.unwrap_err().to_string(),
+            "runtime route generation 1 differs from persisted head 0"
+        );
+        assert!(before == f.snapshot().await);
+        assert!(!*shutdown.borrow());
+        f.proxy
+            .rollback_candidate_promotion(
+                &old.subdomain,
+                &old.connection_id,
+                &old.rotation_id,
+                1,
+                0,
+            )
+            .await;
+        let new = f.issue(f.signed()).await.unwrap();
+        assert!(*shutdown.borrow());
+        f.assert_reissued(&old, &new).await;
+        let _ = std::fs::remove_file(&f.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn issue_lease_rejects_invalid_retries_without_changing_used_lease() {
+        let f = LeaseRetry::new(RouteKind::ClientWeb).await;
+        let replay = f.signed();
+        let old = f.issue(replay.clone()).await.unwrap();
+        f.login(&old).await.unwrap();
+        let mut bad = f.signed();
+        bad.signature.clear();
+        let mut stale = f.signed();
+        stale.timestamp_ms = 0;
+        stale.signature = sign_issue_lease_request(&f.key, &stale);
+        let mut wrong_host = f.signed();
+        wrong_host.requested_subdomain = TEST_CLIENT_SUBDOMAIN_BETA.into();
+        wrong_host.signature = sign_issue_lease_request(&f.key, &wrong_host);
+        let mut different = f.signed();
+        different.generation += 1;
+        different.signature = sign_issue_lease_request(&f.key, &different);
+        let before = f.snapshot().await;
+        for (request, expected) in [
+            (bad, "invalid signature length"),
+            (stale, "stale lease request"),
+            (replay, "nonce already used"),
+            (
+                wrong_host,
+                "requested subdomain does not match claimed client tunnel",
+            ),
+            (
+                different,
+                "rotationId is already bound to different lease semantics",
+            ),
+        ] {
+            assert_eq!(f.issue(request).await.unwrap_err().to_string(), expected);
+            assert!(before == f.snapshot().await);
+        }
+        f.store.conn.lock().await.execute(
+            "INSERT INTO tunnel_route_heads (router_id, route_id, subdomain, active_generation,
+                active_connection_id, active_rotation_id, updated_at) VALUES (?1, ?2, ?3, 2, 'other', 'other', ?4)",
+            params![old.router_id, old.route_id, old.subdomain, Utc::now().to_rfc3339()],
+        ).unwrap();
+        assert_eq!(
+            f.issue(f.signed()).await.unwrap_err().to_string(),
+            "route generation changed: expected 0, active 2"
+        );
+        assert!(before == f.snapshot().await);
+        let _ = std::fs::remove_file(&f.config.database.path);
+    }
+
+    #[tokio::test]
+    async fn issue_lease_never_reissues_expired_or_retired_logins() {
+        for sql in [
+            "UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'",
+            "UPDATE leases SET state = 'retired'",
+        ] {
+            let f = LeaseRetry::new(RouteKind::ClientWeb).await;
+            let old = f.issue(f.signed()).await.unwrap();
+            f.login(&old).await.unwrap();
+            f.store.conn.lock().await.execute(sql, []).unwrap();
+            let before = f.snapshot().await;
+            assert!(
+                matches!(f.issue(f.signed()).await, Err(AppError::Conflict(msg))
+                if msg == "rotationId belongs to an expired or retired lease")
+            );
+            assert!(before == f.snapshot().await);
+            let _ = std::fs::remove_file(&f.config.database.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_lease_rereads_the_winning_rotation_on_a_missed_update() {
+        let f = LeaseRetry::new(RouteKind::ClientWeb).await;
+        let old = f.issue(f.signed()).await.unwrap();
+        f.login(&old).await.unwrap();
+        f.store
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "CREATE TEMP TRIGGER winner BEFORE UPDATE OF id ON leases WHEN NEW.id != 'winner'
+             BEGIN
+                UPDATE leases SET id = 'winner', connection_id = 'winner', ssh_username = 'winner',
+                    state = 'issued', used_at = NULL WHERE id = OLD.id;
+                SELECT RAISE(IGNORE);
+             END;",
+            )
+            .unwrap();
+        let winner = f.issue(f.signed()).await.unwrap();
+        assert_eq!(winner.lease_id, "winner");
+        assert_eq!(winner.connection_id, "winner");
+        f.login(&winner).await.unwrap();
+        let _ = std::fs::remove_file(&f.config.database.path);
     }
 
     #[tokio::test]

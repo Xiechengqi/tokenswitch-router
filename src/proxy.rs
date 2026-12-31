@@ -2069,6 +2069,40 @@ impl ProxyRegistry {
         true
     }
 
+    // Called after the conditional lease update, before commit. Never wait for
+    // routes with the database locked, or hold routes across database I/O.
+    pub(crate) fn try_remove_candidate_if_generation(
+        &self,
+        subdomain: &str,
+        connection_id: &str,
+        generation: u64,
+        expected_generation: u64,
+    ) -> Result<bool, AppError> {
+        let Ok(mut routes) = self.routes.try_write() else {
+            return Ok(false);
+        };
+        let Some(slot) = routes.get_mut(subdomain) else {
+            return Ok(true);
+        };
+        // Promotion may have won since the issuer checked the route head.
+        if let Some(active) = &slot.active
+            && active.generation != expected_generation
+        {
+            return Err(AppError::Conflict(format!(
+                "runtime route generation {} differs from persisted head {expected_generation}",
+                active.generation
+            )));
+        }
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            slot.candidates.entry(generation)
+            && entry.get().connection_id() == Some(connection_id)
+            && let Some(shutdown) = entry.remove().shutdown
+        {
+            shutdown.shutdown();
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn remove_route_target_if_generation(
         &self,
         subdomain: &str,
@@ -15637,6 +15671,79 @@ data: {"type":"image_generation.completed","b64_json":"iVBORw0KGgo="}
             .expect("old listener shutdown after drain")
             .expect("shutdown sender remains alive");
         assert!(*old_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn lease_reissue_only_shuts_down_the_matching_candidate() {
+        let registry = ProxyRegistry::default();
+        let mut shutdowns = Vec::new();
+        let mut inflight = None;
+        for (generation, id) in [(1, "draining"), (2, "active"), (3, "candidate")] {
+            let (shutdown, rx) = RouteShutdown::new();
+            shutdowns.push(rx);
+            registry
+                .register_candidate_with_kind(
+                    "demo".into(),
+                    "127.0.0.1:3000".into(),
+                    RouteKind::Share,
+                    None,
+                    Some(id.into()),
+                    Some("share".into()),
+                    None,
+                    false,
+                    -1,
+                    Some(shutdown),
+                    generation,
+                    id.into(),
+                )
+                .await
+                .unwrap();
+            if generation < 3 {
+                registry
+                    .promote_candidate("demo", id, id, generation, generation - 1)
+                    .await
+                    .unwrap();
+            }
+            if generation == 1 {
+                let route = registry.route_by_share_id("share").await.unwrap();
+                inflight = Some(route.acquire());
+            }
+        }
+
+        for (generation, id) in [
+            (1, "draining"),
+            (2, "active"),
+            (3, "stale"),
+            (4, "candidate"),
+        ] {
+            assert!(
+                registry
+                    .try_remove_candidate_if_generation("demo", id, generation, 2)
+                    .unwrap()
+            );
+        }
+        assert!(
+            registry
+                .try_remove_candidate_if_generation("demo", "active", 2, 1)
+                .is_err()
+        );
+        assert!(shutdowns.iter().all(|rx| !*rx.borrow()));
+        let remove = || {
+            registry
+                .try_remove_candidate_if_generation("demo", "candidate", 3, 2)
+                .unwrap()
+        };
+        let reader = registry.routes.read().await;
+        assert!(!remove());
+        drop(reader);
+        assert!(remove());
+        let state = registry.route_state("demo").await.unwrap();
+        assert_eq!(state.active_generation, Some(2));
+        assert_eq!(state.draining_generations, vec![1]);
+        assert!(state.candidate_generations.is_empty());
+        assert!(!*shutdowns[0].borrow() && !*shutdowns[1].borrow());
+        assert!(*shutdowns[2].borrow());
+        drop(inflight);
     }
 
     #[tokio::test]
