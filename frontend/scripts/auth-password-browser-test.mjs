@@ -322,7 +322,7 @@ try {
     if (path === "/v1/market/config")
       return json(route, { usdCnyRateMicros: 7_000_000, fxRateFresh: true });
     if (path === "/v1/market-wallet")
-      return json(route, { availableUnits: "0", hasWalletActivity: false });
+      return json(route, { assetCode: "USD", availableUnits: "0", hasWalletActivity: false });
     if (path === "/v1/federation/directory")
       return json(route, { version: 1, generatedAt: Date.now() / 1000, regions: [{ peerId: "local", isSelf: true, name: "test", origin: base, validUntil: Date.now() / 1000 + 300 }] });
     if (path === "/v1/announcement")
@@ -332,6 +332,10 @@ try {
         contentEn: "",
         contentZhCn: "",
       });
+    if (path === "/v1/me/secret-protection")
+      return json(route, { block: false, items: [] });
+    if (path === "/v1/market-guide")
+      return json(route, { families: [], client: null });
     if (path.endsWith("inbox-summary"))
       return json(route, { pendingRequests: 0 });
     if (path.endsWith("/rooms"))
@@ -438,6 +442,8 @@ try {
     .waitFor();
   await dialog().getByRole("button", { name: "Not now", exact: true }).click();
   await dialog().waitFor({ state: "hidden" });
+  const passwordAvatar = await page.getByRole("button", { name: user.email }).elementHandle();
+  const passwordBalance = await page.locator("header [data-wallet-balance]").elementHandle();
   await changeMenu("Set login password");
   assert.equal(
     await dialog().getByLabel("Current password", { exact: true }).count(),
@@ -453,6 +459,8 @@ try {
   await page
     .getByRole("heading", { name: "Password saved", exact: true })
     .waitFor();
+  for (const node of [passwordAvatar, passwordBalance])
+    assert.ok(await node.evaluate(el => el.isConnected), "a new login epoch keeps the same user's menu and balance");
   await dialog()
     .getByRole("button", { name: "Close", exact: true })
     .last()
@@ -792,6 +800,150 @@ try {
   await avatar(page, user).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS existing session and first email sign-in on the standalone login page");
+
+  const login = await page.evaluate(() => JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")));
+  await page.addInitScript(() => {
+    window.guestFlash = false;
+    window.emptyAvatar = false;
+    new MutationObserver(() => {
+      if (document.querySelector('header span[role="status"] > span.rounded-full:empty')) window.emptyAvatar = true;
+      if (document.querySelector('header button[lang], header a[href="/login/"], main a[href="/login/"]') ||
+          document.body?.textContent.includes("HTTP 401")) window.guestFlash = true;
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
+  const noGuestFlash = async () => assert.equal(await page.evaluate(() => window.guestFlash), false);
+  let outage, checks = 0, started, dashboardBearer;
+  await page.route("**/v1/dashboard", route => {
+    dashboardBearer = route.request().headers().authorization;
+    return route.fallback();
+  });
+  await page.route("**/v1/auth/session/me", route => {
+    checks++;
+    if ((outage === "once" || outage === "offline") && checks === 1) return json(route, {}, 503);
+    if (outage === "offline") return route.abort("internetdisconnected");
+    if (outage === "hang") {
+      started = Date.now();
+      outage = "offline";
+      holdNextSession = true;
+    }
+    return route.fallback();
+  });
+  const expire = event => page.evaluate(type => {
+    const key = "tokenswitch_router_auth_v2";
+    const current = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify({ ...current, expiresAt: "2000-01-01" }));
+    window.dispatchEvent(new Event(type));
+  }, event);
+  let renewal = 200;
+  await page.route("**/v1/auth/session/refresh", route => {
+    if (renewal === 401) actor = null;
+    return json(route, renewal === 200 ? result() : {}, renewal);
+  });
+  for (const zh of [false, true]) {
+    const notice = page.getByText(zh ? "暂时连不上服务器，你的登录还在，正在自动重试。"
+      : "Can't reach the server right now. You're still signed in, and we're retrying.", { exact: true });
+    await page.setViewportSize({ width: zh ? 390 : 1360, height: 844 });
+    actor = user;
+    await page.evaluate(({ login, zh }) => {
+      localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify(login));
+      localStorage.setItem("tokenswitch_router_locale_v1", zh ? "zh-CN" : "en");
+    }, { login, zh });
+
+    // Focus wakes the wallet poll, so renewal fails outside an ongoing /me.
+    // AccountContactPanel replaces the input as soon as useAuth().loading is true.
+    await page.goto(base + "/account/provider-settings/?tab=contact");
+    const walletSelector = 'header [data-wallet-balance][data-state="ready"]';
+    await page.locator(walletSelector).waitFor();
+    const contacts = page.getByRole("tabpanel");
+    await contacts.getByRole("button", { name: zh ? "添加" : "Add", exact: true }).click();
+    const contact = contacts.getByRole("textbox", { name: zh ? "用户名 / ID" : "Handle / ID" });
+    await contact.fill("unsaved-contact");
+    const draft = await contact.elementHandle();
+    const sameDraft = async () => {
+      assert.ok(await draft.evaluate(input => input.isConnected && input.value === "unsaved-contact"));
+      await noGuestFlash();
+    };
+    renewal = 503;
+    await expire("focus");
+    await notice.waitFor();
+    await sameDraft();
+    renewal = 200;
+    await notice.waitFor({ state: "detached" });
+    await sameDraft();
+
+    checks = 0;
+    outage = "once";
+    await page.goto(base + "/");
+    const header = await page.locator("header.app-header-tabs").elementHandle();
+    const slot = await page.locator("#client-chat-slot").elementHandle();
+    const content = await page.locator("#main-content").elementHandle();
+    await avatar(page, user).waitFor();
+    const wallet = await page.locator(walletSelector).elementHandle();
+    const trigger = await avatar(page, user).elementHandle();
+    const sameShell = async () => {
+      for (const [node, selector] of [
+        [header, "header.app-header-tabs"], [slot, "#client-chat-slot"], [content, "#main-content"],
+        [wallet, walletSelector], [trigger, `header button[aria-label*="${user.email}"]`],
+      ])
+        assert.ok(await node.evaluate((el, selector) => el === document.querySelector(selector), selector), selector);
+      await noGuestFlash();
+    };
+    assert.equal(checks, 2);
+    assert.equal(await notice.count(), 0);
+    await sameShell();
+
+    const add = zh ? "添加账号" : "Add account";
+    await menu(user, add);
+    const field = dialog().locator('input[type="email"]');
+    await field.fill("draft@example.test");
+    checks = 0;
+    outage = "offline";
+    await page.evaluate(() => {
+      const current = JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2"));
+      localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({
+        ...current, accessToken: "rotated-access", refreshToken: "rotated-refresh",
+      }));
+      window.dispatchEvent(new Event("router-auth-changed"));
+    });
+    await notice.waitFor();
+    await sameShell();
+    assert.equal(await field.inputValue(), "draft@example.test");
+    outage = null;
+    await notice.waitFor({ state: "detached" });
+    await dialog().getByRole("heading", { name: add, exact: true }).waitFor();
+    assert.equal(await field.inputValue(), "draft@example.test");
+    await sameShell();
+    await page.keyboard.press("Escape");
+    await dialog().waitFor({ state: "hidden" });
+
+    outage = "hang";
+    dashboardBearer = undefined;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator('header span[role="status"]').filter({ hasText: "B" }).waitFor();
+    await notice.waitFor({ timeout: 15_000 });
+    assert.ok(Date.now() - started >= 9_500 && Date.now() - started < 15_000);
+    assert.equal(dashboardBearer, "Bearer rotated-access");
+    assert.equal(await page.locator("[data-wallet-balance]").count(), 0);
+    releaseSession();
+    outage = null;
+    await page.locator('[data-slot="alert-root"]').filter({ has: notice })
+      .getByRole("button", { name: zh ? "重试" : "Retry", exact: true }).click();
+    await avatar(page, user).waitFor();
+    await notice.waitFor({ state: "detached" });
+    await noGuestFlash();
+
+    renewal = 401;
+    await expire("router-auth-changed");
+    await page.locator('header a[href="/login/"]').filter({ hasText: zh ? "登录" : "Login" }).waitFor();
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")).refreshToken), null);
+    assert.equal(await notice.count(), 0);
+    await page.reload();
+    await page.locator('header a[href="/login/"]').waitFor();
+    await page.locator("header button[lang]").waitFor();
+    assert.equal(await page.evaluate(() => window.emptyAvatar), false);
+    assert.deepEqual(errors, []);
+    console.log("PASS session recovery, contact and account drafts, stable shell, timeout and revocation", zh ? "zh-CN" : "en");
+  }
 } finally {
   await browser?.close();
   await new Promise((done) => server.close(done));

@@ -614,6 +614,9 @@ pub(super) fn voucher_rate_copy(p: &Value) -> Option<LocalizedCopy> {
 }
 
 pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    if item.event_kind == "client_console_down" {
+        return console_notice(item, dashboard);
+    }
     if item.event_kind == "share_account_failed" {
         return account_notice(item, dashboard, 10);
     }
@@ -749,6 +752,106 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             _ => None,
         }
     }
+    Some(n)
+}
+
+fn console_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    let clients = item.payload["clients"].as_array()?;
+    let count = clients.len();
+    let label = |v: &Value| {
+        display(v, "clientLabel").filter(|s| {
+            s.len() <= 63
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    };
+    let first = label(clients.first()?)?;
+    let mut n = Notice {
+        url: email::destination(item, dashboard),
+        ..Default::default()
+    };
+    let (mut zh, mut en) = (String::new(), String::new());
+    if count == 1 {
+        n.title = format!("Client 控制台打不开：{first} / Client console unreachable: {first}");
+        n.cta = "查看这台 Client / View this Client";
+    } else {
+        let second = label(&clients[1])?;
+        let (more, extra) = if count > 2 {
+            (" 等", " and more")
+        } else {
+            ("", "")
+        };
+        n.title = format!(
+            "{count} 台 Client 控制台打不开：{first}、{second}{more} / {count} Client consoles unreachable: {first}, {second}{extra}"
+        );
+        n.cta = "查看我的 Client / View my Clients";
+        zh.push_str("这些 Client 有心跳，但控制台打不开，上面的 Share 可能也用不了。");
+        en.push_str("These Clients still send heartbeats, but their consoles do not open. Their Shares may not work either.");
+    }
+    for client in clients.iter().take(10) {
+        let name = label(client)?;
+        let since = client["sinceMs"]
+            .as_i64()
+            .and_then(DateTime::from_timestamp_millis)
+            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string());
+        let (when, when_en) = match since {
+            Some(at) => (format!("从 {at} 起"), format!("since {at}")),
+            None => ("超过 24 小时".into(), "for more than 24 hours".into()),
+        };
+        let market = client["market"].as_str();
+        if count == 1 {
+            let (state, state_en) = match market {
+                Some("listed") => (
+                    "它已暂停出租，恢复后自动可租。",
+                    "It is not rentable for now and becomes rentable again once it recovers. ",
+                ),
+                Some("rented") => (
+                    "租客现在也打不开，不可用的小时不向租客收费。",
+                    "Your tenant cannot open it either. Unavailable hours are not charged to the tenant. ",
+                ),
+                _ => ("", ""),
+            };
+            zh = if client["sinceMs"].is_null() {
+                format!("{name} 有心跳，但控制台已经超过 24 小时打不开")
+            } else {
+                format!("{when}，{name} 有心跳，但控制台打不开")
+            };
+            zh.push_str(&format!("，上面的 Share 可能也用不了。{state}"));
+            en = format!(
+                "The console of {name} has not opened {when_en}, although the Client still sends heartbeats. Its Shares may not work either. {state_en}"
+            );
+        } else {
+            let (state, state_en) = match market {
+                Some("listed") => ("，已暂停出租", " Rentals paused."),
+                Some("rented") => ("，有租客", " Has a tenant."),
+                _ => ("", ""),
+            };
+            zh.push_str(&format!("\n\n{name}，{when}{state}。"));
+            en.push_str(&format!("\n\n{name} {when_en}.{state_en}"));
+        }
+    }
+    if count > 10 {
+        let omitted = count - 10;
+        zh.push_str(&format!("\n\n另有 {omitted} 台 Client 没有列出。"));
+        let noun = if omitted == 1 {
+            "Client is"
+        } else {
+            "Clients are"
+        };
+        en.push_str(&format!("\n\n{omitted} more {noun} not listed."));
+    }
+    let (machine, machine_en) = if count == 1 {
+        ("那台机器", "that machine")
+    } else {
+        zh.push_str("\n\n");
+        en.push_str("\n\n");
+        ("每台机器", "each machine")
+    };
+    zh.push_str(&format!(
+        "请在{machine}上重启 tokenswitch-client。还不行，就检查系统时间和它的日志。"
+    ));
+    en.push_str(&format!("Restart tokenswitch-client on {machine_en}. If that does not help, check its system time and logs."));
+    n.body(&zh, &en);
     Some(n)
 }
 

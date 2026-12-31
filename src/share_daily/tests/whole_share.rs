@@ -485,3 +485,22 @@ fn whole_share_shows_the_same_windows_before_and_after_checkout() {
     let id = subscribed(&c, &buyer("ann"), &offer, 10, T);
     assert_eq!(&seen(&c, &id, T)["officialLimits"], limits);
 }
+
+#[test]
+fn unknown_grants_on_a_shared_account_cannot_open_a_second_sale_or_break_the_catalog() {
+    let (c, offer) = account();
+    for grants in ["{", r#"{"reader@example.com":"bad"}"#] {
+        c.execute(
+            "UPDATE shares SET user_grants_json=?1 WHERE share_id='twin'",
+            params![grants],
+        )
+        .unwrap();
+        let shop = views::catalog(&c, None, 30, None, T).unwrap();
+        let rows = shop["items"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|v| v["id"] == offer).unwrap()["blockedReason"],
+            "account_in_use"
+        );
+        assert!(rows.iter().find(|v| v["shareName"] == SHARE).unwrap()["blockedReason"].is_null());
+    }
+}

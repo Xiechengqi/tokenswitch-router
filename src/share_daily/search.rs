@@ -42,13 +42,15 @@ pub(super) fn support(c: &Connection, id: &str, share: Option<&DailyShare>) -> R
     if !negotiated(c, &share.installation)? {
         return Ok(no("client_upgrade_required"));
     }
+    let Some(provider) = &share.bound_provider else {
+        return Ok(no("unsupported"));
+    };
     let runtime: Option<String> = c
         .query_row(
             "SELECT j.value FROM share_daily_clients d, json_each(d.web_search_json) j
-         JOIN shares s ON s.share_id=j.key AND s.installation_id=d.installation_id
-         WHERE d.installation_id=?2 AND j.key=?1 AND json_extract(j.value,'$.app')=s.app_type
-         AND json_extract(j.value,'$.providerId')=json_extract(s.bindings_json,'$.'||s.app_type)",
-            params![id, share.installation],
+             WHERE d.installation_id=?2 AND j.key=?1
+               AND json_extract(j.value,'$.app')=?3 AND json_extract(j.value,'$.providerId')=?4",
+            params![id, share.installation, share.app, provider],
             |r| r.get(0),
         )
         .optional()?;

@@ -4,7 +4,7 @@ use super::*;
 const KIND: &str = "token_source_expiring";
 
 fn listed(c: &Connection, market: &str, id: &str, ts: i64) -> Result<Option<(Share, Source)>> {
-    let Some((install, s)) = crate::store::matching_share(c, id, market)?.pop() else {
+    let Some((install, s)) = crate::store::observed_shares(c, Some(market), Some(id))?.pop() else {
         return Ok(None);
     };
     let source = Source::load(c, &install, &s, market)?;
@@ -25,8 +25,13 @@ fn visit(
     for id in stmt.query_map(params![market, ts, ts + NOTICE_WINDOW], |r| {
         r.get::<_, String>(0)
     })? {
-        if let Some((s, v)) = listed(c, market, &id?, ts)? {
-            f(s, v)?;
+        match listed(c, market, &id?, ts) {
+            Err(e) if e.code() == Some("share_unavailable") => continue,
+            result => {
+                if let Some((s, v)) = result? {
+                    f(s, v)?;
+                }
+            }
         }
     }
     Ok(())

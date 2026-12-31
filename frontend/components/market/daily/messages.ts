@@ -350,8 +350,28 @@ export function subscriptionOutage(s: Subscription, w: Words, at?: (ms: number) 
   };
 }
 
-export function outageMessage(kind: string, p: Record<string, unknown>, w: Words, at = (ms: number) => new Date(ms).toLocaleString(w("zh-CN", "en"))) {
+export function outageMessage(kind: string, p: Record<string, unknown>, w: Words,
+  at = (ms: number) => new Date(ms).toLocaleString(w("zh-CN", "en")),
+  snapshot?: { title: string | null; summary: string | null } | null,
+): { title: string; detail: string } | undefined {
   if (kind !== "share_daily_down" && kind !== "share_daily_back") return;
+  // The Router knows the whole group's durations and separate reset times.
+  // Older groups can still show the affected Shares and each distinct remedy.
+  if (Array.isArray(p.items) && p.items.length) {
+    if (snapshot?.summary?.trim()) return { title: snapshot.title ?? "", detail: snapshot.summary };
+    const lines = new Map<string, string[]>();
+    for (const item of p.items) {
+      if (!item || typeof item !== "object") continue;
+      const row = outageMessage(kind, { ...item, role: p.role, items: undefined }, w, at)!;
+      const titles = lines.get(row.detail) ?? [];
+      titles.push(row.title);
+      lines.set(row.detail, titles);
+    }
+    if (lines.size) return {
+      title: snapshot?.title ?? "",
+      detail: Array.from(lines, ([detail, titles]) => [...titles, detail].join("\n")).join("\n"),
+    };
+  }
   const back = kind === "share_daily_back";
   const seller = p.role === "provider";
   const overflow = !seller && !back && typeof p.overflowLimitUsd === "number";

@@ -56,7 +56,7 @@ export function ClientsTab({
   const { t } = useLocaleText();
   const points = series?.clients || [];
   return (
-    <div className="grid animate-fade-in-up gap-5">
+    <div className="grid min-w-0 animate-fade-in-up grid-cols-1 gap-5">
       <KpiGrid>
         <MetricKpiCard
           label={t("metrics.clients.total")}
@@ -357,7 +357,7 @@ export function ClientStatusChip({ item, now, t }: {
   const minutes = since == null ? 0 : Math.floor((now - since) / 60);
   if (!clock && minutes < 10) return chip;
   return (
-    <div className="grid max-w-36 gap-1 wrap-anywhere text-xs text-amber-700">
+    <div className="grid min-w-28 max-w-36 justify-items-start gap-1 wrap-anywhere text-xs text-amber-700">
       {chip}
       {clock ? (
         <Tooltip>

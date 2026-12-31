@@ -2,8 +2,9 @@
 
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getDashboard } from "@/lib/api";
-import { readAuthState } from "@/lib/auth";
+import { bearerTokenForRequest, readAuthState } from "@/lib/auth";
 import { loginContextKey } from "@/lib/password-auth";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { addImageTest, type ImageTestResult } from "@/lib/share-image-test";
@@ -36,7 +37,8 @@ type DashboardRefreshFlight = {
 
 export function DashboardDataProvider({ enabled, children }: { enabled: boolean; children: React.ReactNode }) {
   const [data, setData] = React.useState<DashboardResponse | null>(null);
-  const [error, setError] = React.useState("");
+  const [failed, setFailed] = React.useState(false);
+  const { t } = useLocaleText();
   const [loading, setLoading] = React.useState(enabled);
   const [refreshing, setRefreshing] = React.useState(false);
   const [stale, setStale] = React.useState(false);
@@ -46,8 +48,13 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
   const dataRef = React.useRef<DashboardResponse | null>(null);
   const dataContextRef = React.useRef("");
   const actor = useLoginContextKey();
-  const { loading: authLoading, session } = useAuth();
-  const refreshContextKey = `${session?.authenticated ? "authenticated" : "anonymous"}:${session?.user?.email?.trim().toLowerCase() || "-"}:${actor}`;
+  const { loading: checking, session, sessionWarning } = useAuth();
+  // A usable Bearer already scopes the dashboard. Cookie-only logins must
+  // still wait for /me before consuming a possible guest preload.
+  const local = readAuthState();
+  const authLoading = checking && !bearerTokenForRequest(local);
+  const email = session?.user?.email || (local.accessToken && local.email);
+  const refreshContextKey = `${session?.authenticated || local.accessToken ? "authenticated" : "anonymous"}:${email?.trim().toLowerCase() || "-"}:${actor}`;
   const [tests, setTests] = React.useState<{ context: string; entries: ImageTestResult[] }>();
   const rememberImageTest = React.useCallback((result: ImageTestResult) => {
     if (actor !== loginContextKey(readAuthState()) || refreshContextKey !== dataContextRef.current) return;
@@ -89,12 +96,12 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
         dataRef.current = next;
         setData(next);
         setStale(false);
-        setError("");
+        setFailed(false);
         setClock(Date.now());
-      } catch (err) {
+      } catch {
         if (seq !== requestSeq.current) return;
         if (controller.signal.aborted && !timedOut) return;
-        setError(timedOut ? "dashboard request timed out" : err instanceof Error ? err.message : String(err));
+        setFailed(true);
       } finally {
         window.clearTimeout(timeout);
         if (seq === requestSeq.current) {
@@ -122,7 +129,7 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
       setData(null);
     }
     setStale(dataRef.current != null);
-    setError("");
+    setFailed(false);
     setRefreshing(false);
     setLoading(enabled && !authLoading && dataRef.current == null);
     setClock(Date.now());
@@ -147,7 +154,8 @@ export function DashboardDataProvider({ enabled, children }: { enabled: boolean;
   const visibleData = current ? data : null;
   const imageTests = current && tests?.context === refreshContextKey ? tests.entries : NO_IMAGE_TESTS;
   const generatedAt = visibleData ? Date.parse(visibleData.generatedAt) : 0;
-  const fresh = Boolean(visibleData && !error && Number.isFinite(generatedAt) && clock - generatedAt < 20_000);
+  const error = failed && !sessionWarning ? t("home.dashboardUnavailable") : "";
+  const fresh = Boolean(visibleData && !failed && Number.isFinite(generatedAt) && clock - generatedAt < 20_000);
   const value = React.useMemo(
     () => ({ data: visibleData, stale: current && stale, error: current ? error : "", loading: !current || loading, refreshing: current && refreshing, fresh, refresh, imageTests, rememberImageTest }),
     [current, visibleData, error, fresh, loading, refresh, refreshing, stale, imageTests, rememberImageTest],

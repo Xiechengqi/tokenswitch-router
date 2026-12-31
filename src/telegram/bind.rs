@@ -840,7 +840,13 @@ pub(crate) fn mark_telegram_bot_disabled_tx(conn: &Connection, now: &str) -> Res
              config_fingerprint = NULL,
              last_error = NULL, last_failure_code = NULL,
              last_failure_hint = NULL, last_failure_details_json = NULL,
-             last_failure_at = NULL, updated_at = ?1 WHERE id = 1",
+             last_failure_at = NULL, updated_at = ?1
+         WHERE id = 1 AND (
+             readiness IS NOT 'disabled' OR transport_status IS NOT 'unknown'
+             OR config_fingerprint IS NOT NULL OR last_error IS NOT NULL
+             OR last_failure_code IS NOT NULL OR last_failure_hint IS NOT NULL
+             OR last_failure_details_json IS NOT NULL OR last_failure_at IS NOT NULL
+         )",
         params![now],
     )
     .map_err(|error| AppError::Internal(format!("mark Telegram bot disabled failed: {error}")))?;

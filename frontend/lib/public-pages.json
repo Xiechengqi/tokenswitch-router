@@ -23,9 +23,9 @@
   "/client-market/": {
     "name": "Client Market",
     "title": "Client Market | TokenSwitch",
-    "description": "Rent a dedicated TokenSwitch client. Choose a region and hardware, connect your AI subscriptions and manage your own workspace.",
+    "description": "Rent a machine in your chosen region, add your own Claude, ChatGPT or other account, and get one API URL that works from any computer.",
     "zhName": "Client 市场",
-    "zhDescription": "按地区和硬件配置租用独立 Client，接入自己的 AI 订阅并管理工作区。"
+    "zhDescription": "在你选的地区租一台机器，放上你自己的 Claude、ChatGPT 等账号，就有一个哪台电脑都能用的 API 地址。"
   },
   "/login/": {
     "name": "Login",

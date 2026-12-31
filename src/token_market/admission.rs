@@ -681,8 +681,11 @@ fn reviewed(c: &Connection, market: &str, ts: i64) -> Result<Vec<Value>> {
         .collect::<crate::db::Result<Vec<_>>>()?;
     let mut items = Vec::new();
     for id in ids {
-        let Some((install, share)) = crate::store::select_shares(c, None, None, Some(&id))?.pop()
-        else {
+        let item = match crate::store::observed_shares(c, None, Some(&id)) {
+            Err(e) if e.code() == Some("share_unavailable") => continue,
+            result => result?.pop(),
+        };
+        let Some((install, share)) = item else {
             continue;
         };
         let v = Source::load(c, &install, &share, market)?;

@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { canMarkNotificationRead, clientLeaseActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
+import { canMarkNotificationRead, clientNotificationActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
   reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
 import { retiredAlertLabel } from "@/lib/alerting";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
@@ -248,14 +248,15 @@ export function NotificationsBell() {
         <ul className="divide-y divide-border">
           {items.map((item) => {
             const order = item.eventKind === "voucher_order_updated";
-            const leaseActions = clientLeaseActions(item);
+            const clientActions = clientNotificationActions(item);
             const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
             const alertCopy = localizedNotice(item, locale);
             const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
             const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
             const waiting = item.eventKind === "share_daily_order_waiting" || (item.eventKind === "share_daily_paused" && item.payload.waitingStart === true);
-            const amount = order || leaseActions || dailyGroup || quotaSummary || waiting ? null : notificationAmount(item);
-            const outage = dailyGroup ? null : outageMessage(item.eventKind, item.payload, alertWords, clock.at);
+            const amount = order || clientActions || dailyGroup || quotaSummary || waiting ? null : notificationAmount(item);
+            const outage = outageMessage(item.eventKind, item.payload, alertWords, clock.at, alertCopy);
+            const summary = outage?.detail || alertCopy?.summary;
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || (item.eventKind === "share_daily_paused" && !waiting);
             const trial = shareTrialAction(item);
             const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting";
@@ -284,7 +285,7 @@ export function NotificationsBell() {
                   })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
-                {!leaseActions && item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {!clientActions && item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
                 {item.eventKind === "earnings_converted" && (
                   <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
                 )}
@@ -310,8 +311,7 @@ export function NotificationsBell() {
                   <p className="mt-1 break-words text-xs text-muted-foreground">{formatWalletUnits(item.payload.availableUnits as string)}</p>
                 ) : null}
                 {advice ? <p className="mt-1 break-words text-xs leading-5 text-slate-600 tabular-nums">{alertWords(advice.zh, advice.en)}</p> : null}
-                {outage ? <p className="mt-1 break-words text-xs leading-5 text-slate-600">{outage.detail}</p>
-                : !waiting && !sellerListings && item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
+                {!outage && !waiting && !sellerListings && item.objectKind === "share_daily" && (typeof item.payload.share === "string" || buyerEmail) && !(Number(item.payload.count) > 1) ? (
                   <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
                     {typeof item.payload.share === "string" ? item.payload.share : "Share"}
                     {buyerEmail ? ` · ${buyerEmail}` : ""}
@@ -331,7 +331,7 @@ export function NotificationsBell() {
                     {item.payload.needsApproval === true ? ` · ${alertWords("需要卖家先批准", "Seller approval is required first")}` : ""}
                   </p>
                 ) : null}
-                {alertCopy?.summary ? <p className="mt-0.5 whitespace-pre-line wrap-anywhere text-xs leading-5 text-slate-600">{alertCopy.summary}</p> : null}
+                {summary ? <p className="mt-0.5 whitespace-pre-line wrap-anywhere text-xs leading-5 text-slate-600">{summary}</p> : null}
                 {item.category === "system" ? (() => {
                   const resolved = item.eventKind === "operator_alert_resolved";
                   return <>
@@ -344,9 +344,9 @@ export function NotificationsBell() {
                 </p>
                 {["wallet_transfer_sent", "wallet_transfer_received", "wallet_transfer_pending", "wallet_transfer_cancelled"].includes(item.eventKind) ? <p className="mt-1 break-all text-xs text-muted-foreground">{String(item.payload[item.eventKind === "wallet_transfer_received" ? "senderEmail" : "recipientEmail"] ?? "")}</p> : null}
                 {item.eventKind === "commission_policy_changed" && typeof item.payload.rateBps === "number" && typeof item.payload.effectiveAt === "string" && Number.isFinite(Date.parse(item.payload.effectiveAt)) ? <p className="mt-1 text-xs leading-5 text-muted-foreground">{t("commission.scheduled", { rate: (item.payload.rateBps / 100).toString(), time: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(item.payload.effectiveAt)) })}</p> : null}
-                {leaseActions ? (
+                {clientActions ? (
                   <div className="flex min-w-0 flex-wrap gap-x-3">
-                    {leaseActions.map(({ label, href }) => (
+                    {clientActions.map(({ label, href }) => (
                       <a key={label} href={href} className="inline-flex min-h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(label)}</a>
                     ))}
                   </div>

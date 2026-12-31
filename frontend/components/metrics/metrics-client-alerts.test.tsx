@@ -16,6 +16,15 @@ for (const locale of ["zh-CN", "en"] as const) {
       platform: "linux", appVersion: "1", offlineEpisode: 0, ...changes }} now={1000} t={t} />,
   );
 
+  test(`Client status keeps the chip at the start and gives notes room in ${locale}`, () => {
+    for (const item of [{ clockOffsetMs: -2000 }, { entryFailingSince: 400 }]) {
+      const html = render(item);
+      assert.match(html, /\bjustify-items-start\b/);
+      assert.match(html, /\bmin-w-28\b/);
+    }
+    assert.doesNotMatch(render({}), /min-w-28/);
+  });
+
   test(`Client status shows actionable clock and entry failures in ${locale}`, () => {
     const slow = render({ clockOffsetMs: -11200, entryFailingSince: 280 });
     assert.ok(slow.includes(zh ? "时钟慢 11.2 秒" : "Clock 11.2 s slow"));

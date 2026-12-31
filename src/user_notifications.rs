@@ -24,7 +24,8 @@ fn visible_sql(query: &str) -> String {
     format!("WITH scoped AS (
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
-            'client_lease_down','client_lease_back','client_lease_exit_free') THEN 'client' WHEN event_kind IN (
+            'client_lease_down','client_lease_back','client_lease_exit_free',
+            'client_console_down','client_console_back') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
@@ -41,7 +42,7 @@ fn visible_sql(query: &str) -> String {
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
-        AND (event_kind!='share_account_failed' OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+        AND (event_kind NOT IN ('share_account_failed','client_console_down') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
@@ -802,6 +803,35 @@ mod tests {
             email: "seller@example.com",
             owner: false,
         }
+    }
+
+    #[test]
+    fn console_bells_only_reach_the_owner_and_hide_unseen_superseded_failures() {
+        let c = memory();
+        for kind in ["client_console_down", "client_console_back"] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                "provider",
+                "seller",
+                kind,
+                "client_console",
+                "desk",
+                kind,
+                json!({"clients":[{"installationId":"desk","clientLabel":"hempro"}]}),
+                "2026-12-31T04:30:00Z",
+            )
+            .unwrap();
+        }
+        let page = feed_tx(&c, &seller(), None).unwrap();
+        assert_eq!(page.unread, 2);
+        assert!(
+            page.items
+                .iter()
+                .all(|r| r.category == "client" && !r.payload.to_string().contains('@'))
+        );
+        assert_eq!(unread_tx(&c, &buyer()).unwrap(), 0);
+        c.execute("UPDATE market_notification_outbox SET delivered_channels='superseded' WHERE event_kind='client_console_down'",[]).unwrap();
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 1);
     }
 
     #[test]

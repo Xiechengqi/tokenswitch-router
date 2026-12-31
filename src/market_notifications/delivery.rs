@@ -16,6 +16,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
+        "client_console_down" => Some("client_console_down"),
         "share_account_failed" => Some("share_account_failed"),
         "owner_alert" => Some("owner_alert"),
         "refund_status" => None,
@@ -318,6 +319,7 @@ fn prepare_in_tx(
         .get("outageIds")
         .or_else(|| envelope.get("listingIds"))
         .or_else(|| envelope.get("accountShares"))
+        .or_else(|| envelope.get("consoleClients"))
     {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
@@ -790,14 +792,30 @@ pub(super) async fn deliver(
                         &time,
                     );
                 }
-                if purpose == "share_account_failed" {
-                    let Some(live) = share_account::current_tx(&conn, item, &time)? else {
+                if matches!(purpose, "share_account_failed" | "client_console_down") {
+                    let (field, live) = if purpose == "client_console_down" {
+                        (
+                            "consoleClients",
+                            client_console::current_tx(
+                                &conn,
+                                item,
+                                &time,
+                                client_console::excluded_owner(&state.config),
+                            )?,
+                        )
+                    } else {
+                        (
+                            "accountShares",
+                            share_account::current_tx(&conn, item, &time)?,
+                        )
+                    };
+                    let Some(live) = live else {
                         return Ok(false);
                     };
                     if recipient_tx(&conn, item)? != recipient {
                         return Ok(false);
                     }
-                    envelope["accountShares"] = live.clone();
+                    envelope[field] = live.clone();
                     content.payload = live;
                     return Ok(true);
                 }
@@ -877,9 +895,13 @@ pub(super) async fn deliver(
                         envelope["subject"] = subject.into();
                         envelope["html"] = html.into();
                         envelope["text"] = text.into();
-                    } else if purpose == "share_account_failed" {
-                        let notice = market_copy::account_push(&content, &dashboard)
-                            .ok_or_else(|| failure("invalid Share account notice", false, None))?;
+                    } else if matches!(purpose, "share_account_failed" | "client_console_down") {
+                        let notice = if purpose == "client_console_down" {
+                            market_copy::notice(&content, &dashboard)
+                        } else {
+                            market_copy::account_push(&content, &dashboard)
+                        }
+                        .ok_or_else(|| failure("invalid owner notice", false, None))?;
                         envelope["text"] = notice.text(false).into();
                         envelope["button"] = notice.cta.into();
                         envelope["url"] = json!(notice.url);
@@ -913,6 +935,12 @@ pub(super) async fn deliver(
             }
         };
         let a = match prepared {
+            Prepared::Done(status)
+                if purpose == "client_console_down" && status == "superseded" =>
+            {
+                // finish_tx preserves a sibling's successful receipt.
+                return Ok(status);
+            }
             Prepared::Done(status) => {
                 outcomes.push(format!("{channel}:{status}"));
                 continue;

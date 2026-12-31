@@ -1,4 +1,5 @@
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
+import type { ClientAiReach } from "@/lib/client-ai-reach";
 import { validLeaseChange, type ClientLeaseChange } from "@/lib/client-lease-change";
 import type { ListingAvailability, OnlineListing, OnlineSellerItem } from "@/lib/online-client-market";
 import type { DashboardClient } from "@/lib/types";
@@ -6,6 +7,40 @@ import type { DashboardClient } from "@/lib/types";
 export const CLIENT_MARKET_POLL_MS = 20_000;
 
 export const ROUTER_OPEN_LOGIN_EVENT = "router-open-login";
+
+export type UpdateCatalogSearch = (update: (params: URLSearchParams) => void) => void;
+
+/** A successful sign-in replaces the whole market view. Write the existing
+ * checkout link before that happens, never while the dialog is still pending. */
+export function requestRentalLogin(id: string, updateSearch: UpdateCatalogSearch) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  window.addEventListener("router-login-dialog-changed", event => {
+    if ((event as CustomEvent).detail?.open === false) controller.abort();
+  }, { signal });
+  window.addEventListener("router-auth-changed", event => {
+    if (!(event as CustomEvent).detail?.accessToken) return;
+    controller.abort();
+    updateSearch(params => {
+      params.set("scope", "all");
+      params.set("focus", id);
+      params.set("rent", "1");
+    });
+  }, { signal, capture: true });
+  window.dispatchEvent(new Event(ROUTER_OPEN_LOGIN_EVENT));
+  return controller;
+}
+
+export function clearRentalQuery(params: URLSearchParams) {
+  params.delete("rent");
+  params.delete("focus");
+}
+
+export function filterReachableClients(params: URLSearchParams, service: keyof ClientAiReach) {
+  clearRentalQuery(params);
+  params.set("scope", "all");
+  params.set(service, "1");
+}
 
 export type ClientMarketWorkspace = "catalog" | "selling" | "manage";
 

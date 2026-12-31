@@ -92,7 +92,8 @@ fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
         );
         expected.push(event);
     }
-    assert_eq!(expected.len(), 36);
+    assert_eq!(expected.len(), 37);
+    assert!(expected.iter().any(|kind| kind == "client_console_down"));
     assert!(expected.iter().any(|kind| kind == "share_account_failed"));
     let mut actual: Vec<_> = feed_tx(&conn, "user", None)
         .unwrap()
@@ -110,6 +111,7 @@ fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
     assert_eq!(
         IN_APP_ONLY,
         [
+            "client_console_back",
             "share_account_ok",
             "share_daily_started",
             "share_daily_sold",
@@ -249,6 +251,7 @@ fn optional_updates_stay_in_the_bell_and_mandatory_updates_ignore_opt_out() {
         [
             "share_daily_started",
             "share_daily_sold",
+            "client_console_back",
             "share_account_ok"
         ]
     );

@@ -145,10 +145,10 @@ export function ShareStatusBadge({ share, t }: { share?: ShareView; t: TFn }) {
         {t("dashboard.shareStatus.active")}
       </Chip>
     );
-  if (status === "paused")
+  if (status === "paused" || status === "unavailable")
     return (
       <Chip color="warning" size="sm" variant="soft">
-        {t("dashboard.shareStatus.paused")}
+        {t(status === "unavailable" ? "dashboard.shareStatus.unavailable" : "dashboard.shareStatus.paused")}
       </Chip>
     );
   if (status === "expired")

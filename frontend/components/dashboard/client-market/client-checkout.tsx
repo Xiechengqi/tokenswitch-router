@@ -10,7 +10,7 @@ import type { InPlaceTopup as InPlaceTopupComponent } from "@/components/market/
 import { ApiError, createMarketAccessRequest } from "@/lib/api";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { readAuthState } from "@/lib/auth";
-import { trialDuration } from "@/lib/client-checkout";
+import { readRentalAccount, rememberRentalAccount, rentalAccountState, trialDuration, type RentalAccount } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
 import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
 import { validPaidWalletQuoteFunding } from "@/lib/market-wallet-quote";
@@ -26,10 +26,10 @@ import { sameLoginContext } from "@/lib/password-auth";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import { lazyModule } from "@/components/common/lazy-module";
 import { cn } from "@/lib/utils";
-import { onlineListingRentable, ROUTER_OPEN_LOGIN_EVENT } from "./host-utils";
+import { filterReachableClients, onlineListingRentable, requestRentalLogin, type UpdateCatalogSearch } from "./host-utils";
 import { ClientEgressLine } from "./online-shop";
 import { EarlyEndTerms, ReclaimNotice } from "./seller-record-block";
-import { blockedAiServices } from "@/lib/client-ai-reach";
+import { ApprovalTrial, RentalAccountQuestion, type OpenMarkets } from "./rental-account";
 
 type InPlaceTopupProps = React.ComponentProps<typeof InPlaceTopupComponent>;
 const [LazyInPlaceTopup] = lazyModule<InPlaceTopupProps>(async () => (await import("@/components/market/in-place-topup")).InPlaceTopup, { regions: ["market", "settings", "other"] });
@@ -84,11 +84,17 @@ class OfferUnavailable extends Error {}
 export function useClientCheckout({
   listings,
   authenticated,
+  catalog,
   onReceipt,
   onOfferChanged,
 }: {
   listings: OnlineListing[];
   authenticated: boolean;
+  catalog?: {
+    markets: OpenMarkets;
+    updateSearch: UpdateCatalogSearch;
+    onAddAccount: (leaseId: string) => void;
+  };
   onReceipt: (leaseId: string, state?: string) => void;
   onOfferChanged?: () => void;
 }) {
@@ -103,6 +109,7 @@ export function useClientCheckout({
   const [auto, setAuto] = React.useState(false);
   const [afterTrial, setAfterTrial] = React.useState<AfterTrial>("end");
   const [ack, setAck] = React.useState(false);
+  const [account, setAccount] = React.useState<RentalAccount | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
@@ -112,6 +119,7 @@ export function useClientCheckout({
   const [requestedAccess, setRequestedAccess] = React.useState<ReadonlySet<string>>(new Set());
   const flight = React.useRef<symbol | null>(null);
   const quoteRequest = React.useRef<AbortController | null>(null);
+  const loginRequest = React.useRef<AbortController | null>(null);
   React.useEffect(() => {
     setStateScope(scope);
     reset();
@@ -122,6 +130,7 @@ export function useClientCheckout({
     return () => {
       flight.current = null;
       quoteRequest.current?.abort();
+      loginRequest.current?.abort();
     };
   }, [recoveryKey, scope]);
   const remember = (value: Pending | null) => {
@@ -139,15 +148,18 @@ export function useClientCheckout({
   const selected = visible && selection
     ? (listings.find((item) => item.installationId === selection.installationId && item.revision >= selection.revision && item.owned === selection.owned) ?? selection)
     : null;
-  const blockedServices = blockedAiServices(selected?.aiReach);
   const quoted = offer && "quote" in offer ? offer : null;
   const quote = quoted?.quote ?? null;
   const quoteReady = quoted?.state === "ready";
   const accessRequired = offer?.state === "access_required";
   const approvalPending = selected?.buyerBlockReason === "approval_pending";
   const accessDenied = selected?.buyerBlockReason === "access_denied";
+  const applying = accessRequired && !approvalPending && !accessDenied;
   const paid = !!quote && quote.terms.cyclePriceMinor > 0;
   const selfRental = quote?.terms.selfRental === true;
+  const { ask, blocked, blockedServices, canConfirm, addAccount } = rentalAccountState({
+    account, selfRental, ack, reach: selected?.aiReach, inCatalog: !!catalog,
+  });
   const trialChoice = paid && quote.terms.trialSeconds > 0;
   const trialOnly = trialChoice && afterTrial === "end";
   const bothSidesPay = paid && !trialOnly && quote.terms.reclaimCompensation === true;
@@ -182,6 +194,7 @@ export function useClientCheckout({
       if (isCurrent()) {
         if (cause instanceof ApiError && cause.code === "MARKET_ACCESS_REQUIRED") {
           setOffer({ state: "access_required" });
+          if (catalog) return;
         }
         setError(onlineMarketError(cause, t));
       }
@@ -237,7 +250,8 @@ export function useClientCheckout({
 
   function open(listing: OnlineListing) {
     if (!authenticated) {
-      window.dispatchEvent(new Event(ROUTER_OPEN_LOGIN_EVENT));
+      loginRequest.current?.abort();
+      if (catalog) loginRequest.current = requestRentalLogin(listing.installationId, catalog.updateSearch);
       return;
     }
     if (flight.current) return;
@@ -249,6 +263,7 @@ export function useClientCheckout({
       return;
     }
     setTarget({ kind: "listing", listing });
+    if (catalog) setAccount(readRentalAccount());
     if (listing.buyerAction === "request_access") {
       setOffer({ state: "access_required" });
       return;
@@ -259,6 +274,7 @@ export function useClientCheckout({
     if (session?.user?.id && returnPath) clearBalanceErrand(session.user.id, returnPath);
     remember(null);
     reset();
+    if (!pending && addAccount) catalog?.onAddAccount(leaseId);
     onReceipt(leaseId, state);
   }
   async function commit(quoteId: string, choice: AfterTrial | null) {
@@ -270,7 +286,7 @@ export function useClientCheckout({
     return result;
   }
   async function confirm(isCurrent: IsCurrent) {
-    if (!selected || !quoted || !quoteReady || pending || !funded || (!selfRental && !ack)) return;
+    if (!selected || !quoted || !quoteReady || pending || !funded || !canConfirm) return;
     if (quoted.deadline <= performance.now()) {
       await requote(selected, auto, isCurrent, true);
       return;
@@ -377,10 +393,25 @@ export function useClientCheckout({
           </Modal.Header>
           <Modal.Body className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain text-sm">
             {!pending && <MaintenanceLine plan={quoteReady ? quote?.maintenance : selected?.maintenance} shop />}
-            {selected && !pending && !topupOpen && <div className="rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5">
+            {!catalog && selected && !pending && !topupOpen && <div className="rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5">
               <p>{t("workspace.setup")}</p>
               <a className="text-accent hover:underline" href="/share-market/">{t("workspace.direct")}</a>
             </div>}
+            {catalog && ask && selected && (quote || applying) && !pending && !topupOpen && (
+              <RentalAccountQuestion
+                value={account}
+                onChange={value => { setAccount(value); rememberRentalAccount(value); }}
+                required={!applying}
+                disabled={locked}
+                markets={catalog.markets}
+                blocked={blocked?.key}
+                onFilter={() => {
+                  if (!blocked) return;
+                  reset();
+                  catalog.updateSearch(params => filterReachableClients(params, blocked.key));
+                }}
+              />
+            )}
             {busy && (!quoteReady || pending) ? (
               <p role="status" className="flex items-center gap-2 text-muted-foreground">
                 <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />
@@ -574,7 +605,7 @@ export function useClientCheckout({
                   </details>
                 ) : null}
               </>
-            ) : accessRequired && !error ? (
+            ) : accessRequired && (!error || catalog) ? (
               <>
                 <Alert status="warning">
                   {t(
@@ -582,6 +613,9 @@ export function useClientCheckout({
                     approvalPending || accessDenied ? undefined : { price: selected ? formatUsdMoney(selected.cyclePriceMinor, locale) : "" },
                   )}
                 </Alert>
+                {catalog && applying && selected && (
+                  <ApprovalTrial key={selected.installationId + ":" + selected.revision} listing={selected} />
+                )}
                 {selected && !accessDenied && <ReclaimNotice record={selected.rentalRecord} />}
               </>
             ) : offer?.state === "stale" && !busy ? (
@@ -603,7 +637,7 @@ export function useClientCheckout({
                   <Button className="min-h-11" variant="primary" isDisabled={busy} onPress={retryPending}>
                     {t("common.retry")}
                   </Button>
-                ) : accessRequired && selected && !approvalPending && !accessDenied ? (
+                ) : applying && selected ? (
                   <Button
                     className="min-h-11"
                     variant="primary"
@@ -634,7 +668,7 @@ export function useClientCheckout({
                   <Button
                     className="min-h-11"
                     variant="primary"
-                    isDisabled={busy || topupBusy || (!selfRental && !ack)}
+                    isDisabled={locked || !canConfirm}
                     onPress={() => void run(confirm)}
                   >
                     {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
