@@ -14,6 +14,7 @@ import { shareAccountHealthPresentation } from "@/lib/share-health";
 import { getShareAvailability } from "@/lib/api";
 import { ShareAvailabilityStrip } from "./share-availability-timeline";
 import { ShareModelHealthHeatmap } from "./share-model-health-heatmap";
+import { SHARE_METRIC_TRIGGER_CLASS } from "./share-metric-dialog";
 
 const percent = (rate?: number | null) =>
   rate == null ? "—" : `${rate.toFixed(1)}%`;
@@ -100,7 +101,7 @@ export function ShareAvailabilityMetric({
         aria-haspopup="dialog"
         title={t("availability.open")}
         onClick={() => setOpen(true)}
-        className={`flex max-w-full cursor-pointer flex-wrap gap-x-1 rounded text-left text-[11px] hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${inline ? "items-center" : "flex-col items-start"}`}
+        className={`${SHARE_METRIC_TRIGGER_CLASS} ${inline ? "items-center" : "flex-col items-start"}`}
       >
         <span className="inline-flex items-center gap-1 text-muted-foreground">
           {label}

@@ -25,7 +25,7 @@ const share = (shareName, subscriptionUsage) => ({ shareId: shareName, shareName
   tokensUsed: 123456789, requestsCount: 10, shareStatus: "active", createdAt: "2026-10-01T00:00:00Z", expiresAt: "9999-12-31T23:59:59Z",
   isOnline: true, routeState: "active", activeRequests: 1, onlineRate24h: 1, canManage: true, canEditSettings: true, canViewAccountIdentity: true,
   appRuntimes: { codex: { kind: "official_oauth", app: "codex", providerType: "codex_oauth", providerName: "OpenAI", accountEmail: "a@example.com",
-    subscriptionLevel: "ChatGPT Pro 20x", models: [] } }, subscriptionUsage });
+    subscriptionLevel: "ChatGPT Pro 20x", models: [] } }, outputTps10mByApp: { codex: 57.5 }, subscriptionUsage });
 const cards = [
   share("within", [use("ChatGPT Pro 20x", 2000, [640.4, 3120])]),
   share("over", [use("ChatGPT Pro 5x", 1000, [2310, 5204.5])]),
@@ -90,7 +90,7 @@ const server = createServer(async (request, response) => {
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
 try {
   for (const [locale, width] of [["en-US", 1280], ["zh-CN", 1280], ["zh-CN", 375], ["en-US", 375]]) {
     const context = await browser.newContext({ locale, viewport: { width, height: 900 } });
@@ -102,25 +102,64 @@ try {
 
     await page.goto(base + "/cards");
     const card = (id) => page.locator(`[data-share-id="${id}"]`);
-    const meters = (id) => card(id).getByRole("meter");
-    await meters("within").first().waitFor();
-    assert.equal(await meters("within").count(), 2);
-    assert.match(await card("within").innerText(), /\$640 \/ \$2,000\s*32%/);
-    assert.match(await card("within").innerText(), /\$3,120 \/ \$8,571\s*36%/);
-    assert.equal(await meters("within").first().getAttribute("data-over"), null);
-    assert.match(await card("over").innerText(), /\$2,310 \/ \$1,000\s*231%/);
-    assert.equal(await meters("over").first().getAttribute("data-over"), "true");
-    assert.match(await card("partial").innerText(), /≥\$3\.20/);
-    assert.match(await meters("partial").first().getAttribute("aria-valuetext"), zh ? /至少 \$3\.20/ : /at least \$3\.20/);
-    assert.equal(await meters("no-total").count(), 0);
-    assert.match(await card("no-total").innerText(), /\$12\.3K/);
-    assert.equal(await meters("two").count(), 4);
-    assert.equal(await card("visitor").locator("[data-subscription-usage]").count(), 0);
+    const usageButton = (id) => card(id).getByRole("button", { name: zh ? /^用量/ : /^Usage/ });
+    const speedButton = (id) => card(id).getByRole("button", { name: /^TTFT\/TPS/ });
+    const dialog = page.getByRole("dialog");
+    const meters = dialog.getByRole("meter");
+    // Escape on odd calls, the close button on even ones: both must work.
+    let closes = 0;
+    const close = async () => {
+      if (closes++ % 2) await dialog.getByRole("button").first().click(); else await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "detached" });
+    };
+    const inUsage = async (id, check) => {
+      await usageButton(id).click();
+      await dialog.waitFor();
+      await check(await dialog.innerText());
+      await close();
+    };
+    await usageButton("within").waitFor();
+    // The card itself carries neither block.
+    assert.equal(await page.locator("[data-subscription-usage]").count(), 0);
+    assert.equal(await page.getByText(/57\.5 tok\/s/).count(), 0);
     await shot("cards");
-    await card("partial").getByRole("button", { name: zh ? "订阅用量说明" : "About subscription use" }).click();
-    await page.getByText(/gpt-next-codex/).waitFor({ state: "visible" });
-    assert.equal(await page.evaluate(() => window.opened), undefined);
-    await shot("hint");
+    await inUsage("within", async (text) => {
+      assert.equal(await meters.count(), 2);
+      assert.match(text, /\$640 \/ \$2,000\s*32%/);
+      assert.match(text, /\$3,120 \/ \$8,571\s*36%/);
+      assert.equal(await meters.first().getAttribute("data-over"), null);
+      if (shots) await page.waitForTimeout(400);
+      await shot("usage");
+    });
+    await inUsage("over", async (text) => {
+      assert.match(text, /\$2,310 \/ \$1,000\s*231%/);
+      assert.equal(await meters.first().getAttribute("data-over"), "true");
+    });
+    await inUsage("partial", async (text) => {
+      assert.match(text, /≥\$3\.20/);
+      assert.match(text, /gpt-next-codex/);
+      assert.match(await meters.first().getAttribute("aria-valuetext"), zh ? /至少 \$3\.20/ : /at least \$3\.20/);
+    });
+    await inUsage("no-total", async (text) => {
+      assert.equal(await meters.count(), 0);
+      assert.match(text, /\$12\.3K/);
+    });
+    await inUsage("two", async (text) => {
+      assert.equal(await meters.count(), 4);
+      assert.match(text, /ChatGPT Plus/); assert.match(text, /Claude Max 20x/);
+      if (shots) await page.waitForTimeout(400);
+      await shot("usage-two");
+    });
+    // Nothing more to show: the metric stays plain text.
+    assert.equal(await usageButton("visitor").count(), 0);
+    await speedButton("visitor").click();
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), zh ? /Share 总吞吐（近 10 分钟）\s*57\.5 tok\/s/ : /Share throughput \(10 min\)\s*57\.5 tok\/s/);
+    if (shots) await page.waitForTimeout(400);
+    await shot("speed");
+    await dialog.getByText("TPS", { exact: true }).click();
+    await close();
+    assert.equal(await page.evaluate(() => window.opened), undefined, "the dialog must not open the Share drawer");
     if (shots) assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no sideways scroll");
 
     api.canEdit = true; api.conflict = false; api.edits.length = 0;

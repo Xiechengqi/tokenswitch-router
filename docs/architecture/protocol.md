@@ -958,7 +958,7 @@ Dashboard Share、Share 直达页和 Share Market listing 共用只读字段 `av
 - 至少 24 个已观测时段且覆盖率不低于 90% 时 `sufficientCoverage=true`。市场可用率排序优先当前健康且样本充分的 Share，再按已验证可用率与观测数降序排列。当前不可用排在末尾。该投影不参与路由、下架、签约或结算。
 - Share 的 `onlineRate24h` 和 listing 的 `reliability.onlineRate24h` 仍表示隧道在线率。含当前分钟在内的最近 1440 分钟按每分钟最后一次有效观测统计，忽略 unknown。没有观测时以 `observedMinutes24h=0` 识别，界面显示「—」。Client 的在线率口径保持不变。
 
-Dashboard Share 的 `outputTps10mByApp` 是 Share 总吞吐。按 App 汇总最近 10 分钟内完成的文本请求，用实测输出 Token 除以 600 秒，包含所有并发请求。进行中的请求完成后才计入，没有请求的 App 不出现。卡片上的 TTFT 和 TPS 则是最近 10 次请求中单个请求的中位数。
+Dashboard Share 的 `outputTps10mByApp` 是 Share 总吞吐。按 App 汇总最近 10 分钟内完成的文本请求，用实测输出 Token 除以 600 秒，包含所有并发请求。进行中的请求完成后才计入，没有请求的 App 不出现。它显示在点击卡片「TTFT/TPS」后的弹窗里。卡片上的 TTFT 和 TPS 则是最近 10 次请求中单个请求的中位数。
 
 Dashboard Share 与 Share Market listing 同时返回 Router 只读投影 `modelHealthStatus`，包含 `state`、可选的 `appType/model/healthFingerprint/checkedAt/staleAt/statusCode`、`reasonCode` 和最新优先的 `recentResults`。两处使用与自动调度相同的代表 App，不用 Share 主 App、信息最丰富的 App 或隧道在线状态代替模型检查。只读取匹配当前配置、当前资格 epoch、installation、容量池和模型的 v2 immutable observation：最近三次实际检查全失败为 `unavailable`（红），存在失败或 degraded 为 `degraded`（黄），已取得的最近检查全成功为 `healthy`（绿）。恢复时保留最近失败的黄色窗口，直到其退出最近三次；控制面 monitoring gap 与 pending 不算实际成功或失败。最新实际检查满 65 分钟、没有当前证据、配置已切换或不支持探针时为 `unknown`（灰），不得按缺失数据默认绿色。`checkedAt/staleAt` 为 Unix 秒；摘要不包含原始上游错误、账号或凭据。
 

@@ -235,14 +235,14 @@ export function shareOutputThroughput(
   return `${rate === 0 || rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`;
 }
 
+export function formatTps(tps: number | null) {
+  return tps != null && Number.isFinite(tps) && tps > 0
+    ? `${tps.toFixed(1)} tok/s`
+    : "-";
+}
+
 export function formatTtftTps(performance: RecentSharePerformance) {
-  const ttft = formatLatencySeconds(performance.medianTtftMs);
-  const tps = performance.medianTps;
-  const formattedTps =
-    tps != null && Number.isFinite(tps) && tps > 0
-      ? `${tps.toFixed(1)} tok/s`
-      : "-";
-  return `${ttft} / ${formattedTps}`;
+  return `${formatLatencySeconds(performance.medianTtftMs)} / ${formatTps(performance.medianTps)}`;
 }
 
 export function formatLatencySeconds(latencyMs: number | null) {

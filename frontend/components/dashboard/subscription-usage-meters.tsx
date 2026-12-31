@@ -59,42 +59,49 @@ function Meter({ window }: { window: SubscriptionWindow }) {
 }
 
 /** What the subscriptions behind a Share ran in the last 7 and 30 days. */
-export function SubscriptionUsageMeters({ usage, className }: { usage?: SubscriptionUsage[]; className?: string }) {
+export function SubscriptionUsageMeters({ usage, className, detailed = false }: {
+  usage?: SubscriptionUsage[];
+  className?: string;
+  /** In a dialog: name every plan and write the notes out instead of behind an ⓘ. */
+  detailed?: boolean;
+}) {
   const { locale, t } = useLocaleText();
   const accounts = visibleUsage(usage);
   if (!accounts.length) return null;
   return (
-    <div className={cn("grid min-w-0 gap-2.5 pb-1 text-[11px]", className)} data-subscription-usage>
+    <div className={cn("grid min-w-0", detailed ? "gap-4 text-sm" : "gap-2.5 pb-1 text-[11px]", className)} data-subscription-usage>
       {accounts.map((account, index) => {
         const plan = account.planLabel ?? subscriptionProviderName(account.providerType);
         const unpriced = account.unpricedModels ?? [];
         const partial = account.windows.some((window) => window.partial);
         const since = account.windows.find((window) => window.since)?.since;
+        const notes = (
+          <span className={cn("grid gap-1.5 text-left", detailed && "text-xs leading-relaxed text-muted-foreground")}>
+            <span>{t("dashboard.subscription.basis")}</span>
+            <span>
+              {account.cycleMicros != null && account.cycleDays != null
+                ? t("dashboard.subscription.budget", { plan, days: account.cycleDays, amount: exactUsd(account.cycleMicros, locale) })
+                : account.planLabel ? t("dashboard.subscription.noBudget", { plan }) : t("dashboard.subscription.noPlan")}
+            </span>
+            {account.windows.some((window) => window.budgetMicros != null && window.usedMicros > window.budgetMicros)
+              ? <span>{t("dashboard.subscription.over")}</span> : null}
+            {unpriced.length ? <span className="break-words">{t("dashboard.subscription.unpriced", { models: unpriced.join(", ") })}</span>
+              : partial ? <span>{t("dashboard.subscription.uncounted")}</span> : null}
+            {since ? <span>{t("dashboard.subscription.since", { date: new Date(since * 1000).toLocaleDateString(locale) })}</span> : null}
+            <span className="opacity-80">{t("dashboard.subscription.asOf", { time: formatDateTime(account.asOf * 1000, locale) })}</span>
+          </span>
+        );
         return (
           <section key={index} className="grid min-w-0 gap-1.5" aria-label={`${t("dashboard.subscription.title")} · ${plan}`}>
             <div className="flex min-w-0 items-center gap-0.5">
-              {/* The panel above names the plan already; two accounts need telling apart. */}
+              {/* The card's account panel names the plan already; two accounts need telling apart. */}
               <span className="min-w-0 truncate font-medium text-slate-700" title={plan}>
-                {accounts.length > 1 ? plan : t("dashboard.subscription.title")}
+                {detailed ? `${t("dashboard.subscription.title")} · ${plan}` : accounts.length > 1 ? plan : t("dashboard.subscription.title")}
               </span>
-              <InfoHint label={t("dashboard.subscription.more")}>
-                <span className="grid gap-1.5 text-left">
-                  <span>{t("dashboard.subscription.basis")}</span>
-                  <span>
-                    {account.cycleMicros != null && account.cycleDays != null
-                      ? t("dashboard.subscription.budget", { plan, days: account.cycleDays, amount: exactUsd(account.cycleMicros, locale) })
-                      : account.planLabel ? t("dashboard.subscription.noBudget", { plan }) : t("dashboard.subscription.noPlan")}
-                  </span>
-                  {account.windows.some((window) => window.budgetMicros != null && window.usedMicros > window.budgetMicros)
-                    ? <span>{t("dashboard.subscription.over")}</span> : null}
-                  {unpriced.length ? <span className="break-words">{t("dashboard.subscription.unpriced", { models: unpriced.join(", ") })}</span>
-                    : partial ? <span>{t("dashboard.subscription.uncounted")}</span> : null}
-                  {since ? <span>{t("dashboard.subscription.since", { date: new Date(since * 1000).toLocaleDateString(locale) })}</span> : null}
-                  <span className="opacity-80">{t("dashboard.subscription.asOf", { time: formatDateTime(account.asOf * 1000, locale) })}</span>
-                </span>
-              </InfoHint>
+              {detailed ? null : <InfoHint label={t("dashboard.subscription.more")}>{notes}</InfoHint>}
             </div>
             {account.windows.map((window) => <Meter key={window.days} window={window} />)}
+            {detailed ? notes : null}
           </section>
         );
       })}

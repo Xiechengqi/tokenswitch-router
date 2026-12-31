@@ -1,6 +1,6 @@
 # 订阅用量与额度
 
-Router 所有者为每个订阅等级设定一个重置周期的美元额度，Share 卡片据此显示近 7 天和近 30 天的实际用量。它只用于展示，不参与限额、计费和路由。
+Router 所有者为每个订阅等级设定一个重置周期的美元额度，Share 卡片的「用量」弹窗据此显示近 7 天和近 30 天的实际用量。它只用于展示，不参与限额、计费和路由。
 
 代码入口：`src/subscription_usage/`、`schema/0197_subscription_usage.sql`、`frontend/components/dashboard/subscription-usage-meters.tsx`、`frontend/components/settings/subscription-budgets-panel.tsx`。
 
@@ -8,7 +8,7 @@ Router 所有者为每个订阅等级设定一个重置周期的美元额度，S
 
 | 位置 | 谁能看到 |
 | --- | --- |
-| 仪表盘 Share 卡片 | Share 当前所有者、Router 管理员 |
+| 仪表盘 Share 卡片，点击「用量」后的弹窗 | Share 当前所有者、Router 管理员 |
 | Share 市场「我的挂售」卡片 | Share 当前所有者 |
 | 设置 → 市场 → 订阅额度 | 管理员可查看，只有 Router 所有者可修改 |
 

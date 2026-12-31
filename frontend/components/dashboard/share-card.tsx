@@ -27,6 +27,7 @@ import {
   averageRecentLatencyMs,
   formatDurationShort,
   formatLatencySeconds,
+  formatTps,
   formatTtftTps,
   isUnlimitedExpiry,
   latencyResponseToneClass,
@@ -63,6 +64,8 @@ import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
+import { ShareMetricDialog, ShareMetricRow } from "@/components/dashboard/share-metric-dialog";
+import { visibleUsage } from "@/lib/subscription-usage";
 import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
 
 function requestBelongsToApp(request: ShareRequestLog, app: CoreShareApp) {
@@ -181,6 +184,7 @@ export const ShareCard = React.memo(function ShareCard({
     : null;
   const title = shareDisplayTitle(share);
   const description = share.description?.trim() || "";
+  const usageText = compactTokens(tokensUsed) + (isUnlimited(tokenLimit) ? "" : ` / ${compactTokens(tokenLimit)}`);
   const usagePercent =
     !isUnlimited(tokenLimit) && Number(tokenLimit) > 0
       ? Math.min(100, Math.max(0, (tokensUsed / Number(tokenLimit)) * 100))
@@ -394,19 +398,38 @@ export const ShareCard = React.memo(function ShareCard({
         <ShareGatewayCooldown items={share.gatewayCooldowns} t={t} />
 
         <div className="grid content-start gap-2 text-[11px]">
-          <SubscriptionUsageMeters usage={share.subscriptionUsage} />
           <div className="grid grid-cols-2 gap-2">
             <div className="min-w-0">
-              <span className="block text-muted-foreground">
-                {t("dashboard.usage")}
-              </span>
-              <strong
-                className="tabular-nums"
-                title={isUnlimited(tokenLimit) ? t("common.unlimited") : undefined}
-              >
-                {compactTokens(tokensUsed)}
-                {isUnlimited(tokenLimit) ? null : ` / ${compactTokens(tokenLimit)}`}
-              </strong>
+              {visibleUsage(share.subscriptionUsage).length ? (
+                <ShareMetricDialog
+                  label={t("dashboard.usage")}
+                  value={usageText}
+                  openLabel={t("dashboard.usageOpen")}
+                  heading={`${t("dashboard.usage")} · ${title}`}
+                >
+                  <ShareMetricRow
+                    label={t("dashboard.totalTokens")}
+                    value={`${compactTokens(tokensUsed)} / ${isUnlimited(tokenLimit) ? t("common.unlimited") : compactTokens(tokenLimit)}`}
+                  />
+                  <SubscriptionUsageMeters
+                    detailed
+                    usage={share.subscriptionUsage}
+                    className="border-t border-slate-200 pt-4"
+                  />
+                </ShareMetricDialog>
+              ) : (
+                <>
+                  <span className="block text-muted-foreground">
+                    {t("dashboard.usage")}
+                  </span>
+                  <strong
+                    className="tabular-nums"
+                    title={isUnlimited(tokenLimit) ? t("common.unlimited") : undefined}
+                  >
+                    {usageText}
+                  </strong>
+                </>
+              )}
               {usagePercent != null ? (
                 <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-100">
                   <div
@@ -451,31 +474,32 @@ export const ShareCard = React.memo(function ShareCard({
                 {formatLatencySeconds(averageLatency)}
               </strong>
             </div>
-            <div className="min-w-0">
-              <span className="block text-muted-foreground">
-                {t("dashboard.ttftTps")}
-              </span>
-              <strong
-                className="block tabular-nums font-medium text-foreground"
-                title={t("dashboard.ttftTpsHint", {
-                  ttftSamples: performance.ttftSampleCount,
-                  tpsSamples: performance.tpsSampleCount,
-                })}
-              >
-                {formatTtftTps(performance)}
-              </strong>
-            </div>
-          </div>
-          <div
-            className="flex min-w-0 items-baseline justify-between gap-2"
-            title={t("dashboard.shareThroughputHint")}
-          >
-            <span className="min-w-0 text-muted-foreground">
-              {t("dashboard.shareThroughput")}
-            </span>
-            <strong className="shrink-0 tabular-nums font-medium text-foreground">
-              {shareOutputThroughput(share, apps.length === 1 ? app : null)}
-            </strong>
+            <ShareMetricDialog
+              label={t("dashboard.ttftTps")}
+              value={formatTtftTps(performance)}
+              openLabel={t("dashboard.ttftTpsOpen")}
+              heading={`${t("dashboard.ttftTps")} · ${title}`}
+            >
+              <section className="grid min-w-0 gap-1.5">
+                <ShareMetricRow label="TTFT" value={formatLatencySeconds(performance.medianTtftMs)} />
+                <ShareMetricRow label="TPS" value={formatTps(performance.medianTps)} />
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("dashboard.ttftTpsHint", {
+                    ttftSamples: performance.ttftSampleCount,
+                    tpsSamples: performance.tpsSampleCount,
+                  })}
+                </p>
+              </section>
+              <section className="grid min-w-0 gap-1.5 border-t border-slate-200 pt-4">
+                <ShareMetricRow
+                  label={t("dashboard.shareThroughput")}
+                  value={shareOutputThroughput(share, apps.length === 1 ? app : null)}
+                />
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("dashboard.shareThroughputHint")}
+                </p>
+              </section>
+            </ShareMetricDialog>
           </div>
         </div>
         {rentalFooter ?? <ClientShareMarketEntryButton shareId={share.shareId} />}
