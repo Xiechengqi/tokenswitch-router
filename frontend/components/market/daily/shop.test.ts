@@ -1,0 +1,138 @@
+import "@/lib/heroui-test-stub";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { AuthProvider } from "@/components/auth/auth-provider";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { interpolate, messages } from "@/lib/i18n-all";
+import { HOUR, planName, WHOLE, type Item, type Policy, type Words } from "./model";
+import { Shop } from "./shop";
+import { mobileStats } from "./shop-summary";
+import { toolsFor } from "./tools";
+
+const policy: Policy = {
+  version: 1, salesEnabled: true, minDailyUsd: 15, maxBuyers: 10, maxParallel: 10,
+  outageMinutes: 10, outageFailures: 3, trialUsdMicros: 1_000_000, trialHours: 2,
+};
+const offer: Item = {
+  id: "example", shareName: "Sunny", appType: "codex", providerType: "codex_oauth", providerIdentity: null,
+  subscriptionLevel: "Pro", models: ["gpt-5.1"], fixedModel: null, allowSevenDays: true, trial: true,
+  totalDailyUsd: 200, availableDailyUsd: 125, soldParts: [75], minDailyUsd: 15, rateMilli: 22,
+  maxBuyers: 10, maxParallel: 10, whole: false, capacity: null, privateDays: 0, steady: true,
+  uptimeMilli: 980, uptimeDays: [1000, 990, 950, 960, 990, 990, 980], blockedReason: null, own: false, subscriptionId: null,
+  speed: { model: "gpt-5.1", firstMsP50: 100, successMilli: 1000, tokensPerSecP50: 30, samples: 42, slow: false },
+};
+const source = { custom: true, name: "Seller label", verification: null } as const;
+
+function row(over: Partial<Item> = {}, { open = false, tool = "" } = {}) {
+  const item = { ...offer, ...over };
+  const noop = () => {};
+  const shop = createElement(Shop, {
+    data: { policy, items: [item] }, loading: false, refresh: noop, tool, pickTool: noop, keepLinked: true,
+    linkedOffer: open ? item.id : undefined, whole: item.whole, wanted: item.whole ? WHOLE : 30,
+    want: noop, rentWhole: noop, buy: noop, tryOut: noop, openMine: noop,
+  });
+  const html = renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: shop }) }));
+  const listing = html.match(/<li\b[\s\S]*?<\/li>/)?.[0];
+  assert.ok(listing);
+  assert.ok(listing.includes(`aria-expanded="${open}"`));
+  assert.ok(listing.includes(`aria-controls="daily-${item.id}"`));
+  return listing;
+}
+
+test("the row keeps one warning with its count and a link opens all details", () => {
+  const now = Date.now();
+  const item: Partial<Item> = {
+    source, fixedModel: "gpt-5.1", webSearchPricePicos: "30000000000", steady: false, privateDays: 2,
+    speed: { ...offer.speed!, slow: true }, burnMilli: 2000,
+    usageComparison: { model: "gpt-5.1", hidden: null, inputHigh: true, outputHigh: false, ratio: 2 },
+    officialLimits: {
+      state: "tight", runsOutMs: null, observedMs: now,
+      windows: [{ name: "five_hour", usedMilli: 940, resetsAtMs: now + HOUR }],
+    },
+    maintenance: { startMs: now + HOUR, endMs: now + 2 * HOUR, reason: "upgrade" },
+    sellerRecord: { sellingDays: 10, deliveredDays: 8, renewals: null,
+      claims: { total: 1, sellerRefunds: 0, adminRefunds: 0, timeouts: 1, rejected: 0, medianResponseMs: null } },
+  };
+  const closed = row(item);
+  assert.match(closed, />Often down</);
+  assert.match(closed, />\+5</);
+  assert.match(closed, /5 more warnings in details/);
+  assert.doesNotMatch(closed, /Web search|One model|Seller label|Maintenance|official 5-hour|Used privately|refund in 90 days|of quota covers/);
+  const opened = row(item, { open: true });
+  assert.match(opened, /id="daily-example"/);
+  const details = opened.slice(opened.indexOf('id="daily-example"'));
+  for (const text of [
+    "Sunny", "Seller’s name: Seller label", "Web search", "One model", "GPT-5.1", "Often down",
+    "of quota covers", "official 5-hour limit", "Maintenance", "Used privately on 2 days",
+    "1 forced refund in 90 days", "Seller record", "Slower than peers", "Listed", "in practice",
+  ]) assert.ok(details.includes(text), text);
+  for (const { name } of toolsFor(offer).filter((one) => one.fits)) assert.ok(details.includes(name), name);
+  assert.match(row({ sellerRecord: item.sellerRecord }), />1 refund in 90 days</);
+  assert.doesNotMatch(row({ maintenance: { ...item.maintenance!, startMs: now + 73 * HOUR, endMs: now + 74 * HOUR } }), /Maintenance/);
+});
+
+test("tool icons have names, stop at three and disappear once a tool is picked", () => {
+  const tools = toolsFor(offer).filter((one) => one.fits);
+  const icons = (html: string) => tools.filter(({ name }) => html.includes(`aria-label="${name}"`));
+  const all = row();
+  assert.ok(tools.length > 3);
+  assert.deepEqual(icons(all), tools.slice(0, 3));
+  assert.ok(all.includes(`${tools.length} total`));
+  const selected = row({}, { tool: "codex" });
+  assert.deepEqual(icons(selected), []);
+  assert.ok(!selected.includes(`${tools.length} total`));
+  assert.match(row({}, { tool: "claude-code", open: true }), /Not for Claude Code/);
+});
+
+test("a seller cannot name a custom source as an official account", () => {
+  const custom = { ...offer, source, fixedModel: "gpt-5.1" };
+  assert.equal(planName(custom, (zh) => zh), "自定义来源 · GPT-5.1");
+  assert.match(row(custom), />Custom source · GPT-5\.1<\/strong>/);
+  assert.doesNotMatch(row(custom), /Seller label/);
+});
+
+test("daily, whole, own and subscribed offers keep their actions in keyboard order", () => {
+  const daily = row();
+  assert.match(daily, /\$19\.80/);
+  assert.match(daily, /7 days \$4\.62/);
+  assert.match(daily, />Details[\s\S]*>Try \$1<\/button>[\s\S]*>Buy<\/button>/);
+  const whole = row({ whole: true, minDailyUsd: WHOLE, totalDailyUsd: WHOLE, availableDailyUsd: WHOLE,
+    soldParts: [], trial: false, allowSevenDays: false, capacity: { dailyUsd: 85, observedMs: 0, usedMilli: 0, windowDays: 7 } });
+  assert.match(whole, /~\$85\/day/);
+  assert.match(whole, />Rent<\/button>/);
+  assert.doesNotMatch(whole, /Try \$|7 days \$|You take/);
+  const own = row({ own: true });
+  const subscribed = row({ subscriptionId: "mine" });
+  assert.match(own, />Yours</);
+  assert.match(subscribed, />Subscribed<\/button>/);
+  for (const html of [own, subscribed]) assert.doesNotMatch(html, />Buy<|Try \$|You take/);
+});
+
+test("unavailable rows keep the reason and the applicable action, with the same details", () => {
+  const limited = row({ availableDailyUsd: 20 }, { open: true });
+  assert.match(limited, /Only \$20 a day left/);
+  assert.match(limited, />Make it \$20 a day, \$13\.20<\/button>/);
+  assert.match(limited, /id="daily-example"[\s\S]*Request performance[\s\S]*Works in/);
+  assert.doesNotMatch(limited, />Buy<|Try \$|You take|What you get/);
+  assert.match(row({ blockedReason: "share_offline" }), /Offline right now/);
+  assert.match(row({ blockedReason: "not_for_you", access: { status: "apply" } }), /approves buyers first[\s\S]*Ask to buy/);
+  assert.match(row({ blockedReason: "not_for_you", access: { status: "requested", id: "req", revision: 1 } }), /Request sent[\s\S]*Withdraw request/);
+  assert.match(row({ blockedReason: "share_offline", subscriptionId: "mine" }), />Subscribed<\/button>/);
+});
+
+test("mobile stats join only available figures in both languages", () => {
+  for (const lang of ["zh-CN", "en"] as const) {
+    const zh = lang === "zh-CN";
+    const w: Words = (a, b) => zh ? a : b;
+    const stats = (over: Partial<Item>) => mobileStats({ ...offer, ...over }, w, (key, values) => interpolate(messages[lang][key], values));
+    const left = zh ? "剩 $125/天" : "$125/day left";
+    const first = zh ? "首字 0.1 秒" : "First token 0.1 s";
+    assert.equal(stats({}), `${left} · 98.0% · ${first}`);
+    assert.equal(stats({ uptimeMilli: null }), `${left} · ${first}`);
+    assert.equal(stats({ speed: null }), `${left} · 98.0%`);
+    assert.equal(stats({ whole: true, speed: null, uptimeMilli: 0 }), "0.0%");
+    assert.equal(stats({ whole: true, uptimeMilli: null, speed: null }), "");
+  }
+});

@@ -47,33 +47,41 @@ export function PriceParts({ parts }: { parts: string[] }) {
   ));
 }
 
-/** What a usage finding means for the buyer. Nothing without one. */
-export function BurnNote({ item, dailyUsd = 0, token, sorting }: {
+type BurnProps = {
   item: { burnMilli?: Burn; whole?: boolean; usageComparison?: UsageComparison | null };
   dailyUsd?: number;
   /** Paid by use, so there is no quota to compare with. */
   token?: boolean;
   /** Next to a price that is about to be paid. */
   sorting?: boolean;
-}) {
-  const { t } = useLocaleText();
+};
+
+/** The comparison row and the full note use the same quota and wording. */
+export function burnNoteText({ item, dailyUsd = 0, token }: BurnProps, t: ReturnType<typeof useLocaleText>["t"]) {
   const burn = item.burnMilli;
   if (burn == null) return null;
   const times = burnTimes(burn);
   const model = item.usageComparison ? modelName(item.usageComparison.model) : "";
   const amount = quotaCovers(dailyUsd, burn);
   const quota = "$" + dailyUsd.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  const text = token
+  return token
     ? t("market.usage.billed", { times })
     : item.whole
       ? t("market.usage.whole", { times, model })
       : amount
         ? t("market.usage.covers", { quota, amount, model })
         : t("market.usage.coversLittle", { quota, model });
+}
+
+/** What a usage finding means for the buyer. Nothing without one. */
+export function BurnNote(props: BurnProps) {
+  const { t } = useLocaleText();
+  const text = burnNoteText(props, t);
+  if (text === null) return null;
   return (
     <span className="col-span-full mt-1 block min-w-0 max-w-full basis-full rounded-md bg-amber-50 px-2 py-1 text-xs font-medium leading-5 tabular-nums text-amber-900 [overflow-wrap:anywhere]">
       {text}
-      {sorting ? <span className="block font-normal">{t("market.usage.sorting")}</span> : null}
+      {props.sorting ? <span className="block font-normal">{t("market.usage.sorting")}</span> : null}
     </span>
   );
 }

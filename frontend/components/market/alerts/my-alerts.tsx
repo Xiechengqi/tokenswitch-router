@@ -17,10 +17,12 @@ export function MyAlerts({
   market,
   alerts,
   names,
+  compact,
 }: {
   market: AlertMarket;
   alerts: ReturnType<typeof useMarketAlerts>;
   names?: AlertTextNames;
+  compact?: boolean;
 }) {
   const w = useWords();
   const [open, setOpen] = React.useState(false);
@@ -54,11 +56,15 @@ export function MyAlerts({
     }
   };
 
+  const label = w(`我的提醒 ${items.length}`, `My alerts ${items.length}`);
   return (
     <>
-      <Button size="sm" variant="outline" className="h-9" onPress={() => setOpen(true)}>
+      <Button size="sm" variant="outline" className={compact ? "h-9 shrink-0 max-lg:gap-1 max-lg:px-2" : "h-9"} onPress={() => setOpen(true)}>
         <Bell aria-hidden className="size-4" />
-        {w(`我的提醒 ${items.length}`, `My alerts ${items.length}`)}
+        {compact ? <>
+          <span className="max-lg:sr-only">{label}</span>
+          <span aria-hidden className="text-xs tabular-nums lg:hidden">{items.length}</span>
+        </> : label}
       </Button>
       <Modal.Backdrop isOpen={open} onOpenChange={setOpen}>
         <Modal.Container placement="center">
