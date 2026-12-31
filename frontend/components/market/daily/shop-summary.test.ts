@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { SellerRecord, Words } from "./model";
+import { shopReminder } from "./shop-summary";
+
+const zh: Words = (text) => text;
+const en: Words = (_, text) => text;
+const sellerRecord: SellerRecord = {
+  sellingDays: 60, deliveredDays: 50, renewals: null,
+  claims: { total: 4, sellerRefunds: 1, adminRefunds: 1, timeouts: 1, rejected: 1, medianResponseMs: null },
+};
+const offer = { steady: true, privateDays: 0, sellerRecord };
+
+test("an incompatible tool comes before all six other warnings on a shared offer", () => {
+  const all = { ...offer, steady: false, privateDays: 3 };
+  const notes = { incompatibleTool: "Claude Code", burn: "用量偏高", limit: "官方限额", maintenance: "维护" };
+  assert.deepEqual(shopReminder(all, zh, notes), { text: "用不了 Claude Code", more: 6 });
+  assert.deepEqual(shopReminder(all, en, notes), { text: "Not for Claude Code", more: 6 });
+  assert.deepEqual(shopReminder({ ...offer, sellerRecord: undefined }, en, { incompatibleTool: "Codex" }), {
+    text: "Not for Codex", more: 0,
+  });
+});
+
+test("the first shop warning wins and counts only the remaining visible warnings", () => {
+  const all = { ...offer, privateDays: 3 };
+  const notes = { burn: "用量偏高", limit: "官方限额", maintenance: "维护" };
+  assert.deepEqual(shopReminder({ ...all, steady: false }, zh, notes), { text: "常中断", more: 5 });
+  assert.deepEqual(shopReminder(all, zh, notes), { text: notes.burn, more: 4 });
+  assert.deepEqual(shopReminder(all, zh, { ...notes, burn: null }), { text: notes.limit, more: 3 });
+  assert.deepEqual(shopReminder(all, zh, { maintenance: notes.maintenance }), { text: "维护", more: 2 });
+  assert.deepEqual(shopReminder(all, zh, {}), { text: "近 90 天私用 3 次", more: 1 });
+});
+
+test("only forced and timed-out refunds count, with no reminder for private or clean claims", () => {
+  assert.deepEqual(shopReminder(offer, zh, {}), { text: "近 90 天退款 2 次", more: 0 });
+  assert.deepEqual(shopReminder(offer, en, {}), { text: "2 refunds in 90 days", more: 0 });
+  const claims = { total: 1, sellerRefunds: 0, adminRefunds: 1, timeouts: 0, rejected: 0, medianResponseMs: null };
+  const withClaims = (claims: SellerRecord["claims"]) => ({ ...offer, sellerRecord: { ...sellerRecord, claims } });
+  assert.deepEqual(shopReminder(withClaims(claims), en, {}), { text: "1 refund in 90 days", more: 0 });
+  assert.equal(shopReminder(withClaims({ ...claims, adminRefunds: 0, sellerRefunds: 1 }), en, {}), null);
+  assert.equal(shopReminder(withClaims({ pending: true }), zh, {}), null);
+  assert.equal(shopReminder({ ...offer, sellerRecord: undefined }, zh, { burn: null, maintenance: null }), null);
+});

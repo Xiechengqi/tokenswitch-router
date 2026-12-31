@@ -3,6 +3,8 @@ use super::*;
 #[derive(Deserialize)]
 struct PreferenceGroup {
     bell: bool,
+    #[serde(default, rename = "keepBell")]
+    keep_bell: Vec<String>,
     kinds: Vec<String>,
 }
 
@@ -34,7 +36,7 @@ fn groups_cover_each_switch_once_and_identify_every_opt_out_that_skips_the_bell(
     let mut skips_bell: Vec<_> = groups
         .iter()
         .filter(|g| !g.bell)
-        .flat_map(|g| &g.kinds)
+        .flat_map(|g| g.kinds.iter().filter(|k| !g.keep_bell.contains(k)))
         .map(String::as_str)
         .collect();
     skips_bell.sort_unstable();
@@ -64,8 +66,7 @@ fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
     let mut expected = Vec::new();
     for event in preference_groups()
         .into_iter()
-        .filter(|g| g.bell)
-        .flat_map(|g| g.kinds)
+        .flat_map(|g| if g.bell { g.kinds } else { g.keep_bell })
     {
         conn.execute(
             "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
@@ -91,7 +92,8 @@ fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
         );
         expected.push(event);
     }
-    assert_eq!(expected.len(), 35);
+    assert_eq!(expected.len(), 36);
+    assert!(expected.iter().any(|kind| kind == "share_account_failed"));
     let mut actual: Vec<_> = feed_tx(&conn, "user", None)
         .unwrap()
         .items
@@ -108,6 +110,7 @@ fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
     assert_eq!(
         IN_APP_ONLY,
         [
+            "share_account_ok",
             "share_daily_started",
             "share_daily_sold",
             "topup_closed_unpaid",
@@ -241,7 +244,14 @@ fn optional_updates_stay_in_the_bell_and_mandatory_updates_ignore_opt_out() {
         .filter(|p| p["inAppOnly"] == true)
         .map(|p| p["eventKind"].as_str().unwrap())
         .collect();
-    assert_eq!(only, ["share_daily_started", "share_daily_sold"]);
+    assert_eq!(
+        only,
+        [
+            "share_daily_started",
+            "share_daily_sold",
+            "share_account_ok"
+        ]
+    );
 }
 
 #[test]

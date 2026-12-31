@@ -1536,7 +1536,15 @@ fn load_events(
             let transition: String = r.get(2)?;
             let kind: String = r.get(5)?;
             let title: String = r.get(9)?;
-            let facts = serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default();
+            let facts: serde_json::Value = serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default();
+            let mut details = serde_json::json!({
+                "transitionId": r.get::<_, String>(0)?, "incidentId": r.get::<_, String>(1)?,
+                "transition": transition, "entityKind": r.get::<_, String>(7)?,
+                "entityId": r.get::<_, Option<String>>(8)?
+            });
+            if kind == crate::client_clock::KIND && facts["reason"] == "watch_removed" {
+                details["reason"] = "watch_removed".into();
+            }
             Ok(MetricEvent {
                 id: None,
                 timestamp: r.get(3)?,
@@ -1544,11 +1552,7 @@ fn load_events(
                 copy: Some(crate::notification_compose::alert_copy(&kind, &title, &transition, &facts)),
                 kind,
                 message: r.get(6)?,
-                details: serde_json::json!({
-                    "transitionId": r.get::<_, String>(0)?, "incidentId": r.get::<_, String>(1)?,
-                    "transition": transition, "entityKind": r.get::<_, String>(7)?,
-                    "entityId": r.get::<_, Option<String>>(8)?
-                }),
+                details,
             })
         }).map_err(metrics_error)?;
         return collect_rows(rows, "alert transitions");
@@ -3204,6 +3208,19 @@ mod tests {
                 .iter()
                 .all(|p| p.online.is_none())
         );
+    }
+
+    #[test]
+    fn client_removal_event_carries_the_closure_reason_without_private_details() {
+        let conn = test_connection();
+        conn.execute_batch(r#"CREATE TABLE alert_incidents(id TEXT,kind TEXT,entity_kind TEXT,entity_id TEXT,title TEXT);
+            CREATE TABLE alert_transitions(id TEXT,incident_id TEXT,transition TEXT,severity TEXT,message TEXT,occurred_at INTEGER,details_json TEXT);
+            INSERT INTO alert_incidents VALUES('a','client_entry_failing','client','one','Client');
+            INSERT INTO alert_transitions VALUES('1','a','resolved','warning','closed',901,'{"reason":"watch_removed","name":"alpha","error":"private"}');"#).unwrap();
+        let row = load_events(&conn, 1, false).unwrap().remove(0);
+        assert_eq!(row.details["reason"], "watch_removed");
+        assert!(row.details.get("error").is_none());
+        assert!(row.copy.unwrap().summary_zh.contains("不再跟踪"));
     }
 
     #[test]

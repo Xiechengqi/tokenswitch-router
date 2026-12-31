@@ -8,7 +8,7 @@ import * as React from "react";
 import { ClientConsoleIframe } from "@/components/dashboard/client-console/client-console-iframe";
 import { ClientConsoleTrafficLights } from "@/components/dashboard/client-console/client-console-traffic-lights";
 import {
-  CONSOLE_DOCK_RESERVED_HEIGHT,
+  CONSOLE_DOCK_HEIGHT,
   type ConsoleWindow,
   consoleWindowKindLabelKey,
   type NormalRect,
@@ -78,7 +78,7 @@ export function ClientConsoleWindowLayer() {
     refreshConsole,
     updateConsoleRect,
   } = useClientConsole();
-  const dockOffset = dockVisible ? CONSOLE_DOCK_RESERVED_HEIGHT + 12 : 0;
+  const dockOffset = dockVisible ? CONSOLE_DOCK_HEIGHT + 12 : 0;
   const mountedWindows = windows.filter((window) => window.activated);
   const ordered = [...mountedWindows].sort(
     (a, b) => Number(!!a.pinned) - Number(!!b.pinned) || a.zIndex - b.zIndex,

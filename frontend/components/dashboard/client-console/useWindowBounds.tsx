@@ -3,11 +3,14 @@ export type Rect = { x: number; y: number; width: number; height: number };
 export function workArea(reserve = 0): Rect {
   const v = window.visualViewport;
   const height = v?.height || window.innerHeight;
+  // Re-read the same inset as the dock on resize, even before the lazy dock mounts.
+  const main = reserve ? document.getElementById("main-content") : null;
+  const inset = main ? parseFloat(getComputedStyle(main).getPropertyValue("--console-dock-inset")) || 0 : 0;
   return {
     x: (v?.offsetLeft || 0) + 8,
     y: (v?.offsetTop || 0) + 8,
     width: Math.max(1, (v?.width || window.innerWidth) - 16),
-    height: Math.max(1, height - 16 - (height >= 440 ? reserve : 0)),
+    height: Math.max(1, height - 16 - (height >= 440 ? reserve + inset : 0)),
   };
 }
 export function center(area: Rect) {

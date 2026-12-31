@@ -89,7 +89,7 @@ function MyCards({
     <section
       ref={ref}
       aria-labelledby="voucher-mine-cards"
-      className="grid scroll-mt-4 gap-3"
+      className="grid app-scroll-target gap-3"
     >
       <VoucherCardGrid
         mode="mine"

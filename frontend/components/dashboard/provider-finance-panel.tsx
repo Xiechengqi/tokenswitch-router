@@ -135,7 +135,7 @@ export function ProviderFinancePanel() {
   const money = (value: string) => <span className="tabular-nums" title={exact(value)}>{money2(value)}</span>;
   const linkClass = "inline-flex h-9 items-center rounded-lg px-2 text-sm font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
 
-  return <section id="income" className="grid min-w-0 scroll-mt-6 gap-4 rounded-xl border border-border bg-card p-4 sm:p-6" aria-label={t("marketProviderFinance.title")}>
+  return <section id="income" className="grid min-w-0 gap-4 rounded-xl border border-border bg-card p-4 sm:p-6" aria-label={t("marketProviderFinance.title")}>
     <header className="flex min-w-0 flex-wrap items-center justify-between gap-2">
       <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("marketProviderFinance.title")}</h3>
       <Link href="/account/wallet/" className={linkClass}>{t("earningSettlement.wallet")}</Link>

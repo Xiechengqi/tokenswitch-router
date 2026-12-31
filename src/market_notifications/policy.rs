@@ -43,6 +43,9 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "share_account_failed" {
+        return Ok(share_account::current_tx(conn, item, time)?.is_some());
+    }
     if item.event_kind == "owner_alert" {
         return Ok(!owner_alert::current_tx(conn, item, time)?.is_empty());
     }

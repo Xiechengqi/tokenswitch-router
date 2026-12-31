@@ -53,7 +53,7 @@ export function AccountShell({ children }: { children: React.ReactNode }) {
     <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 pb-12 pt-2 md:grid-cols-[13rem_minmax(0,1fr)] md:gap-8">
       <nav
         aria-label={t("account.nav.sections")}
-        className="min-w-0 md:sticky md:top-4 md:self-start"
+        className="min-w-0 md:sticky md:top-[var(--app-header-h,0px)] md:self-start"
       >
         <div className="flex gap-1 overflow-x-auto rounded-lg bg-slate-100/90 p-1 ring-1 ring-inset ring-slate-200/80 md:grid md:grid-cols-1 md:overflow-visible">
           {NAV_ITEMS.map((item, index) => {

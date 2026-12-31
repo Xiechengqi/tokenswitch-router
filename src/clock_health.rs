@@ -209,9 +209,7 @@ pub struct ClockHealthService {
     ingress_future_total: AtomicU64,
     ingress_contract_error_total: AtomicU64,
     started_at: Instant,
-    ingress_expired_last_warn: AtomicU64,
-    ingress_future_last_warn: AtomicU64,
-    ingress_contract_last_warn: AtomicU64,
+    ingress_warnings: IngressWarnings,
 }
 
 impl ClockHealthService {
@@ -235,9 +233,7 @@ impl ClockHealthService {
             ingress_future_total: AtomicU64::new(0),
             ingress_contract_error_total: AtomicU64::new(0),
             started_at: Instant::now(),
-            ingress_expired_last_warn: AtomicU64::new(0),
-            ingress_future_last_warn: AtomicU64::new(0),
-            ingress_contract_last_warn: AtomicU64::new(0),
+            ingress_warnings: IngressWarnings::default(),
         }))
     }
 
@@ -268,23 +264,15 @@ impl ClockHealthService {
         status
     }
 
-    pub fn record_ingress_rejection(&self, reason: &str) -> bool {
-        let last_warn = match reason {
-            "expired" => {
-                self.ingress_expired_total.fetch_add(1, Ordering::Relaxed);
-                &self.ingress_expired_last_warn
-            }
-            "future_timestamp" => {
-                self.ingress_future_total.fetch_add(1, Ordering::Relaxed);
-                &self.ingress_future_last_warn
-            }
-            _ => {
-                self.ingress_contract_error_total
-                    .fetch_add(1, Ordering::Relaxed);
-                &self.ingress_contract_last_warn
-            }
+    pub fn record_ingress_rejection(&self, id: &str, reason: &str) -> bool {
+        let counter = match reason {
+            "expired" => &self.ingress_expired_total,
+            "future_timestamp" => &self.ingress_future_total,
+            _ => &self.ingress_contract_error_total,
         };
-        should_emit_rate_limited(last_warn, self.started_at.elapsed())
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.ingress_warnings
+            .emit(id, reason, self.started_at.elapsed())
     }
 
     async fn probe(&self) -> ProbeAssessment {
@@ -349,6 +337,28 @@ impl ClockHealthService {
         };
         *self.last_probe_instant.write().await = Some(Instant::now());
         conditions
+    }
+}
+
+#[derive(Default)]
+struct IngressWarnings(std::sync::Mutex<std::collections::HashMap<(String, String), AtomicU64>>);
+
+impl IngressWarnings {
+    fn emit(&self, id: &str, reason: &str, elapsed: Duration) -> bool {
+        let Ok(mut warnings) = self.0.try_lock() else {
+            return false;
+        };
+        let key = (id.to_owned(), reason.to_owned());
+        if warnings.len() >= crate::client_clock::LIMIT
+            && !warnings.contains_key(&key)
+            && let Some(oldest) = warnings
+                .iter()
+                .min_by_key(|(_, t)| t.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone())
+        {
+            warnings.remove(&oldest);
+        }
+        should_emit_rate_limited(warnings.entry(key).or_default(), elapsed)
     }
 }
 
@@ -928,6 +938,23 @@ mod tests {
                 .any(|i| i.fingerprint == SKEW && i.last_seen_at == 360)
         );
         assert_eq!(store.pending_in_app_events().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rejection_warnings_are_independent_per_installation_and_reason() {
+        let warnings = IngressWarnings::default();
+        let emit = |id, reason, s| warnings.emit(id, reason, Duration::from_secs(s));
+        assert!(emit("a", "expired", 0));
+        assert!(emit("b", "expired", 0));
+        assert!(emit("a", "future_timestamp", 0));
+        assert!(emit("a", "invalid_signature", 0));
+        assert!(emit("a", "replay", 0));
+        assert!(!emit("b", "expired", 59));
+        assert!(emit("b", "expired", 60));
+        for n in 0..crate::client_clock::LIMIT {
+            assert!(warnings.emit(&n.to_string(), "expired", Duration::from_secs(61)));
+        }
+        assert_eq!(warnings.0.lock().unwrap().len(), crate::client_clock::LIMIT);
     }
 
     #[test]

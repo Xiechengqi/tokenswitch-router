@@ -10,16 +10,19 @@ export function groupPreferences(items: Preference[]) {
     else if (item.mandatory) mandatory.push(item);
     else optional.set(item.eventKind, item);
   }
-  const groups = definitions.map(({ id, bell, kinds }) => {
+  const groups = definitions.map(({ id, bell, kinds, keepBell, inAppOnly: lockedKinds }) => {
     const entries = kinds.flatMap((kind) => {
       const item = optional.get(kind);
       optional.delete(kind);
       return item ? [item] : [];
     });
-    return { id, bell, items: entries };
+    const locked = inAppOnly.filter((item) => lockedKinds?.includes(item.eventKind));
+    const mixed = entries.some((item) => keepBell?.includes(item.eventKind));
+    return { id, bell, items: entries, locked, mixed };
   }).filter((group) => group.items.length);
-  if (optional.size) groups.push({ id: "other", bell: true, items: [...optional.values()] });
-  return { groups, always: [...mandatory, ...inAppOnly] };
+  if (optional.size) groups.push({ id: "other", bell: true, items: [...optional.values()], locked: [], mixed: false });
+  const ungrouped = inAppOnly.filter((item) => !groups.some(({ locked }) => locked.includes(item)));
+  return { groups, always: [...mandatory, ...ungrouped] };
 }
 
 export function groupState(items: Preference[]) {

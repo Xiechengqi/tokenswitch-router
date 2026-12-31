@@ -166,7 +166,7 @@ const ONLINE_WINDOW_MINUTES: usize = 24 * 60;
 const HEALTH_TIMELINE_BUCKETS: usize = 48;
 const HEALTH_TIMELINE_BUCKET_SECS: i64 = 30 * 60;
 const INSTALLATION_ONLINE_DAY_RETENTION_DAYS: i64 = 400;
-const SIGNED_REQUEST_MAX_SKEW_MS: i64 = 60_000;
+pub(crate) const SIGNED_REQUEST_MAX_SKEW_MS: i64 = 60_000;
 const SHARE_PRUNE_MAX_IDS: usize = 10_000;
 const SHARE_PRUNE_MAX_ID_BYTES: usize = 512;
 const NONCE_RETENTION_SECS: i64 = 10 * 60;
@@ -1064,6 +1064,7 @@ fn build_dashboard_country_aggregation(
 pub struct AppStore {
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
+    pub(crate) client_clock: Arc<crate::client_clock::ClientClock>,
     pub(crate) tunnel_gets: Arc<TunnelGets>,
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
@@ -1964,6 +1965,7 @@ impl AppStore {
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            client_clock: Default::default(),
             tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
@@ -2256,6 +2258,7 @@ impl AppStore {
             route_breakers: Arc::new(crate::route_breaker::RouteBreakerRegistry::new()),
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
+            client_clock: Default::default(),
             tunnel_gets: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
@@ -4417,7 +4420,8 @@ impl AppStore {
                         COALESCE(ns.presence_state, 'unknown'),
                         COALESCE(ns.monitoring_enabled, 0), i.platform, i.app_version,
                         i.country_code, ns.last_heartbeat_at, ns.offline_since,
-                        ns.last_recovered_at, COALESCE(ns.offline_episode, 0)
+                        ns.last_recovered_at, COALESCE(ns.offline_episode, 0),
+                        COALESCE(ict.enabled = 1 AND ict.subdomain != '', 0)
                  FROM installations i
                  LEFT JOIN installation_notification_state ns
                    ON ns.installation_id = i.id
@@ -4441,6 +4445,7 @@ impl AppStore {
                         .transpose()
                 };
                 Ok(crate::metrics::models::ClientMetricsItem {
+                    entry_enabled: row.get::<_, i64>(11)? != 0,
                     installation_id: row.get(0)?,
                     client_label: row.get(1)?,
                     status: row.get(2)?,
@@ -4452,6 +4457,7 @@ impl AppStore {
                     offline_since: parse_optional_timestamp(8)?,
                     last_recovered_at: parse_optional_timestamp(9)?,
                     offline_episode: row.get::<_, i64>(10)?.max(0) as u64,
+                    ..Default::default()
                 })
             })
             .map_err(|error| {
@@ -11252,6 +11258,11 @@ impl AppStore {
             let installation = get_installation(&conn, &input.installation_id)?
                 .ok_or_else(|| AppError::Unauthorized("installation not found".into()))?;
             verify_issue_lease_request(&conn, &installation.public_key, &input, now)?;
+            self.client_clock.record_tunnel(
+                &input.installation_id,
+                input.timestamp_ms,
+                now.timestamp_millis(),
+            );
             let should_refresh_geo =
                 should_refresh_installation_geo(&installation, metadata.ip.as_deref());
             touch_installation_activity(&conn, &input.installation_id, &metadata, now)?;
@@ -11694,6 +11705,11 @@ impl AppStore {
                     &input.nonce,
                     &input.signature,
                 )?;
+                self.client_clock.record_tunnel(
+                    &input.installation_id,
+                    input.timestamp_ms,
+                    now.timestamp_millis(),
+                );
                 let lease = conn
                     .query_row(
                         "SELECT subdomain, tunnel_type, used_at, state
@@ -11834,6 +11850,7 @@ impl AppStore {
         probe_http: &reqwest::Client,
         input: TunnelActivateRequest,
     ) -> Result<TunnelStateResponse, AppError> {
+        let now = Utc::now();
         ensure_tunnel_protocol_epoch(&input.activation.protocol_epoch)?;
         ensure_tunnel_router_id(config, &input.activation.router_id)?;
         let route_id = validate_tunnel_route_id(&input.activation.route_id)?;
@@ -11851,6 +11868,11 @@ impl AppStore {
                 &input.nonce,
                 &input.signature,
             )?;
+            self.client_clock.record_tunnel(
+                &input.installation_id,
+                input.timestamp_ms,
+                now.timestamp_millis(),
+            );
             let (lease_state, subdomain) = conn
                 .query_row(
                     "SELECT state, subdomain FROM leases
@@ -22822,7 +22844,10 @@ fn setup_login_methods(snapshot: &serde_json::Value) -> Option<crate::models::Se
     serde_json::from_value(snapshot.get("loginMethods")?.clone()).ok()
 }
 
-fn notification_client_url(dashboard_url: &str, subdomain: Option<&str>) -> Option<String> {
+pub(crate) fn notification_client_url(
+    dashboard_url: &str,
+    subdomain: Option<&str>,
+) -> Option<String> {
     let subdomain = subdomain.map(str::trim).filter(|value| !value.is_empty())?;
     let url = url::Url::parse(dashboard_url).ok()?;
     let host = url.host_str()?;

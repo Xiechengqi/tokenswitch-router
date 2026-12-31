@@ -1682,6 +1682,10 @@ async fn upgrade_installation(
                 .map_err(|error| {
                     AppError::Internal(format!("client upgrade request failed: {error}"))
                 })?;
+            state
+                .store
+                .client_clock
+                .observe_response(&installation_id, &response);
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
@@ -1963,6 +1967,10 @@ async fn reconcile_installation_upgrade_status_from_client(
         .map_err(|error| {
             AppError::ServiceUnavailable(format!("client upgrade status request failed: {error}"))
         })?;
+    state
+        .store
+        .client_clock
+        .observe_response(installation_id, &response);
     let status = response.status();
     let body = read_bounded_upgrade_status_body(response).await?;
     if !status.is_success() {
@@ -2070,7 +2078,7 @@ async fn client_upgrade_target(
             method: method.to_string(),
             path_and_query: path_and_query.to_string(),
             body_sha256: crate::ingress_context::body_sha256_hex(body),
-            issued_at_ms: chrono::Utc::now().timestamp_millis(),
+            issued_at_ms: state.store.client_clock.issued_at_ms(installation_id),
         },
         &control_secret,
     )
