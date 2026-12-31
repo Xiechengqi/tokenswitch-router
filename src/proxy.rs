@@ -12893,6 +12893,7 @@ pub(crate) mod tests {
                 ),
             ),
             dashboard_cache: Arc::new(crate::server_state::DashboardSnapshotCache::new()),
+            board_history: Arc::default(),
         }
     }
 

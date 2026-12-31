@@ -532,7 +532,15 @@ async fn only_the_share_owner_and_router_admins_get_the_figures() {
         (None, false, 0),
     ] {
         let page = store
-            .dashboard_snapshot_for_viewer(&config, &geo, &proxy, email, None, admin)
+            .dashboard_snapshot_for_viewer(
+                &config,
+                &geo,
+                &proxy,
+                email,
+                None,
+                admin,
+                &crate::store::BoardHistoryCache::default(),
+            )
             .await
             .unwrap();
         let share = page.shares.iter().find(|s| s.share_id == SHARE).unwrap();

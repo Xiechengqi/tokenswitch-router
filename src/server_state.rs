@@ -1,11 +1,12 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use resend_rs::Resend;
 use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::time::Instant as CacheInstant;
 
 use crate::abuse::{AbuseTracker, ShareAbuseTracker};
 use crate::admin::settings::SettingsRuntimeSnapshot;
@@ -15,6 +16,7 @@ use crate::client_logs::ClientLogAccessLimiter;
 use crate::clock_health::ClockHealthService;
 use crate::config::Config;
 use crate::dynamic_settings::DynamicSettings;
+use crate::error::AppError;
 use crate::ip_blacklist_stats::IpBlacklistStats;
 use crate::metrics::MetricsRegistry;
 use crate::models::{ResendUsageResponse, ShareEditAvailableEvent};
@@ -93,82 +95,118 @@ pub struct ServerState {
     /// Short-lived `/v1/dashboard` snapshots. A user write bumps the generation
     /// and drops every viewer's copy so the next poll rebuilds.
     pub dashboard_cache: Arc<DashboardSnapshotCache>,
+    pub(crate) board_history: Arc<crate::store::BoardHistoryCache>,
 }
 
-/// One process-local dashboard snapshot, reused for two seconds.
+#[derive(Default)]
 pub struct DashboardSnapshotCache {
-    generation: AtomicU64,
-    inner: StdMutex<Option<DashboardSnapshotCacheEntry>>,
+    inner: StdMutex<DashboardSnapshots>,
+}
+
+#[derive(Default)]
+struct DashboardSnapshots {
+    generation: u64,
+    entries: VecDeque<DashboardSnapshotCacheEntry>,
+    builders: HashMap<String, Weak<Mutex<()>>>,
 }
 
 struct DashboardSnapshotCacheEntry {
-    generation: u64,
     viewer_key: String,
-    stored_at: Instant,
-    /// Canonical JSON of the response. `generatedAt` stays as first built.
-    body: Vec<u8>,
+    expires_at: CacheInstant,
+    body: Bytes,
     etag: String,
 }
 
 impl DashboardSnapshotCache {
     pub fn new() -> Self {
-        Self {
-            generation: AtomicU64::new(0),
-            inner: StdMutex::new(None),
-        }
+        Self::default()
+    }
+
+    fn inner(&self) -> MutexGuard<'_, DashboardSnapshots> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.inner().generation
     }
 
-    /// Drop every cached snapshot. Returns the generation writers must observe.
     pub fn invalidate(&self) -> u64 {
-        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
-        }
-        next
+        let mut inner = self.inner();
+        inner.generation += 1;
+        inner.entries.clear();
+        inner.generation
     }
 
-    pub fn get(&self, viewer_key: &str, max_age: Duration) -> Option<(Vec<u8>, String)> {
-        let guard = self.inner.lock().ok()?;
-        let entry = guard.as_ref()?;
-        if entry.generation != self.generation()
-            || entry.viewer_key != viewer_key
-            || entry.stored_at.elapsed() > max_age
-        {
-            return None;
-        }
+    pub fn get(&self, viewer_key: &str) -> Option<(Bytes, String)> {
+        let inner = self.inner();
+        let now = CacheInstant::now();
+        let entry = inner
+            .entries
+            .iter()
+            .find(|entry| entry.viewer_key == viewer_key && entry.expires_at > now)?;
         Some((entry.body.clone(), entry.etag.clone()))
     }
 
-    /// Store only when `generation` is still current, so a slow snapshot cannot
-    /// cover a write that already cleared the cache.
+    /// A snapshot started before a write must not repopulate the cache.
     pub fn insert_if_current(
         &self,
         generation: u64,
         viewer_key: String,
-        body: Vec<u8>,
+        body: Bytes,
         etag: String,
     ) -> bool {
-        if generation != self.generation() {
+        let mut inner = self.inner();
+        if generation != inner.generation {
             return false;
         }
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if generation != self.generation() {
-            return false;
+        let now = CacheInstant::now();
+        // TTL starts at completion, so it must be shorter than the page's 5-second poll interval.
+        let ttl = Duration::from_secs(if viewer_key == "anonymous" { 4 } else { 2 });
+        inner
+            .entries
+            .retain(|entry| entry.expires_at > now && entry.viewer_key != viewer_key);
+        if inner.entries.len() >= 16 {
+            inner.entries.pop_front();
         }
-        *guard = Some(DashboardSnapshotCacheEntry {
-            generation,
+        inner.entries.push_back(DashboardSnapshotCacheEntry {
             viewer_key,
-            stored_at: Instant::now(),
+            expires_at: now + ttl,
             body,
             etag,
         });
         true
+    }
+
+    pub(crate) async fn get_or_build(
+        &self,
+        viewer_key: String,
+        build: impl Future<Output = Result<(Bytes, String), AppError>>,
+    ) -> Result<(Bytes, String), AppError> {
+        if let Some(hit) = self.get(&viewer_key) {
+            return Ok(hit);
+        }
+        // Only builders and their waiters keep a viewer's lock alive.
+        let lock = {
+            let mut inner = self.inner();
+            inner.builders.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = inner.builders.get(&viewer_key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                inner
+                    .builders
+                    .insert(viewer_key.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _builder = lock.lock().await;
+        if let Some(hit) = self.get(&viewer_key) {
+            return Ok(hit);
+        }
+        let generation = self.generation();
+        let (body, etag) = build.await?;
+        self.insert_if_current(generation, viewer_key, body.clone(), etag.clone());
+        Ok((body, etag))
     }
 }
 

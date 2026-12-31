@@ -2368,8 +2368,6 @@ async fn tunnel_state(
     ))
 }
 
-const DASHBOARD_CACHE_TTL: Duration = Duration::from_secs(2);
-
 async fn recover_client_identity(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -2391,24 +2389,29 @@ async fn dashboard(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let session = resolve_router_session(&state, &headers).await?;
-    let viewer_email = session.as_ref().map(|a| a.email.clone());
     if headers.contains_key(header::AUTHORIZATION)
         || extract_router_access_cookie(&headers, state.config.use_localhost).is_some()
     {
-        require_dashboard_session_email(viewer_email.clone())?;
+        require_dashboard_session_email(session.as_ref().map(|a| a.email.clone()))?;
     }
     let viewer_key = dashboard_viewer_cache_key(session.as_ref());
-    if let Some((body, etag)) = state.dashboard_cache.get(&viewer_key, DASHBOARD_CACHE_TTL) {
-        return Ok(dashboard_cached_response(&headers, body, etag));
-    }
-    let generation = state.dashboard_cache.generation();
+    let (body, etag) = state
+        .dashboard_cache
+        .get_or_build(viewer_key, build_dashboard(&state, session.as_ref()))
+        .await?;
+    Ok(dashboard_cached_response(&headers, body, etag))
+}
+
+async fn build_dashboard(
+    state: &ServerState,
+    session: Option<&AuthSession>,
+) -> Result<(Bytes, String), AppError> {
+    let viewer_email = session.map(|a| a.email.as_str());
     let mut runtime_config = state.config.clone();
     let viewer_is_admin = {
         let dynamic = state.dynamic.read().await;
         runtime_config.client_notifications = dynamic.client_notifications.clone();
-        viewer_email
-            .as_deref()
-            .is_some_and(|email| dynamic.is_admin(email))
+        viewer_email.is_some_and(|email| dynamic.is_admin(email))
     };
     let mut response = state
         .store
@@ -2416,9 +2419,10 @@ async fn dashboard(
             &runtime_config,
             &state.server_geo,
             &state.proxy,
-            viewer_email.as_deref(),
-            session.as_ref(),
+            viewer_email,
+            session,
             viewer_is_admin,
+            &state.board_history,
         )
         .await?;
     let snapshot = state.recent_traffic.snapshot().await;
@@ -2427,12 +2431,8 @@ async fn dashboard(
         .list_dashboard_ticker_request_logs(DASHBOARD_REQUEST_TICKER_LIMIT)
         .await?;
     populate_visible_ticker(&mut response, snapshot, global_ticker_logs);
-    apply_dashboard_request_log_visibility(&mut response, viewer_is_admin, viewer_email.as_deref());
-    let (body, etag) = dashboard_body_and_etag(&response)?;
-    state
-        .dashboard_cache
-        .insert_if_current(generation, viewer_key, body.clone(), etag.clone());
-    Ok(dashboard_cached_response(&headers, body, etag))
+    apply_dashboard_request_log_visibility(&mut response, viewer_is_admin, viewer_email);
+    dashboard_body_and_etag(&response)
 }
 
 /// The signed-in account's own latest AI requests for the map's "mine only"
@@ -2501,7 +2501,7 @@ fn dashboard_viewer_cache_key(session: Option<&AuthSession>) -> String {
 
 /// Strong ETag of the dashboard minus `generatedAt`. That timestamp changes on
 /// every build, and the three maps would otherwise hash in unstable key order.
-fn dashboard_body_and_etag(response: &DashboardResponse) -> Result<(Vec<u8>, String), AppError> {
+fn dashboard_body_and_etag(response: &DashboardResponse) -> Result<(Bytes, String), AppError> {
     let mut value = serde_json::to_value(response).map_err(|error| {
         AppError::Internal(format!("encode dashboard response failed: {error}"))
     })?;
@@ -2520,7 +2520,7 @@ fn dashboard_body_and_etag(response: &DashboardResponse) -> Result<(Vec<u8>, Str
     let body = serde_json::to_vec(&fingerprint).map_err(|error| {
         AppError::Internal(format!("encode dashboard response failed: {error}"))
     })?;
-    Ok((body, etag))
+    Ok((body.into(), etag))
 }
 
 fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
@@ -2540,7 +2540,7 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn dashboard_cached_response(headers: &HeaderMap, body: Vec<u8>, etag: String) -> Response {
+fn dashboard_cached_response(headers: &HeaderMap, body: Bytes, etag: String) -> Response {
     let not_modified = crate::share_market::if_none_match_matches(headers, &etag);
     let mut response = if not_modified {
         StatusCode::NOT_MODIFIED.into_response()
@@ -5584,7 +5584,7 @@ mod tests {
         );
     }
 
-    fn dashboard_etag_from_value(value: &serde_json::Value) -> (Vec<u8>, String) {
+    fn dashboard_etag_from_value(value: &serde_json::Value) -> (Bytes, String) {
         let mut value = value.clone();
         let fingerprint = canonical_json(&value);
         if let Some(object) = value.as_object_mut() {
@@ -5594,7 +5594,7 @@ mod tests {
             "\"{}\"",
             sha256_hex(&serde_json::to_vec(&canonical_json(&value)).unwrap())
         );
-        (serde_json::to_vec(&fingerprint).unwrap(), etag)
+        (serde_json::to_vec(&fingerprint).unwrap().into(), etag)
     }
 
     #[test]
@@ -5650,6 +5650,148 @@ mod tests {
         assert_ne!(device_key, dashboard_viewer_cache_key(Some(&actor)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_cache_keeps_viewers_separate_until_a_write_clears_all() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let mut actor = dev_auth_session();
+        let a = dashboard_viewer_cache_key(Some(&actor));
+        actor.user_id = "another-user".into();
+        actor.email = "another@example.com".into();
+        let b = dashboard_viewer_cache_key(Some(&actor));
+        assert_ne!(a, b);
+        let keys = [dashboard_viewer_cache_key(None), a, b];
+        for key in &keys {
+            cache
+                .get_or_build(key.clone(), async {
+                    Ok((Bytes::from(key.clone()), format!("etag-{key}")))
+                })
+                .await
+                .unwrap();
+        }
+        for key in &keys {
+            let (body, etag) = cache
+                .get_or_build(key.clone(), async { panic!("evicted viewer") })
+                .await
+                .unwrap();
+            assert_eq!(body, key.as_str());
+            assert_eq!(etag, format!("etag-{key}"));
+        }
+        cache.invalidate();
+        assert!(keys.iter().all(|key| cache.get(key).is_none()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_cache_expires_accounts_at_two_seconds_and_guests_at_four() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let guest = dashboard_viewer_cache_key(None);
+        let user = dashboard_viewer_cache_key(Some(&dev_auth_session()));
+        for key in [&guest, &user] {
+            cache.insert_if_current(cache.generation(), key.clone(), Bytes::new(), "tag".into());
+        }
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(cache.get(&user).is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(cache.get(&user).is_none());
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(cache.get(&guest).is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(cache.get(&guest).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_cache_rebuilds_guest_snapshot_4900_ms_after_completion() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let guest = dashboard_viewer_cache_key(None);
+        cache
+            .get_or_build(guest.clone(), async {
+                tokio::time::advance(Duration::from_millis(100)).await;
+                Ok((Bytes::from_static(b"first"), "one".into()))
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(4900)).await;
+        let (body, _) = cache
+            .get_or_build(guest, async {
+                Ok((Bytes::from_static(b"second"), "two".into()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(body, "second");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_cache_prunes_expired_before_evicting_the_oldest_of_sixteen() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let insert = |key: String| {
+            assert!(cache.insert_if_current(cache.generation(), key, Bytes::new(), "tag".into()));
+        };
+        insert(dashboard_viewer_cache_key(None));
+        insert("expired".into());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for i in 0..15 {
+            insert(format!("account-{i}"));
+        }
+        assert!(cache.get("anonymous").is_some());
+        insert("account-15".into());
+        assert!(cache.get("anonymous").is_none());
+        for i in 0..16 {
+            assert!(cache.get(&format!("account-{i}")).is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn six_dashboard_requests_share_one_build_and_body() {
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let calls = AtomicUsize::new(0);
+        let requests = (0..6).map(|_| {
+            cache.get_or_build("anonymous".into(), async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                Ok((Bytes::from(vec![42; 128]), "shared".into()))
+            })
+        });
+        let results = futures_util::future::join_all(requests).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let (first, _) = results[0].as_ref().unwrap();
+        for result in &results {
+            let (body, tag) = result.as_ref().unwrap();
+            assert_eq!(body.as_ptr(), first.as_ptr());
+            assert_eq!(tag, "shared");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_dashboard_builder_releases_waiters_without_blocking_other_viewers() {
+        use futures_util::{FutureExt, future::join_all, poll};
+        let cache = crate::server_state::DashboardSnapshotCache::new();
+        let mut first = Box::pin(cache.get_or_build("a".into(), std::future::pending()));
+        assert!(poll!(&mut first).is_pending());
+        let calls = AtomicUsize::new(0);
+        let mut rest = Box::pin(join_all((0..5).map(|_| {
+            cache.get_or_build("a".into(), async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok((Bytes::from_static(b"a"), "tag-a".into()))
+            })
+        })));
+        assert!(poll!(&mut rest).is_pending());
+        let (other, _) = cache
+            .get_or_build("b".into(), async {
+                Ok((Bytes::from_static(b"b"), "tag-b".into()))
+            })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(other, "b");
+        drop(first);
+        let results = tokio::time::timeout(Duration::from_secs(1), rest)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        for result in results {
+            assert_eq!(result.unwrap().0, "a");
+        }
+    }
+
     #[test]
     fn dashboard_cache_generation_discards_a_snapshot_started_before_a_write() {
         let cache = crate::server_state::DashboardSnapshotCache::new();
@@ -5657,34 +5799,30 @@ mod tests {
         cache.insert_if_current(
             started,
             "anonymous".into(),
-            b"{}".to_vec(),
+            Bytes::from_static(b"{}"),
             "\"one\"".into(),
         );
-        assert!(cache.get("anonymous", Duration::from_secs(2)).is_some());
+        assert!(cache.get("anonymous").is_some());
         let after_write = cache.invalidate();
         assert!(after_write > started);
-        assert!(cache.get("anonymous", Duration::from_secs(2)).is_none());
+        assert!(cache.get("anonymous").is_none());
         assert!(!cache.insert_if_current(
             started,
             "anonymous".into(),
-            b"{\"stale\":true}".to_vec(),
+            Bytes::from_static(b"{\"stale\":true}"),
             "\"stale\"".into(),
         ));
-        assert!(cache.get("anonymous", Duration::from_secs(2)).is_none());
+        assert!(cache.get("anonymous").is_none());
         assert!(cache.insert_if_current(
             after_write,
             "anonymous".into(),
-            b"{\"fresh\":true}".to_vec(),
+            Bytes::from_static(b"{\"fresh\":true}"),
             "\"fresh\"".into(),
         ));
-        let (body, etag) = cache.get("anonymous", Duration::from_secs(2)).unwrap();
-        assert_eq!(body, b"{\"fresh\":true}");
+        let (body, etag) = cache.get("anonymous").unwrap();
+        assert_eq!(body.as_ref(), b"{\"fresh\":true}");
         assert_eq!(etag, "\"fresh\"");
-        assert!(
-            cache
-                .get("other@example.com", Duration::from_secs(2))
-                .is_none()
-        );
+        assert!(cache.get("other@example.com").is_none());
     }
 
     #[test]

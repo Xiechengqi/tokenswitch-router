@@ -812,7 +812,15 @@ async fn dashboard_paid_counts_exclude_trials_and_ended_orders_and_are_private()
         (None, false, false),
     ] {
         let page = store
-            .dashboard_snapshot_for_viewer(&config, &geo, &proxy, email, None, admin)
+            .dashboard_snapshot_for_viewer(
+                &config,
+                &geo,
+                &proxy,
+                email,
+                None,
+                admin,
+                &crate::store::BoardHistoryCache::default(),
+            )
             .await
             .unwrap();
         for (id, count) in [(SHARE, 2), ("plain", 0)] {
