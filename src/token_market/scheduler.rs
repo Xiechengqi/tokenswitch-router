@@ -32,6 +32,7 @@ impl Binding {
 pub(super) struct Offer {
     pub quote: Option<std::sync::Arc<pricing::Terms>>,
     pub search: Option<i64>,
+    pub allow_trial: bool,
     pub window: schedule::Window,
     pub pool: String,
     pub share: String,
@@ -501,6 +502,21 @@ pub(super) fn select_tx(
     let mut absence = Absence::Missing;
     let mut full_home = false;
     let rates = billing::Rates::read(c, order)?;
+    // Admission already filtered the initial candidates. A replacement gets
+    // fresh listings and must exclude this order from its own reservation.
+    let mut replacement;
+    let offers = if let Some(started) = rates.trial_day
+        && !used.is_empty()
+    {
+        if !trial::enabled(c)? {
+            return Err(inactive());
+        }
+        replacement = offers.to_vec();
+        trial::filter(c, &mut replacement, &buyer, started, Some(order))?;
+        replacement.as_slice()
+    } else {
+        offers
+    };
     let loads = load::batch(c, offers, &model, Some(&buyer), Some(options.class), now)?;
     let limits = Limits::read();
     let group = group::read(
@@ -754,7 +770,12 @@ pub(super) fn select_tx(
     if let Some(burn) = burn {
         decision["burnMilli"] = json!(burn);
     }
-    let (terms, reserve) = billing::quote_tx(
+    if rates.trial_day.is_some()
+        && (!offer.allow_trial || offer.seller == buyer || offer.search.is_some())
+    {
+        return Err(inactive());
+    }
+    let (terms, reserve, trial_reserve) = billing::quote_tx(
         c,
         order,
         &rates,
@@ -791,7 +812,7 @@ pub(super) fn select_tx(
     c.execute("INSERT INTO token_market_turns VALUES(?1,?2,?3) ON CONFLICT(model,pool) DO UPDATE SET last_turn=?3",params![model,offer.pool,seq])?;
     c.execute(
         "UPDATE token_market_orders SET attempt_id=?2,seller=?3,share_id=?4,
-            supplier=?5,terms_json=?6,reserve_units=?7,search_count=0,search_state=CASE WHEN search_state>=2 THEN ?8 ELSE search_state END WHERE id=?1",
+            supplier=?5,terms_json=?6,reserve_units=?7,trial_reserve_units=?9,search_count=0,search_state=CASE WHEN search_state>=2 THEN ?8 ELSE search_state END WHERE id=?1",
         params![
             order,
             id,
@@ -799,7 +820,7 @@ pub(super) fn select_tx(
             offer.share,
             offer.binding.supplier(),
             terms,
-            reserve,if offer.search.is_some(){3}else{2}
+            reserve,if offer.search.is_some(){3}else{2},trial_reserve
         ],
     )?;
     let mut foreign_items = usize::MAX;

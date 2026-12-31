@@ -14,7 +14,7 @@ import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import type { AppLocale } from "@/lib/i18n";
 import { quotaMeters } from "@/lib/model-routing-view";
 import { cn } from "@/lib/utils";
-import { api, Empty, heading, modelName, muted, Provider, useData, useWords, type Words } from "./common";
+import { api, Empty, heading, modelName, muted, Provider, TrialGiven, useData, useWords, type Words } from "./common";
 import { apiNames } from "./endpoints";
 import { names as labelNames } from "./order-text";
 import { actualText } from "../actual-price";
@@ -136,6 +136,7 @@ function RowBody({
               </span>
             ) : null}
           </span>
+          <TrialGiven units={x.trialTodayUnits} />
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 text-[11px] text-slate-500">
             {price || x.ppm != null ? (
               <span className="min-w-0 font-medium tabular-nums text-slate-700">{price || priceBadge(x.ppm!, w)}</span>

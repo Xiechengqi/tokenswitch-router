@@ -11,6 +11,7 @@ type Stop = {
   until: number | null;
 };
 export type RouteTableRow = Stop & {
+  trialTodayUnits?: string;
   share: string;
   /** Place among all Shares of the model, whoever owns them. */
   rank: number;

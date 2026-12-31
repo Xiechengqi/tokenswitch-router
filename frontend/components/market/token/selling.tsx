@@ -19,6 +19,7 @@ import {
 } from "./supply-state";
 import { searchReason } from "./search";
 import { SearchToggle } from "./search-toggle";
+import { trialDefault } from "./selling-models";
 import { limitText, mustRenew, periodNames, UsageEvidence, type SellerContext } from "./selling-rows";
 import { SellingTable } from "./selling-table";
 import { apiIds, apiNames } from "./endpoints";
@@ -318,6 +319,7 @@ type Send = (
   draft?: Draft,
   revision?: number,
   allowWebSearch?: boolean,
+  allowTrial?: boolean,
 ) => void;
 
 export function Selling({
@@ -401,12 +403,12 @@ export function Selling({
   const prices = (priced.length ? priced : catalog.models)
     .map((m) => m.coefficientPpm)
     .sort((a, b) => a - b);
-  const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision, allowWebSearch) =>
+  const send: Send = (s, remove, policy, scheduleEdit, choices, draft, revision, allowWebSearch, allowTrial) =>
     submit.run(async () => {
       if (!remove && !catalog.email) throw Error(w("请先刷新市场报价。", "Refresh the catalog first."));
-      if (!remove && (!s.schedule || (!policy && !scheduleEdit)))
+      if (!remove && (!s.schedule || (!policy && !scheduleEdit && allowTrial == null)))
         throw Error(w("请刷新后核对时段。", "Refresh to verify hours."));
-      const scheduleOnly = !remove && !policy && !!scheduleEdit;
+      const routerOnly = !remove && !policy;
       const request = JSON.stringify([
         s.shareId,
         remove,
@@ -418,6 +420,7 @@ export function Selling({
         draft,
         revision,
         allowWebSearch,
+        allowTrial,
       ]);
       let conversion, initialization;
       if (
@@ -440,7 +443,7 @@ export function Selling({
       if (pendingId.current?.request !== request) pendingId.current = { request, id: crypto.randomUUID() };
       setNotice("");
       const reply = await api<{ status: string }>(
-        "me/supply/" + encodeURIComponent(s.shareId) + (scheduleOnly ? "/schedule" : ""),
+        "me/supply/" + encodeURIComponent(s.shareId) + (routerOnly ? "/schedule" : ""),
         remove ? "DELETE" : "PUT",
         {
           configRevision: s.configRevision,
@@ -450,6 +453,7 @@ export function Selling({
             ? { revision, ...(choices ? { selected: choices, allowWebSearch } : { preserveScope: true }), conversion, initialization }
             : {}),
           policy,
+          allowTrial,
           scheduleEdit,
         },
       ).catch((e) => {
@@ -692,6 +696,8 @@ function Limits({
   const [follow, setFollow] = React.useState(() => offers.filter((r) => r.follow).map((r) => r.api));
   const { choices, changed: scopeChanged } = listingSelection(offers, initial, chosen, follow);
   const reason = searchReason(w, offers.filter((r) => chosen.includes(targetId(r))));
+  const [trial, setTrial] = React.useState(() => trialDefault(s));
+  const trialChanged = trial !== (s.schedule?.allowTrial === true);
   const previous = s.schedule?.allowWebSearch === true;
   const [search, setSearch] = React.useState(() => previous || (!s.authorized && !s.needsConsent && !s.stopped && !reason));
   // An existing consent survives a temporary price outage. It can still be switched off.
@@ -706,7 +712,7 @@ function Limits({
   const disabled =
     (combined && ((!choices.length && !preserve) || !policy)) ||
     !schedule.valid ||
-    (!combined && !schedule.changed) ||
+    (!combined && !schedule.changed && !trialChanged) ||
     (!!s.needsConsent && !confirmed);
   return (
     <Dialog
@@ -722,7 +728,7 @@ function Limits({
               : w("挂售设置", "Listing settings")
       }
       subtitle={s.subdomain}
-      dirty={!remove && (different || changed || confirmed || schedule.changed)}
+      dirty={!remove && (different || changed || trialChanged || confirmed || schedule.changed)}
       close={() => {
         if (!busy) close();
       }}
@@ -743,6 +749,7 @@ function Limits({
               draft,
               version,
               allowWebSearch,
+              !remove && (trialChanged || !s.authorized) ? trial : undefined,
             )
           }
         >
@@ -861,6 +868,13 @@ function Limits({
             </p>
           ) : null}
           {offers.length ? <p className={"-mt-2 " + muted}>{offerNote(w, offers)}</p> : null}
+          <SearchToggle
+            label={w("允许新买家免费试用", "Allow free trials for new buyers")}
+            hint={w("每个新买家最多 $0.10，你每天最多送出 $1。", "Up to $0.10 per new buyer and $1 a day across your listings.")}
+            on={trial}
+            disabled={busy}
+            change={setTrial}
+          />
           <SearchToggle
             label={w("允许买家联网搜索", "Allow buyers to search the web")}
             hint={choices.length ? reason || w(

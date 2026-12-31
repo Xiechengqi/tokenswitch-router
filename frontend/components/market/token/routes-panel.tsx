@@ -497,7 +497,7 @@ function Row({
         <span className="grid min-w-0 justify-items-end text-right text-xs lg:justify-items-start lg:text-left">
           <span className={"inline-flex min-w-0 items-center gap-1.5 font-medium " + INK[end.tone]}>
             <Dot tone={end.tone} pulse={item.status === "active"} />
-            {end.text}
+            {end.text}{item.trialValueUnits != null ? w(" · 试用", " · Trial") : ""}
           </span>
           <span className="tabular-nums text-slate-600">
             {refused
@@ -638,6 +638,7 @@ function RouteDialog({
           <span>
             {w("实付 ", "Paid ")}
             {money(item.paidUnits)}
+            {item.trialValueUnits != null ? w(` · 试用原价 ${money4(item.trialValueUnits)}`, ` · Trial price before discount ${money4(item.trialValueUnits)}`) : null}
           </span>
         ) : null}
       </div>

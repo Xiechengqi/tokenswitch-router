@@ -95,3 +95,8 @@ test("search and tokens add up to the order charge including a stop adjustment",
     assert.equal(bill.lines.reduce((n, l) => n + l.amount, bill.adjustment), microsOf(dueUnits));
   }
 });
+
+test("a trial itemizes the price absorbed by the seller before the zero payment", () => {
+  const paid = order({ freshInput: 3007, cacheRead: 6016, output: 132 }, "13712");
+  assert.deepEqual(billOf({ ...paid, dueUnits: "0", trialValueUnits: paid.dueUnits }), billOf(paid));
+});

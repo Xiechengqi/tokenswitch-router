@@ -27,7 +27,7 @@ const OWN_ROWS: usize = 2_000;
 
 /// Orders `o` whose usage was measured and is not in doubt.
 const MEASURED: &str =
-    "status='success' AND coalesce(search_count,0)=0 AND settlement_seq IS NOT NULL
+    "status='success' AND trial_value_units IS NULL AND coalesce(search_count,0)=0 AND settlement_seq IS NOT NULL
                  AND reason IN ('completed','truncated') AND usage_json IS NOT NULL
                  AND (payout IS NULL OR payout IN ('pending','credited'))
                  AND NOT EXISTS (SELECT 1 FROM token_market_claims
@@ -673,6 +673,7 @@ mod tests {
             "usage_json='{'",
             "settlement_seq=NULL",
             "search_count=1",
+            "trial_value_units=100",
             "input_cap=10",
         ] {
             c.execute_batch(&format!(

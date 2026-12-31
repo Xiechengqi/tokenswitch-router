@@ -297,7 +297,10 @@ pub(crate) struct Update {
     operation_id: Uuid,
     config_revision: u64,
     grant_revision: u64,
-    schedule_edit: Edit,
+    #[serde(default, deserialize_with = "present")]
+    schedule_edit: Option<Edit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_trial: Option<bool>,
 }
 
 fn stage(
@@ -362,7 +365,15 @@ fn stage(
     {
         return Err(changed());
     }
-    let edit = &request.schedule_edit;
+    if let Some(allow) = request.allow_trial {
+        listing::set_trial(c, &user.user_id, id, request.grant_revision, &op, allow, ts)?;
+    }
+    let Some(edit) = &request.schedule_edit else {
+        if request.allow_trial.is_none() || grant_edit {
+            return Err(changed());
+        }
+        return Ok(json!({"status":"applied","operationId":op}));
+    };
     let old = read(c, &install, &s, market, ts)?;
     if old.revision != edit.expected_schedule_revision {
         return Err(changed());
@@ -432,7 +443,8 @@ impl Update {
             operation_id,
             config_revision,
             grant_revision,
-            schedule_edit,
+            schedule_edit: Some(schedule_edit),
+            allow_trial: None,
         }
     }
 }

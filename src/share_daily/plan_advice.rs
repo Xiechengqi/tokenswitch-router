@@ -29,7 +29,7 @@ fn leaf(model: &str) -> &str {
 /// Successful orders of finished UTC days, without the pay-as-you-go orders
 /// of the buyer's Share subscriptions: a larger quota is the answer to those.
 fn history(c: &Connection, buyer: &str, today: i64) -> Result<(i64, Vec<Use>)> {
-    const OWN: &str = "buyer=?1 AND status='success' AND payout IS NOT 'refunded' AND key_id NOT IN
+    const OWN: &str = "buyer=?1 AND status='success' AND trial_value_units IS NULL AND payout IS NOT 'refunded' AND key_id NOT IN
          (SELECT subject FROM token_market_audit WHERE action='share_daily_overflow')";
     let first: Option<i64> = c.query_row(
         &format!("SELECT min(started_ms)/?2 FROM token_market_orders WHERE {OWN}"),

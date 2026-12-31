@@ -103,14 +103,12 @@ fn migration_version(db: &crate::db::Connection) -> i64 {
     .unwrap()
 }
 
-/// Takes the newest migration back, so opening the database applies it again.
-fn rewind_newest(db: &crate::db::Connection) {
-    db.execute_batch(
-        "DROP TABLE client_reclaim_compensations;
-         ALTER TABLE client_termination_quote_terms DROP COLUMN reclaim_compensation;
-         DELETE FROM schema_migrations WHERE version=234",
-    )
-    .unwrap();
+/// Use the actual previous schema, including its views and triggers.
+fn previous_database(config: &Config) -> (crate::db::Connection, i64) {
+    let db = crate::db::Connection::open(&config.database.path).unwrap();
+    let latest = crate::schema::install_previous_for_test(&db);
+    assert_eq!(migration_version(&db), latest - 1);
+    (db, latest)
 }
 
 #[test]
@@ -122,8 +120,11 @@ fn migration_copy_is_the_previous_version_and_never_runs_on_an_ordinary_start() 
         crate::schema::apply_with_hook(&db, || b.before_migration(10)).unwrap();
         assert!(!b.dir.exists());
     }
-    let latest = migration_version(&db);
-    rewind_newest(&db);
+    let (_old_dir, config) = fixture();
+    let (previous, latest) = previous_database(&config);
+    assert_eq!(migration_version(&db), latest);
+    let db = previous;
+    let b = Backups::new(&config, 0);
     crate::schema::apply_with_hook(&db, || b.before_migration(20)).unwrap();
     let files = b.view().unwrap().files;
     assert_eq!(files.len(), 1);
@@ -339,9 +340,7 @@ fn an_unusable_status_file_does_not_start_a_copy_every_minute() {
 fn never_follows_backup_symlinks_and_migration_continues_after_failure() {
     use std::os::unix::fs::symlink;
     let (_dir, config) = fixture();
-    let db = database_at(&config.database.path).unwrap();
-    let latest = migration_version(&db);
-    rewind_newest(&db);
+    let (db, latest) = previous_database(&config);
     let b = Backups::new(&config, 0);
     let other = config.data_dir.join("outside");
     fs::create_dir(&other).unwrap();

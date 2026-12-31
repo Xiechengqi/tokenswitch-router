@@ -9,17 +9,20 @@ import { muted, useData, useWords, type KeyInfo } from "./common";
 import { firstCall, type Progress, type Step } from "./first-call";
 
 const STEPS: Step[] = ["key", "funds", "connect"];
+const TRIAL_STEPS: Step[] = ["key", "connect", "funds"];
 
 /** Whether this browser should still show the guide to this person. */
 export function useFirstCall({
   user,
   low,
+  trial,
   known,
   version,
 }: {
   /** Undefined for a visitor, who starts at the first step. */
   user?: string;
   low: boolean;
+  trial: boolean;
   /** The balance has been read, or cannot be. */
   known: boolean;
   version: number;
@@ -44,7 +47,7 @@ export function useFirstCall({
     }
   }, [stored]);
   const keys = useData<{ items: KeyInfo[] }>(user && over === false ? "me/keys" : null, version, 30_000);
-  const progress = user ? (keys.data ? firstCall(keys.data.items, low) : undefined) : firstCall([], true);
+  const progress = user ? (keys.data ? firstCall(keys.data.items, low, trial) : undefined) : firstCall([], true);
   React.useEffect(() => {
     if (progress === null) finish();
   }, [progress, finish]);
@@ -56,19 +59,21 @@ export function useFirstCall({
 export function FirstCallGuide({
   progress: { done, current, key },
   guest,
+  trial,
   close,
   connect,
 }: {
   progress: Progress;
   guest: boolean;
+  trial: boolean;
   close: () => void;
   connect: (key: KeyInfo) => void;
 }) {
   const w = useWords();
   const names: Record<Step, string> = {
     key: w("创建 Key", "Get a key"),
-    funds: w("充值", "Add funds"),
-    connect: w("接入工具", "Connect a tool"),
+    funds: trial ? w("用完再充值", "Top up later") : w("充值", "Add funds"),
+    connect: trial ? w("接入工具，先免费试", "Connect for free") : w("接入工具", "Connect a tool"),
   };
   const hints: Record<Step, string> = {
     key: guest
@@ -82,8 +87,8 @@ export function FirstCallGuide({
       aria-label={w("首次调用", "First call")}
       className="relative grid min-w-0 gap-3 rounded-xl border border-slate-200 bg-white p-4 pr-12 shadow-sm lg:flex lg:items-center lg:gap-6 lg:px-5 lg:pr-14"
     >
-      <ol className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 sm:gap-x-2 lg:shrink-0">
-        {STEPS.map((step, index) => {
+      <ol className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 sm:gap-x-2 lg:max-w-[55%]">
+        {(trial ? TRIAL_STEPS : STEPS).map((step, index) => {
           const ready = done.includes(step);
           const now = step === current;
           return (
@@ -107,7 +112,10 @@ export function FirstCallGuide({
         })}
       </ol>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-2 lg:justify-between lg:border-l lg:border-slate-200 lg:pl-6">
-        <p className={cn(muted, "min-w-0")}>{hints[current]}</p>
+        <p className={cn(muted, "min-w-0")}>
+          {trial && <strong className="block font-medium text-slate-900">{w("新用户可以先免费试 $0.10，不用充值", "New users can try $0.10 free. No top-up needed.")}</strong>}
+          {hints[current]}
+        </p>
         {current === "funds" ? (
           <a
             href={walletTopupHref("864000", "/token-market/?view=catalog")}

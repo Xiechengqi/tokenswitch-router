@@ -323,8 +323,8 @@ export function Keys({
             </h4>
             <p className={muted}>
               {w(
-                "带不带 /v1 都可以。这里的 Key 会从钱包扣款，与「网关」的 Key 不通用。",
-                "Works with or without /v1. These keys charge your wallet and are separate from Gateway keys.",
+                "带不带 /v1 都可以。付费请求从钱包扣款。这里的 Key 与「网关」的 Key 不通用。",
+                "Works with or without /v1. Paid calls use your wallet. These keys are separate from Gateway keys.",
               )}
             </p>
           </div>
@@ -339,7 +339,7 @@ export function Keys({
               k={k}
               nowMs={nowMs}
               catalog={catalog}
-              walletOut={spend?.level === "out"}
+              walletOut={spend?.level === "out" && !spend.trial}
               show={() => view(k)}
               edit={() => edit(k)}
               usage={() => openUsage(k.id)}

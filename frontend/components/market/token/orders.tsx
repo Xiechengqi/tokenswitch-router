@@ -82,6 +82,7 @@ const STATUSES = [
 export type Operation = {
   claim?: Feedback;
   rule?: number;
+  trial?: boolean;
   expectedRevision?: number;
   holdId?: string;
   action: string;
@@ -359,7 +360,7 @@ export function Orders({
       <section aria-labelledby="tm-orders" className="grid min-w-0 gap-3 border-t border-slate-200 pt-5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h3 id="tm-orders" className={heading + " mr-auto"}>
-            {admin ? w("全站订单", "All orders") : seller ? w("成交订单", "Sales") : w("消费记录", "Spending")}
+            {admin ? w("全站订单", "All orders") : seller ? w("接单记录", "Orders received") : w("用量记录", "Usage history")}
           </h3>
           <div className="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
             <CompactSelect
@@ -594,7 +595,9 @@ export function OperationDialog({
     >
       {op.action !== "claim" && <p>
         {op.action === "cancel"
-          ? op.rule === 2
+          ? op.trial
+            ? w("只扣已用的试用额度，钱包不扣款。", "Only your free trial is used. No wallet charge.")
+            : op.rule === 2
             ? w(
                 "按输入和已收到的输出收费，最多 $0.10。还没有输出时免费。",
                 "You pay for the input and the output received, up to $0.10. Before any output it is free.",
@@ -694,7 +697,7 @@ export function Details({
         ]
       : []),
     ...(o.paidOutMs ? [[w("到账 / 退款时间", "Payout or refund"), date(o.paidOutMs)]] : []),
-    ...(seller || admin
+    ...((seller || admin) && o.trialValueUnits == null
       ? [
           [w("收益状态", "Payout"), labels[o.payout ?? ""]],
           [w("预计到账", "Scheduled payout"), o.unlockMs ? date(o.unlockMs) : ""],
@@ -795,6 +798,7 @@ export function Details({
       claim: admin && ["dismiss_claim", "refunded"].includes(a.action) ? o.claim : undefined,
       expectedRevision: o.revision,
       rule: o.stopRule ?? o.rule,
+      trial: o.trialValueUnits != null,
     });
   return (
     <Dialog
@@ -819,7 +823,10 @@ export function Details({
           <StatusChip tone={TONES[o.status] ?? "idle"}>{labels[o.status] ?? o.status}</StatusChip>
         </div>
         <p className={muted}>
-          {seller ? w("净收益", "Net income") : w("实付", "Paid")}
+          {o.trialValueUnits != null
+            ? seller ? w("试用 · 无收入", "Trial · No income") : w("试用", "Trial")
+            : seller ? w("净收益", "Net income") : w("实付", "Paid")}
+          {o.trialValueUnits != null && o.settledMs ? w(` · 原价 ${money(o.trialValueUnits)}，由卖家承担`, ` · Original price ${money(o.trialValueUnits)}, covered by the seller`) : ""}
           {o.reason && o.reason !== "completed" ? " · " + (labels[o.reason] ?? o.reason) : ""}
           {o.payout === "refunded" ? " · " + labels.refunded : ""}
         </p>
@@ -1108,7 +1115,7 @@ function SchedulingMetrics({ stats: s }: { stats: SchedulingStats }) {
     [w("首试成功", "First attempt success"), ratio(s.firstSuccess, s.finished)],
     [w("换池挽回", "Retry success"), ratio(s.rescued, s.retried)],
     [w("订单最终成功", "Final success"), ratio(s.successful, s.finished)],
-    [w("高于最低价成交", "Above lowest price"), ratio(s.higher, s.successful)],
+    [w("高于最低价成交", "Above lowest price"), ratio(s.higher, s.sales ?? s.successful)],
     [w("首次输出 P95", "First output P95"), s.firstOutputP95 == null ? "—" : s.firstOutputP95 + " ms"],
     [w("会话复用", "Session reuse"), ratio(s.sticky, s.attempts)],
     [w("均衡改变选择", "Balancing differences"), ratio(s.different, s.attempts)],

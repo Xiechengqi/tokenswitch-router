@@ -15,7 +15,7 @@ import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
 import { FirstCallGuide, useFirstCall } from "./first-call-guide";
-import { spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
+import { hasTrial, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
 import type { KeyAccess, KeyDialog as KeyDialogComponent, Keys as KeysComponent, ModelConnection as ModelConnectionComponent } from "./keys";
 import type { Manage as ManageComponent } from "./manage";
@@ -146,8 +146,10 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       : undefined);
   const balance = unavailable ? undefined : wallet?.availableUnits;
   const fallbackLow = balance !== undefined && BigInt(balance) < 864000n;
+  const offered = !!catalog.data?.open && catalog.data.models.some((m) => m.trialAvailable);
+  const details = spendData.data;
   const spend: Spend | undefined =
-    spendData.data ??
+    (details?.trial && !details.trial.used && !offered && !details.trial.expiresMs ? { ...details, trial: null } : details) ??
     (balance === undefined
       ? undefined
       : {
@@ -157,7 +159,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           hoursLeft: null,
         });
   const low = spendBlocksRequests(spend);
-  const warn = spendShowsBalanceWarning(spend);
+  const warn = spendShowsBalanceWarning(spend) || hasTrial(spend);
+  const trial = offered && (!authed || hasTrial(spend));
   const user = authed ? session?.user?.id : undefined;
   // Without an answer the two public usages still work.
   const mine = useData<{ mix: OwnMix | null }>(authed && view === "catalog" ? "me/usage-mix" : null, version).data?.mix;
@@ -171,8 +174,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   };
   const { progress, finish } = useFirstCall({
     user,
-    low: !!low,
-    known: unavailable || balance !== undefined,
+    low: low || (hasTrial(spend) && !offered),
+    trial,
+    known: !!details || unavailable || balance !== undefined,
     version,
   });
   const guided = !!progress && !!catalog.data?.open && catalog.data.models.length > 0;
@@ -213,7 +217,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         </p>
       )}
       {view === "catalog" && guided ? (
-        <FirstCallGuide progress={progress} guest={!user} close={finish} connect={showAccess} />
+        <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess} />
       ) : null}
       {view === "catalog" ? (
         <Models

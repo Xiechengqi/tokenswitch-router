@@ -103,10 +103,22 @@ def audit(c, now):
         WHERE j.source_kind='token_order' GROUP BY j.id HAVING sum(p.signed_units) IS NOT 0)""")
     failures["orphanJournal"] = scalar("""SELECT count(*) FROM market_journal_transactions j
         WHERE j.source_kind='token_order' AND NOT EXISTS (SELECT 1 FROM token_market_orders WHERE id=j.source_id)""")
-    failures["movementCount"] = scalar("""SELECT count(*) FROM (
+    ordinary = "o.trial_value_units IS NULL" if version >= 235 else "1"
+    if version >= 235:
+        failures["trialMoney"] = scalar("""SELECT count(*) FROM token_market_orders o
+            WHERE o.trial_value_units IS NOT NULL AND (o.due_units<>0 OR o.paid_units<>0 OR o.fee_units<>0
+            OR o.payout IS NOT NULL OR o.unlock_ms IS NOT NULL OR o.paid_out_ms IS NOT NULL
+            OR o.search_count<>0 OR o.search_state=3 OR o.buyer IS o.seller OR o.reference_id IS NOT NULL
+            OR NOT EXISTS(SELECT 1 FROM token_market_contracts t WHERE t.order_id=o.id AND t.version=2)
+            OR NOT EXISTS(SELECT 1 FROM market_wallet_holds h WHERE h.id=o.hold_id AND h.user_id=o.buyer
+              AND h.source_kind='token_order' AND h.source_id=o.id AND h.purpose='trial'
+              AND h.amount_units=1 AND h.status='released' AND h.remaining_units=0)
+            OR EXISTS(SELECT 1 FROM token_market_claims k WHERE k.order_id=o.id))""")
+    failures["movementCount"] = scalar(f"""SELECT count(*) FROM (
         SELECT o.id FROM token_market_orders o LEFT JOIN market_journal_transactions j
         ON j.source_kind='token_order' AND j.source_id=o.id
-        GROUP BY o.id HAVING count(*) FILTER(WHERE action='reserve:generation') <> 1
+        GROUP BY o.id HAVING count(*) FILTER(WHERE action='reserve:generation') <> ({ordinary})
+            OR (NOT ({ordinary}) AND count(j.id)>0)
             OR count(*) FILTER(WHERE action='capture') <> (o.paid_units>0)
             OR count(*) FILTER(WHERE action='supplement') <> (o.paid_units>864000)
             OR count(*) FILTER(WHERE action='refund') <> (o.payout IS 'refunded')
@@ -253,7 +265,7 @@ def audit(c, now):
             OR l.grant_revision IS NOT json_extract(a.binding,'$.grantRevision')
             OR l.consent IS NULL OR l.consent IS NOT json_extract(a.binding,'$.admission.consent')
             OR l.expires_ms<=a.permit_ms
-            OR NOT EXISTS(SELECT 1 FROM json_each(l.scope) t
+            OR NOT EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(l.scope,'$.targets'),l.scope)) t
               WHERE json_extract(t.value,'$.api')=a.api AND json_extract(t.value,'$.supplier')=a.supplier
                 AND json_extract(t.value,'$.binding')=a.fingerprint
                 AND (json_extract(t.value,'$.model')=a.model OR json_extract(t.value,'$.follow')=1))
@@ -282,10 +294,10 @@ def audit(c, now):
               AND s.market=json_extract(a.binding,'$.email')
               AND s.grant_revision=json_extract(a.binding,'$.grantRevision')
             WHERE a.permit_ms>s.stopped_ms AND (s.resumed_ms IS NULL OR a.permit_ms<s.resumed_ms)""")
-        failures["unsupportedCharge"] = scalar("""SELECT count(*) FROM token_market_orders o
+        failures["unsupportedCharge"] = scalar(f"""SELECT count(*) FROM token_market_orders o
             JOIN token_market_contracts t ON t.order_id=o.id
             LEFT JOIN token_market_attempts a ON a.id=o.attempt_id AND a.order_id=o.id
-            WHERE o.paid_units>0 AND (a.dispatched_ms IS NULL OR a.model<>o.model OR a.seller<>o.seller
+            WHERE (o.paid_units>0 OR (NOT ({ordinary}) AND o.status IN ('success','buyer_cancelled'))) AND (a.dispatched_ms IS NULL OR a.model<>o.model OR a.seller<>o.seller
               OR a.share_id<>o.share_id OR (o.status='buyer_cancelled'
                 AND (a.output_ms IS NULL OR o.cancel_ms IS NULL OR t.candidate_ms IS NOT NULL)))""")
         failures["unprotectedException"] = scalar("""SELECT count(*) FROM token_market_exceptions e
@@ -342,6 +354,10 @@ def audit(c, now):
             observations[group, "payoutDelayMs"].append(delay)
         try:
             terms = json.loads(row["terms_json"])
+            trial = version >= 235 and row["trial_value_units"] is not None
+            if trial:
+                due = row["trial_value_units"]  # Replay the absorbed price, never a wallet debit.
+                counters["trials"] += 1
             before = buyer_carry[row["buyer"]]
             after = before
             usage = json.loads(row["usage_json"] or "null")
@@ -356,7 +372,7 @@ def audit(c, now):
                 searches = row["search_count"] if version >= 226 else 0
                 amount, left = price(terms, usage, before, searches)
                 failures["price"] += int(amount != due)
-                after = left if paid == due else before
+                after = left if not trial and paid == due else before
                 if row["version"] == 2:
                     delivered = row["delivered_ms"]
                     # Output above the order limit is billed at that limit. Nothing else may differ.
@@ -467,7 +483,7 @@ def admission_inventory(c, domain, now):
         # about live rules, availability or the current number of buyers.
         rows = c.execute("""SELECT json_extract(t.value,'$.supplier'),json_extract(t.value,'$.model'),
                 json_extract(t.value,'$.api'),count(DISTINCT l.share_id),count(DISTINCT l.pool)
-            FROM token_market_listings l, json_each(l.scope) t
+            FROM token_market_listings l, json_each(coalesce(json_extract(l.scope,'$.targets'),l.scope)) t
             WHERE l.market=? AND l.applied_ms IS NOT NULL AND l.retired_ms IS NULL
               AND l.consent IS NOT NULL AND (l.expires_ms IS NULL OR l.expires_ms>?)
             GROUP BY 1,2,3 ORDER BY 1,2,3""", (market, now))

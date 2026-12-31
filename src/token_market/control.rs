@@ -79,6 +79,7 @@ pub(crate) fn router() -> Router<ServerState> {
         )
         .route("/v1/admin/token-market/verifications/revoke", post(revoke))
         .route("/v1/admin/token-market/settings", get(settings).put(update))
+        .route("/v1/admin/token-market/settings/trials", put(toggle_trials))
         .route("/v1/admin/token-market/suggestions", get(suggest::list))
         .route("/v1/admin/token-market/preview", post(preview))
         .route("/v1/admin/token-market/orders", get(history))
@@ -167,6 +168,8 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     let products = supply::products(&c)?;
     let burns = usage_check::Burns::read(&c, "token")?;
     let (_, official) = official_prices::read(&c, &products, ts, None)?;
+    let trials = trial::enabled(&c)?;
+    let mut trial_sellers = BTreeMap::new();
     // Pin one sample generation across all suppliers for this response.
     let estimates = state
         .store
@@ -224,7 +227,25 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             .map(|terms| estimates.get(&p.model, terms, ts))
             .unwrap_or_default();
         let search = view.offers.iter().find_map(|o| o.search);
-        rows.push(json!({"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
+        let mut trial_available = false;
+        if trials {
+            for (i, _) in &view.open {
+                let o = &view.offers[*i];
+                if !o.allow_trial {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    trial_sellers.entry(o.seller.clone())
+                {
+                    e.insert(trial::can_give(&c, &o.seller, ts, None)?);
+                }
+                if trial_sellers[&o.seller] {
+                    trial_available = true;
+                    break;
+                }
+            }
+        }
+        rows.push(json!({"trialAvailable":trial_available,"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
             "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),
@@ -281,7 +302,7 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
     let from = ts - 86_400_000;
     let row:String=c.query_row("WITH attempts AS (
           SELECT a.id,a.order_id,a.position,a.result,a.effect,a.output_ms,a.started_ms,a.seller,a.pool,
-            a.model,coalesce(a.binding->'admission'->>'supplier',a.binding->>'providerType') AS source,a.decision_json,o.status,o.attempt_id
+            a.model,coalesce(a.binding->'admission'->>'supplier',a.binding->>'providerType') AS source,a.decision_json,o.status,o.attempt_id,o.trial_value_units
             FROM token_market_attempts a JOIN token_market_orders o ON o.id=a.order_id
            WHERE a.started_ms>=?1 AND a.decision_json IS NOT NULL
         ), delays AS (SELECT output_ms-started_ms AS ms FROM attempts WHERE output_ms>=started_ms AND effect='success'),
@@ -300,9 +321,10 @@ pub(super) fn scheduling_summary(c: &Connection, ts: i64) -> Result<Value> {
           'finished',count(*) FILTER(WHERE position=1 AND status NOT IN ('active','awaiting_usage')),
           'retried',count(*) FILTER(WHERE position=2 AND status NOT IN ('active','awaiting_usage')),
           'successful',count(*) FILTER(WHERE position=1 AND status='success'),
+          'sales',count(*) FILTER(WHERE position=1 AND status='success' AND trial_value_units IS NULL),
           'firstSuccess',count(*) FILTER(WHERE position=1 AND status='success' AND attempt_id=id),
           'rescued',count(*) FILTER(WHERE position>1 AND status='success' AND attempt_id=id),
-          'higher',count(*) FILTER(WHERE status='success' AND attempt_id=id AND
+          'higher',count(*) FILTER(WHERE status='success' AND trial_value_units IS NULL AND attempt_id=id AND
             coalesce(decision_json->>'aboveLowest',(decision_json->>'coefficientPpm')>(decision_json->>'lowestPpm'))),
           'sticky',count(*) FILTER(WHERE decision_json->>'sticky'=1),
           'different',count(*) FILTER(WHERE decision_json->>'shadowDiffers'=1),
@@ -509,6 +531,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
     let mut rows = seller_rows(&c, &state, &network, &items, &user.email, ts)?;
     let history = offer_changes::History::recent(&c, ts)?;
+    let given = trial::given(&c, &user.user_id, ts, None)?.0.to_string();
     let mut schedules = serde_json::Map::new();
     let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
     for (_, s) in &items {
@@ -559,6 +582,10 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         )?;
         let listing = &source.listing;
         summary["allowWebSearch"] = json!(listing.current && listing.allow_web_search);
+        summary["allowTrial"] = json!(listing.allow_trial);
+        if listing.allow_trial {
+            summary["trialTodayUnits"] = json!(given);
+        }
         summary["listedScope"] = json!(
             listing
                 .targets
@@ -628,6 +655,7 @@ struct Edit {
     #[serde(default)]
     preserve_scope: bool,
     allow_web_search: Option<bool>,
+    allow_trial: Option<bool>,
     #[serde(default)]
     initialization: Option<crate::models::ShareUserValueUsageInitialization>,
     #[serde(default)]
@@ -675,6 +703,7 @@ async fn change_unboxed(
             || edit.schedule_edit.is_some()
             || edit.preserve_scope
             || edit.allow_web_search.is_some()
+            || edit.allow_trial.is_some()
             || edit.conversion.is_some()
             || edit.initialization.is_some()
             || !edit.selected.is_empty())
@@ -703,6 +732,7 @@ async fn change_unboxed(
         edit.selected,
         edit.preserve_scope,
         edit.allow_web_search,
+        edit.allow_trial,
         edit.revision
             .ok_or_else(|| invalid("market revision required"))?,
         edit.schedule_edit,
@@ -766,11 +796,12 @@ async fn experience(
 ) -> Result<Response> {
     let received = tokio::time::Instant::now();
     let u = auth::write_session(&s, &h).await?;
-    if h.get("x-token-market-consent")
-        .and_then(|h| h.to_str().ok())
-        != Some("paid")
-    {
-        return Err(invalid("paid request confirmation required"));
+    if !matches!(
+        h.get("x-token-market-consent")
+            .and_then(|h| h.to_str().ok()),
+        Some("paid" | "trial")
+    ) {
+        return Err(invalid("request confirmation required"));
     }
     let gemini = if q.api == Api::Gemini {
         Some((
@@ -929,7 +960,7 @@ pub(super) fn summary_tx(
            shortfall_units,cancelled,dropped,NULL AS started_ms
         FROM token_market_daily WHERE audience=?4 AND subject=?1
         UNION ALL SELECT model,{share},1,started_ms/86400000>=?2,0,0,0,0,864000,0,0,NULL,0,0,0,0,0,started_ms
-        FROM token_market_orders WHERE settlement_seq IS NULL AND {active})
+        FROM token_market_orders WHERE settlement_seq IS NULL AND trial_value_units IS NULL AND {active})
         SELECT json_object('model',model,'shareId',nullif(share_id,''),'requests',sum(requests),'todayRequests',sum(today),
         'todayUnits',cast(sum(today_units) AS TEXT),'monthUnits',cast(sum(month_units) AS TEXT),
         'pendingUnits',cast(sum(pending) AS TEXT),'disputedUnits',cast(sum(disputed) AS TEXT),'heldUnits',cast(sum(held) AS TEXT),
@@ -958,7 +989,7 @@ fn daily_tx(
             &format!(
                 "SELECT {row} FROM (SELECT settled_ms/86400000 AS day,model,1 AS requests,
                 iif(payout='refunded',0,paid_units) AS units FROM token_market_orders
-                WHERE buyer=?1 AND key_id=?2 AND settlement_seq IS NOT NULL AND settled_ms>=?3*86400000)
+                WHERE buyer=?1 AND key_id=?2 AND trial_value_units IS NULL AND settlement_seq IS NOT NULL AND settled_ms>=?3*86400000)
                 GROUP BY day,model ORDER BY day,model"
             ),
             params![uid, key, since],
@@ -1137,7 +1168,7 @@ fn ledger_tx(
         SELECT id FROM users WHERE id=?17 OR (length(?17)>2 AND instr(email_normalized,lower(?17))>0)
         UNION SELECT ?17 WHERE ?17 IS NOT NULL)
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
-      'searchState',o.search_state,'searchCount',o.search_count,'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
+      'trialValueUnits',cast(o.trial_value_units AS TEXT),'searchState',o.search_state,'searchCount',o.search_count,'reason',o.reason,'supplier',o.supplier,'dueUnits',cast(o.due_units as text),'paidUnits',cast(o.paid_units as text),'feeUnits',cast(o.fee_units as text),
       'payout',o.payout,'paidOutMs',o.paid_out_ms,'unlockMs',o.unlock_ms,'usage',json(o.usage_json),'price',json(o.terms_json),
       'routerEstimate',json(coalesce((SELECT json_object('input',input_count,'output',output_count,'thinkingOff',thinking_off)
           FROM usage_observations WHERE market='token' AND request_id=o.id),
@@ -1317,12 +1348,48 @@ struct Settings {
     confirm_pause: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialSwitch {
+    revision: i64,
+    enabled: bool,
+}
+
+async fn toggle_trials(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Json(edit): Json<TrialSwitch>,
+) -> Result<Json<Value>> {
+    let actor = auth::write_owner_session(&s, &h).await?;
+    let c = s.store.conn.lock().await;
+    let revision = atomic(&c, |c| {
+        let ts = now();
+        auth::require_live_session_tx(c, &actor, &time(ts)?)?;
+        let revision:i64=c.query_row("UPDATE token_market_settings SET trials_enabled=?1,revision=revision+1 WHERE id=1 AND revision=?2 RETURNING revision",
+            params![edit.enabled,edit.revision],|r|r.get(0)).optional()?.ok_or_else(||AppError::Conflict("settings changed, refresh required".into()))?;
+        audit(
+            c,
+            &actor.user_id,
+            "trials",
+            "market",
+            json!({"enabled":edit.enabled,"revision":revision}),
+            ts,
+        )?;
+        Ok(revision)
+    })?;
+    drop(c);
+    *s.store.token_market_catalog.lock().await = None;
+    Ok(Json(json!({"revision":revision})))
+}
+
 async fn settings(State(s): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     reader(&s, &h, true).await?;
     let network = Snapshot::new(&s).await;
     let c = s.store.conn.lock().await;
     let ts = now();
     let mut value = policy(&c, &s, &network, ts)?;
+    value["trialsEnabled"] = json!(trial::enabled(&c)?);
+    value["trialStats"] = trial::stats(&c, ts)?;
     value["products"] = json!(supply::products(&c)?);
     let rates = supply::suppliers(&c)?;
     value["suppliers"] = json!(rates);

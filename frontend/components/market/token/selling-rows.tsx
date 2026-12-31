@@ -18,6 +18,7 @@ import {
   money2,
   muted,
   Provider,
+  TrialGiven,
   requestText,
   sum,
   useWords,
@@ -347,6 +348,7 @@ export function ListingBar({
           <b className="font-semibold text-slate-900">{earned === undefined ? "—" : money2(earned)}</b>
           {requests ? " · " + requestText(w, requests) : ""}
         </span>
+        <TrialGiven units={s.schedule?.trialTodayUnits} />
         {disputed > 0n ? (
           <span className="tabular-nums text-amber-800">{w("冻结 ", "Held ") + money(disputed)}</span>
         ) : null}

@@ -1,6 +1,7 @@
 import type { KeyInfo, KeyState, Spend, Words } from "./common";
 import { modelName } from "./model-groups";
 import { priceBadge } from "./pricing";
+import { roundWalletUnits } from "@/lib/market-wallet-money";
 
 export function stateText(w: Words, state: KeyState) {
   return {
@@ -27,12 +28,24 @@ export function priceNote(w: Words, k: Pick<KeyInfo, "state" | "maxCoefficientPp
   return parts.join(w("。", " "));
 }
 
+export function trialText(w: Words, trial: NonNullable<Spend["trial"]>) {
+  if (trial.used) return w("免费试用已用完，充值后继续。", "Your free trial is over. Top up to continue.");
+  const amount = roundWalletUnits(trial.remainingUnits, 2, "down");
+  if (trial.expiresMs == null) return w(`免费试用还剩 ${amount}，首次使用后7天内有效`, `${amount} free. Use it within 7 days of your first call.`);
+  const end = new Date(trial.expiresMs).toLocaleDateString(w("zh-CN", "en-US"), { month: "short", day: "numeric", timeZone: "UTC" });
+  return w(`免费试用还剩 ${amount}，到${end}`, `${amount} of free usage left until ${end}.`);
+}
+
+export function hasTrial(spend?: Spend) {
+  return spend?.level === "out" && spend.trial?.used === false;
+}
+
 export function spendBlocksRequests(spend?: Spend) {
-  return spend?.level === "busy" || spend?.level === "out";
+  return spend?.level === "busy" || (spend?.level === "out" && !hasTrial(spend));
 }
 
 export function spendShowsBalanceWarning(spend?: Spend) {
-  return spend !== undefined && spend.level !== "ok";
+  return spend !== undefined && spend.level !== "ok" && !hasTrial(spend);
 }
 
 export function lowRunwayText(w: Words, spend: Spend) {

@@ -5,7 +5,7 @@
 ## 页面行为
 
 - 三张卡按用法命名，整张卡链接到对应市场：
-  - 「偶尔用，或给程序调用」→ `/token-market/?use=calls`，打开就是[程序调用的估价](../architecture/token-market.md#买家与接口)
+  - 「偶尔用，或给程序调用」→ `/token-market/?use=calls`，打开就是[程序调用的估价](../architecture/token-market.md#买家与接口)。有卖家提供[新买家免费试用](../architecture/token-market.md#新买家免费试用)时，符合条件的买家可先接入工具，免费试 $0.10。首次使用起 7 天有效，网页体验和所有 Key 共用
   - 「每天都用 AI 写代码」→ `/share-market/`
   - 「已有订阅，想要一台固定的机器」→ `/client-market/`
 - 三张卡下方的「有闲置账号或机器？挂出来卖」随指引收起。按量卖 Token、按天卖额度、出租 Client 分别进入 `/token-market/?view=selling`、`/share-market/?view=selling`、`/client-market/?view=selling`。
@@ -45,7 +45,7 @@
 
 在通知设置的「通知类型」中可分别关闭以下两项。开启时，卖家可在铃铛的「钱包与交易」中查看，也可通过邮件和已绑定的 Telegram 接收。
 
-- **卖出通知**（`market_sold`）。Client 租约首次生效时通知卖家，标明付费、试用或免费，点开可在「挂售」定位该 Client。通知不含租客身份，续租和重启不重复发送。付费收入按服务分段计算，每段在扣款和履约两者中较晚的一刻起算 7 天后自动进入平台余额。Token 市场每个 Share 仅在首笔实付订单结算时通知，显示扣费后所得并链接到该 Share，收入从结算时起算 7 天。Share 每日额度仍按原规则通知。
+- **卖出通知**（`market_sold`）。Client 租约首次生效时通知卖家，标明付费、试用或免费，点开可在「挂售」定位该 Client。通知不含租客身份，续租和重启不重复发送。付费收入按服务分段计算，每段在扣款和履约两者中较晚的一刻起算 7 天后自动进入平台余额。Token 市场每个 Share 仅在首笔实付订单结算时通知，显示扣费后所得并链接到该 Share，收入从结算时起算 7 天。卖家自愿承担的试用没有收入，不算首笔成交。Share 每日额度仍按原规则通知。
 - **每周收入汇总**（`seller_income_week`）。从每周一 06:00 UTC 起发送，周四 00:00 UTC 前可补发。按「收入」页汇总上一个完整 UTC 周（周一至周日）的净收入、市场分项、与前一周的差额、收入最高的来源、已到账和待到账金额及最早到账日。每位卖家每周最多一条，净收入低于 $0.01 时不发送。点开可到「收入」页核对明细。
 
 ## 公开接口
@@ -74,7 +74,7 @@
 
 ## 口径
 
-- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。
+- Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。一次性试用不改变目录标价或月花费估算。
 - Token 产品归类只看最后一个 `/` 后的模型名：`claude-` → `anthropic`，`gpt-`、`codex-`、`o`+数字 → `openai`，`gemini-` → `google`，`grok-` → `xai`。其他模型不参与对比。
 - Share：复用 `share_daily::views::catalog(c, None, daily, None, now)`，`daily` 为 15/30/60/120。排除整租；可买是 `blockedReason` 为 `null`。`offers` 是每天 30 美元档全部可买数。价格沿用商店的 `views::comparable()`：先去掉报的用量偏高的项，再只看 `steady` 项；某一步去掉后一个不剩时跳过这一步。返回标价。`monthlyUnits` 用共享函数换算为整数分。
 - Share 的 `steady30` 表示 `from30` 是否来自稳定库存；`families[].steady` 对每一档表示该档价格是否来自稳定库存。没有价格的档为 `null`。卡片目前不显示 `steady30`；对比区只在价格为 `false` 时显示「常中断」标签。

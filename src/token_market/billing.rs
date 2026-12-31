@@ -76,11 +76,14 @@ fn estimate_units(t: &Terms, tokens: &ValueTokens) -> i64 {
 /// The least this request is likely to cost. Its output is not known yet, so
 /// the final charge can be higher.
 pub(super) fn reserve(t: &Terms, bounds: &Bounds) -> Result<i64> {
+    Ok(input_price(t, bounds)?.max(MINIMUM))
+}
+fn input_price(t: &Terms, bounds: &Bounds) -> Result<i64> {
     let input = ValueTokens {
         fresh_input: bounds.input_estimate,
         ..Default::default()
     };
-    Ok(t.units(&input, 0)?.0.max(MINIMUM))
+    Ok(t.units(&input, 0)?.0)
 }
 
 pub(super) struct Purchase<'a> {
@@ -101,17 +104,22 @@ pub(super) fn replay_tx(
     idem: &str,
     hash: &str,
 ) -> Result<Option<Value>> {
-    let existing=c.query_row("SELECT id,request_hash,status,paid_units FROM token_market_orders WHERE buyer=?1 AND idem=?2",
-        params![buyer,idem],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).optional()?;
+    let existing=c.query_row("SELECT id,request_hash,status,paid_units,trial_value_units FROM token_market_orders WHERE buyer=?1 AND idem=?2",
+        params![buyer,idem],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<i64>>(4)?))).optional()?;
     match existing {
-        Some((_, h, _, _)) if hash != h => Err(AppError::coded_conflict(
+        Some((_, h, _, _, _)) if hash != h => Err(AppError::coded_conflict(
             "idempotency_conflict",
             "Idempotency key already used for a different request",
             json!({}),
         )),
-        Some((id, _, status, paid)) => Ok(Some(
-            json!({"orderId":id,"status":status,"paidUnits":paid.to_string(),"replayed":true}),
-        )),
+        Some((id, _, status, paid, trial)) => {
+            let mut v =
+                json!({"orderId":id,"status":status,"paidUnits":paid.to_string(),"replayed":true});
+            if let Some(value) = trial {
+                v["trialValueUnits"] = json!(value.to_string());
+            }
+            Ok(Some(v))
+        }
         None => Ok(None),
     }
 }
@@ -134,13 +142,15 @@ pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn begin_tx(c: &Connection, p: &Purchase<'_>, now: i64) -> Result<String> {
-    begin_with_ceiling_tx(c, p, now, None)
+    let funding = trial::funding(c, p.buyer, now, false, false, &mut Vec::new())?;
+    begin_with_ceiling_tx(c, p, now, None, funding)
 }
 pub(super) fn begin_with_ceiling_tx(
     c: &Connection,
     p: &Purchase<'_>,
     now: i64,
     initial_cap: Option<i64>,
+    funding: trial::Funding,
 ) -> Result<String> {
     let cap = if p.key == "web" {
         None
@@ -155,37 +165,38 @@ pub(super) fn begin_with_ceiling_tx(
             .flatten();
         initial_cap.into_iter().chain(live).min()
     };
-    require_buyer_tx(c, p.buyer)?;
-    let (balance, available_units) = spend::admission_level_tx(c, p.buyer)?;
-    if balance == spend::BalanceLevel::Busy {
+    let trial = matches!(funding, trial::Funding::Trial(_));
+    if !trial {
+        require_buyer_tx(c, p.buyer)?;
+    }
+    if matches!(funding, trial::Funding::Busy) {
         return Err(AppError::RateLimited {
             message: "Balance reserved for in-flight orders".into(),
             retry_after_secs: 1,
         });
     }
-    if balance == spend::BalanceLevel::Out {
-        return Err(AppError::Coded {
-            status: axum::http::StatusCode::PAYMENT_REQUIRED,
-            code: "token_market_balance_low",
-            message: "Token Market requires at least $0.10 in available balance".into(),
-            details: json!({"minimumUnits":MINIMUM,"availableUnits":available_units}),
-        });
+    if let trial::Funding::Out(available) = funding {
+        return Err(trial::low(available, None, false));
     }
     let id = format!("tm_{}", Uuid::new_v4().simple());
-    let hold = wallet::reserve_wallet_tx(
-        c,
-        p.buyer,
-        "token_order",
-        &id,
-        "generation",
-        MINIMUM,
-        None,
-        &time(now)?,
-    )?;
+    let hold = if trial {
+        trial::placeholder(c, p.buyer, &id, &time(now)?)?
+    } else {
+        wallet::reserve_wallet_tx(
+            c,
+            p.buyer,
+            "token_order",
+            &id,
+            "generation",
+            MINIMUM,
+            None,
+            &time(now)?,
+        )?
+    };
     c.execute("INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
-        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm,api) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?16)",
+        input_estimate,input_cap,output_cap,reserve_units,status,max_coefficient_ppm,api,trial_value_units) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'active',?15,?16,?17)",
         params![id,p.buyer,p.key,p.idem,p.hash,p.model,encode(p.terms)?,hold,now,p.deadline,
-            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap,p.api.id()])?;
+            p.bounds.input_estimate,p.bounds.input_cap,p.bounds.output_cap,reserve(p.terms, &p.bounds)?,cap,p.api.id(),trial.then_some(0)])?;
     Ok(id)
 }
 
@@ -198,14 +209,17 @@ pub(super) struct Rates {
     key: String,
     held: i64,
     pub cap: Option<i64>,
+    pub trial_day: Option<i64>,
+    trial_reserve: i64,
 }
 impl Rates {
     pub fn read(c: &Connection, order: &str) -> Result<Self> {
-        let (current, raw, buyer, key, held, cap) = c.query_row(
-            "SELECT o.supplier,o.terms_json,o.buyer,o.key_id,o.reserve_units,o.max_coefficient_ppm,k.max_coefficient_ppm
+        let (current, raw, buyer, key, held, cap,trial_day,trial_reserve) = c.query_row(
+            "SELECT o.supplier,o.terms_json,o.buyer,o.key_id,o.reserve_units,o.max_coefficient_ppm,k.max_coefficient_ppm,
+             CASE WHEN o.trial_value_units IS NOT NULL THEN o.started_ms END,o.trial_reserve_units
              FROM token_market_orders o LEFT JOIN token_market_keys k ON k.id=o.key_id WHERE o.id=?1",
             params![order],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
-                r.get::<_,Option<i64>>(5)?.into_iter().chain(r.get::<_,Option<i64>>(6)?).min())))?;
+                r.get::<_,Option<i64>>(5)?.into_iter().chain(r.get::<_,Option<i64>>(6)?).min(),r.get(7)?,r.get(8)?)))?;
         Ok(Self {
             current,
             frozen: decode(&raw)?,
@@ -214,6 +228,8 @@ impl Rates {
             key,
             held,
             cap,
+            trial_day,
+            trial_reserve,
         })
     }
     pub fn effective(&self, offer: &scheduler::Offer) -> (i128, i64) {
@@ -257,12 +273,12 @@ pub(super) fn quote_tx(
     coefficient_ppm: i64,
     now: i64,
     selected: Option<&Terms>,
-) -> Result<(String, i64)> {
+) -> Result<(String, i64, i64)> {
     // A retry with the same supplier keeps the original tariff across edits.
     let key = &prices.key;
     let quote = if prices.current.as_deref() == Some(supplier) {
         prices.check(prices.frozen.coefficient_ppm)?;
-        (prices.raw.clone(), prices.held)
+        (prices.raw.clone(), prices.held, prices.trial_reserve)
     } else {
         prices.check(coefficient_ppm)?;
         let mut terms = prices.frozen.clone();
@@ -281,8 +297,16 @@ pub(super) fn quote_tx(
             terms.price_revision.clone_from(&selected.price_revision);
         }
         terms.coefficient_ppm = coefficient_ppm;
-        let reserved = reserve(&terms, &bounds_tx(c, id)?)?;
-        (encode(&terms)?, reserved)
+        let input = input_price(&terms, &bounds_tx(c, id)?)?;
+        (
+            encode(&terms)?,
+            input.max(MINIMUM),
+            if prices.trial_day.is_some() {
+                input.max(1)
+            } else {
+                0
+            },
+        )
     };
     if key != "web" {
         let rules = keys::usable_tx(c, key, now)?;
@@ -372,12 +396,12 @@ fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Resu
 
 pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64) -> Result<()> {
     let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,
-        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result,o.key_id FROM token_market_orders o
+        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result,o.key_id,o.trial_value_units IS NOT NULL FROM token_market_orders o
         LEFT JOIN token_market_attempts a ON a.id=o.attempt_id AND a.order_id=o.id WHERE o.id=?1",
         params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<String>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<String>>(5)?,
             r.get::<_,Option<i64>>(6)?,r.get::<_,String>(7)?,r.get::<_,i64>(8)?,
-            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,String>(11)?)))?;
+            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,String>(11)?,r.get::<_,bool>(12)?)))?;
     let (
         buyer,
         hold,
@@ -391,6 +415,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         share,
         result,
         key,
+        trial,
     ) = row;
     if seq.is_some() {
         return Ok(());
@@ -463,10 +488,16 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         Outcome::Failed(code) => ("failed", code, 0),
     };
     let at = time(now)?;
-    let max = wallet::wallet_snapshot_tx(c, &buyer)?
-        .available_units
-        .saturating_add(MINIMUM);
-    let paid = due.min(max).min(overflow::ceiling_tx(c, &key, now)?);
+    let trial_value = trial.then_some(due);
+    let (due, paid) = if trial {
+        after = before;
+        (0, 0)
+    } else {
+        let max = wallet::wallet_snapshot_tx(c, &buyer)?
+            .available_units
+            .saturating_add(MINIMUM);
+        (due, due.min(max).min(overflow::ceiling_tx(c, &key, now)?))
+    };
     if paid < due {
         after = before
     }
@@ -515,18 +546,17 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
             )?;
         }
     }
-    wallet::release_hold_tx(c, &hold, &at)?;
+    if !trial {
+        wallet::release_hold_tx(c, &hold, &at)?;
+    }
     let recovered = phase=="awaiting_usage" && c.query_row(
         "SELECT EXISTS(SELECT 1 FROM token_market_reviews WHERE order_id=?1 AND blocked='verification')",
         params![id],|r|r.get::<_,bool>(0))?;
-    let seq = audit(
-        c,
-        "router",
-        "settle",
-        id,
-        json!({"status":status,"due":due,"paid":paid,"fee":fee,"reason":reason}),
-        now,
-    )?;
+    let mut facts = json!({"status":status,"due":due,"paid":paid,"fee":fee,"reason":reason});
+    if let Some(value) = trial_value {
+        facts["trialValueUnits"] = json!(value);
+    }
+    let seq = audit(c, "router", "settle", id, facts, now)?;
     if paid > 0
         && let Err(error) = first_sale_tx(c, id, paid - fee, now, &at)
     {
@@ -535,9 +565,9 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
     let changed=c.execute("UPDATE token_market_orders SET status=?2,reason=?3,usage_json=?4,retry_ms=NULL,
         search_count=CASE WHEN ?2 IN ('success','buyer_cancelled') THEN search_count ELSE 0 END,
         due_units=?5,paid_units=?6,fee_units=?7,remainder_before=?8,remainder_after=?9,fee_before=?10,fee_after=?11,
-        settlement_seq=?12,settled_ms=?13,completed_ms=coalesce(completed_ms,?13),
+        trial_value_units=?15,settlement_seq=?12,settled_ms=?13,completed_ms=coalesce(completed_ms,?13),
         payout=CASE WHEN ?6>0 THEN 'pending' END,unlock_ms=CASE WHEN ?6>0 THEN ?13+?14 END
-        WHERE id=?1 AND settlement_seq IS NULL",params![id,status,reason,usage,due,paid,fee,before,after,fee_before,fee_after,seq,now,MATURITY_MS])?;
+        WHERE id=?1 AND settlement_seq IS NULL",params![id,status,reason,usage,due,paid,fee,before,after,fee_before,fee_after,seq,now,MATURITY_MS,trial_value])?;
     if changed != 1 {
         return Err(AppError::Conflict("order changed during settlement".into()));
     }
@@ -843,7 +873,7 @@ pub(super) fn expire_tx(c: &Connection, id: &str, now: i64) -> Result<bool> {
 pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
     let row = c.query_row(
         "SELECT status,terms_json,usage_json,due_units,paid_units,fee_units,
-       remainder_before,remainder_after,fee_before,fee_after,reference_id,buyer,model,settlement_seq
+       remainder_before,remainder_after,fee_before,fee_after,reference_id,buyer,model,settlement_seq,trial_value_units,search_state,search_count
        FROM token_market_orders WHERE id=?1",
         params![id],
         |r| {
@@ -861,7 +891,7 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
-                r.get::<_, Option<i64>>(13)?,
+                r.get::<_, Option<i64>>(13)?,r.get::<_, Option<i64>>(14)?,r.get::<_, i64>(15)?,r.get::<_, i64>(16)?,
             ))
         },
     )?;
@@ -880,7 +910,26 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
         buyer,
         model,
         sequence,
+        trial_value,
+        search_state,
+        search_count,
     ) = row;
+    if trial_value.is_some()
+        && (due != 0
+            || paid != 0
+            || fee != 0
+            || before != after
+            || fee_before != 0
+            || fee_after != 0
+            || search_count != 0
+            || search_state == 3
+            || reference.is_some())
+    {
+        return Ok(false);
+    }
+    // Replay the same calculation, including the stop ceiling, against the
+    // price the seller absorbed. No fraction rolls into the next paid order.
+    let due = trial_value.unwrap_or(due);
     let Ok(t) = decode::<Terms>(&terms) else {
         return Ok(false);
     };
@@ -904,7 +953,13 @@ pub(super) fn reprice_tx(c: &Connection, id: &str) -> Result<bool> {
             }
             t.with_search(&tokens, before, search::count(c, id)?)
                 .is_ok_and(|(charge, next)| {
-                    charge == due && after == if paid < due { before } else { next }
+                    charge == due
+                        && after
+                            == if trial_value.is_some() || paid < due {
+                                before
+                            } else {
+                                next
+                            }
                 })
                 && reference.is_none()
                 && bounds.admit(&tokens)

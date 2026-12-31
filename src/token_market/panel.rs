@@ -104,7 +104,7 @@ pub(super) fn orders(
         c,
         &format!(
             "SELECT json_object('id',o.id,'atMs',o.started_ms,'model',o.model,'api',o.api,'buyer',o.buyer,'keyId',o.key_id,
-               'status',o.status,'reason',o.reason,'paidUnits',cast(o.paid_units AS TEXT),'completedMs',o.completed_ms,
+               'status',o.status,'reason',o.reason,'paidUnits',cast(o.paid_units AS TEXT),'trialValueUnits',cast(o.trial_value_units AS TEXT),'completedMs',o.completed_ms,
                'attempts',(SELECT json_group_array(json(item)) FROM (SELECT json_object('id',a.id,'position',a.position,'shareId',a.share_id,
                  'supplier',coalesce(a.binding->'admission'->>'supplier',a.binding->>'providerType'),
                  'startedMs',a.started_ms,'headMs',a.dispatched_ms,'outputMs',a.output_ms,'finishedMs',a.finished_ms,
@@ -403,7 +403,7 @@ pub(super) async fn affinity(
     let c = state.store.conn.lock().await;
     let spent = c
         .prepare(
-            "SELECT buyer,cast(sum(paid_units) AS TEXT) FROM token_market_orders WHERE started_ms>=?1 GROUP BY buyer",
+            "SELECT buyer,cast(sum(paid_units) AS TEXT) FROM token_market_orders WHERE started_ms>=?1 AND trial_value_units IS NULL GROUP BY buyer",
         )?
         .query_map(params![from], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<crate::db::Result<BTreeMap<String, String>>>()?;

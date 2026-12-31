@@ -124,9 +124,11 @@ export function OrderTable({
                     </span>
                     <span
                       className="text-right font-medium tabular-nums text-slate-900 md:order-6"
-                      title={o.settledMs ? net(o, seller) : undefined}
+                      title={o.trialValueUnits != null && o.settledMs
+                        ? w(`原价 ${money4(o.trialValueUnits)}，由卖家承担`, `Original price ${money4(o.trialValueUnits)}, covered by the seller`)
+                        : o.settledMs ? net(o, seller) : undefined}
                     >
-                      {o.settledMs ? net(o, seller, money4) : "—"}
+                      {o.trialValueUnits != null ? "$0.00" : o.settledMs ? net(o, seller, money4) : "—"}
                       {o.verified === 0 && o.settledMs ? (
                         <small className="block text-[11px] leading-4 text-rose-700">{w("账差", "Mismatch")}</small>
                       ) : null}
@@ -163,6 +165,9 @@ export function OrderTable({
                     <span className={"flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 md:order-5 md:justify-start " +
                       (o.claim ? "max-md:col-span-2" : "justify-end")}>
                       <StatusChip tone={TONES[o.status] ?? "idle"}>{labels[o.status] ?? o.status}</StatusChip>
+                      {o.trialValueUnits != null ? (
+                        <small className="text-xs leading-4 text-slate-700">{seller ? w("试用 · 无收入", "Trial · No income") : w("试用", "Trial")}</small>
+                      ) : null}
                       {note ? (
                         <small className={"min-w-0 text-[11px] leading-4 [overflow-wrap:anywhere] " + (o.claim ? "line-clamp-2 text-amber-800" : "text-slate-600")}>
                           {note}

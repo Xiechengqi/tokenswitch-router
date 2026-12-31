@@ -53,7 +53,7 @@ fn admission_balance_tx(c: &Connection, buyer: &str) -> Result<(BalanceLevel, i6
     let open = snapshot.available_units < billing::MINIMUM
         && snapshot.posted_units >= billing::MINIMUM
         && c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL AND trial_value_units IS NULL)",
             params![buyer],
             |r| r.get::<_, bool>(0),
         )?;
@@ -382,7 +382,7 @@ pub(super) fn scan_tx(
     {
         let mut stmt = c.prepare(
             "SELECT DISTINCT buyer,key_id,status='success' AND paid_units>0 AND key_id!='web'
-             FROM token_market_orders WHERE settlement_seq>?1",
+             FROM token_market_orders WHERE settlement_seq>?1 AND trial_value_units IS NULL",
         )?;
         let rows = stmt.query_map(params![cursor], |r| {
             Ok((
@@ -412,7 +412,9 @@ pub(super) fn scan_tx(
         let balance = balance_tx(c, &buyer, now)?;
         match balance.level {
             BalanceLevel::Out => {
-                balance_notice_tx(c, &buyer, "token_balance_out", &balance, now)?;
+                if !trial::running(c, &buyer, now)? {
+                    balance_notice_tx(c, &buyer, "token_balance_out", &balance, now)?;
+                }
                 continue;
             }
             BalanceLevel::Low => {
@@ -595,7 +597,28 @@ pub(super) fn request_error(
         "token_market_balance_low" => {
             let (url, absolute) = action_url(state, "/account/wallet/");
             details["topupUrl"] = json!(url);
-            let message = balance_error_message(&url, absolute);
+            let zh = crate::proxy::chinese(h.get(axum::http::header::ACCEPT_LANGUAGE));
+            let message = match (details["trial"].as_str(), zh) {
+                (Some("used"), true) => "免费试用已用完。充值后继续用，Key 和配置都不用改。".into(),
+                (Some("used"), false) => {
+                    "Your free trial is used up. Top up to continue with the same key and settings."
+                        .into()
+                }
+                (Some("none_available"), true) => {
+                    "现在没有卖家提供免费试用。充值 $0.10 以上就能继续用。".into()
+                }
+                (Some("none_available"), false) => {
+                    "No sellers offer a free trial right now. Top up at least $0.10 to continue."
+                        .into()
+                }
+                _ if details["trialSearchExcluded"] == true => if zh {
+                    "免费试用不含联网搜索。充值 $0.10 以上就能继续用。"
+                } else {
+                    "The free trial excludes web search. Top up at least $0.10 to continue."
+                }
+                .into(),
+                _ => balance_error_message(&url, absolute),
+            };
             AppError::Coded {
                 status,
                 code,
@@ -655,8 +678,15 @@ pub(super) async fn plan_advice(
 pub(crate) async fn me(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let u = control::reader(&state, &h, false).await?;
     let c = state.store.conn.lock().await;
-    let balance = balance_tx(&c, &u.user_id, now())?;
+    let ts = now();
+    let balance = balance_tx(&c, &u.user_id, ts)?;
+    let trial = if balance.level == BalanceLevel::Out {
+        trial::summary(&c, &u.user_id, ts)?
+    } else {
+        Value::Null
+    };
     Ok(Json(json!({
+        "trial":trial,
         "level": balance.level.as_str(),
         "availableUnits": balance.available.to_string(),
         "perDayUnits": balance.per_day.to_string(),
@@ -675,7 +705,8 @@ pub(crate) fn notice_balance_current_tx(
         "token_balance_out" => BalanceLevel::Out,
         _ => return Ok(false),
     };
-    Ok(balance_tx(c, buyer, now_ms)?.level == expected)
+    Ok(balance_tx(c, buyer, now_ms)?.level == expected
+        && (expected != BalanceLevel::Out || !trial::running(c, buyer, now_ms)?))
 }
 
 pub(crate) fn notice_key_current_tx(

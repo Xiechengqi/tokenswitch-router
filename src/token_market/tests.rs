@@ -1,4 +1,5 @@
 mod restart;
+mod trials;
 use super::*;
 use crate::{market_wallet as wallet, share_value_pricing::ValueTokens};
 use billing::*;
@@ -94,6 +95,7 @@ fn a_catalog_reload_cannot_reprice_an_inflight_order() {
 }
 pub(super) fn offer(pool: &str, share: &str) -> Offer {
     Offer {
+        allow_trial: false,
         quote: None,
         search: None,
         window: Default::default(),

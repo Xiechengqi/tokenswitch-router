@@ -21,3 +21,11 @@ test("a key that cannot be used does not count, and one that was used ends the g
   assert.equal(firstCall([key({ state: "expired" })], false)?.current, "key");
   assert.equal(firstCall([key({ state: "paused", lastUsedMs: 5 }), key()], true), null);
 });
+
+test("an available free trial puts connection before funding without marking the wallet funded", () => {
+  const k = key();
+  assert.deepEqual(firstCall([k], true, true), { done: ["key"], current: "connect", key: k });
+  assert.equal(firstCall([], true, true)?.current, "key");
+  assert.equal(firstCall([k], true, false)?.current, "funds");
+  assert.equal(firstCall([key({ lastUsedMs: 1 })], true, true), null);
+});

@@ -502,6 +502,9 @@ export function ModelDrawer({
                         <span className="flex flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-slate-600">
                           <StatusDot status={status} />
                           {names[status]}
+                          {(v.endpoints ?? [v]).some((m) => m.trialAvailable) && (!user || spend?.trial?.used === false) ? (
+                            <span className="font-medium text-emerald-800">{w("可试用", "Free trial")}</span>
+                          ) : null}
                           <span>{v.searchPicos ? w("可联网搜索", "Web search") : w("不支持联网搜索", "No web search")}</span>
                           <span className="tabular-nums sm:hidden">· 24h {readyPercent(v)}</span>
                           {first != null && <span className="basis-full tabular-nums sm:hidden">{firstToken(t, first)}</span>}

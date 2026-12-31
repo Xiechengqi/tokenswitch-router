@@ -23,7 +23,7 @@ import {
 import { sampleRequest } from "./endpoints";
 import { offerStatus } from "./model-groups";
 import { readPreview, unavailableText } from "./preview";
-import { spendShowsBalanceWarning } from "./spend-copy";
+import { hasTrial, spendShowsBalanceWarning } from "./spend-copy";
 
 export function useThirdPartyNote() {
   return useWords()(
@@ -46,7 +46,7 @@ export function KeyConsent({ consent, agree, busy }: { consent: boolean; agree: 
           onChange={(e) => agree(e.target.checked)}
         />
         <span>
-          {w("同意由第三方卖家处理，并从钱包扣款。", "I accept third-party processing and wallet charges.")}
+          {w("同意由第三方卖家处理，付费请求从钱包扣款。", "I accept third-party processing and wallet charges for paid requests.")}
           <span className="block font-medium text-amber-800">
             {w("请勿发送敏感信息。", "Do not send sensitive data.")}
           </span>
@@ -111,7 +111,7 @@ export function Recovery({ nonce, clear, onSettled }: { nonce: string; clear: ()
     <div className="grid gap-2 rounded-xl border border-slate-300 bg-white p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span className="mr-auto">
-          {state?.status === "stopped" ? w("上次请求已停止", "Request stopped") : w("上次付费体验", "Last paid trial")}
+          {state?.status === "stopped" ? w("上次请求已停止", "Request stopped") : w("上次体验", "Last preview")}
         </span>
         {active ? (
           <Button
@@ -143,7 +143,7 @@ export function Recovery({ nonce, clear, onSettled }: { nonce: string; clear: ()
     </div>
   );
 }
-/** A paid request in the browser. Closing the drawer keeps it recoverable. */
+/** A request in the browser. Closing the drawer keeps it recoverable. */
 export function TrialPane({
   m,
   open,
@@ -182,6 +182,7 @@ export function TrialPane({
   const { run, busy, error, clear } = useAction();
   const stop = useAction();
   const status = offerStatus(m, open);
+  const free = hasTrial(spend);
   React.useEffect(() => {
     onBusy(busy);
     return () => onBusy(false);
@@ -211,7 +212,7 @@ export function TrialPane({
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Token-Market-Consent": "paid",
+            "X-Token-Market-Consent": free ? "trial" : "paid",
             "Idempotency-Key": nonce,
             "X-Token-Market-Quote": m.quote ?? "",
           },
@@ -229,7 +230,7 @@ export function TrialPane({
         if (!id && error.code === "model_temporarily_unavailable") remember("", nonce);
         throw new Error(
           r.status === 402
-            ? w("余额不足，至少需要 $0.10", "At least $0.10 is required")
+            ? error.details?.trial && error.message ? error.message : w("余额不足，至少需要 $0.10", "At least $0.10 is required")
             : r.status === 503
               ? unavailableText(
                   w, m.model, error.details?.reason, error.details?.retryAfterSeconds, error.details?.limited,
@@ -245,7 +246,7 @@ export function TrialPane({
       }
       const done = await readPreview(r.body, show, m.api);
       if (done === "truncated")
-        notify(w("输出达到长度上限，按实际用量收费。", "The output limit was reached. Actual usage is charged."));
+        notify(free ? w("输出达到长度上限，本次免费。", "Output limit reached. This call was free.") : w("输出达到长度上限，按实际用量收费。", "The output limit was reached. Actual usage is charged."));
       if (!done)
         notify(w("回答未完整返回，费用以下方订单为准。", "The answer is incomplete. See the order for the charge."));
     });
@@ -269,7 +270,7 @@ export function TrialPane({
     unpriced: w("当前供应商暂无报价，请稍后再试。", "No quote from this supplier. Try again later."),
     busy: w("当前供应商繁忙，可换一家或稍后重试。", "This supplier is busy. Pick another or try again later."),
     offline: w("当前供应商暂无在线供给，可换一家。", "This supplier has no online capacity. Pick another."),
-    ready: "",
+    ready: free && !m.trialAvailable ? w("这里暂时不能免费试用，请换一家或换个接口。", "Free trial unavailable here. Try another supplier or API.") : "",
   }[status];
   const finished = !busy && !!order;
   // An unfinished request comes first: sending another could pay twice.
@@ -284,7 +285,7 @@ export function TrialPane({
       ) : (
         <>
           <ThirdPartyRisk />
-          {spendShowsBalanceWarning(spend) && !busy && !finished ? <LowBalance spend={spend} /> : null}
+          {(free || spendShowsBalanceWarning(spend)) && !busy && !finished ? <LowBalance spend={spend} /> : null}
           <textarea
             className={field + " min-h-28 py-2 leading-6"}
             value={prompt}
@@ -348,7 +349,7 @@ export function TrialPane({
                 onPress={generate}
               >
                 <CirclePlay className="size-4" />
-                {w("同意并付费体验", "Accept and send paid request")}
+                {free ? w("同意并免费试用", "Accept and try free") : w("同意并付费体验", "Accept and send paid request")}
               </Button>
             )}
             {busy && !stopping ? (
@@ -359,7 +360,7 @@ export function TrialPane({
               </p>
             ) : !busy && !finished ? (
               <p className={"min-w-0 flex-1 basis-48 " + muted}>
-                {w("按实际用量收费，主动停止最多 $0.10。", "You pay for actual usage. A stop costs at most $0.10.")}
+                {free ? w("用试用额度，不扣余额。", "Uses your free trial. No wallet charge.") : w("按实际用量收费，主动停止最多 $0.10。", "You pay for actual usage. A stop costs at most $0.10.")}
               </p>
             ) : null}
           </div>
@@ -402,7 +403,7 @@ function Receipt({ order, onSettled }: { order: string; onSettled?: () => void }
     >
       {item?.settledMs ? (
         <span className="text-sm text-slate-600">
-          {w("本次实付", "Paid")}{" "}
+          {item.trialValueUnits != null ? w("试用 · 实付", "Trial · Paid") : w("本次实付", "Paid")}{" "}
           <b className="text-base font-semibold tabular-nums text-slate-900">{money(item.paidUnits)}</b>
         </span>
       ) : (
