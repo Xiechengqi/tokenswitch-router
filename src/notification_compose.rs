@@ -622,10 +622,19 @@ fn held_summary(
     copy: &mut AlertCopy,
     facts: &serde_json::Value,
     entry: &notification_kinds::NoticeKind,
+    evaluating: bool,
 ) {
-    let (Some(share), Some(model), Some(long), Some(held)) = (
-        alert_name(&facts["share"]),
-        alert_name(&facts["models"][0]),
+    let names = (alert_name(&facts["share"]), alert_name(&facts["models"][0]));
+    if evaluating && let (Some(share), Some(model)) = names {
+        copy.summary_zh =
+            format!("Share {share} 的长回复之前攒到最后才一起出现，多为 {model}。还没有确认修好。");
+        copy.summary_en = format!(
+            "Long replies on Share {share} were arriving all at once, mostly from {model}. We haven't confirmed it's fixed."
+        );
+        return;
+    }
+    let ((Some(share), Some(model)), Some(long), Some(held)) = (
+        names,
         facts["long"].as_u64().filter(|&n| n >= 5),
         facts["held"].as_u64(),
     ) else {
@@ -648,15 +657,44 @@ fn held_summary(
     }
 }
 
-fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
+fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value, evaluating: bool) {
     let first = &facts["targets"][0];
-    let (Some(share), Some(model), Some(n), Some(total), Some(count)) = (
+    let (Some(share), Some(model), Some(count)) = (
         alert_name(&first["share"]),
         alert_name(&first["model"]),
-        first["failed"].as_u64(),
-        first["eligible"].as_u64(),
         facts["targetCount"].as_u64(),
     ) else {
+        return;
+    };
+    let name = format!("Share {share} 的 {model}");
+    if evaluating && count == 1 {
+        copy.summary_zh = format!("{name} 之前连续失败，还没有确认修好。");
+        copy.summary_en = format!(
+            "{model} on Share {share} was failing repeatedly. We haven't confirmed it's fixed."
+        );
+        return;
+    }
+    let models = (count > 1 && facts["failed"].is_u64()).then(|| {
+        facts["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(5)
+            .filter_map(|row| alert_name(&row["model"]))
+            .collect::<Vec<_>>()
+    });
+    if evaluating && let Some(names) = &models {
+        copy.summary_zh = format!(
+            "Share {share} 有 {count} 个模型之前连续失败，包括 {}。还没有确认都修好。",
+            names.join("、")
+        );
+        copy.summary_en = format!(
+            "{count} models on Share {share} were failing repeatedly, including {}. We haven't confirmed they're all fixed.",
+            names.join(", ")
+        );
+        return;
+    }
+    let (Some(n), Some(total)) = (first["failed"].as_u64(), first["eligible"].as_u64()) else {
         return;
     };
     let (zh, en) = if n == total {
@@ -670,15 +708,7 @@ fn target_summary(copy: &mut AlertCopy, facts: &serde_json::Value) {
             format!("{n} of {total} requests"),
         )
     };
-    let name = format!("Share {share} 的 {model}");
-    if count > 1 && facts["failed"].is_u64() {
-        let names: Vec<_> = facts["targets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(5)
-            .filter_map(|row| alert_name(&row["model"]))
-            .collect();
+    if let Some(names) = models {
         copy.summary_zh = format!(
             "最近 10 分钟，Share {share} 有 {count} 个模型连续失败，包括{}。其中 {model} {zh}。",
             names.join("、")
@@ -961,6 +991,9 @@ fn alert_since(facts: &serde_json::Value) -> Option<String> {
 
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
+    // Resume and silence-expiry notifications can also carry the current evaluation.
+    let evaluating =
+        matches!(state, "firing" | "acknowledged" | "silenced") && facts["evaluation"].is_string();
     let kind = match kind {
         "client_offline" if resolved && facts["reason"] == "installation_removed" => {
             "client_removed"
@@ -1070,9 +1103,9 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
     } else if kind == HELD
         && let Some(entry) = entry
     {
-        held_summary(&mut copy, facts, entry);
+        held_summary(&mut copy, facts, entry, evaluating);
     } else if kind == "llm_target_failing" {
-        target_summary(&mut copy, facts);
+        target_summary(&mut copy, facts, evaluating);
     } else if kind == "llm_error_rate" && facts["ruleVersion"] == 2 {
         copy.title_zh = "LLM 服务失败率偏高".into();
         copy.title_en = "Elevated LLM service failure rate".into();
@@ -2610,6 +2643,98 @@ mod tests {
         assert!(!idle.telegram_plain().contains("已恢复"));
         assert!(!idle.bark_title().contains("已恢复"));
         assert!(!idle.summary_en.contains("streaming again"));
+    }
+
+    #[test]
+    fn open_llm_alerts_stop_quoting_the_last_window_while_waiting_for_confirmation() {
+        let target = "llm_target_failing";
+        for (kind, mut facts, evaluation, zh, en) in [
+            (
+                target,
+                json!({"targetCount":1,"failed":5,"targets":[
+                    {"share":"X","model":"M","failed":5,"eligible":5}]}),
+                "awaiting_traffic",
+                "Share X 的 M 之前连续失败，还没有确认修好。",
+                "M on Share X was failing repeatedly. We haven't confirmed it's fixed.",
+            ),
+            (
+                target,
+                json!({"targetCount":2,"failed":11,"targets":[
+                    {"share":"X","model":"A","failed":6,"eligible":7},
+                    {"share":"X","model":"B","failed":5,"eligible":5}]}),
+                "recovering",
+                "Share X 有 2 个模型之前连续失败，包括 A、B。还没有确认都修好。",
+                "2 models on Share X were failing repeatedly, including A, B. We haven't confirmed they're all fixed.",
+            ),
+            (
+                HELD,
+                json!({"share":"X","models":["M"],"long":5,"held":4,"otherShares":2}),
+                "verifying_recovery",
+                "Share X 的长回复之前攒到最后才一起出现，多为 M。还没有确认修好。",
+                "Long replies on Share X were arriving all at once, mostly from M. We haven't confirmed it's fixed.",
+            ),
+        ] {
+            let firing = incident_copy(kind, "", "firing", &facts);
+            assert!(firing.summary_zh.contains("最近 10 分钟"));
+            assert!(firing.summary_en.contains("last 10 minutes"));
+            facts["evaluation"] = evaluation.into();
+            for state in ["firing", "acknowledged", "silenced"] {
+                let current = incident_copy(kind, "", state, &facts);
+                assert_eq!(current.summary_zh, zh);
+                assert_eq!(current.summary_en, en);
+            }
+            for state in ["resumed", "unsilenced"] {
+                let notice = run_notice(kind, state, facts.clone());
+                assert_eq!(notice.summary_zh, firing.summary_zh);
+                assert_eq!(notice.summary_en, firing.summary_en);
+            }
+        }
+    }
+
+    #[test]
+    fn evaluation_preserves_legacy_pairs_and_missing_name_fallbacks() {
+        let target = "llm_target_failing";
+        for (kind, mut facts) in [
+            (
+                target,
+                json!({"targetCount":2,"targets":[
+                {"share":"X","model":"M","failed":5,"eligible":5}]}),
+            ),
+            (
+                target,
+                json!({"targetCount":1,"targets":[
+                {"share":"X","model":"sk-secret","failed":5,"eligible":5}]}),
+            ),
+            (HELD, json!({"models":["M"],"long":5,"held":4})),
+        ] {
+            let original = incident_copy(kind, "", "firing", &facts);
+            facts["evaluation"] = "unavailable".into();
+            let waiting = incident_copy(kind, "", "firing", &facts);
+            assert_eq!(waiting.summary_zh, original.summary_zh);
+            assert_eq!(waiting.summary_en, original.summary_en);
+        }
+    }
+
+    #[test]
+    fn confirmed_llm_recoveries_keep_their_notification_text() {
+        let target = resolved_notice(
+            "llm_target_failing",
+            json!({
+                "reason":"condition_cleared","allSucceeded":true,
+                "trigger":{"targetCount":1,"targets":[{"share":"X","model":"M"}]}
+            }),
+        );
+        assert_eq!(target.summary_zh, "Share X 的 M 已有请求成功。");
+        assert_eq!(
+            target.summary_en,
+            "M on Share X has had a successful request."
+        );
+        let held = resolved_notice(HELD, json!({"reason":"condition_cleared","share":"X"}));
+        assert_eq!(held.summary_zh, "Share X 的长回复又能边写边出现了。");
+        assert_eq!(
+            held.summary_en,
+            "Long replies on Share X are streaming again."
+        );
     }
 
     #[test]

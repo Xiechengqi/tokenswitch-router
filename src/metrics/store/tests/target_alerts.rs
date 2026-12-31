@@ -765,6 +765,40 @@ async fn open_targets(dir: &TestDirectory, models: &[&str]) -> (AlertStore, Conn
 }
 
 #[tokio::test]
+async fn target_summary_tracks_the_current_window_after_a_pause_in_requests() {
+    let dir = TestDirectory::new().unwrap();
+    let (alerts, c, id) = open_targets(&dir, &[MODEL]).await;
+    let current = || alerts.incident(id.clone());
+    let opened = current().await.unwrap().unwrap();
+    assert_eq!(
+        opened.copy.summary_zh,
+        format!("最近 10 分钟，Share one 的 {MODEL} 失败 5 次，没有成功过。")
+    );
+
+    assert!(tick(&alerts, 1600, &observed(&c, 1600)).await.is_empty());
+    let waiting = current().await.unwrap().unwrap();
+    assert_eq!(waiting.details["evaluation"], "awaiting_traffic");
+    assert_eq!(
+        waiting.copy.summary_zh,
+        format!("Share one 的 {MODEL} 之前连续失败，还没有确认修好。")
+    );
+
+    // Keep these failures inside the target window but outside the site-wide window.
+    record(&c, "one", 1620, "timeout", 5);
+    record(&c, "one", 1740, "timeout", 1);
+    assert!(tick(&alerts, 2050, &observed(&c, 2050)).await.is_empty());
+    let again = current().await.unwrap().unwrap();
+    assert!(again.details.get("evaluation").is_none());
+    assert_eq!(
+        again.copy.summary_zh,
+        format!("最近 10 分钟，Share one 的 {MODEL} 失败 6 次，没有成功过。")
+    );
+    let events = alerts.pending_in_app_events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].details, opened.details);
+}
+
+#[tokio::test]
 async fn only_eligible_post_trigger_completions_count_and_restart_does_not_notify_again() {
     let dir = TestDirectory::new().unwrap();
     let (alerts, c, id) = open_targets(&dir, &[MODEL]).await;
