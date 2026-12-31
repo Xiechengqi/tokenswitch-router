@@ -190,7 +190,7 @@ export function codesLike(labels: Record<string, string>, text: string) {
   const wanted = text.toLowerCase();
   return Object.keys(labels).filter((code) => labels[code].toLowerCase().includes(wanted));
 }
-export function keyText(w: Words, o: Order) {
+export function keyText(w: Words, o: Pick<Order, "keyId" | "keyLabel">) {
   return o.keyId === "web" ? w("网页体验", "Web preview") : o.keyLabel || w("已删除的 Key", "Removed key");
 }
 export function net(

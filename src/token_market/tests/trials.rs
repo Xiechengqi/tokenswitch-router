@@ -76,6 +76,8 @@ fn buy_tx(
         ts,
         None,
         &funding,
+        None,
+        None,
     )?;
     let a = allocate_tx(c, &id, &offers, None, ts, &any)?;
     c.execute(
@@ -906,6 +908,15 @@ fn trial_keeps_health_but_is_never_a_sale_or_spend_notice() {
             .is_empty()
     );
     settle_tx(&c, &a.order, complete(1000), T + 1).unwrap();
+    assert!(
+        c.query_row(
+            "SELECT requests=1 AND tokens=1000 AND paid_units=0 AND active=0
+        FROM token_market_conversations WHERE buyer='b'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
     let metrics = control::scheduling_summary(&c, T + 1).unwrap();
     assert_eq!(metrics["successful"], 1);
     assert_eq!(metrics["sales"], 0);

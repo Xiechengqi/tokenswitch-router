@@ -123,6 +123,11 @@ try {
   let changed;
   let configured;
   let ledger = false;
+  const conversations = Array.from({ length: 64 }, (_, i) => ({
+    id: i.toString(16).padStart(24, "0"), tool: i === 61 ? "Codex" : null, keyIds: ["key-1"],
+    models: ["gpt-6.1-other", "fixture"], firstMs: keyNow - i * day - 60000, lastMs: keyNow - i * day,
+    requests: 2, tokens: 11000, paidUnits: "10800000", failed: 1, active: 0,
+  }));
   let ownUsage;
   const market = {
     enabled: true,
@@ -654,6 +659,11 @@ try {
           })),
         ],
       });
+    if (ledger && pathname === "/v1/token-market/me/conversations") {
+      const before = searchParams.get("before");
+      const start = before === `${conversations[49].lastMs}-${conversations[49].id}` ? 50 : 0;
+      return json({ items: conversations.slice(start, start + 50), hasMore: !start });
+    }
     if (ledger && pathname === "/v1/token-market/me/orders") {
       const today = Math.floor(Date.now() / day);
       const total = { requests: 3, todayRequests: 3, pendingUnits: "0", disputedUnits: "0", heldUnits: "0",
@@ -661,6 +671,7 @@ try {
       const row = { ...order, startedMs: Date.now(), settledMs: Date.now(), keyId: "key-1", keyLabel: "CI" };
       return json({
         day: today,
+        conversation: conversations.find((c) => c.id === searchParams.get("session")),
         daily: [
           { day: today, model: "gpt-6.1-other", requests: 2, units: "10800000" },
           { day: today, model: "fixture", requests: 1, units: "2160000" },
@@ -669,7 +680,7 @@ try {
           { ...total, model: "gpt-6.1-other", todayUnits: "10800000", monthUnits: "10800000" },
           { ...total, model: "fixture", todayUnits: "2160000", monthUnits: "2160000" },
         ],
-        items: [
+        items: searchParams.has("summaryOnly") ? [] : [
           { ...row, model: "gpt-6.1-other", paidUnits: "10800000", dueUnits: "10800000",
             usage: { freshInput: 10_000, output: 1_000 },
             price: { ...order.price, commissionBps: 1000, price: {
@@ -875,7 +886,7 @@ try {
   assert.equal(purchases, 0);
   for (const [label, view, marker] of [
     ["挂售", "selling", "到手价"],
-    ["我的用量", "usage", "消费记录"],
+    ["我的用量", "usage", "用量记录"],
     ["管理", "manage", "全站订单"],
     ["API Key", "keys", "API 地址，所有 Key 共用"],
     ["模型广场", "catalog", "只看可用"],
@@ -1321,6 +1332,7 @@ try {
   };
   const byKey = await ordersQuery(() => button("用量").click());
   assert.equal(byKey.get("key"), "key-1");
+  assert.equal(await button("按对话").getAttribute("aria-pressed"), "true");
   await usageKey.getByText(/CI/).waitFor();
   // Filters apply at once. There is no button to press.
   const resetQuery = await ordersQuery(() => button("清空筛选").click());
@@ -1329,15 +1341,41 @@ try {
   await usageKey.click();
   const filteredQuery = await ordersQuery(() => page.getByRole("option", { name: "网页体验" }).click());
   assert.equal(filteredQuery.get("key"), "web");
+  await page.getByText("没有符合筛选条件的对话").waitFor();
+  await button("按请求").click();
   await page.getByText("没有符合筛选条件的订单").waitFor();
+  await button("按对话").click();
   await page.getByLabel("订单 ID").pressSequentially("tm_x");
   const typedQuery = await ordersQuery(async () => {});
   assert.equal(typedQuery.get("id"), "tm_x", "typing sends one request when it settles");
+  assert.equal(await button("按请求").getAttribute("aria-pressed"), "true");
   // Leaving the page drops its filters.
   ledger = true;
   await page.getByRole("tab", { name: "挂售", exact: true }).click();
   await page.getByRole("tab", { name: "我的用量", exact: true }).click();
   await usageKey.getByText("所有 Key").waitFor();
+  const bought = page.getByRole("region", { name: "用量记录" });
+  await bought.getByRole("button", { name: /状态/ }).click();
+  await page.getByRole("option", { name: "失败", exact: true }).click();
+  assert.equal(await button("按请求").getAttribute("aria-pressed"), "true");
+  await button("清空筛选").click();
+  await bought.getByRole("button", { name: "下一页" }).click();
+  const task = bought.getByRole("button", { name: /Codex/ });
+  for (const browserBack of [false, true]) {
+    await task.focus();
+    const y = await page.evaluate(() => window.scrollY);
+    const detail = await ordersQuery(() => page.keyboard.press("Enter"));
+    assert.equal(detail.get("session"), conversations[61].id);
+    assert.equal(new URL(page.url()).searchParams.get("conversation"), conversations[61].id);
+    await bought.getByText(/这次对话.*2 次.*\$1\.25/).waitFor();
+    await bought.getByRole("listitem").first().waitFor();
+    if (browserBack) await page.goBack();
+    else await bought.getByRole("button", { name: "返回" }).click();
+    await page.waitForFunction(({ id, y }) => document.activeElement?.id === "tm-conversation-" + id &&
+      Math.abs(window.scrollY - y) <= 1, { id: conversations[61].id, y });
+    await bought.getByText("第 2 页").waitFor();
+    assert.equal(new URL(page.url()).searchParams.has("conversation"), false);
+  }
   // A week by model until something is older. Arrow keys read a day, a model filters the orders.
   const chart = page.getByRole("figure");
   await chart.getByRole("group", { name: /近 7 天实付/ }).focus();
@@ -1354,7 +1392,9 @@ try {
   await chart.getByRole("group", { name: /近 30 天实付/ }).waitFor({ state: "attached" });
   const byModel = await ordersQuery(() => chart.getByRole("button", { name: "GPT-6.1 Other" }).click());
   assert.equal(byModel.get("model"), "gpt-6.1-other");
-  const bought = page.getByRole("region", { name: "消费记录" });
+  await bought.getByText("含其他模型").first().waitFor();
+  await button("按请求").click();
+  await bought.getByText("成功", { exact: true }).first().waitFor();
   assert.equal(await bought.getByRole("listitem").count(), 2);
   const [newest] = await bought.getByRole("listitem").allInnerTexts();
   assert.match(newest.replace(/\s+/g, " "), /GPT-6\.1 Other.*\$1\.2500.*CI.*1\.1万.*成功/);
@@ -1370,6 +1410,10 @@ try {
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   ledger = false;
+  await page.getByRole("tab", { name: "API Key" }).click();
+  await page.getByRole("tab", { name: "我的用量", exact: true }).click();
+  assert.equal(await button("按请求").getAttribute("aria-pressed"), "true");
+  await button("按对话").click();
   await page.getByRole("tab", { name: "API Key" }).click();
   await page.reload();
   await page.getByRole("button", { name: "查看", exact: true }).click();
@@ -1612,6 +1656,7 @@ try {
   await dismiss();
   await page.goto(new URL(receiptHref, page.url()).href);
   await page.getByRole("dialog").getByText(id, { exact: true }).first().waitFor();
+  assert.equal(await page.locator("button").filter({ hasText: "按请求" }).getAttribute("aria-pressed"), "true");
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "hidden" });
   assert.equal(new URL(page.url()).searchParams.has("order"), false);

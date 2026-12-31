@@ -668,6 +668,13 @@ enum Admission {
     Replay(Value),
     New(Box<Attempt>, String, Option<keys::Scope>),
 }
+
+pub(super) fn conversation_tag(secret: &str, buyer: &str, raw: &str) -> String {
+    let mut digest = hash(json!([secret, "session", buyer, raw]).to_string());
+    digest.truncate(24);
+    digest
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     state: &ServerState,
@@ -765,6 +772,13 @@ async fn execute(
     let session = session.or(request.session.clone());
     // One conversation may use several models and Keys.
     let conversation = session.clone();
+    let tool = crate::agent_detect::display_agent(
+        &axum::http::Extensions::new(),
+        Some(api.app()),
+        &api.path(&model, request.stream),
+        h,
+        state.store.agent_detect.mode() != crate::agent_detect::policy::DetectionMode::Off,
+    );
     let home = session
         .as_ref()
         .map(|s| hash(json!(["home", b.uid, s]).to_string()));
@@ -876,11 +890,7 @@ async fn execute(
                     |r| r.get(0),
                 )?;
                 if let Some(raw) = &conversation {
-                    tag.get_or_init(|| {
-                        let mut digest = hash(json!([secret, "session", b.uid, raw]).to_string());
-                        digest.truncate(24);
-                        digest
-                    });
+                    tag.get_or_init(|| conversation_tag(&secret, &b.uid, raw));
                 }
                 let full = (scope.is_some() || rules.as_ref().is_some_and(|r| r.scope.is_some()))
                     .then(|| product.clone());
@@ -999,6 +1009,8 @@ async fn execute(
                     ts,
                     ceiling,
                     &funding,
+                    tag.get().map(String::as_str),
+                    tool,
                 )?;
                 if request.search.is_some() {
                     let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {

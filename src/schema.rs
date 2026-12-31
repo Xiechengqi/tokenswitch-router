@@ -711,6 +711,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (235, include_str!("../schema/0235_token_market_trials.sql")),
     (236, include_str!("../schema/0236_client_idle_release.sql")),
+    (
+        237,
+        include_str!("../schema/0237_token_market_conversations.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1314,6 +1318,45 @@ mod tests {
     }
 
     #[test]
+    fn token_conversations_backfill_retained_orders_by_buyer_utc_day_and_key() {
+        let c = memory_connection();
+        install_schema_through(&c, 236);
+        c.execute_batch("INSERT INTO market_wallet_holds(id,user_id,asset_code,source_kind,source_id,purpose,
+            amount_units,remaining_units,status,created_at,updated_at)
+            SELECT value,case when value='other' then 'b' else 'a' end,'USD','token_order',value,'generation',
+                864000,864000,'active','now','now' FROM json_each('[\"paid\",\"refund\",\"trial\",\"live\",\"other\"]');
+            INSERT INTO token_market_orders(id,buyer,key_id,idem,request_hash,model,terms_json,hold_id,started_ms,deadline_ms,
+                status,input_estimate,input_cap,output_cap,reserve_units,seller,due_units,paid_units,payout,unlock_ms,
+                settlement_seq,settled_ms,usage_json,trial_value_units)
+            SELECT id,user_id,'web',id,'hash','m','{}',id,iif(id='live',86400000,1),90000000,
+                iif(id='live','active','success'),0,1,1,0,'s',pay,pay,
+                iif(id='refund','refunded',iif(pay>0,'pending',NULL)),iif(pay>0,3,NULL),
+                iif(id='live',NULL,n),iif(id='live',NULL,2),iif(id='live',NULL,'{\"output\":1}'),iif(id='trial',9,NULL)
+            FROM (SELECT id,user_id,row_number() OVER () n,iif(id IN ('live','trial'),0,7) pay FROM market_wallet_holds);").unwrap();
+        apply(&c).unwrap();
+        let rows = c.prepare("SELECT buyer,session,requests,tokens,paid_units,active FROM token_market_conversations ORDER BY buyer,session")
+            .unwrap().query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?,
+                r.get::<_,i64>(3)?, r.get::<_,i64>(4)?, r.get::<_,i64>(5)?))).unwrap()
+            .collect::<crate::db::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a".into(), "d0:web".into(), 3, 3, 7, 0),
+                ("a".into(), "d1:web".into(), 1, 0, 0, 1),
+                ("b".into(), "d0:web".into(), 1, 1, 7, 0),
+            ]
+        );
+        assert!(c.query_row("SELECT NOT EXISTS(
+            SELECT buyer,count(*),sum(iif(payout='refunded',0,paid_units)) FROM token_market_orders GROUP BY buyer
+            EXCEPT SELECT buyer,sum(requests),sum(paid_units) FROM token_market_conversations GROUP BY buyer)",
+            [], |r|r.get::<_,bool>(0)).unwrap());
+        assert!(
+            c.execute("UPDATE token_market_orders SET session='changed'", [])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn migration_236_keeps_old_quotes_and_seller_reclaims() {
         let c = memory_connection();
         install_schema_through(&c, 235);
@@ -1365,7 +1408,7 @@ mod tests {
             c.execute("UPDATE token_market_orders SET trial_value_units=0", [])
                 .is_err()
         );
-        assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get::<_,i64>(0)).unwrap(),CURRENT_SCHEMA_TABLE_COUNT);
+        assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get::<_,i64>(0)).unwrap(),TABLES_AT_TRIALS);
     }
 
     #[test]
@@ -2023,7 +2066,8 @@ mod tests {
     // Migration 232 adds the hand-set order of Shares per Token Market model.
     // Migration 234 adds what a seller owes for taking a Client back early.
     // Migration 235 adds trial columns and replaces two views without adding tables.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = 446;
+    const TABLES_AT_TRIALS: i64 = 446;
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 1; // Buyer conversations.
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {

@@ -79,7 +79,7 @@ pub(super) fn names(c: &Connection, ids: BTreeSet<&str>) -> Result<BTreeMap<Stri
     .collect::<crate::db::Result<_>>()?)
 }
 
-fn cursor(before: Option<&str>) -> Result<Option<(i64, &str)>> {
+pub(super) fn cursor(before: Option<&str>) -> Result<Option<(i64, &str)>> {
     before
         .map(|v| {
             v.split_once('-')

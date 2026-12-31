@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub(crate) mod admission;
 pub(crate) mod authority;
 mod billing;
+mod conversations;
 pub(crate) use billing::MATURITY_MS;
 mod demand;
 mod estimates;
