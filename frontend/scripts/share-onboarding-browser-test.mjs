@@ -7,7 +7,7 @@ import postcss from "postcss";
 import tailwind from "@tailwindcss/postcss";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const headerCases = [135, 175].flatMap((width) =>
+const headerCases = [135, 175, 300].flatMap((width) =>
   ["abcdefghij-klmnopqrst", "w".repeat(40)].flatMap((subdomain) =>
     [false, true].map((pending) => ({ width, subdomain, pending }))));
 const source = `
@@ -337,21 +337,25 @@ try {
       const card = page.locator(`[data-share-id="header-${i}"]`);
       const context = `${width}px ${subdomain} pending=${pending}`;
       if (pending) assert(await card.getByRole("button", { name: pendingLabel }).isDisabled(), context);
-      const { bounds, text, fits, overflow, parts } = await card.getByTitle(subdomain, { exact: true }).evaluate((name) => {
+      const { bounds, text, overflow, parts } = await card.getByTitle(subdomain, { exact: true }).evaluate((name) => {
         const header = name.parentElement.parentElement;
         const rect = (el) => el.getBoundingClientRect().toJSON();
         return {
           bounds: rect(name.closest("[data-share-id]")),
           text: name.textContent,
-          fits: name.scrollWidth <= name.clientWidth,
           overflow: getComputedStyle(name).textOverflow,
           parts: [name, ...header.querySelectorAll("button, [role=img], img")].map(rect),
         };
       });
       assert.equal(bounds.width, width, context);
       assert.equal(text, subdomain, context);
-      assert(fits, context);
-      assert.notEqual(overflow, "ellipsis", context);
+      // One row: a long name ends in "…" and its tooltip has the rest.
+      assert.equal(overflow, "ellipsis", context);
+      assert(parts[0].height < 24 && parts[0].width >= 32, context);
+      if (width === 300 && !pending) {
+        const middles = parts.map((part) => (part.top + part.bottom) / 2);
+        assert(Math.max(...middles) - Math.min(...middles) < 2, `${context} header is not one row`);
+      }
       assert.equal(parts.length, 8, context); // name, status dot, verification button, logo and four actions
       for (const [j, a] of parts.entries()) {
         assert(a.width > 0 && a.height > 0 && a.left >= bounds.left && a.right <= bounds.right &&
