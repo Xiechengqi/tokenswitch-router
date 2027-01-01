@@ -21,6 +21,7 @@
     "test:token-units": "tsx --test lib/token-units.test.ts",
     "test:token-market": "tsx --test components/market/token/*.test.ts",
     "test:share-daily": "tsx --test components/market/daily/*.test.ts",
+    "test:share-daily-many": "tsx --test components/market/daily/list-many.test.ts",
     "test:token-market-browser": "node scripts/token-market-browser-test.mjs",
     "test:subscription-usage": "tsx --test lib/subscription-usage.test.ts",
     "test:subscription-usage-browser": "node scripts/subscription-usage-browser-test.mjs",
