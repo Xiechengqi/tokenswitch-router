@@ -287,14 +287,21 @@ fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, S
         en.push_str(" The upstream gave no reset time.");
         zh.push_str("上游没说什么时候恢复。");
     }
-    let link = if let Some(other) = info.and_then(|i| i.other.as_ref()) {
-        en.push_str(&format!(" Your Share {other} is available now"));
-        zh.push_str(&format!("你的 {other} 现在可用"));
+    let link = if let Some(other) = info
+        .and_then(|i| i.other.as_deref())
+        .filter(|s| safe_name(s))
+    {
+        en.push_str(&format!(
+            " Your Share {other} is available now. Add it to the rule:"
+        ));
+        zh.push_str(&format!("你的 {other} 现在可用，打开链接加到规则里"));
         let mut link = format!("/gateway/?protocol={}", h.app);
         if let Some(agent) = h.gateway.as_ref().and_then(|g| g.agent) {
             link.push_str("&tool=");
             link.push_str(agent.as_str());
         }
+        link.push_str("&add=");
+        link.push_str(other);
         link
     } else {
         en.push_str(" Check its status");

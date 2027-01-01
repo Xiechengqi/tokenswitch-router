@@ -34,7 +34,7 @@ import type { ModelRoutingController } from "./model-hub-controller";
 import { OutletSentence } from "./model-hub-destination";
 import { ModelHubHistoryDrawer } from "./model-hub-history-drawer";
 import { ModelHubRequests, chip } from "./model-hub-requests";
-import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
+import { ModelHubRuleBackup, ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
@@ -103,6 +103,7 @@ export function ModelHubPanel({ controller, focus }: {
   const protocols = visibleLayerProtocols(draft, layer);
   const wanted = isProtocol(savedProtocol) ? savedProtocol : profile ? defaultModelRoutingProtocol(routes, profile.eligibleShares) : "codex";
   const app = protocols.includes(wanted) ? wanted : protocols[0];
+  const linked = focus?.protocol === app && (!layered || focus.layer === layer) ? focus : null;
   const protocolLabel = (value: ModelRoutingApp) => isProtocol(value) ? t(PROTOCOL_KEYS[value]) : value;
 
   const showProtocol = React.useCallback(({ layer, protocol }: GatewayRuleFocus) => {
@@ -112,8 +113,22 @@ export function ModelHubPanel({ controller, focus }: {
     showView("routes");
   }, [setSavedLayer, setSavedProtocol, showView]);
   React.useEffect(() => {
-    if (focus) showProtocol(focus);
+    if (!focus) return;
+    showProtocol(focus);
+    if (!focus.expand?.length) return;
+    const expanded = Object.fromEntries(focus.expand.map(id => [id, true]));
+    setOpenRules(current => ({ ...current, ...expanded }));
   }, [focus, showProtocol]);
+  // Wait for the selected tool and expanded cards to render. Refreshes must not scroll again.
+  const scrolled = React.useRef<GatewayRuleFocus | null>(null);
+  React.useEffect(() => {
+    if (!linked?.expand?.length || scrolled.current === linked || view !== "routes" || !detail
+      || !linked.expand.every(id => openRules[id])) return;
+    scrolled.current = linked;
+    const notes = Array.from(document.querySelectorAll<HTMLElement>("#model-hub [data-rule-backup]"));
+    const note = notes.find(item => item.dataset.ruleBackup === linked.add) ?? notes[0];
+    note?.scrollIntoView({ block: "center" });
+  }, [linked, view, detail, openRules]);
 
   const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
   const events = traffic.events;
@@ -234,6 +249,7 @@ export function ModelHubPanel({ controller, focus }: {
       readOnly={inherited} disabled={busy} problem={shown}
       traffic={live.length ? routeShareTraffic(live, rule.clientId, Date.now()) : undefined} answering={answering}
       suggestions={fallback || inherited ? [] : requestedModelSuggestions(events, draft, app, layerRoutes.filter(other => other.appType === app).map(other => other.requestedModel))}
+      backup={<ModelHubRuleBackup controller={controller} route={rule} targets={targets} layer={layer} inherited={inherited} add={linked?.add} t={t} />}
       addShare={<ModelHubAddShare isDisabled={busy} app={app} model={model} keepLast={fallback} onAction={act} selected={modelRouteTargets(rule)}
         options={ids.length ? routeTargetViews(profile, { ...rule, targetShareId: ids[0], candidates: ids.slice(1) }) : []} />}
       onAction={act}

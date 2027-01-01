@@ -7,11 +7,11 @@ import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
-import { gatewayToolList, protocolOutlet, routeTargetViews, routingEdits, suggestedRouteTargets, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
+import { gatewayDeepLink, gatewayToolList, protocolOutlet, routeTargetViews, routingEdits, suggestedRouteTargets, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { ModelRouteExpiry, ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
 import { OutletSentence, ResolveResult, TestAttempts } from "./model-hub-destination";
 import { routingEditText } from "./model-hub-save-bar";
-import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
+import { ModelHubRuleBackup, ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
 import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
 import { cooldownText, ShareGatewayCooldown } from "./share-gateway-cooldown";
@@ -117,6 +117,62 @@ for (const locale of ["en", "zh-CN"] as const) {
   const editor = (route: DraftModelRoute, props: Partial<Parameters<typeof ModelHubRuleEditor>[0]> = {}) => renderToStaticMarkup(
     <ModelHubRuleEditor route={route} fallback={route.requestedModel === "*"} appLabel="OpenAI" targets={routeTargetViews(profile, route)} open onToggle={never}
       onAction={never} onStrategy={never} onModel={never} onRemove={never} locale={locale} t={t} {...props} />);
+
+  for (const inherited of [false, true]) test(`${locale}: a backup click edits only the ${inherited ? "default" : "tool"} draft`, async () => {
+    const providerIdentity = { schemaVersion: 1, familyId: "family.openai", category: "openai", displayName: "OpenAI", catalogVersion: "1" };
+    const base = { id: "default", appType: "codex" as const, requestedModel: "*", targetShareId: "off", createdAt: "", updatedAt: "" };
+    const saved: UserModelRoutingResponse = {
+      enabled: true, revision: 7, apiBaseUrl: "", eligibleShares: shares.map(s => ({ ...s, providerIdentity })),
+      routes: [base], agentLayers: [{ agentKey: "codex", routes: inherited ? [] : [{ ...base, id: "own" }] }],
+    };
+    const session = new ModelRoutingSession({ getRouting: async () => saved, replaceRouting: never });
+    session.start();
+    await session.load();
+    const before = session.getSnapshot();
+    const focus = gatewayDeepLink("protocol=codex&tool=codex&add=a-share", before, saved)?.focus;
+    const outlet = () => protocolOutlet(saved, session.getSnapshot(), "codex", "codex");
+    const route = outlet().wildcard!;
+    assert.equal(outlet().inherited, inherited);
+    assert.deepEqual(focus?.expand, [route.clientId]);
+    const props: Parameters<typeof ModelHubRuleBackup>[0] = {
+      controller: { ...before, command: (command, options) => session.command(command, options?.layer) },
+      route, targets: outlet().targets, layer: "codex", inherited, add: focus?.add, t,
+    };
+    const note = ModelHubRuleBackup(props)!;
+    const render = (open: boolean) => editor(route, { open, readOnly: inherited, targets: props.targets, backup: note });
+    const html = render(true).replaceAll("&#x27;", "'");
+    assert.ok(html.includes(t("gateway.queue.backup", { name: "a-share" })));
+    assert.ok(html.includes(t("gateway.queue.fixedModel", { model: "fixed-model" })));
+    assert.ok(html.includes(t(inherited ? "gateway.queue.backupDefault" : "gateway.queue.backupAdd")));
+    assert.equal(html.includes(t("gateway.rule.defaultScope")), inherited);
+    assert.ok(html.includes(t("gateway.queue.backupOrder")));
+    assert.ok(html.includes('role="note"') && html.indexOf('role="note"') < html.indexOf("<ol"));
+    assert.ok(!render(false).includes("data-rule-backup"));
+    for (const strategy of ["balanced", "expiring"] as const) {
+      const other = renderToStaticMarkup(<ModelHubRuleBackup {...props} route={{ ...route, strategy }} />);
+      assert.ok(other.includes("a-share") && !other.includes(t("gateway.queue.backupOrder")));
+    }
+    for (const key of ["busy", "conflict", "loading"] as const) {
+      assert.equal(ModelHubRuleBackup({ ...props, controller: { ...props.controller, [key]: true } }), null);
+    }
+    const refreshed = { ...saved, eligibleShares: saved.eligibleShares.map(s => ({ ...s, isOnline: false })) };
+    assert.equal(ModelHubRuleBackup({ ...props, controller: { ...props.controller, profile: refreshed } }), null);
+    assert.equal(session.getSnapshot(), before);
+    assert.equal(routingDraftIsDirty(before), false);
+    const button = Children.toArray(note.props.children).find(child => isValidElement<{ onPress?: unknown }>(child) && child.props.onPress);
+    assert.ok(isValidElement<{ onPress: () => void }>(button));
+    button.props.onPress();
+    const after = session.getSnapshot();
+    assert.equal(after.profile?.revision, 7);
+    assert.equal(routingDraftIsDirty(after), true);
+    assert.deepEqual(routingEdits(before, after).map(edit => edit.layer), [inherited ? "default" : "codex"]);
+    assert.equal(outlet().inherited, inherited);
+    const updated = outlet().wildcard!;
+    assert.deepEqual(updated, { ...route, candidates: ["a"] });
+    assert.equal(ModelHubRuleBackup({ ...props, route: updated, targets: outlet().targets }), null);
+    assert.match(editor(updated, { readOnly: inherited, targets: outlet().targets }), /data-model-route-row="a" tab[Ii]ndex="-1"/);
+    session.stop();
+  });
 
   test(`${locale}: the rule, add list and Share show the same local upstream recovery`, () => {
     const item = { appType: "codex", targetShareId: "a", routeId: "r", scope: "account", reason: "rate_limited", remainingSecs: 240 } as const;

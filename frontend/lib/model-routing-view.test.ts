@@ -5,7 +5,7 @@ import { messages } from "./i18n-all";
 import { hrefWithConsumedModelRouteDeepLink, moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
   attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, mixedAnswerModels, protocolOutlet, quotaMeters, requestHadFailure, requestTool, routeTargetViews,
-  gatewayDeepLink, gatewayToolList, moveGatewayTool, requestRuleAction, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
+  gatewayDeepLink, gatewayToolList, moveGatewayTool, requestRuleAction, requestedModelSuggestions, routingEdits, suggestedRouteTargets, suggestedRuleBackup, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
 
@@ -197,6 +197,101 @@ test("suggested Shares are online, pass the model through and have the most quot
 });
 
 const daily = { limitUsd: 20, usedPicos: "7700000000000", resetsAtMs: Date.UTC(2030, 0, 2), exhausted: false, subscriptionId: "sub" };
+
+const provider = { schemaVersion: 1, familyId: "family.openai", category: "openai", displayName: "OpenAI", catalogVersion: "1" };
+const personal = (id: string, extra: Partial<UserModelRoutingShare> = {}) => share(id, { providerIdentity: provider, ...extra });
+
+test("backup links wait for a profile, expand only affected draft rules, and never run add-route", () => {
+  const draft: RoutingDraft = {
+    routes: [rule("default", "*", "down")],
+    agentLayers: [{ agentKey: "codex", routes: [rule("exact", "edited", "down"), rule("rest", "*", "up"), rule("new", "m", "")] }],
+  };
+  const before = structuredClone(draft);
+  const data = profile([personal("down", { isOnline: false }), personal("up"), personal("other")]);
+  const query = "protocol=codex&tool=codex&add=other&keep=x";
+  assert.equal(gatewayDeepLink(query, null), null);
+  const focus = { layer: "codex", protocol: "codex", add: "other", expand: ["exact"] };
+  assert.deepEqual(gatewayDeepLink(query, draft, data), { shareId: null, focus });
+  assert.deepEqual(gatewayDeepLink(query + "&action=add-route&shareId=up", draft, data), { shareId: null, focus });
+  assert.deepEqual(gatewayDeepLink("protocol=codex&add=other", draft, data)?.focus?.expand, ["default"]);
+  assert.equal(gatewayDeepLink("add=other", draft, data)?.focus, null);
+  assert.equal(gatewayDeepLink("protocol=codex&add=" + "a".repeat(63), draft, data)?.focus?.add, "a".repeat(63));
+  for (const bad of ["", "%20other", "other%0A", "a.b", "a%26b", "a".repeat(64), "other&add=up"]) {
+    const input = query.replace("other", bad);
+    assert.equal(gatewayDeepLink(input, draft, data)?.focus?.add, undefined);
+    assert.equal(hrefWithConsumedModelRouteDeepLink(`/gateway/?${input}#tab`), "/gateway/?keep=x#tab");
+  }
+  assert.equal(hrefWithConsumedModelRouteDeepLink(`/gateway/?${query}`), "/gateway/?keep=x");
+  data.eligibleShares[0].isOnline = true;
+  assert.deepEqual(gatewayDeepLink(query, draft, data)?.focus?.expand, []);
+  assert.deepEqual(draft, before);
+});
+
+test("a backup must be a personal, ready Share of a known matching provider family", () => {
+  const down = personal("down", { isOnline: false });
+  const route = rule("r", "*", "down");
+  const custom = { ...provider, category: "custom" };
+  const eligible = [
+    down, personal("different", { providerIdentity: { ...provider, familyId: "another" } }),
+    share("unknown"), personal("custom", { providerIdentity: custom }), personal("other-api", { apps: ["claude"] }),
+    personal("offline", { isOnline: false }), personal("maintenance", { maintenance: true }),
+    personal("spent", { myQuota: { ...daily, exhausted: true } }), personal("free", { access: "free", freeAccess: true }),
+    personal("cooling"), personal("account"),
+  ];
+  const data = profile(eligible, {
+    routes: [{ ...route, id: "other", createdAt: "", updatedAt: "" }],
+    routeCooldowns: [
+      { routeId: "r", targetShareId: "cooling", scope: "route", remainingSecs: 10 },
+      { routeId: "other", targetShareId: "account", scope: "account", remainingSecs: 20 },
+    ],
+  });
+  assert.equal(suggestedRuleBackup(data, route), undefined);
+  const good = personal("allowed", { access: "shared" });
+  const withGood = { ...data, eligibleShares: [...eligible, good] };
+  for (const name of [...eligible.map(s => s.subdomain), "missing", "someone-elses", "a&b"]) {
+    assert.equal(suggestedRuleBackup(withGood, route, name), good, name);
+  }
+  for (const providerIdentity of [custom, undefined]) {
+    assert.equal(suggestedRuleBackup(profile([{ ...down, providerIdentity }, good]), route), undefined);
+  }
+  assert.equal(suggestedRuleBackup(withGood, rule("r", "*", "different", ["down"])), undefined);
+  assert.equal(suggestedRuleBackup(withGood, rule("r", "*", "gone", ["down"])), good);
+});
+
+test("a backup is offered only while a nonempty queue has no usable Share and room for another", () => {
+  const route = rule("r", "*", "a");
+  const other = personal("other");
+  const held: ModelRouteCooldown = { routeId: "r", targetShareId: "a", scope: "account", reason: "rate_limited", remainingSecs: 90 };
+  const data = profile([personal("a"), other, personal("third")], { routeCooldowns: [held] });
+  assert.equal(suggestedRuleBackup(data, route), other);
+  assert.equal(suggestedRuleBackup(data, rule("r", "*", "")), undefined);
+  assert.equal(suggestedRuleBackup(data, rule("r", "*", "a", ["other"]), "other"), undefined);
+  assert.equal(suggestedRuleBackup(data, rule("r", "*", "a", Array.from({ length: 19 }, (_, i) => `missing-${i}`))), undefined);
+  for (const reason of ["unfinished", "no_response"] as const) {
+    assert.equal(suggestedRuleBackup({ ...data, routeCooldowns: [{ ...held, reason, scope: "route" }] }, route), undefined);
+  }
+  assert.equal(suggestedRuleBackup(profile([personal("a", { myQuota: { ...daily, exhausted: true } }), other]), route), other);
+  assert.equal(suggestedRuleBackup(profile([personal("a"), other]), route), undefined);
+});
+
+test("backup order is subdomain from the link, same answer, remaining quota, then stable name", () => {
+  const route = rule("r", "*", "a");
+  const a = personal("a", { isOnline: false, ...left(1, "fixed") });
+  const named = personal("id", { subdomain: "linked", ...left(99) });
+  const low = personal("low", left(10, "fixed"));
+  const first = personal("z", { subdomain: "alpha", ...left(75, "fixed") });
+  const second = personal("b", { subdomain: "beta", ...left(75, "fixed") });
+  const shares = [a, low, second, named, first];
+  for (const list of [shares, [...shares].reverse()]) {
+    const data = profile(list);
+    assert.equal(suggestedRuleBackup(data, route), first);
+    assert.equal(suggestedRuleBackup(data, route, "id"), first);
+    assert.equal(suggestedRuleBackup(data, route, "linked"), named);
+    assert.equal(suggestedRuleBackup(data, { ...route, requestedModel: "fixed" }), named);
+  }
+  assert.equal(suggestedRuleBackup(profile([a, low, named]), route), low);
+});
+
 test("only a live Share held by a route failure or sign-in failure is a last resort", () => {
   const failure: ModelRouteCooldown = { routeId: "r", targetShareId: "a", remainingSecs: 40, scope: "route", reason: "failure" };
   const outlet = (cooldown: ModelRouteCooldown, primary = share("a"), backup = false) =>

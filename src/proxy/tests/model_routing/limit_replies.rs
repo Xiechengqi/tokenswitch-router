@@ -47,9 +47,19 @@ async fn paid_share_unknown_reset_links_to_the_only_usable_personal_alternative(
     let r = call_with_key(&f, ID, PATH, Some(&f.token)).await;
     let text = promo(&r);
     assert!(
-        text.contains(ID) && text.contains("queue-5") && text.ends_with("/gateway/?protocol=codex")
+        text.contains(ID)
+            && text.contains("queue-5")
+            && text.ends_with("/gateway/?protocol=codex&add=queue-5")
     );
+    let url = format!(
+        "{}/gateway/?protocol=codex&add=queue-5",
+        f.config.web_origin()
+    );
+    assert!(text.ends_with(&format!(
+        "Your Share queue-5 is available now. Add it to the rule: {url}"
+    )));
     let body = payload(r).await;
+    assert_eq!(body["details"]["url"], url);
     let e = &body["error"];
     assert_eq!(e["code"], "rate_limit_exceeded");
     assert_eq!(e["type"], "usage_limit_reached");
@@ -57,6 +67,7 @@ async fn paid_share_unknown_reset_links_to_the_only_usable_personal_alternative(
     assert_eq!(body["details"]["upstreamMessage"], "slow down");
     let message = e["message"].as_str().unwrap();
     assert!(message.contains("上游没说什么时候恢复") && message.contains("你的 queue-5 现在可用"));
+    assert!(message.ends_with(&format!("你的 queue-5 现在可用，打开链接加到规则里：{url}")));
     assert_eq!(message.matches("://").count(), 1);
     assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
     assert_eq!(account::orders(&f).await, 0);
@@ -536,13 +547,17 @@ async fn ten_requests_explain_one_limit_but_only_three_reach_the_share() {
         let r = f.request().await;
         assert!(!r.headers().contains_key("x-should-retry"));
         if n <= 3 {
-            assert!(promo(&r).ends_with("/gateway/?protocol=codex"));
+            assert!(promo(&r).ends_with("/gateway/?protocol=codex&add=queue-1"));
         } else {
             assert_eq!(r.status(), 503);
             assert!(retry_after_duration(r.headers()).unwrap() <= Duration::from_secs(60));
         }
         let v = payload(r).await;
         let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.ends_with("/gateway/?protocol=codex&add=queue-1"),
+            "{msg}"
+        );
         for text in [
             "queue-0 已达到上游限额",
             "上游没说什么时候恢复",
@@ -945,11 +960,23 @@ async fn alternative_link_uses_only_the_layer_that_served_the_request() {
         .filter(|(k, _)| *k != header::CONTENT_TYPE)
         .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
         .collect();
+    let check = |r: &Response, tool: &str| {
+        let text = promo(r);
+        let (page, name) = text.rsplit_once("&add=").unwrap();
+        assert!(
+            page.ends_with(&format!("/gateway/?protocol=codex{tool}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Your Share {name} is available now.")),
+            "{text}"
+        );
+    };
     for _ in 0..2 {
         let r = f.send_with_headers(PATH, &headers).await;
-        assert!(promo(&r).ends_with("/gateway/?protocol=codex&tool=codex"));
+        check(&r, "&tool=codex");
     }
     let r = f.request().await;
-    assert!(promo(&r).ends_with("/gateway/?protocol=codex"));
+    check(&r, "");
     assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
 }
