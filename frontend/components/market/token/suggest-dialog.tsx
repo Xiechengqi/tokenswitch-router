@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
-import { Dialog, Empty, More, modelName, muted, providerName, rate, useData, useWords } from "./common";
+import { Dialog, Empty, More, modelName, muted, providerName, rate, useWords } from "./common";
 import { apiNames } from "./endpoints";
 import type { Config, Editable, Preview } from "./settings-draft";
 import { DEFAULT_PPM } from "./settings-edit";
@@ -13,15 +13,15 @@ import { supplyState } from "./supply-state";
 type Edit = Partial<Pick<Group, "selected" | "discount">>;
 
 export function SuggestDialog({
-  config, preview, stage, close,
+  config, suggestions: { data, error }, preview, stage, close,
 }: {
   config: Config;
+  suggestions: { data?: Suggestions; error?: string };
   preview: Preview[];
   stage: (change: Editable) => void;
   close: () => void;
 }) {
   const w = useWords();
-  const { data, error } = useData<Suggestions>("admin/suggestions");
   const [edits, setEdits] = React.useState<Record<string, Edit>>({});
   const initial = React.useMemo(() => suggestionGroups(config, data?.suppliers ?? []), [config, data]);
   const groups = initial.map((g) => ({ ...g, ...edits[g.supplier] }));
@@ -92,6 +92,18 @@ function Supplier({ group, config, preview, edit }: {
   const name = providerName(supplier, w);
   const { ppm } = discount;
   const all = !!models.length && selected.size === models.length;
+  const recent = (n: number | null) => {
+    if (!n) return null;
+    const count = n.toLocaleString("en-US");
+    return <span className={muted + " tabular-nums"}>{w(`近 7 天 ${count} 次`, `${count} ${n === 1 ? "reply" : "replies"} in the last 7 days`)}</span>;
+  };
+  const priceLink = (
+    <a href={`/settings/?section=model_prices&supplier=${encodeURIComponent(supplier)}&status=unpriced`}
+      target="_blank" rel="noreferrer"
+      className="rounded text-xs text-sky-800 underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+      {w("设置供应商价格", "Set supplier prices")}
+    </a>
+  );
   return (
     <section aria-label={name} className="grid min-w-0 grid-cols-1 rounded-xl border border-slate-300">
       <header className="grid min-w-0 gap-1.5 rounded-t-xl bg-slate-50 p-3">
@@ -121,37 +133,46 @@ function Supplier({ group, config, preview, edit }: {
           {w("该供应商只返回前 300 个模型，已在售的已隐藏。", "Only the first 300 models were returned. Existing offers are hidden.")}
         </p>}
       </header>
-      {models.map(({ model, shares, price }) => {
+      {models.map(({ model, shares, price, requests7d }) => {
         const old = config.products.find((p) => p.model === model);
         const alias = old && old.priceKey !== model;
         const tariff = alias ? preview.find((p) => p.model === model && !p.removed)?.price : price;
         const base = tariff?.rates["standard/base"];
         return (
-          <label key={model} className="flex min-h-11 cursor-pointer items-center gap-2 border-t border-slate-200 px-3 py-2 hover:bg-slate-50">
-            <input type="checkbox" className="shrink-0" checked={selected.has(model)} onChange={(e) => {
-              const next = new Set(selected);
-              if (e.target.checked) next.add(model);
-              else next.delete(model);
-              edit({ selected: next });
-            }} />
-            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 [overflow-wrap:anywhere]">
-              <span className="min-w-0 flex-1 basis-36 font-medium" title={model}>{modelName(model)}</span>
-              <span className="text-xs tabular-nums text-slate-700">
-                {base && ppm ? rate(base.input, ppm) + " / " + rate(base.output, ppm) : "—"}
+          <div key={model} className="border-t border-slate-200 px-3 hover:bg-slate-50">
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 py-2">
+              <input type="checkbox" className="shrink-0" checked={selected.has(model)} onChange={(e) => {
+                const next = new Set(selected);
+                if (e.target.checked) next.add(model);
+                else next.delete(model);
+                edit({ selected: next });
+              }} />
+              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 [overflow-wrap:anywhere]">
+                <span className="min-w-0 flex-1 basis-36 font-medium" title={model}>{modelName(model)}</span>
+                {base && ppm ? <span className="text-xs tabular-nums text-slate-700">
+                  {rate(base.input, ppm)} / {rate(base.output, ppm)}
+                </span> : null}
+                {recent(requests7d)}
+                {old && (alias || !old.enabled) && <span className={"basis-full " + muted}>
+                  {w("沿用计费模型", "Keeps billing model")} {old.priceKey}{!old.enabled && w(" · 已暂停", " · Paused")}
+                </span>}
               </span>
-              {old && (alias || !old.enabled) && <span className={"basis-full " + muted}>
-                {w("沿用计费模型", "Keeps billing model")} {old.priceKey}{!old.enabled && w(" · 已暂停", " · Paused")}
-              </span>}
-            </span>
-            <span className={"shrink-0 tabular-nums " + muted}>{shares} {w("个 Share", shares === 1 ? "Share" : "Shares")}</span>
-          </label>
+              <span className={"shrink-0 tabular-nums " + muted}>{shares} {w("个 Share", shares === 1 ? "Share" : "Shares")}</span>
+            </label>
+            {!base && <p className={muted}>{w("还没有价格", "No price yet")} · {priceLink}</p>}
+          </div>
         );
       })}
       {!!missing.length && <div className="min-w-0 border-t border-slate-200 px-3 py-1">
-        <More label={w(`缺少官方价 ${missing.length} 个`, `Missing list price (${missing.length})`)}>
-          <p className={muted}>{w("请用「添加模型」手动指定计费模型。", "Use Add model to choose a billing model manually.")}</p>
-          {missing.map((m) => <p key={m.model} className="break-all text-slate-700">{m.model} · {m.shares} Share</p>)}
+        <More label={w(`还没有价格（${missing.length} 个）`, `No price yet (${missing.length})`)}>
+          {missing.map((m) => (
+            <div key={m.model} className="flex flex-wrap items-baseline gap-x-2 text-slate-700 [overflow-wrap:anywhere]">
+              <span title={m.model}>{modelName(m.model)} · {m.shares} {w("个 Share", m.shares === 1 ? "Share" : "Shares")}</span>
+              {recent(m.requests7d)}
+            </div>
+          ))}
         </More>
+        <p className={muted}>{priceLink}{w("，或用「添加模型」指定计费模型。", " or use Add model to choose a billing model.")}</p>
       </div>}
     </section>
   );

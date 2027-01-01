@@ -88,6 +88,13 @@ pub struct RouteRefusal {
 pub(super) const SUPPLY_WINDOW_SECS: i64 = 600;
 /// This runs with every sample, so it must never hold the next one up.
 const SUPPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Share -> actual model -> (executing app, successful replies).
+pub(crate) type ShareReplies = HashMap<String, HashMap<String, Vec<(String, u64)>>>;
+/// Share IDs -> (usable until, counts; None after a failed read).
+pub(super) type ShareRepliesCache =
+    Arc<Mutex<HashMap<String, (std::time::Instant, Option<Arc<ShareReplies>>)>>>;
+const REPLIES_TTL: Duration = Duration::from_secs(600);
+const REPLIES_RETRY: Duration = Duration::from_secs(60);
 pub(super) const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize)]
@@ -391,6 +398,70 @@ impl MetricsStore {
             )?
             .query_map(params![from], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()
+        })
+        .await
+    }
+
+    /// Seven-day counts only rank models, and the selling page asks every 15 seconds,
+    /// so one read per set of Shares lasts ten minutes.
+    pub(crate) async fn share_replies(
+        &self,
+        ids: Vec<String>,
+        now_ms: i64,
+    ) -> Result<Arc<ShareReplies>, AppError> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let key = Value::from(ids).to_string();
+        let now = std::time::Instant::now();
+        if let Some((_, counts)) = self
+            .share_replies
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|(until, _)| now < *until)
+        {
+            return counts
+                .clone()
+                .ok_or_else(|| AppError::ServiceUnavailable("metrics read timed out".into()));
+        }
+        let result = self
+            .read_share_replies(key.clone(), now_ms)
+            .await
+            .map(Arc::new);
+        let ttl = if result.is_ok() {
+            REPLIES_TTL
+        } else {
+            REPLIES_RETRY
+        };
+        let mut cache = self.share_replies.lock().unwrap();
+        cache.retain(|_, (until, _)| now < *until);
+        cache.insert(key, (now + ttl, result.as_ref().ok().cloned()));
+        result
+    }
+
+    /// llm_analytics filters non-inference traffic and applies the normal completion
+    /// rules to llm_request_metrics. service_time uses idx_llm_service_time.
+    async fn read_share_replies(&self, ids: String, now_ms: i64) -> Result<ShareReplies, AppError> {
+        self.timed_read(SUPPLY_TIMEOUT, move |c| {
+            let mut counts = ShareReplies::new();
+            let mut stmt = c.prepare(
+                "SELECT share_id,trim(actual_model),coalesce(app_type,''),count(*)
+                 FROM llm_analytics WHERE service_time BETWEEN ?1 AND ?2 AND service_ok=1
+                   AND share_id IN (SELECT value FROM json_each(?3)) AND actual_model <> ''
+                 GROUP BY share_id,trim(actual_model),app_type",
+            )?;
+            let end = now_ms / 1000;
+            let mut rows = stmt.query(params![end - 7 * 86400, end, ids])?;
+            while let Some(r) = rows.next()? {
+                counts
+                    .entry(r.get(0)?)
+                    .or_default()
+                    .entry(r.get(1)?)
+                    .or_default()
+                    .push((r.get(2)?, r.get(3)?));
+            }
+            Ok(counts)
         })
         .await
     }

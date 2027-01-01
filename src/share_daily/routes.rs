@@ -883,7 +883,7 @@ async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer
 async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
     let c = state.store.conn.lock().await;
     let o = offers::owned(&c, &who.user_id, id)?;
-    shown(state, &c, views::selling_detail(&c, &o, now())?)
+    shown(state, &c, views::selling_offer(&c, &o, now())?)
 }
 
 async fn selling_detail(
@@ -892,7 +892,9 @@ async fn selling_detail(
     Path(id): Path<String>,
 ) -> Answer {
     let who = session(&state, &headers).await?;
-    offer_detail(&state, &who, &id).await
+    let c = state.store.conn.lock().await;
+    let o = offers::owned(&c, &who.user_id, &id)?;
+    shown(&state, &c, views::selling_detail(&c, &o, now())?)
 }
 
 #[derive(Deserialize)]

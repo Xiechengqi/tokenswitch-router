@@ -42,6 +42,55 @@ for (const locale of ["en", "zh-CN"] as const) {
     status="ready" protocolLabel={() => "OpenAI"} ruleAction={actions()} onOpenRule={() => {}} locale={locale} t={t} {...props} />).replaceAll("&#x27;", "'");
   const next = (reason: string) => locale === "en" ? `${reason}, trying the next one` : `${reason}，换下一个`;
 
+  test(`${locale}: the model cell and explanation use the recorded dispatch, even after edits and deletion`, () => {
+    const answerModel = "glm-" + "long".repeat(40);
+    const changed: UserModelRoutingShare = { ...shares[0], appCapabilities: [
+      { app: "codex", kind: "official_oauth", modelPolicy: { mode: "single", upstreamModel: "new-setting" } },
+    ] };
+    const base = events[0];
+    const used = locale === "en" ? "Used" : "实际用";
+    const note = t("gateway.why.usedModel", { model: answerModel });
+    const explanation = locale === "en" ? `Your tool asked for gpt-live. This Share always answers with ${answerModel}.`
+      : `你的工具请求的是 gpt-live，这份 Share 固定用 ${answerModel} 回答。`;
+    for (const [phase, statusCode] of [["complete", 200], ["complete", 400], ["streaming", 200], ["routing", undefined]] as const) {
+      const row: ModelRouteTrafficEvent = { ...base, phase, statusCode, targetShareId: phase === "routing" ? undefined : "a",
+        attempts: [{ ...base.attempts[0], outcome: phase === "routing" ? "waiting" : "response", statusCode, answerModel }] };
+      for (const current of [[changed], [], shares]) {
+        const props = { events: [row], shares: current };
+        const closed = render(props);
+        assert.ok(closed.includes(`title="gpt-live">gpt-live</span><span class="truncate text-[11px] text-slate-500" title="${answerModel}">${used} <span class="font-mono">${answerModel}</span>`));
+        assert.ok(!closed.includes(explanation) && !closed.includes(note));
+        const open = render({ ...props, initialOpen: row.sequence });
+        assert.ok(open.includes(note) && open.includes(explanation) && !open.includes("new-setting"));
+        assert.equal(open.includes(t("gateway.why.fixedModelFailure")), statusCode === 400);
+      }
+    }
+    // Both matching models and older records omit the field, even for a Share now fixed to another model.
+    for (const current of [shares, [changed]]) {
+      const html = render({ events: [base], initialOpen: base.sequence, shares: current });
+      assert.ok(!html.includes(`>${used} `) && !html.includes("new-setting") && !html.includes("text-[11px] text-slate-500\" title="));
+    }
+  });
+
+  test(`${locale}: each forward gets its own model and skipped attempts cannot replace the last one`, () => {
+    const base = events[1];
+    const first = { ...base.attempts[0], answerModel: "up-first" };
+    const last = { ...base.attempts[1], answerModel: "up-last" };
+    const skipped: ModelRouteAttempt = { targetShareId: "gone", position: 2, outcome: "offline", durationMs: 0, answerModel: "ignored" };
+    const props = { events: [{ ...base, attempts: [first, last, skipped], targetShareId: undefined }] };
+    const closed = render(props);
+    assert.ok(closed.includes("up-last") && !closed.includes("up-first") && !closed.includes("ignored"));
+    const open = render({ ...props, initialOpen: base.sequence });
+    assert.ok(open.includes(t("gateway.why.usedModel", { model: "up-first" })));
+    assert.ok(open.includes(t("gateway.why.usedModel", { model: "up-last" })));
+    assert.ok(open.includes(t("gateway.why.fixedModel", { requested: base.requestedModel, model: "up-last" })));
+    assert.ok(!open.includes("ignored") && !open.includes(t("gateway.why.fixedModelFailure")));
+    const same = { ...base, attempts: [first, base.attempts[1]] };
+    assert.ok(!render({ events: [same] }).includes("up-first"));
+    const selected = render({ events: [{ ...base, attempts: [first, last], targetShareId: "a", statusCode: 429 }] });
+    assert.ok(selected.includes("up-first") && !selected.includes("up-last"));
+  });
+
   test(`${locale}: a missing rule offers the current rule, setup or the Share Market only when expanded`, () => {
     const row = { ...events[2], agentKey: "pi" as const };
     const wildcard = { ...current.routes[0], clientId: "w", requestedModel: "*" };
@@ -318,6 +367,15 @@ for (const locale of ["en", "zh-CN"] as const) {
       protocolLabel={() => "OpenAI"} ruleAction={actions()} onOpenRule={() => {}} locale={locale} t={t} />);
   const render = (history?: ViewProps["history"], range: RequestFilters["range"] = "15m", page: GatewayRequestPage | null = null,
     live = events) => view(history, { ...LIVE_REQUESTS, range }, { page }, live);
+
+  test(`${locale}: both history ranges keep the recorded model of a deleted Share`, () => {
+    const past = { ...savedEvent, attempts: [savedEvent.attempts[0], { ...savedEvent.attempts[1], answerModel: "archived" }] };
+    for (const range of ["24h", "7d"] as const) {
+      const html = render("on", range, { ...firstPage, events: [past] });
+      assert.ok(html.includes(`${t("gateway.requests.used")} <span class="font-mono">archived</span>`));
+      assert.ok(html.includes(t("gateway.why.fixedModel", { requested: past.requestedModel, model: "archived" })));
+    }
+  });
 
   test(`${locale}: both history ranges use today's rules for a past miss`, () => {
     for (const range of ["24h", "7d"] as const) {

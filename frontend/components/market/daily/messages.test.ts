@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 import { subscriptionState } from "./subscription-state";
 
@@ -741,4 +741,54 @@ test("reported answers give each party the count, the source and the two models"
       : /upstream says GPT-5.4 Mini answered 5 of your requests.*7 days.*bought GPT-6.3 Astra/);
     assert.match(messages[locale]["shareMarket.change.reportNote"], locale === "zh-CN" ? /不代表本站验证过模型/ : /does not mean the site verified/);
   }
+});
+
+test("departure reasons speak to the seller in both languages", () => {
+  for (const [reason, cn, english] of [
+    ["cancelled", "买家关了续订", "Buyer turned off renewal"],
+    ["seller_declined", "你选了到期不续", "You declined renewal"],
+    ["offer_closed", "挂售已下架", "Listing closed"],
+    ["share_deleted", "挂售已下架", "Listing closed"],
+    ["content_not_confirmed", "没确认服务变更", "Service changes not confirmed"],
+    ["price_not_confirmed", "没确认新价格", "New price not confirmed"],
+    ["balance", "余额不够续订", "Insufficient balance to renew"],
+    ["unavailable", "续订时 Share 一直不可用", "Share stayed unavailable during renewal"],
+    ["client_retired", "原设备已停止提供这个 Share", "Original device stopped serving this Share"],
+    ["client_subdomain_takeover", "原设备已停止提供这个 Share", "Original device stopped serving this Share"],
+    ["owner_changed", "Share 已更换卖家", "Share changed sellers"],
+    ["trial_over", "试用到期", "Trial expired"],
+    ["trial_spent", "试用额度已用完", "Trial quota used up"],
+    ["trial_failed", "试用没开通", "Trial did not start"],
+    ["purchased", "已转为付费订阅", "Converted to a paid subscription"],
+    ["start_cancelled", "买家取消了等待", "Buyer cancelled before activation"],
+    ["start_unavailable", "开通时 Share 一直不可用", "Share stayed unavailable at activation"],
+    ["client_silent", "你的 Client 没有响应", "Your Client did not respond"],
+    ["client_refused", "你的 Client 没有接受", "Your Client declined the order"],
+    ["period_over", "本期已结束", "Period ended"],
+    ["plan_changed", "续订方案变了", "Renewal plan changed"],
+    ["exit", "提前退出", "Left early"],
+    ["unknown", "已结束", "Ended"],
+    [null, "已结束", "Ended"],
+  ] as const) {
+    assert.equal(departedReason({ reason }, zh), cn);
+    assert.equal(departedReason({ reason }, en), english);
+  }
+  for (const [facts, cn, english] of [
+    [{ cause: "private_use" }, "租期内你自己也在用", "you also used the Share during the rental"],
+    [{ cause: "downgraded" }, "套餐变了", "plan changed"],
+    [{ cause: "plan" }, "套餐变了", "plan changed"],
+    [{ cause: "provider" }, "供应商变了", "provider changed"],
+    [{ cause: "model" }, "固定模型变了", "fixed model changed"],
+    [{ cause: "removed" }, "用过的模型不能选了", "a previously used model became unavailable"],
+    [{ cause: "answered" }, "上游报告的回答模型与挂售不符", "upstream reported a different model from the one listed"],
+    [{ cause: "outage", window: "week", downMs: 50 * HOUR }, "7 天内共中断 50 小时", "down for 50 h in 7 days"],
+    [{ cause: "outage", window: "continuous", downMs: 48 * HOUR }, "连续中断 48 小时", "down for 48 h in a row"],
+    [{ cause: "outage", window: "continuous", downMs: 49 * HOUR, platform: true }, "平台停机 49 小时", "platform down for 49 h"],
+    [{ cause: "outage", window: "week", downMs: 50 * HOUR, platformMs: HOUR }, "7 天内共中断 50 小时，其中平台停机 1 小时", "down for 50 h in 7 days, including 1 h of platform downtime"],
+  ] as const) {
+    assert.equal(departedReason({ reason: "exit", ...facts }, zh), "提前退出：" + cn);
+    assert.equal(departedReason({ reason: "exit", ...facts }, en), "Left early · " + english);
+  }
+  assert.equal(departedReason({ reason: "exit", cause: "future" }, zh), "已结束");
+  assert.equal(departedReason({ reason: "exit", cause: "future" }, en), "Ended");
 });

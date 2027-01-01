@@ -75,3 +75,9 @@ export function modelName(id: string) {
     .map(word)
     .join(" ");
 }
+
+/** Short names in unlisted-model hints only. Selection and pricing keep the full regional ID. */
+export function unlistedModelName(id: string) {
+  const deepseek = /^deepseek-v([\d.]+)-(flash|pro)(?:-sg)?$/i.exec(id);
+  return deepseek ? `DeepSeek V${deepseek[1]} ${deepseek[2].toLowerCase() === "flash" ? "Flash" : "Pro"}` : modelName(id);
+}

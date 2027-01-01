@@ -7,6 +7,7 @@ import { apiNames, apiIds } from "./endpoints";
 import { apiGap, supplierApiDraft, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
+import { unlistedSummary, type Suggestions } from "./suggest";
 import { SuggestDialog } from "./suggest-dialog";
 import { priceBadge, priceError, type DiscountDraft } from "./pricing";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -59,16 +60,19 @@ export function TokenMarketSettings({
   onChanged,
   draft,
   setDraft,
+  initialSuggest,
 }: {
   onChanged?: () => void;
   draft?: SettingsDraft;
   setDraft: (draft?: SettingsDraft) => void;
+  initialSuggest: boolean;
 }) {
   const w = useWords();
   const { t } = useLocaleText();
   const saveBar = useBarHeight("--page-header-h");
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
+  const suggestions = useData<Suggestions>(stored ? "admin/suggestions" : null, version);
   const trials = useAction();
   React.useEffect(() => {
     if (stored && window.location.hash === "#tm-products")
@@ -84,7 +88,10 @@ export function TokenMarketSettings({
     [stored, draft],
   );
   const [saved, setSaved] = React.useState<"first" | "saved">();
-  const [editing, edit] = React.useState<Editing>();
+  const [editing, edit] = React.useState<Editing | undefined>(initialSuggest ? "suggest" : undefined);
+  const summary = data && suggestions.data?.revision === data.revision && !suggestions.error && !suggestions.loading
+    ? unlistedSummary(w, data, suggestions.data.suppliers)
+    : undefined;
   const [supply, setSupply] = React.useState<{
     items: Preview[];
     error?: string;
@@ -282,12 +289,15 @@ export function TokenMarketSettings({
           </section>
           <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 id="tm-products" className={heading}>
-                {w("模型与售价", "Models and prices")}
-                {modelCount ? (
-                  <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
-                ) : null}
-              </h3>
+              <div className="min-w-0 flex-1 basis-full sm:basis-64">
+                <h3 id="tm-products" className={heading}>
+                  {w("模型与售价", "Models and prices")}
+                  {modelCount ? (
+                    <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
+                  ) : null}
+                </h3>
+                {summary && <p className={muted + " tabular-nums [overflow-wrap:anywhere]"}>{summary}</p>}
+              </div>
               <Button
                 size="sm"
                 className="ml-auto h-9 shrink-0"
@@ -331,7 +341,7 @@ export function TokenMarketSettings({
             {CUSTOM in data.suppliers ? group(CUSTOM) : null}
           </CustomSources>
           {editing === "suggest" ? (
-            <SuggestDialog config={data} preview={supply.items} stage={stage} close={() => edit(undefined)} />
+            <SuggestDialog config={data} suggestions={suggestions} preview={supply.items} stage={stage} close={() => edit(undefined)} />
           ) : typeof editing === "object" && "supplier" in editing ? (
             <SupplierDialog
               config={data}

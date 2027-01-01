@@ -107,6 +107,12 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
         detail.clone(),
         ts,
     )?;
+    if reason == "exit" {
+        let raw = c
+            .query_row(&settle::exit_sql("?1"), params![s.id], |r| r.get(0))
+            .optional()?;
+        settle::attach_exit(&mut detail, raw);
+    }
     notify(
         c,
         "provider",

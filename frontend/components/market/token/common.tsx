@@ -122,6 +122,7 @@ export type Supply = {
   verification?: import("@/lib/types").MarketVerification & { expiring?: boolean; listed?: boolean };
   review?: { state: "open" | "declined"; createdMs: number; reason?: string | null; retryMs?: number | null };
   customModels?: string[];
+  unlistedModels?: { first: string | null; count: number };
   api?: Api;
   supplier?: string;
   eligible?: boolean;
