@@ -31,6 +31,13 @@ export function supplyGroups(feed?: ScheduleFeed & { items: Supply[] }) {
 export const isListed = (list: Supply[]) =>
   list.some((x) => x.stopped || x.authorized || x.reason === "syncing" || x.reason === "schedule_unconfirmed");
 
+export const canKeepGrant = (s: Supply) => !!s.schedule?.confirmed && s.authorized && !s.needsConsent;
+
+/** An earlier listing that has to be confirmed again, even when nothing is edited. */
+export const mustRenew = (s: Supply) =>
+  s.authorized &&
+  ((!!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now())) || s.schedule?.confirmed === false);
+
 export function rentedClientText(w: Words, client: NonNullable<Supply["rentedClient"]>) {
   const label = w("租用的 Client", "Rented Client");
   if (!client.endingAt) return label;

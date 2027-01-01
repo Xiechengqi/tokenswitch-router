@@ -3,10 +3,12 @@ import { SellerClaims, type ClaimFeed } from "../claims";
 
 import {
   byRequests,
+  canKeepGrant,
   isListed,
   lead,
   listingParallel,
   listingSelection,
+  mustRenew,
   offerNote,
   offerPrice,
   offersOf,
@@ -20,7 +22,9 @@ import {
 import { searchReason } from "./search";
 import { SearchToggle } from "./search-toggle";
 import { trialDefault } from "./selling-models";
-import { limitText, mustRenew, periodNames, UsageEvidence, type SellerContext } from "./selling-rows";
+import { SellingTrialRow } from "./selling-trial-row";
+import type { SupplyFeed } from "./selling-trials";
+import { limitText, periodNames, UsageEvidence, type SellerContext } from "./selling-rows";
 import { SellingTable } from "./selling-table";
 import { apiIds, apiNames } from "./endpoints";
 import {
@@ -35,9 +39,10 @@ import { sellerPrice } from "./pricing";
 import { Alert, Button } from "@heroui/react";
 import { CalendarClock, Coins, Gauge, ReceiptText, Tag, Wallet } from "lucide-react";
 import { ScheduleRow, useSchedule } from "./schedule-editor";
-import type { ScheduleEdit, ScheduleFeed } from "./schedule";
+import type { ScheduleEdit } from "./schedule";
 import { endMs, endOf, inText, suggestionText, type End } from "./listing-end";
 import { replaceCurrentSearch } from "@/lib/url-search";
+import { useAuth } from "@/components/auth/auth-provider";
 import { MarketRefreshButton } from "@/components/dashboard/market-refresh-button";
 import { BuyersWaiting } from "@/components/market/alerts/demand";
 import { useSellerStart } from "@/components/market/seller-start";
@@ -336,9 +341,10 @@ export function Selling({
   openEarnings: () => void;
 }) {
   const w = useWords();
+  const sellerId = useAuth().session?.user?.id;
   const [tick, reload] = React.useReducer((n) => n + 1, 0);
   const feedback = useData<ClaimFeed>(authed ? "me/claims" : null, version + tick, 30_000);
-  const supply = useData<ScheduleFeed & { items: Supply[]; revision: number }>(authed ? "me/supply" : null, version + tick, 15000);
+  const supply = useData<SupplyFeed>(authed ? "me/supply" : null, version + tick, 15000);
   const feed = supply.data;
   React.useEffect(() => {
     if (!feed?.serverNowMs) return;
@@ -559,6 +565,9 @@ export function Selling({
           <PendingEarnings rows={totals} />
         </dl>
       </>}
+      {feed && sellerId && (
+        <SellingTrialRow key={sellerId} seller={sellerId} groups={all} enabled={feed.trialsEnabled} submit={submit} refresh={refresh} />
+      )}
       {error ? <Alert status="danger">{error}</Alert> : null}
       {feed && feed.scheduleVersion !== 1 && (
         <Alert status="warning">
@@ -700,7 +709,7 @@ function Limits({
   // An existing consent survives a temporary price outage. It can still be switched off.
   const allowWebSearch = search && (!reason || previous);
   const changed = scopeChanged || allowWebSearch !== previous;
-  const preserve = !!s.schedule?.confirmed && s.authorized && !s.needsConsent && !changed;
+  const preserve = canKeepGrant(s) && !changed;
   const omitted =
     s.schedule?.listedScope?.filter(
       (t) => !offers.some((r) => r.selected && t.api === r.api && t.model === r.model && t.supplier === r.supplier),
