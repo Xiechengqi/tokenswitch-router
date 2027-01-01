@@ -12,6 +12,7 @@ export const TRAFFIC_CAPACITY = 200;
 export const TRAFFIC_BUCKETS = 15;
 
 export type ModelRouteTrafficState = {
+  history?: ModelRouteTrafficSnapshot["history"];
   instanceId: string;
   cursor: string;
   /** Newest first. */
@@ -46,17 +47,20 @@ function startedMs(event: ModelRouteTrafficEvent) {
 }
 
 export function pruneTraffic(events: ModelRouteTrafficEvent[], nowMs: number) {
-  return events
+  const recent = events
     .filter(event => !trafficEnded(event) || startedMs(event) + (event.durationMs || 0) > nowMs - TRAFFIC_WINDOW_MS)
-    .sort(compareSequenceDesc)
-    .slice(0, TRAFFIC_CAPACITY);
+    .sort(compareSequenceDesc);
+  if (recent.length <= TRAFFIC_CAPACITY) return recent;
+  // As on the Router, make room for long-running answers before ended rows.
+  let endedSlots = TRAFFIC_CAPACITY - recent.filter(event => !trafficEnded(event)).length;
+  return recent.filter(event => !trafficEnded(event) || endedSlots-- > 0).slice(0, TRAFFIC_CAPACITY);
 }
 
 export function applyTrafficSnapshot(state: ModelRouteTrafficState, snapshot: ModelRouteTrafficSnapshot, nowMs: number): ModelRouteTrafficState {
   const replace = snapshot.reset || snapshot.instanceId !== state.instanceId;
   const merged = new Map((replace ? [] : state.events).map(event => [event.sequence, event]));
   for (const event of snapshot.events) merged.set(event.sequence, event);
-  return { instanceId: snapshot.instanceId, cursor: snapshot.cursor, events: pruneTraffic([...merged.values()], nowMs) };
+  return { instanceId: snapshot.instanceId, cursor: snapshot.cursor, history: snapshot.history, events: pruneTraffic([...merged.values()], nowMs) };
 }
 
 export const is2xx = (status?: number) => !!status && status >= 200 && status < 300;

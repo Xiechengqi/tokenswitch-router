@@ -1,28 +1,55 @@
 "use client";
 
-// The viewer's own gateway requests from the last 15 minutes, each with a plain
-// account of why it went where it did. Facts the Router observed, nothing more.
 import * as React from "react";
-import { motion, MotionConfig } from "motion/react";
-import { ArrowRight, ChevronDown, CircleDot, Loader2 } from "lucide-react";
+import { Button } from "@heroui/react";
+import { MotionConfig } from "motion/react";
+import { CircleDot, Loader2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, AGENT_KEYS } from "@/lib/model-routing";
-import { TRAFFIC_WINDOW_MS, is2xx, protocolTrafficSummary, tokenCountNoteKey, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
-import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestHadFailure, requestTool, shareDisplayName } from "@/lib/model-routing-view";
-import type { AgentKey, ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
+import { TRAFFIC_WINDOW_MS, protocolTrafficSummary, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
+import { requestHadFailure, requestTool } from "@/lib/model-routing-view";
+import type { GatewayRequestPage, ModelRouteTrafficEvent, ModelRouteTrafficSnapshot, UserModelRoutingShare } from "@/lib/types";
+import { LIVE_REQUESTS, useGatewayRequestHistory, type RequestFilters } from "@/lib/use-gateway-request-history";
 import type { ModelRoutingTrafficStatus } from "@/lib/use-model-routing-traffic";
 import { cn } from "@/lib/utils";
-import { ModelHubLayerLogo } from "./model-hub-tool-list";
+import { ModelHubRequestRow, focusRing, type RequestContext } from "./model-hub-request-row";
 
-type T = (key: MessageKey, params?: Record<string, string | number>) => string;
-export type RequestFilter = "all" | "unknown" | AgentKey;
+type Props = Omit<RequestContext, "byId"> & {
+  viewerKey?: string;
+  history?: ModelRouteTrafficSnapshot["history"];
+  events: ModelRouteTrafficEvent[];
+  shares: UserModelRoutingShare[];
+  status: ModelRoutingTrafficStatus;
+  captureUntil?: string | null;
+  initialOpen?: string | null;
+  locale: AppLocale;
+};
+type ViewProps = Props & {
+  filters: RequestFilters;
+  change: (filters: RequestFilters) => void;
+  snapshot: ReturnType<typeof useGatewayRequestHistory>;
+};
+type Counts = NonNullable<GatewayRequestPage["tools"]>;
 const PAGE = 40;
 const WINDOW_MINUTES = TRAFFIC_WINDOW_MS / 60_000;
-const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+const ranges = ["15m", "24h", "7d"] as const;
+const rangeKeys: Record<RequestFilters["range"], MessageKey> = {
+  "15m": "gateway.requests.live", "24h": "gateway.requests.day", "7d": "gateway.requests.week",
+};
 const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
   on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
+const action = cn("h-9 shrink-0 pointer-coarse:h-11", focusRing);
+const toolOf = (event: ModelRouteTrafficEvent) => requestTool(event) || "unknown";
+const hasHistory = (mode: Props["history"]) => mode === "on" || mode === "failing";
 
-const seconds = (ms?: number) => ((ms || 0) / 1000).toFixed(1);
+function liveCounts(events: ModelRouteTrafficEvent[]) {
+  const counts: Counts = {};
+  for (const event of events) {
+    const key = toolOf(event);
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
 
 /** Ticks only while something on screen is still in progress. */
 function useNow(active: boolean) {
@@ -36,243 +63,139 @@ function useNow(active: boolean) {
   return now;
 }
 
-type HopState = "ok" | "bad" | "quota" | "left" | "live" | "skip";
-function hopState(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean): HopState {
-  if (attempt.outcome === "waiting") return "live";
-  if (attempt.outcome !== "response") return "skip";
-  if (attempt.reason === "quota") return "quota";
-  if (last && event.answerEnd) return event.answerEnd === "client_left" ? "left" : "bad";
-  if (!is2xx(attempt.statusCode) || last && event.phase === "interrupted") return "bad";
-  return last && !trafficEnded(event) ? "live" : "ok";
-}
-const HOP_TONES: Record<HopState, string> = {
-  ok: "border-emerald-200 bg-emerald-50 text-emerald-800",
-  bad: "border-rose-200 bg-rose-50 text-rose-700",
-  quota: "border-amber-300 bg-amber-50 text-amber-800",
-  left: "border-slate-300 bg-slate-50 text-slate-600",
-  live: "border-sky-300 bg-sky-50 text-sky-800",
-  skip: "border-dashed border-slate-300 bg-white text-slate-500",
-};
-
-function Hop({ name, state, status }: { name: string; state: HopState; status?: number }) {
-  return <span className={cn("inline-flex h-[1.375rem] min-w-0 max-w-full items-center gap-1.5 rounded-md border px-1.5 font-mono text-[11px]", HOP_TONES[state])}>
-    <span className="min-w-0 truncate">{name}</span>
-    {state !== "live" && status !== undefined ? <span className="shrink-0 tabular-nums">{status}</span> : null}
-  </span>;
+export function ModelHubRequests(props: Props) {
+  const [selection, change] = React.useState(LIVE_REQUESTS);
+  const filters: RequestFilters = hasHistory(props.history) ? selection : { ...selection, range: "15m" };
+  const snapshot = useGatewayRequestHistory(props.viewerKey ?? "", filters);
+  return <ModelHubRequestView {...props} filters={filters} change={change} snapshot={snapshot} />;
 }
 
-function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, last: boolean, share: UserModelRoutingShare | undefined, t: T) {
-  if (last && event.answerEnd === "client_left" && attempt.outcome === "response" && attempt.statusCode === undefined) {
-    return t("gateway.why.leftWaiting", { n: attemptSeconds(attempt) });
-  }
-  if (last && event.answerEnd) return t(`gateway.why.answer.${event.answerEnd}`) || t("gateway.why.failed");
-  const reason = attemptReason(attempt, last, share, t);
-  if (reason) return reason;
-  const state = hopState(event, attempt, last);
-  if (state === "live") return t("gateway.why.answering");
-  if (state === "ok") return t("gateway.why.answered");
-  return t("gateway.why.interrupted");
-}
-
-function RequestReason({ event, shares, protocolLabel, onOpenRule, ruleExists, t }: {
-  event: ModelRouteTrafficEvent; shares: UserModelRoutingShare[]; protocolLabel: (app: ModelRoutingApp) => string;
-  onOpenRule: (routeId: string) => void; ruleExists: (routeId: string) => boolean; t: T;
-}) {
-  const info = trafficAgentInfo(event);
-  const agent = info.agentKey ? AGENT_DISPLAY_NAMES[info.agentKey] : "";
-  const byId = new Map(shares.map(share => [share.shareId, share]));
-  const layer = info.matchedLayer === "agent" && trafficAgentRouted(info) ? agent : t("gateway.tools.default");
-  const countNote = tokenCountNoteKey(event);
-  const fixed = event.targetShareId && is2xx(event.statusCode) ? fixedAnswerModel(byId.get(event.targetShareId), event.appType, event.requestedModel) : null;
-  const term = "pt-px text-xs text-slate-500";
-  return (
-    <dl className="grid min-w-0 grid-cols-[4rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 px-4 pb-4 pt-1 text-[13px] text-slate-700 sm:pl-[6.25rem]">
-      <dt className={term}>{t("gateway.why.tool")}</dt>
-      <dd>{info.conflict ? t("gateway.why.conflict") : !agent ? t("gateway.why.notRecognized")
-        : t(info.observed ? "gateway.why.observed" : "gateway.why.recognized", { agent })}</dd>
-      <dt className={term}>{t("gateway.why.rule")}</dt>
-      <dd className="min-w-0 [overflow-wrap:anywhere]">
-        {event.routeId ? <>
-          {info.inherited && agent && !info.observed ? `${t("gateway.why.inherited", { agent })} ` : ""}
-          {layer} › {protocolLabel(event.appType)} › <strong className="font-semibold text-slate-900">{event.matchedWildcard ? t("gateway.rule.others") : event.requestedModel}</strong>{" "}
-          {ruleExists(event.routeId) ? <button type="button" onClick={() => onOpenRule(event.routeId!)}
-            className={cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing)}>{t("gateway.why.openRule")}</button>
-            : <span className="ml-1 text-xs text-slate-500">{t("gateway.why.ruleGone")}</span>}
-        </> : t(gatewayRefusalKey(event.errorCode))}
-        {countNote ? <p className="mt-1.5 text-xs text-slate-600">{t(countNote)}</p> : null}
-      </dd>
-      {event.attempts.length ? <>
-        <dt className={term}>{t("gateway.why.tried")}</dt>
-        <dd className="min-w-0"><ol className="grid gap-1.5">
-          {event.attempts.map((attempt, index) => {
-            const last = index === event.attempts.length - 1;
-            const share = byId.get(attempt.targetShareId);
-            return <li key={`${attempt.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              <Hop name={shareDisplayName(share, attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
-              <span className={cn("min-w-0 text-xs [overflow-wrap:anywhere]", attempt.reason === "quota" ? "text-amber-800"
-                : last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, share, t)}</span>
-            </li>;
-          })}
-        </ol>
-        {fixed ? <p className="mt-1.5 text-xs text-amber-700">{t("gateway.why.fixedModel", { model: fixed })}</p> : null}</dd>
-      </> : null}
-      {trafficEnded(event) && event.headersMs !== undefined ? <>
-        <dt className={term}>{t("gateway.why.timing")}</dt>
-        <dd className="tabular-nums">{t("gateway.why.firstByte", { first: seconds(event.headersMs), total: seconds(event.durationMs) })}</dd>
-      </> : null}
-    </dl>
-  );
-}
-
-function ToolCell({ event, t }: { event: ModelRouteTrafficEvent; t: T }) {
-  const tool = requestTool(event);
-  return <span className="flex min-w-0 items-center gap-2">
-    <ModelHubLayerLogo layer={tool} size="sm" />
-    <span className={cn("truncate text-xs", tool ? "font-medium text-slate-900" : "text-slate-500")}>
-      {tool ? AGENT_DISPLAY_NAMES[tool] : t(trafficAgentInfo(event).conflict ? "modelHub.agent.traffic.conflict" : "gateway.requests.unknown")}
-    </span>
-  </span>;
-}
-
-function RequestTime({ event, now, t }: { event: ModelRouteTrafficEvent; now: number; t: T }) {
-  if (!trafficEnded(event)) {
-    return <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs tabular-nums text-primary">
-      <span aria-hidden className="model-route-dot model-route-dot-live bg-primary" />
-      <span className="sr-only">{t("gateway.requests.answering")}</span>
-      {t("gateway.requests.seconds", { seconds: seconds(Math.max(0, now - Date.parse(event.startedAt))) })}
-    </span>;
-  }
-  return <span className="whitespace-nowrap text-xs tabular-nums text-slate-500">{event.durationMs === undefined ? "" : t("gateway.requests.seconds", { seconds: seconds(event.durationMs) })}</span>;
-}
-
-export function ModelHubRequests({ events, shares, status, captureUntil = null, protocolLabel, ruleExists, onOpenRule, initialOpen = null, locale, t }: {
-  events: ModelRouteTrafficEvent[]; shares: UserModelRoutingShare[]; status: ModelRoutingTrafficStatus;
-  captureUntil?: string | null;
-  protocolLabel: (app: ModelRoutingApp) => string;
-  ruleExists: (routeId: string) => boolean; onOpenRule: (routeId: string) => void;
-  /** Sequence of the request shown open at first. */
-  initialOpen?: string | null;
-  locale: AppLocale; t: T;
-}) {
-  const [filter, setFilter] = React.useState<RequestFilter>("all");
-  const [troubleOnly, setTroubleOnly] = React.useState(false);
-  const [limit, setLimit] = React.useState(PAGE);
-  const [open, setOpen] = React.useState<string | null>(initialOpen);
-  // While a request is open the list holds still: the newest request at that
-  // moment stays on top and later ones wait behind a button.
-  const [heldAt, setHeldAt] = React.useState<string | null>(null);
-  const heldIndex = open && heldAt ? events.findIndex(event => event.sequence === heldAt) : 0;
-  const waiting = Math.max(0, heldIndex);
-  const settled = waiting ? events.slice(waiting) : events;
-  const toolOf = (event: ModelRouteTrafficEvent): RequestFilter => requestTool(event) || "unknown";
-  const counts = new Map<RequestFilter, number>();
-  for (const event of events) counts.set(toolOf(event), (counts.get(toolOf(event)) || 0) + 1);
-  const chips: RequestFilter[] = [...AGENT_KEYS, "unknown" as const].filter(key => counts.has(key) || key === filter);
-  const rows = settled.filter(event => (filter === "all" || toolOf(event) === filter) && (!troubleOnly || requestHadFailure(event)));
-  const visible = rows.slice(0, limit);
-  const summary = protocolTrafficSummary(rows);
-  // Shares passed over without being asked do not count as a switch.
-  const switched = rows.filter(event => event.attempts.filter(wasForwarded).length > 1).length;
-  const now = useNow(visible.some(event => !trafficEnded(event)));
-  const byId = new Map(shares.map(share => [share.shareId, share]));
-
-  if (status === "idle") {
-    return <p className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-6 text-xs text-slate-500">
-      <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}
-    </p>;
-  }
+export function ModelHubRequestView(props: ViewProps) {
+  const { events, status, history, filters, change, snapshot, t } = props;
+  const { range, tool, trouble } = filters;
+  const enabled = hasHistory(history);
+  const { page } = snapshot;
+  const live = range === "15m" || page?.available === false;
+  const counts = live ? liveCounts(events) : snapshot.tools ?? {};
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const chips = [...AGENT_KEYS, "unknown" as const].filter(key => counts[key] || key === tool);
+  const troubleButton = <button type="button" aria-pressed={trouble} className={chip(trouble)} onClick={() => change({ ...filters, trouble: !trouble })}>
+    <CircleDot className={cn("size-3.5", trouble ? "text-sky-600" : "text-slate-400")} aria-hidden />{t("gateway.requests.troubleOnly")}
+  </button>;
+  const loading = <p role="status" className="flex items-center gap-2 px-4 py-6 text-xs text-slate-500">
+    <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />{t("common.loading")}
+  </p>;
+  if (status === "idle") return loading;
   if (status === "unsupported") {
     return <p className="rounded-xl border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500">{t("modelHub.traffic.unsupported")}</p>;
   }
-  const captureTime = captureUntil && Number.isFinite(Date.parse(captureUntil))
-    ? new Date(captureUntil).toLocaleString(locale, { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : captureUntil;
-  return (
-    <MotionConfig reducedMotion="user">
-      <section className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label={t("gateway.view.requests")}>
-        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 p-3">
+  return <MotionConfig reducedMotion="user">
+    <section className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label={t("gateway.view.requests")} aria-busy={snapshot.loading}>
+      <div className="grid min-w-0 gap-2 border-b border-slate-200 p-3">
+        {enabled ? <div className="flex min-w-0 items-center justify-between gap-2 overflow-x-auto">
+          <div role="group" aria-label={t("gateway.requests.range")} className="flex shrink-0 gap-1">
+            {ranges.map(value => <button key={value} type="button" aria-pressed={range === value} className={chip(range === value)}
+              onClick={() => change({ ...filters, range: value })}>{t(rangeKeys[value])}</button>)}
+          </div>
+          {troubleButton}
+        </div> : null}
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div role="group" aria-label={t("gateway.requests.tools")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto max-sm:basis-full">
-            <button type="button" aria-pressed={filter === "all"} className={chip(filter === "all")} onClick={() => setFilter("all")}>
-              {t("gateway.requests.all")}<span className={cn("tabular-nums", filter === "all" ? "text-sky-600" : "text-slate-400")}>{events.length}</span>
+            <button type="button" aria-pressed={tool === "all"} className={chip(tool === "all")} onClick={() => change({ ...filters, tool: "all" })}>
+              {t("gateway.requests.all")}<span className={cn("tabular-nums", tool === "all" ? "text-sky-600" : "text-slate-400")}>{total}</span>
             </button>
-            {chips.map(key => <button key={key} type="button" aria-pressed={filter === key} className={chip(filter === key)} onClick={() => setFilter(key)}>
-              {key === "unknown" || key === "all" ? t("gateway.requests.unknown") : AGENT_DISPLAY_NAMES[key]}
-              <span className={cn("tabular-nums", filter === key ? "text-sky-600" : "text-slate-400")}>{counts.get(key) || 0}</span>
+            {chips.map(key => <button key={key} type="button" aria-pressed={tool === key} className={chip(tool === key)} onClick={() => change({ ...filters, tool: key })}>
+              {key === "unknown" ? t("gateway.requests.unknown") : AGENT_DISPLAY_NAMES[key]}
+              <span className={cn("tabular-nums", tool === key ? "text-sky-600" : "text-slate-400")}>{counts[key] || 0}</span>
             </button>)}
           </div>
-          <button type="button" aria-pressed={troubleOnly} className={chip(troubleOnly)} onClick={() => setTroubleOnly(value => !value)}>
-            <CircleDot className={cn("size-3.5", troubleOnly ? "text-sky-600" : "text-slate-400")} aria-hidden />{t("gateway.requests.troubleOnly")}
-          </button>
+          {!enabled && troubleButton}
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 px-4 py-3 text-[13px] tabular-nums text-slate-600">
-          <span className="font-medium text-slate-900">{t("gateway.requests.total", { minutes: WINDOW_MINUTES, count: summary.total })}</span>
-          {summary.ended ? <span>{t("gateway.requests.success", { rate: Math.round((summary.succeeded / summary.ended) * 100) })}</span> : null}
-          {switched ? <span>{t("gateway.requests.switched", { count: switched })}</span> : null}
-          {status === "error" ? <span role="status" className="text-amber-700">{t("modelHub.traffic.error")}</span>
-            : <span className="text-xs text-slate-500">{t("gateway.requests.retention")}</span>}
-        </div>
-        {captureTime ? <p role="note" className="border-t border-slate-200 px-4 py-2.5 text-xs text-slate-500">{t("modelHub.agent.capture.notice", { time: captureTime })}</p> : null}
-        {waiting ? <button type="button" onClick={() => { setOpen(null); setHeldAt(null); }}
-          className={cn("flex min-h-10 w-full items-center justify-center border-t border-slate-200 bg-sky-50 text-xs font-medium text-sky-800 hover:bg-sky-100", focusRing)}>
-          {t("gateway.requests.held", { count: waiting })}
-        </button> : null}
-        {visible.length ? <ol className="min-w-0">
-          {visible.map(event => {
-            const on = open === event.sequence;
-            return <motion.li key={event.sequence} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3 }} className="min-w-0 border-t border-slate-200">
-              <button type="button" aria-expanded={on} onClick={() => {
-                setHeldAt(on ? null : settled[0]?.sequence || null);
-                setOpen(on ? null : event.sequence);
-              }} className={cn("grid min-h-12 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto_1rem] items-center gap-x-3 gap-y-1.5 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-slate-50 sm:grid-cols-[4.25rem_8rem_minmax(0,12rem)_minmax(0,1fr)_auto_1rem] sm:py-1.5", focusRing, on && "bg-slate-50")}>
-                <time dateTime={event.startedAt} className="font-mono text-xs tabular-nums text-slate-500 max-sm:hidden">
-                  {new Date(event.startedAt).toLocaleTimeString(locale, { hour12: false })}
-                </time>
-                <ToolCell event={event} t={t} />
-                <span className="truncate font-mono text-xs text-slate-900 max-sm:order-4 max-sm:col-span-3" title={event.requestedModel}>{event.requestedModel}</span>
-                <span className="flex min-w-0 flex-wrap items-center gap-1 max-sm:order-5 max-sm:col-span-3">
-                  <RequestPath event={event} open={on} byId={byId} t={t} />
-                </span>
-                <span className="flex items-center justify-self-end"><RequestTime event={event} now={now} t={t} /></span>
-                <ChevronDown aria-hidden className={cn("size-4 text-slate-400 transition-transform duration-200", on && "rotate-180")} />
-              </button>
-              {on ? <div className="bg-slate-50"><RequestReason event={event} shares={shares} protocolLabel={protocolLabel} ruleExists={ruleExists} onOpenRule={onOpenRule} t={t} /></div> : null}
-            </motion.li>;
-          })}
-        </ol> : <div className="m-3 grid justify-items-center gap-1 rounded-lg border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500">
-          {events.length ? t("gateway.requests.noMatch") : <><strong className="font-semibold text-slate-900">{t("gateway.requests.empty")}</strong><span>{t("gateway.requests.emptyHint")}</span></>}
-        </div>}
-        {rows.length > limit ? <button type="button" onClick={() => setLimit(value => value + PAGE)}
-          className={cn("flex min-h-11 w-full items-center justify-center border-t border-slate-200 text-xs font-medium text-primary hover:bg-slate-50", focusRing)}>
-          {t("gateway.requests.more", { count: Math.min(PAGE, rows.length - limit) })}
-        </button> : null}
-      </section>
-    </MotionConfig>
-  );
+      </div>
+      {page?.available === false ? <div role="status" className="flex flex-wrap items-center gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-800">
+        {t("gateway.requests.unavailable")}
+        <Button size="sm" variant="outline" className={action} isDisabled={snapshot.loading} onPress={() => void snapshot.refresh()}>{t("common.retry")}</Button>
+      </div> : null}
+      {live || page ? <RequestList key={`${range}:${tool}:${trouble}:${live}`} {...props} total={total} /> : loading}
+    </section>
+  </MotionConfig>;
 }
 
-function RequestPath({ event, open, byId, t }: {
-  event: ModelRouteTrafficEvent; open: boolean; byId: Map<string, UserModelRoutingShare>; t: T;
-}) {
-  if (!event.routeId) return <span className={cn("min-h-[1.375rem] min-w-0 rounded-md border px-1.5 py-0.5 text-[11px] [overflow-wrap:anywhere]", HOP_TONES.bad)}>
-    {t(gatewayRefusalKey(event.errorCode))}{event.statusCode ? ` ${event.statusCode}` : ""}
-  </span>;
-
-  // A busy Share can supply the final 429 even when later candidates were skipped.
-  const { attempts, statusCode } = event;
-  const tried = attempts.filter(wasForwarded);
-  const final = attempts.find(a => a.targetShareId === event.targetShareId) ?? tried.at(-1) ?? attempts.at(-1);
-  const hops = tried.length ? attempts.filter(a => wasForwarded(a) || a === final) : attempts;
-  const failed = trafficEnded(event) && (event.phase === "interrupted" || !is2xx(statusCode));
-  const showNote = (!open || !attempts.length) && (event.answerEnd || failed);
+function RequestList(props: ViewProps & { total: number }) {
+  const { events, shares, history, status, filters, change, snapshot, total, captureUntil, initialOpen, locale, t } = props;
+  const [limit, setLimit] = React.useState(PAGE);
+  const [open, setOpen] = React.useState<string | null>(initialOpen ?? null);
+  const [heldAt, setHeldAt] = React.useState<string | null>(null);
+  const { range, tool, trouble } = filters;
+  const saved = snapshot.page?.available ? snapshot.page : null;
+  const moreFailed = snapshot.state === "moreFailed";
+  React.useEffect(() => {
+    if (saved && open && !saved.events.some(event => event.sequence === open)) setOpen(null);
+  }, [saved, open]);
+  // Only the live list holds new arrivals behind the expanded request.
+  const waiting = !saved && open && heldAt ? Math.max(0, events.findIndex(e => e.sequence === heldAt)) : 0;
+  const settled = waiting ? events.slice(waiting) : events;
+  const rows = saved?.events ?? settled.filter(e => (tool === "all" || toolOf(e) === tool) && (!trouble || requestHadFailure(e)));
+  const visible = saved ? rows : rows.slice(0, limit);
+  const summary = saved?.summary ?? {
+    ...protocolTrafficSummary(rows), switched: rows.filter(e => e.attempts.filter(wasForwarded).length > 1).length,
+  };
+  const now = useNow(visible.some(event => !trafficEnded(event)));
+  const { protocolLabel, ruleExists, onOpenRule } = props;
+  const context: RequestContext = { protocolLabel, ruleExists, onOpenRule, t, byId: new Map(shares.map(share => [share.shareId, share])) };
+  const date = React.useMemo(() => new Intl.DateTimeFormat(locale, {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }), [locale]);
+  const captureTime = captureUntil && Number.isFinite(Date.parse(captureUntil))
+    ? new Date(captureUntil).toLocaleString(locale, { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : captureUntil;
+  const enabled = hasHistory(history);
   return <>
-    {hops.map((attempt, index) => <React.Fragment key={attempt.targetShareId}>
-      {index ? <><ArrowRight className="size-3 shrink-0 text-slate-400" aria-hidden /><span className="sr-only">{t("modelHub.traffic.then")}</span></> : null}
-      <Hop name={shareDisplayName(byId.get(attempt.targetShareId), attempt.targetShareId)} state={hopState(event, attempt, attempt === final)}
-        status={attempt.outcome === "response" ? attempt.statusCode : undefined} />
-    </React.Fragment>)}
-    {showNote ? <span className={cn("min-w-0 text-xs [overflow-wrap:anywhere]", event.answerEnd === "client_left" ? "text-slate-500" : "text-rose-700")}>
-      {final?.outcome !== "response" && statusCode ? `${statusCode} ` : ""}
-      {final ? attemptNote(event, final, true, byId.get(final.targetShareId), t)
-        : event.answerEnd ? t(`gateway.why.answer.${event.answerEnd}`) : t(httpFailureKey(statusCode))}
-    </span> : null}
+    <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 px-4 py-3 text-[13px] tabular-nums text-slate-600">
+      <span className="font-medium text-slate-900">{saved
+        ? t("gateway.requests.historyTotal", { range: t(rangeKeys[range]), count: summary.total })
+        : t("gateway.requests.total", { minutes: WINDOW_MINUTES, count: summary.total })}</span>
+      {summary.ended ? <span>{t("gateway.requests.success", { rate: Math.round((summary.succeeded / summary.ended) * 100) })}</span> : null}
+      {summary.switched ? <span>{t("gateway.requests.switched", { count: summary.switched })}</span> : null}
+      {saved ? <>
+        <Button size="sm" variant="outline" className={action} isDisabled={snapshot.loading} onPress={() => void snapshot.refresh()}>{t("gateway.requests.refresh")}</Button>
+        <span className="text-xs text-slate-500">{t("gateway.requests.kept")}
+          {saved.oldestAt ? ` · ${t("gateway.requests.oldest", { time: date.format(new Date(saved.oldestAt)) })}` : ""}
+        </span>
+        {history === "failing" ? <span role="status" className="text-amber-700">{t("gateway.requests.behind")}</span> : null}
+      </> : <>
+        {status === "error" ? <span role="status" className="text-amber-700">{t("modelHub.traffic.error")}</span> : null}
+        {range === "15m" && (history === "failing"
+          ? <span role="status" className="text-amber-700">{t("gateway.requests.failing")}</span>
+          : status !== "error" && <span className="text-xs text-slate-500">{t(enabled ? "gateway.requests.earlier" : "gateway.requests.retention")}</span>)}
+      </>}
+    </div>
+    {captureTime ? <p role="note" className="border-t border-slate-200 px-4 py-2.5 text-xs text-slate-500">{t("modelHub.agent.capture.notice", { time: captureTime })}</p> : null}
+    {waiting ? <button type="button" onClick={() => { setOpen(null); setHeldAt(null); }}
+      className={cn("flex min-h-10 w-full items-center justify-center border-t border-slate-200 bg-sky-50 text-xs font-medium text-sky-800 hover:bg-sky-100", focusRing)}>
+      {t("gateway.requests.held", { count: waiting })}
+    </button> : null}
+    {visible.length ? <ol className="min-w-0">
+      {visible.map(event => <ModelHubRequestRow key={event.sequence} event={event} context={context} now={now} locale={locale}
+        date={saved ? date : undefined} open={open === event.sequence} onToggle={() => {
+          const closing = open === event.sequence;
+          setHeldAt(saved || closing ? null : settled[0]?.sequence ?? null);
+          setOpen(closing ? null : event.sequence);
+        }} />)}
+    </ol> : <div className="m-3 grid justify-items-center gap-2 rounded-lg border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500">
+      {total ? t("gateway.requests.noMatch") : saved ? t("gateway.requests.historyEmpty") : <>
+        <strong className="font-semibold text-slate-900">{t(enabled ? "gateway.requests.liveEmpty" : "gateway.requests.empty")}</strong>
+        <span>{t("gateway.requests.emptyHint")}</span>
+        {enabled && range === "15m" ? <Button size="sm" variant="outline" className={action}
+          onPress={() => change({ ...filters, range: "24h" })}>{t("gateway.requests.seeDay")}</Button> : null}
+      </>}
+    </div>}
+    {(saved ? saved.next : rows.length > limit) ? <div className="flex flex-wrap items-center justify-center gap-x-2 border-t border-slate-200 text-xs">
+      {moreFailed ? <span role="status" className="text-amber-700">{t("gateway.requests.loadMoreFailed")}</span> : null}
+      <button type="button" disabled={snapshot.loading} onClick={() => saved ? void snapshot.more() : setLimit(value => value + PAGE)}
+        className={cn("flex min-h-11 items-center justify-center font-medium text-primary hover:bg-slate-50", moreFailed ? "px-3" : "w-full", focusRing)}>
+        {saved ? t(snapshot.state === "loadingMore" ? "common.loading" : moreFailed ? "common.retry" : "gateway.requests.loadMore")
+          : t("gateway.requests.more", { count: Math.min(PAGE, rows.length - limit) })}
+      </button>
+    </div> : null}
   </>;
 }

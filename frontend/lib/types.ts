@@ -976,6 +976,7 @@ export type ModelRouteTrafficEvent = {
   answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left" | "rejected" | "too_long";
   targetShareId?: string; position?: number; continuedSearch: boolean;
   attempts: ModelRouteAttempt[]; headersMs?: number; durationMs?: number;
+  shareNames?: Record<string, string>;
   /** Agent-aware Routers always send the fields below; older ones omit them
    * (see `normalizeTrafficEvent`). `agentKey` is set even when only observed. */
   agentKey?: AgentKey | null; variant?: string | null;
@@ -985,8 +986,17 @@ export type ModelRouteTrafficEvent = {
   observed?: boolean;
 };
 export type ModelRouteTrafficSnapshot = {
+  history?: "on" | "failing" | "off";
   instanceId: string; cursor: string; reset: boolean;
   windowSeconds: number; perUserCapacity: number; events: ModelRouteTrafficEvent[];
+};
+export type GatewayRequestPage = {
+  available: boolean;
+  events: ModelRouteTrafficEvent[];
+  next: string | null;
+  oldestAt: string | null;
+  summary?: { total: number; ended: number; succeeded: number; switched: number };
+  tools?: Partial<Record<AgentKey | "unknown", number>>;
 };
 export type ModelRouteRecentResult = {
   routeId: string; revision: number; requestSequence: string; observedAt: string;

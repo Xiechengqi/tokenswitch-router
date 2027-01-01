@@ -97,6 +97,18 @@ impl Drain {
                 if sync && let Err(error) = store.sync_database() {
                     tracing::warn!(%error, "final Turso Embedded Replica sync failed");
                 }
+                // Only use time left after the existing writes and sync. The
+                // outer flush deadline still bounds the entire sequence.
+                match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    Box::pin(metrics.flush_gateway_requests(&store)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "final gateway request write failed"),
+                    Err(_) => tracing::warn!("final gateway request write timed out"),
+                }
             }));
             match timeout_at(self.flush_deadline(), &mut writes).await {
                 Ok(Ok(())) => {}
