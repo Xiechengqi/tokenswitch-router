@@ -220,3 +220,76 @@ async fn a_backup_that_can_be_retried_still_wins_over_the_limit() {
     assert_eq!(r.status(), 502);
     assert!(!r.headers().contains_key("x-should-retry"));
 }
+
+#[tokio::test]
+async fn native_tools_keep_the_original_429_but_see_a_known_cooldown_immediately() {
+    use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
+    const RAW: &str = " { \"message\": \"upstream limit\" }\n";
+    for (invited, client) in [
+        (false, codex()),
+        (true, fingerprint("opencode/1.19.6.json", 1)),
+    ] {
+        let mut upstream = HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-should-retry", "false"),
+            ("x-tokenswitch-error-code", "tokenswitch_rate_limited"),
+            ("x-tokenswitch-error-scope", "share"),
+            ("retry-after", "10800"),
+        ] {
+            upstream.insert(name, HeaderValue::from_static(value));
+        }
+        let f = QueueFixture::with_responses(
+            [true; 6],
+            [StatusCode::TOO_MANY_REQUESTS; 6],
+            upstream.clone(),
+            RAW,
+            None,
+        )
+        .await;
+        f.save_rules(1, vec![quota::rule("*", false)]).await;
+        if invited {
+            let sql = format!(
+                "UPDATE shares SET owner_email='seller@example.org',user_grants_json='{INVITED}'"
+            );
+            run(&f, &sql).await;
+        }
+        let headers: Vec<_> = client
+            .iter()
+            .filter(|(k, _)| *k != header::CONTENT_TYPE)
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+        let first = f.send_with_headers("/v1/responses", &headers).await;
+        assert_eq!(first.status(), 429);
+        for (name, v) in &upstream {
+            assert_eq!(first.headers()[name], *v);
+        }
+        assert_eq!(
+            axum::body::to_bytes(first.into_body(), 4096).await.unwrap(),
+            RAW
+        );
+        let scope = f.target_scope().await;
+        assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));
+        report(&f, 0, true, Some(10_800)).await;
+        let r = f.send_with_headers("/v1/responses", &headers).await;
+        assert_eq!(r.status(), 400);
+        assert!(!r.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(r.headers()["x-tokenswitch-error-code"], CODE);
+        let raw = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
+        let message = if invited {
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(body["details"]["reason"], "breaker_open");
+            body["message"].as_str().unwrap().to_owned()
+        } else {
+            assert!(!raw.starts_with(b"{"));
+            String::from_utf8(raw.to_vec()).unwrap()
+        };
+        assert!(message.contains("UTC 恢复"), "{message}");
+        assert_eq!(f.counts()[0], 1);
+        assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));
+        assert_eq!(
+            f.quota_profile().await.route_recent_results[0].status_code,
+            503
+        );
+    }
+}

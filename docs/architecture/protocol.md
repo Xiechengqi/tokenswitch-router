@@ -1451,6 +1451,8 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 
 统一入口的错误 JSON 保留顶层 `message`、`code` 和 `details`，响应带 `x-share-router-error: true`。路由选择层同时提供 OpenAI 兼容的 `error.message`、`error.type` 和 `error.code`。目标 Share 一旦选中，真实上游响应和既有 Share 本地错误继续按第 10.2 节原样返回。
 
+为让工具立即显示拒绝原因，Router 只在发出回复前按唯一匹配的工具指纹调整明确拒绝。Codex 调用 `POST /v1/responses` 或其 `/compact` 接口时收到 400 和原提示纯文本，WebSocket 只改本轮首个错误事件的 `status`。OpenCode 的推理请求只把这类 429 和 503 改为 400，保留原 JSON。改写的 HTTP 回复去掉 `Retry-After`，保留错误码头。Token 市场只处理买家的 401、402、403。上游原始回复、短暂限流和已发保活的回复照旧。请求记录、统计和熔断仍用原状态码。
+
 统一入口、直连 Share 和 Token Market 的密钥错误都提供 `error.message`。统一入口另带 `details: {}`。OpenAI 返回 `error.type`（`authentication_error` 或 `rate_limit_error`）、`error.code` 和 `param: null`。Messages 返回顶层 `type: "error"` 以及相同的错误类型和代码。Gemini 的 `/v1beta/` 路径返回数字 `error.code` 和 `error.status`（`UNAUTHENTICATED` 或 `RESOURCE_EXHAUSTED`），稳定字符串代码仍在顶层。
 
 密钥错误响应带 `Cache-Control: no-store`、`x-share-router-error: true`、`x-tokenswitch-error-scope: router`，以及与顶层代码相同的 `x-tokenswitch-error-code`。直连 Share 还保留 `x-share-router-error-reason`，缺少密钥时为 `missing-router-api-token`，其余为 `invalid-router-api-token`。账户密钥见 `/account/security/`，市场密钥见 `/token-market/`。

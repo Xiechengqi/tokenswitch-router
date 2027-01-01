@@ -572,23 +572,20 @@ pub(super) fn json_app(path: &str) -> Option<&'static str> {
     }
 }
 
-fn direct_reply(
-    state: ServerState,
-    peer: SocketAddr,
-    req: Request,
-) -> BoxFuture<'static, Response> {
-    Box::pin(async move {
-        let response = proxy_handler_inner(state.clone(), peer, req).await;
-        Box::pin(refusals::finish(&state, peer, response)).await
-    })
+pub(super) async fn direct_reply(state: &ServerState, peer: SocketAddr, req: Request) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let agent = request_display_agent(state, &parts);
+    let response = Box::pin(proxy_request(state.clone(), peer, &mut parts, body, agent)).await;
+    let response = Box::pin(refusals::finish(state, peer, response)).await;
+    tool_refusal::tag(response, agent, &parts.method, parts.uri.path())
 }
 
-pub(super) fn run(
+pub(super) async fn run(
     state: ServerState,
     peer: SocketAddr,
     req: Request,
     unified: bool,
-) -> BoxFuture<'static, Response> {
+) -> Response {
     let (parts, body) = req.into_parts();
     let app = json_app(parts.uri.path()).filter(|_| user_text(&parts, peer));
     let context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
@@ -599,12 +596,13 @@ pub(super) fn run(
     let forward = if unified {
         user_model_proxy_handler_inner(state, peer, req)
     } else {
-        direct_reply(state, peer, req)
+        Box::pin(async move { direct_reply(&state, peer, req).await })
     };
-    match app {
-        Some(app) => Box::pin(keep_open(forward, context, app, language, config, proxy)),
-        None => forward,
-    }
+    let response = match app {
+        Some(app) => Box::pin(keep_open(forward, context, app, language, config, proxy)).await,
+        None => forward.await,
+    };
+    tool_refusal::http(response).await
 }
 
 async fn keep_open(

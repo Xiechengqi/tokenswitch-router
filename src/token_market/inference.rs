@@ -215,6 +215,15 @@ pub(crate) fn handle(
 
 pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+    let response = buyer_response(&state, &parts, body).await;
+    crate::proxy::tool_refusal::market(response, &state, &parts).await
+}
+
+async fn buyer_response(
+    state: &ServerState,
+    parts: &axum::http::request::Parts,
+    body: Body,
+) -> Response {
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -245,7 +254,7 @@ pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response
         })
         .await;
     let result = match buyer {
-        Ok(Ok(b)) => api(&state, b, peer, origin, &parts, body).await,
+        Ok(Ok(b)) => api(state, b, peer, origin, parts, body).await,
         Ok(Err(reason)) => return reject(reason),
         Err(error) => Err(error),
     };

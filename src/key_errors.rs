@@ -145,11 +145,10 @@ impl KeyError {
                 HeaderValue::from_static(reason),
             );
         }
-        if matches!(self, Self::DailyLimit(_) | Self::ShareRestricted) {
-            headers.insert("x-should-retry", HeaderValue::from_static("false"));
-        }
         if let Self::Limited(wait) = self {
             headers.insert(header::RETRY_AFTER, wait.as_secs().into());
+        } else {
+            headers.insert("x-should-retry", HeaderValue::from_static("false"));
         }
         response
     }
