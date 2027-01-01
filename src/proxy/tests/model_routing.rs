@@ -11,6 +11,7 @@ mod daily_queue;
 mod final_failure;
 mod last_resort;
 mod long_answers;
+mod metric_models;
 mod model_lists;
 mod no_model;
 mod no_response;

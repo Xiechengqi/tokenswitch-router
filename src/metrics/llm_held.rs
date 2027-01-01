@@ -1,16 +1,15 @@
 //! Long text completions. Baselines affect firing only, never recovery or the chart.
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use super::llm_targets::{TIMEOUT, WINDOW, label};
+use super::llm_targets::{DAY, WINDOW, label, open_shares};
 use super::store::{MetricsStore, llm::check_deadline};
 use crate::error::AppError;
 
 pub(crate) const KIND: &str = "llm_replies_held";
-const DAY: i64 = 86400;
 
 // Names and firing use [start,end). Only open incidents can extend the
 // descending cursor past start, until each has at least ten completions
@@ -94,21 +93,12 @@ impl Counts {
 
 pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Result<Held> {
     let start = end - WINDOW;
-    let open = c
-        .prepare(
-            "SELECT entity_id, started_at FROM alert_incidents WHERE resolved_at IS NULL
-             AND fingerprint GLOB 'llm_replies_held:share:*'",
-        )?
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                Open {
-                    started: r.get(1)?,
-                    ..Default::default()
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let open = open_shares(c, "llm_replies_held:share:*", |_, started| {
+        Ok(Open {
+            started,
+            ..Default::default()
+        })
+    })?;
     let mut result = Held {
         open,
         firing: BTreeMap::new(),
@@ -194,13 +184,6 @@ pub(super) fn load(c: &Connection, end: i64, deadline: Instant) -> rusqlite::Res
 
 impl MetricsStore {
     pub(super) async fn llm_held(&self, end: i64) -> Result<Held, AppError> {
-        let deadline = Instant::now() + TIMEOUT;
-        self.timed_read(TIMEOUT, move |c| {
-            c.busy_timeout(Duration::from_millis(200))?;
-            c.pragma_update(None, "query_only", true)?;
-            let read = c.transaction()?;
-            load(&read, end, deadline)
-        })
-        .await
+        self.read_llm_alert(end, load).await
     }
 }

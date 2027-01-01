@@ -930,6 +930,10 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn record_llm_request(&self, metric: LlmRequestMetric) {
         if self.enabled {
             self.writer.push(metric);

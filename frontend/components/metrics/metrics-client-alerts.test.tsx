@@ -54,6 +54,16 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.doesNotMatch(html, /已恢复|Resolved/);
   });
 
+  test(`inactive models close without a recovery label in ${locale}`, () => {
+    const kind = "llm_target_failing";
+    const reason = "no_requests";
+    const html = renderToStaticMarkup(<MetricEventRow full={false} locale={locale} t={t}
+      event={{ timestamp: 1000, severity: "warning", kind, message: "Share", details: { transition: "resolved", reason } }} />);
+    assert.match(html, zh ? /已关闭/ : /Closed/);
+    assert.doesNotMatch(html, /已恢复|Resolved|successful/);
+    assert.equal(retiredAlertLabel(kind, "condition_cleared"), null);
+  });
+
   test(`held replies explain TTFT only at five replies and 20% in ${locale}`, () => {
     const note = (longReplies?: number, heldReplies?: number) => renderToStaticMarkup(
       <HeldRepliesNote t={t} longReplies={longReplies} heldReplies={heldReplies} />,

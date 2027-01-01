@@ -369,6 +369,8 @@ pub struct BodyContext {
     complete: AtomicBool,
     wire: OnceCell<Bytes>,
     decoded: OnceCell<Bytes>,
+    /// Moderation and model blocks inspect the same request. Cache misses too.
+    pub(crate) inspected_model: OnceLock<Option<String>>,
     cf_ray: Option<String>,
     session_hash: Option<String>,
     endpoint: &'static str,
@@ -446,6 +448,7 @@ impl BodyContext {
             complete: AtomicBool::new(false),
             wire: OnceCell::new(),
             decoded: OnceCell::new(),
+            inspected_model: OnceLock::new(),
             cf_ray,
             session_hash,
             endpoint,
@@ -592,6 +595,18 @@ impl BodyContext {
         budget.record(kind);
         self.log(&error, surface);
         Err(error)
+    }
+
+    /// Metrics can borrow a previous inspection but must never start a decode.
+    pub(crate) fn available_body<'a>(
+        &'a self,
+        wire: &'a [u8],
+        headers: &HeaderMap,
+    ) -> Option<&'a [u8]> {
+        self.decoded
+            .get()
+            .map(Bytes::as_ref)
+            .or_else(|| (content_encoding(headers).ok()? == "identity").then_some(wire))
     }
 
     /// Decode only a bounded inspection view. Original bytes/CL/CE are kept for
@@ -934,6 +949,155 @@ pub fn json_model(fields: &JsonFields<'_>) -> Option<String> {
     let model = model.trim();
     (!model.is_empty() && model.chars().count() <= 200 && !model.chars().any(char::is_control))
         .then(|| model.to_string())
+}
+
+/// Best-effort metrics only. Stop at the first complete model field, even if
+/// the rest of the request is larger than the inspection budget.
+pub(crate) fn metric_model(body: &[u8]) -> Option<String> {
+    let mut json = ModelPrefix(&body[..body.len().min(256 * 1024)]);
+    json.space();
+    json.take(b"{")?;
+    // Keep the expected closing delimiters on the stack. A long array of
+    // messages costs one slot, regardless of the number of messages.
+    let mut ends = [b'}'; 128];
+    let mut depth = 0usize;
+    loop {
+        json.space();
+        if ends[depth] == b'}' {
+            let mut key = [0; 5];
+            let len = json.string(&mut key)?;
+            json.space();
+            json.take(b":")?;
+            json.space();
+            if depth == 0 && len == key.len() && &key == b"model" {
+                let mut name = [0; 200];
+                let len = json.string(&mut name)?;
+                json.space();
+                if !matches!(json.0.first()?, b',' | b'}') {
+                    return None;
+                }
+                return Some(std::str::from_utf8(name.get(..len)?).ok()?.to_owned());
+            }
+        }
+        match *json.0.first()? {
+            open @ (b'{' | b'[') => {
+                json.0 = &json.0[1..];
+                json.space();
+                let end = if open == b'{' { b'}' } else { b']' };
+                if json.take(&[end]).is_none() {
+                    depth += 1;
+                    *ends.get_mut(depth)? = end;
+                    continue;
+                }
+            }
+            b'"' => {
+                json.string(&mut [])?;
+            }
+            b'n' => json.take(b"null")?,
+            b't' => json.take(b"true")?,
+            b'f' => json.take(b"false")?,
+            _ => json.number()?,
+        }
+        json.space();
+        while json.take(&[ends[depth]]).is_some() {
+            depth = depth.checked_sub(1)?;
+            json.space();
+        }
+        json.take(b",")?;
+    }
+}
+
+struct ModelPrefix<'a>(&'a [u8]);
+
+impl ModelPrefix<'_> {
+    fn space(&mut self) {
+        while matches!(self.0.first(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.0 = &self.0[1..];
+        }
+    }
+
+    fn take(&mut self, token: &[u8]) -> Option<()> {
+        self.0 = self.0.strip_prefix(token)?;
+        Some(())
+    }
+
+    fn digits(&mut self) -> Option<()> {
+        let count = self.0.iter().take_while(|b| b.is_ascii_digit()).count();
+        self.0 = &self.0[count..];
+        (count > 0).then_some(())
+    }
+
+    fn number(&mut self) -> Option<()> {
+        let _ = self.take(b"-");
+        if self.take(b"0").is_none() {
+            self.digits()?;
+        }
+        if self.take(b".").is_some() {
+            self.digits()?;
+        }
+        if self.take(b"e").or_else(|| self.take(b"E")).is_some() {
+            let _ = self.take(b"+").or_else(|| self.take(b"-"));
+            self.digits()?;
+        }
+        Some(())
+    }
+
+    fn hex4(&mut self) -> Option<u16> {
+        let (digits, rest) = self.0.split_at_checked(4)?;
+        self.0 = rest;
+        digits.iter().try_fold(0u16, |n, &b| {
+            Some((n << 4) | (b as char).to_digit(16)? as u16)
+        })
+    }
+
+    // Validate even discarded strings. Return the full decoded length so a
+    // long key starting with "model" can never match the five-byte buffer.
+    fn string(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.take(b"\"")?;
+        let mut len = 0;
+        let mut push = |bytes: &[u8]| {
+            if let Some(dst) = out.get_mut(len..len + bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            len += bytes.len();
+        };
+        loop {
+            let n = self
+                .0
+                .iter()
+                .position(|&b| b < b' ' || b == b'"' || b == b'\\')?;
+            let (plain, rest) = self.0.split_at(n);
+            std::str::from_utf8(plain).ok()?;
+            push(plain);
+            self.0 = &rest[1..];
+            match rest[0] {
+                b'"' => return Some(len),
+                b'\\' => (),
+                _ => return None,
+            }
+            let (&escape, rest) = self.0.split_first()?;
+            self.0 = rest;
+            let ch = match escape {
+                b'"' | b'\\' | b'/' => escape as char,
+                b'b' => '\x08',
+                b'f' => '\x0c',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => {
+                    let code = self.hex4()?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        self.take(br"\u")?;
+                        char::decode_utf16([code, self.hex4()?]).next()?.ok()?
+                    } else {
+                        char::from_u32(code.into())?
+                    }
+                }
+                _ => return None,
+            };
+            push(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
 }
 
 /// Rewrite the two image control fields without expanding history, inline

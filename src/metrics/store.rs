@@ -1556,8 +1556,9 @@ fn load_events(
             if kind == crate::client_clock::KIND && facts["reason"] == "watch_removed" {
                 details["reason"] = "watch_removed".into();
             }
-            if kind == super::llm_held::KIND && facts["reason"] == "no_long_replies" {
-                details["reason"] = "no_long_replies".into();
+            if (kind == super::llm_held::KIND && facts["reason"] == "no_long_replies")
+                || (kind == "llm_target_failing" && facts["reason"] == "no_requests") {
+                details["reason"] = facts["reason"].clone();
             }
             Ok(MetricEvent {
                 id: None,
@@ -2864,6 +2865,44 @@ mod tests {
                 35
             )
         );
+    }
+
+    #[test]
+    fn client_503_enriches_the_proxy_models_in_either_order() {
+        let c = test_connection();
+        init_metrics_db(&c).unwrap();
+        for client_first in [false, true] {
+            for (name, actual) in [
+                (None, None),
+                (None, Some("provider")),
+                (Some("client"), Some("provider")),
+            ] {
+                let id = format!("client-{client_first}-{name:?}-{actual:?}");
+                let mut proxy = llm_metric(&id, "upstream_error");
+                proxy.http_status = Some(503);
+                proxy.requested_model = Some("router".into());
+                let mut client = proxy.clone();
+                client.usage_state = Some("missing".into());
+                client.requested_model = name.map(str::to_owned);
+                client.actual_model = actual.map(str::to_owned);
+                let order = if client_first {
+                    [&client, &proxy]
+                } else {
+                    [&proxy, &client]
+                };
+                for row in order {
+                    insert_llm_request_metric(&c, row).unwrap();
+                }
+                let stored: (String, Option<String>) = c.query_row(
+                    "SELECT requested_model,actual_model FROM llm_request_metrics WHERE request_id=?1",
+                    [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).unwrap();
+                assert_eq!(
+                    stored,
+                    (name.unwrap_or("router").into(), client.actual_model)
+                );
+            }
+        }
     }
 
     #[test]

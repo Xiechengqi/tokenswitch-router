@@ -455,6 +455,70 @@ async fn decompression_bombs_bad_encodings_and_decode_admission_are_bounded() {
 }
 
 #[test]
+fn metric_model_stops_at_the_first_top_level_model() {
+    for (body, expected) in [
+        (r#"{"model":"first","model":"second"}"#, Some("first")),
+        (r#"{"model":null,"model":"later"}"#, None),
+        (r#"{"other":{"model":"nested"}}"#, None),
+        (r#"{"text":"\"model\":\"in text\""}"#, None),
+        (
+            r#"{"meta":[{},[],true,false,null,-1.5e+2,{"model":"nested"}],
+                "text":"\"model\":\"in text\" } ] \\ \uD83D\uDE80",
+                "m\u006fdel":"vendor\/gpt\u002d5"}"#,
+            Some("vendor/gpt-5"),
+        ),
+    ] {
+        assert_eq!(metric_model(body.as_bytes()).as_deref(), expected, "{body}");
+    }
+}
+
+#[test]
+fn metric_model_limits_the_prefix_in_bytes_not_the_message_count_or_body_size() {
+    let messages = r#"{"role":"user","content":"hello"},"#.repeat(6000);
+    let body = format!(r#"{{"messages":[{messages}{{}}],"model":"after"}}"#);
+    assert!(body.len() < 256 * 1024);
+    assert_eq!(metric_model(body.as_bytes()).as_deref(), Some("after"));
+
+    let large = "好".repeat(90_000);
+    let first = format!(r#"{{"model":"first","messages":["{large}"]}}"#);
+    let late = format!(r#"{{"messages":["{large}"],"model":"late"}}"#);
+    assert_eq!(metric_model(first.as_bytes()).as_deref(), Some("first"));
+    assert_eq!(metric_model(late.as_bytes()), None);
+
+    let exact = r#"{"model":"fits"}"#;
+    let padding = " ".repeat(256 * 1024 - exact.len());
+    assert_eq!(
+        metric_model(format!("{padding}{exact}").as_bytes()).as_deref(),
+        Some("fits")
+    );
+    assert_eq!(metric_model(format!("{padding}  {exact}").as_bytes()), None);
+}
+
+#[test]
+fn metric_model_ignores_invalid_or_incomplete_input() {
+    for body in [
+        r#"{}"#,
+        r#"[{"model":"nested"}]"#,
+        r#"{"model":42}"#,
+        r#"{"model":{"model":"nested"}}"#,
+        r#"{"model":"cut"#,
+        r#"{"model":"cut""#,
+        r#"{"model":"bad\q"}"#,
+        r#"{"model":"\uD800"}"#,
+        r#"{"model":"x"junk}"#,
+        r#"{"messages":[{"text":"cut"#,
+        r#"{"messages":[1,],"model":"wrong"}"#,
+        r#"{"x":{"key":true],"model":"wrong"}"#,
+        r#"{"x":"bad\u0zz0","model":"wrong"}"#,
+        r#"{"x":01,"model":"wrong"}"#,
+        r#"{"x":false "model":"wrong"}"#,
+    ] {
+        assert_eq!(metric_model(body.as_bytes()), None, "{body}");
+    }
+    assert_eq!(metric_model(b"{\"x\":\"\xff\",\"model\":\"wrong\"}"), None);
+}
+
+#[test]
 fn model_inspection_and_image_rewrite_do_not_expand_a_json_dom() {
     let body = br#"{"model":"gpt-6-astra","input":[{"tool":"keep","nested":[1,2,3]}],"stream":true,"response_format":"url","format":"jpeg","output_format":"webp","prompt":"preserve me"}"#;
     assert_eq!(
