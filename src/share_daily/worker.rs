@@ -182,6 +182,10 @@ fn sweep(c: &Connection, ts: i64) -> Result<()> {
             }
         }
     }
+    let mut after = String::new();
+    while let Some(key) = control::reconcile::page(c, ts, &after)? {
+        after = key;
+    }
     listing_notices::scan(c, ts)?;
     ending::scan(c, ts)?;
     pay(c, ts)
@@ -247,6 +251,19 @@ async fn tick(
             let c = state.store.conn.lock().await;
             if let Err(error) = atomic(&c, |c| run(c, job, &id, ts)) {
                 report(&c, job, &id, &error, ts);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    let mut after = String::new();
+    loop {
+        let next = control::reconcile::page(&*state.store.conn.lock().await, ts, &after);
+        match next {
+            Ok(Some(key)) => after = key,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::error!(%error, "daily grant reconciliation deferred");
+                break;
             }
         }
         tokio::task::yield_now().await;
