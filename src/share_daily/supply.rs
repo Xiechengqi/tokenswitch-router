@@ -133,7 +133,7 @@ fn for_sellers(
                 fixed_model,
                 bound.and_then(|s| s.level()).map(str::to_owned),
                 units(day_fee(amount, o.rate) * PERIOD_DAYS),
-                outage::uptime(c, &o.share, o.created, ts)?,
+                outage::offer_uptime(c, &o, ts)?.milli,
             )
         } else {
             Default::default()

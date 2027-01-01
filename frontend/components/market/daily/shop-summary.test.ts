@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { familyKeyName, WHOLE, type SellerRecord, type Words } from "./model";
-import { shareAlertCriteria, shareAlertText, shopReminder } from "./shop-summary";
+import { DAY, familyKeyName, HOUR, WHOLE, type Item, type SellerRecord, type Words } from "./model";
+import { mobileStats, shareAlertCriteria, shareAlertText, shopReminder } from "./shop-summary";
 
 const zh: Words = (text) => text;
 const en: Words = (_, text) => text;
@@ -10,6 +10,19 @@ const sellerRecord: SellerRecord = {
   claims: { total: 4, sellerRefunds: 1, adminRefunds: 1, timeouts: 1, rejected: 1, medianResponseMs: null },
 };
 const offer = { steady: true, privateDays: 0, sellerRecord };
+
+test("mobile stats put short observations before the first token and omit missing uptime", () => {
+  const item = { whole: false, availableDailyUsd: 125, uptimeMilli: 825, speed: { firstMsP50: 100 } } as Item;
+  for (const w of [zh, en]) {
+    const stats = (over: Partial<Item>) => mobileStats({ ...item, ...over }, w, () => w("0.1 秒", "0.1 s"));
+    const left = w("剩 $125/天", "$125/day left");
+    const first = w("首字 0.1 秒", "0.1 s first token");
+    assert.equal(stats({ watchedMs: 9 * HOUR }), `${left} · ${w("82.5% · 观察 9 小时", "82.5% over 9 h")} · ${first}`);
+    assert.equal(stats({ watchedMs: DAY }), `${left} · 82.5% · ${first}`);
+    assert.equal(stats({}), `${left} · 82.5% · ${first}`);
+    assert.equal(stats({ uptimeMilli: null, watchedMs: HOUR - 1 }), `${left} · ${first}`);
+  }
+});
 
 test("both shops send the exact condition described by the one-time alert", () => {
   for (const [family, daily, whole] of [

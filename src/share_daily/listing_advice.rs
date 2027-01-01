@@ -66,7 +66,7 @@ fn inventory(c: &Connection, ts: i64) -> Result<Vec<Listing>> {
         items.push(Listing {
             family,
             level: share.level().map(str::to_owned),
-            uptime: outage::uptime(c, &o.share, o.created, ts)?,
+            uptime: outage::offer_uptime(c, &o, ts)?.milli,
             burn: burns.get(&o.seller, &o.share, ""),
             min,
             left,
