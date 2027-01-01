@@ -35101,17 +35101,14 @@ pub(crate) mod tests {
 
     #[test]
     fn email_layout_sections_carry_their_own_width() {
-        let html = render_email_layout(
-            "Your verification code",
-            "Use this code to finish signing in.",
-            "<p>Body</p>",
-        );
+        let (_, html, _) = render_login_code_email("784058", 300);
 
         assert!(html.contains("x-apple-disable-message-reformatting"));
         assert!(html.contains("<html lang=\"en\">"));
         assert!(html.matches("max-width:560px").count() >= 3);
         assert!(html.contains("border-radius:18px 18px 0 0"));
         assert!(html.contains("border-radius:0 0 18px 18px"));
+        assert!(html.contains("<span translate=\"no\">TokenSwitch</span> 通知。"));
         assert!(html.contains("<span translate=\"no\">TokenSwitch</span> router notification"));
     }
 
@@ -47881,10 +47878,9 @@ pub(crate) mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(
-                body.contains("activationclient.router.example.com")
-                    && body.contains("sign in on the Router with your email code or password")
-            );
+            assert!(body.contains("activationclient.router.example.com"));
+            assert!(body.contains("在 Router 上用邮箱验证码或密码登录。"));
+            assert!(body.contains("Sign in on the Router with an email code or password."));
             let tx = conn.transaction().unwrap();
             tx.execute(
                 "UPDATE client_owner_claims SET state='rejected' WHERE installation_id=?1",
@@ -48169,10 +48165,9 @@ pub(crate) mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(
-            body.contains("sign in on the Router with your email code or password")
-                && body.contains("https://figode.router.example.com/")
-        );
+        assert!(body.contains("https://figode.router.example.com/"));
+        assert!(body.contains("在 Router 上用邮箱验证码或密码登录。"));
+        assert!(body.contains("Sign in on the Router with an email code or password."));
         // Router sign-in can use a password. This Client has no local password.
         assert!(!body.contains("Client password"));
         assert!(!body.contains("password hint"));

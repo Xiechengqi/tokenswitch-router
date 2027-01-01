@@ -234,12 +234,13 @@ fn check(i: &Claimed) {
         html.contains(&escape_html(&n.intro).replace("\n\n", "<br><br>")),
         "{event}"
     );
-    assert!(mail.contains(&telegram), "{event}");
-    assert_eq!(
-        telegram,
-        n.text(event.starts_with("token_balance_")),
-        "{event}"
-    );
+    let primary_last = event.starts_with("token_balance_");
+    assert_eq!(telegram, n.text(primary_last), "{event}");
+    if primary_last {
+        assert!(mail.contains(&n.text(false)), "{event}");
+    } else {
+        assert!(mail.contains(&telegram), "{event}");
+    }
     for (label, value) in &n.rows {
         bilingual_pair(event, label);
         assert!(

@@ -710,10 +710,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "请登录 TokenSwitch 查看最新详情。请勿分享登录验证码或付款凭证。 / Sign in to TokenSwitch for the latest details. Never share sign-in codes or payment credentials."
         }
     };
-    let text = format!(
-        "TokenSwitch\n\n{}\n\n{footer}",
-        notice.text(item.event_kind.starts_with("token_balance_"))
-    );
+    let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
     (
         format!("TokenSwitch: {}", notice.title),
         layout(&notice, footer),

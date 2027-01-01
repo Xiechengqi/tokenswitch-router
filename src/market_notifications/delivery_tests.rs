@@ -3490,7 +3490,8 @@ fn account_unavailable_messages_follow_consent_without_an_eta_or_private_diagnos
         );
         let (_, _, mail) = render_email(&notice, "https://router.example");
         let (_, message) = render(&notice, "https://router.example");
-        for text in [mail, message] {
+        let (mail_body, _) = mail.rsplit_once("\n\n").expect("email footer");
+        for text in [mail_body, message.as_str()] {
             assert!(
                 text.contains("卖家的账号暂时不可用") && text.contains("temporarily unavailable")
             );

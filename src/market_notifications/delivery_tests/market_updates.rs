@@ -522,9 +522,10 @@ fn trial_copy_and_catalog_links_agree_across_channels() {
             assert!(output.contains(&copy.zh) && output.contains(&copy.en));
             assert!(output.contains(action) && output.contains("星光"));
             assert_eq!(output.contains("$18.00"), selling);
-            for bad in ["{", "null", "evil.example", "USD 18.00", "。 "] {
+            for bad in ["{", "null", "evil.example", "USD 18.00"] {
                 assert!(!output.contains(bad), "{reason}: {bad}");
             }
+            assert!(!output.replace("。 / ", "").contains("。 "), "{reason}");
         }
         for output in [&text, &telegram] {
             assert!(output.contains(&format!("{root}{path}")));
