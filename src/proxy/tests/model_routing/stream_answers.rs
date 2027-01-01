@@ -959,7 +959,12 @@ async fn late_success_and_original_error_bytes_in_all_three_protocols() {
             } else {
                 let error = failure(&frame, path);
                 assert_eq!(error["code"], "rate_limit_exceeded");
-                assert_eq!(error["message"], "Original reason");
+                let message = error["message"].as_str().unwrap();
+                assert!(
+                    message.contains("queue-0 hit an upstream limit."),
+                    "{message}"
+                );
+                assert!(message.contains("The upstream gave no reset time."));
             }
         }
     }
@@ -982,7 +987,15 @@ async fn when_every_target_refuses_the_last_real_error_survives() {
         drop(gate);
         let error = failure(&after_comments(body).await, PATH);
         assert_eq!(error["code"], "refused");
-        assert_eq!(error["message"], "No capacity");
+        if status == 429 {
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("queue-0 达到上游限额；queue-1 达到上游限额"),
+                "{message}"
+            );
+        } else {
+            assert_eq!(error["message"], "No capacity");
+        }
         assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
         assert_eq!(
             f.quota_profile().await.route_recent_results[0].status_code,

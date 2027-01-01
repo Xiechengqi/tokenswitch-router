@@ -36,7 +36,7 @@ mod reconcile;
 pub(crate) use reconcile::apply_egress;
 pub(crate) use reconcile::run;
 mod record;
-pub(crate) use record::reclaimed_early_tx;
+pub(crate) use record::{RentalRecord, of as rental_records, reclaimed_early_tx};
 mod seller;
 mod shares;
 mod upgrades;

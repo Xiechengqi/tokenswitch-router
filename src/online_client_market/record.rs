@@ -7,21 +7,21 @@ const WINDOW_SECS: i64 = 90 * 86_400;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct RentalRecord {
+pub(crate) struct RentalRecord {
     /// Any rental to someone else, at any time. Tells "never rented" from "not lately".
     ever_rented: bool,
     /// Rentals with service in the window, running ones included.
-    rentals: i64,
+    pub(crate) rentals: i64,
     active: i64,
     /// Rentals the seller took back before the tenant's own time was up.
-    reclaimed: i64,
+    pub(crate) reclaimed: i64,
     /// Those the seller explained as a tenant violation. They still count above.
     violation_claimed: i64,
     /// Whole days. Empty for a single ended rental, which would describe one buyer.
     longest_days: Option<i64>,
     median_days: Option<i64>,
     median_reclaim_hours: Option<i64>,
-    frequent_reclaims: bool,
+    pub(crate) frequent_reclaims: bool,
 }
 
 // Apart from idle releases, a reclaim counts by what it did. It has to have run
@@ -113,7 +113,7 @@ thread_local! {
 
 /// One read for every seller on the page. The record is extra information: if it
 /// cannot be read the page still works, without it.
-pub(super) fn of<'a>(
+pub(crate) fn of<'a>(
     c: &Connection,
     sellers: impl IntoIterator<Item = &'a str>,
     now: i64,

@@ -1233,7 +1233,7 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
 | `agentCapture` | 仅当 Owner 采集会话覆盖当前用户时出现，`{until}` 为采集结束时间（见 9.6） |
-| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。`scope` 为 `account` 或 `route`，两级同时冷却时优先显示仍在拒绝的限流或离线。其余情况先看是否仍在拒绝，再取剩余时间较长的一层，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示冷却已到期，下一个请求会重试，`probing: true` 表示正有请求在试，其他请求仍被拒绝。只在正试时返回 `probing`。规则内的排后记录用 `scope: "route"`，`reason` 为 `unfinished`（最近没答完）或 `no_response`（最近没有回应）。排后期间仍可用，剩余秒数向上取整，到期不再展示。到期后正在试用的 `no_response` 显示本次等待的剩余秒数。同一目标有熔断时只返回熔断，页面优先显示离线。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
+| `routeCooldowns[]` | 每项含 `routeId`、`targetShareId`、`appType`、`scope`、`reason`、`openedAtMs`、`remainingSecs` 和可选的 `window`（`5h`、`7d` 或 `both`）。账号级 `rate_limited` 可另带 `resetsAtMs`，表示本人收到的 `Retry-After` 对应的预计恢复时间（Unix 毫秒）。没有时间就省略，`remainingSecs` 仍只表示离下次尝试的秒数。Share 详情的 `gatewayCooldowns` 使用相同字段。`scope` 为 `account` 或 `route`，两级同时冷却时优先显示仍在拒绝的限流或离线。其余情况先看是否仍在拒绝，再取剩余时间较长的一层，同等条件取账号级。熔断的 `reason` 为 `rate_limited`、`unauthorized`、`offline` 或 `failure`，`remainingSecs` 为 0 表示冷却已到期，下一个请求会重试，`probing: true` 表示正有请求在试，其他请求仍被拒绝。只在正试时返回 `probing`。规则内的排后记录用 `scope: "route"`，`reason` 为 `unfinished`（最近没答完）或 `no_response`（最近没有回应）。排后期间仍可用，剩余秒数向上取整，到期不再展示。到期后正在试用的 `no_response` 显示本次等待的剩余秒数。同一目标有熔断时只返回熔断，页面优先显示离线。单个目标或全部排后时省略排后记录。数据来自当前 Router 进程，列表为空时省略。 |
 
 `eligibleShares[]` 顶层的 `modelHealthStatus`、`liveModelHealthStatus` 与「全部」Share 卡片投影同一份 Share 级健康证据，路由中 Claude/Codex/Gemini 的账号背景统一采用该状态（live 优先，canonical 回退），状态文字标明 Share，详情保留实际观测 App、来源和时间；这不代表各协议均独立测试成功。`appCapabilities[]` 仍按协议投影账号信息，兼容字段 `healthFingerprint`、`modelHealthStatus`、`liveModelHealthStatus` 只包含与该 capability 的 App 和当前执行指纹匹配的证据，不跨协议伪造观测。未观察、指纹不匹配、过期时显示灰色；旧 Router 无 Share 级字段时，仅使用严格匹配的本协议证据。读此接口不启动探测，不修改探测记录，不扩大 Share 访问权限。
 
@@ -1432,7 +1432,7 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 队列最多 20 个目标，`testCapabilities.maxAttempts` 为 20。已保存规则的测试总时限仍为 30 秒。除固定会话遇到 529 时的两次重试外，每个目标每次请求最多实际转发一次。普通转发和图像流式提交都在发送点记账。每次实际转发都写入 Share 请求记录和 LLM 指标，沿用同一尝试组，编号依次递增。
 
-`attempts` 按实际执行顺序记录，每份 Share 只留一项。在原 Share 重试后，`retries` 表示额外转发的次数，没重试时省略。`durationMs` 从第一次发出算到最后一次收到响应，包含中间的等待。延后探测或冷却中转发时，移除原来的 `breaker_open`，在末尾记录 `response` 和真实状态码。时间不足时剩余目标记 `budget_exhausted`。
+`attempts` 按实际执行顺序记录，每份 Share 只留一项。因本人收到的上游 429 而暂停、最终未尝试的 Share 记为 `outcome="breaker_open"`、`reason="rate_limited"`，没有转发状态码，不计一次转发。旧记录可能没有 `reason`。在原 Share 重试后，`retries` 表示额外转发的次数，没重试时省略。`durationMs` 从第一次发出算到最后一次收到响应，包含中间的等待。延后探测或冷却中转发时，移除原来的 `breaker_open`，在末尾记录 `response` 和真实状态码。时间不足时剩余目标记 `budget_exhausted`。
 
 收到 2xx 或不可切换的响应（如普通 400）就直接返回。尚未发出保活响应时，普通队列、延后探测和冷却中的尝试都走完后，只要有一份并发名额已满或排队超时，就返回其中最后一份的响应，不转按量付费。后面的 502、限流、打不开对话或没有模型等可切换失败都不能盖掉它。并发 409 的状态码、响应头和正文原样保留。按日包月排队超时沿用原有的 429、`Retry-After: 5` 和拒绝汇总。
 
@@ -1441,6 +1441,12 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 真实响应须来自上游，状态码为 408、429、500、502、503、504、520–524 或 529，没有 `x-should-retry: false`，且 `Retry-After` 缺省或不超过 60 秒。卖家登录失效、账号限额重置时间未知或超过 60 秒、断线、隧道中断和 Router 等待超时均不算。若没有这样的响应，但有在线 Share 因冷却跳过，剩余冷却不超过 60 秒且本次未发现卖家账号限额或登录失效，则按其中最短的等待返回冷却 503，记录中的 Share 和位置留空。两者都没有时沿用默认响应。以上选择不增加转发、等待或按量购买。
 
 没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
+
+**上游限额提示**。网关只根据当前用户在这个协议下通过这份 Share 收到的 429 解释账号级限额。单份 Share 的首次拒绝和后续冷却都写明“X 已达到上游限额”。有时间就写预计恢复的 UTC 时间，否则写“上游没说什么时候恢复”。如有本人可用的同类 Share，提示“你的 Y 现在可用”，链接为 `/gateway/?protocol=<app>`，命中工具单独规则时另带 `&tool=<key>`。没有可推荐的 Share 就提供状态链接。提示不修改规则，也不把请求转给规则外的 Share。主人和直接受邀者已有的有效官方限额提示优先。买家的提示不引用卖家上报的账号信息。
+
+多份 Share 逐项说明原因，例如“studio-pro 达到上游限额；grok-heavy 断线”。规则失败仍写“暂时不可用”。最多列出前三份，更多时附总数，只补充最终回复对应 Share 的恢复时间。最终为上游 429 时保留原协议的错误结构，原消息脱敏后放到 `details.upstreamMessage`。并发占满、排队超时等忙碌回复、等待不超过 60 秒的上游回复、非 JSON 和流式正文原样保留。已用 SSE 注释发出 200 后才收到的 JSON 拒绝，由原协议的错误事件带出提示。
+
+冷却仍按原来的时长和顺序重试。网关单独记住上游 `Retry-After` 给出的恢复时间，不受 30 分钟冷却上限影响。再次尝试收到 429 时，有新时间就更新，没给时间就保留尚未到期的旧时间。成功或改为其他原因后清除。冷却回复仍为 `503 user_model_route_target_unavailable`，时间已知时附 `details.resumesAt`（Unix 毫秒），`details.retryAfterSeconds` 和 `Retry-After` 取剩余冷却和距恢复时间的较大值。已知恢复时间超过 60 秒时附 `x-should-retry: false`，未知时不附。Responses 沿用原有协议，短等待保留 503 和 `Retry-After`，长等待返回 429、`error.type=usage_limit_reached` 和包含 Share 名称的 `x-codex-promo-message`，已知时间时 `error.resets_at` 用 Unix 秒。WebSocket 首条错误沿用同一提示。
 
 实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。可切换失败后，实际向另一份 Share 发出请求才计一次切换。在同一份 Share 上重试不增加切换次数，也不计入切换告警。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
 

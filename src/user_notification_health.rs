@@ -355,6 +355,8 @@ pub async fn test_channel(
     }
 }
 
+pub(crate) const EMAIL_TEST_PREFIX: &str = "user-notification-email-test-";
+
 pub(crate) async fn test_email_channel(
     http: &reqwest::Client,
     settings: EmailProviderSettings<'_>,
@@ -407,7 +409,7 @@ pub(crate) async fn test_email_channel(
     let html = format!(
         "<p>This is an email channel test from TokenSwitch Router.</p><p>Account: {escaped_recipient}</p><p>Time: {escaped_time}</p><p><a href=\"{escaped_settings_url}\">Open Settings</a></p>"
     );
-    let idempotency_key = format!("user-notification-email-test-{}", Uuid::new_v4());
+    let idempotency_key = format!("{EMAIL_TEST_PREFIX}{}", Uuid::new_v4());
     let envelope = FrozenEmailEnvelope {
         from: &from,
         recipient: &recipient,

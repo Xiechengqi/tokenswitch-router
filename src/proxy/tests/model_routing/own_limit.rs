@@ -73,11 +73,26 @@ async fn told(r: Response) -> Told {
     }
 }
 
-fn vague(t: &Told) {
-    assert_eq!((t.status, &t.body["code"]), (503, &json!(CODE)));
-    assert!(t.message.contains("暂时不可用"), "{}", t.message);
-    assert!(!t.message.contains("限额"), "{}", t.message);
-    assert!(!t.stop && t.after <= 1800, "{}", t.after);
+fn caller_limit(t: &Told, wait: i64) {
+    assert_eq!((t.status, &t.body["code"]), (429, &json!(CODE)));
+    assert!(
+        t.message.contains("queue-0 已达到上游限额"),
+        "{}",
+        t.message
+    );
+    for private in ["卖家", "官方限额", "seller", "official limit", "暂时不可用"] {
+        assert!(!t.message.contains(private), "{}", t.message);
+    }
+    assert!(t.stop && t.after == -1);
+    let details = &t.body["details"];
+    let at = details["resumesAt"].as_i64().unwrap();
+    assert!((at - Utc::now().timestamp_millis() - wait * 1000).abs() < 60_000);
+    assert!((wait - 60..=wait).contains(&details["retryAfterSeconds"].as_i64().unwrap()));
+    let time = DateTime::from_timestamp_millis(at)
+        .unwrap()
+        .format("%Y-%m-%d %H:%M UTC");
+    assert!(t.message.contains(&format!("预计 {time} 恢复")));
+    assert!(!t.message.replace(&time.to_string(), "").contains("UTC"));
 }
 
 #[tokio::test]
@@ -94,6 +109,7 @@ async fn owner_and_invited_caller_learn_when_the_official_limit_ends() {
         assert!(
             first.body["error"]["resets_at"].as_i64().unwrap() > Utc::now().timestamp() + 10_000
         );
+        caller_limit(&told(f.request().await).await, 10_800);
         report(&f, 0, true, Some(10_800)).await;
         for turn in [None, Some(responses_ws::Turn::first())] {
             let t = told(f.stream_call(0, turn).await).await;
@@ -133,8 +149,8 @@ async fn a_buyer_and_a_stranger_keep_the_same_words() {
         let f = fixture(false).await;
         run(&f, &sql).await;
         f.rate_limit(0, 10_800).await;
-        report(&f, 0, true, Some(10_800)).await;
-        vague(&told(f.request().await).await);
+        report(&f, 0, true, Some(18_000)).await;
+        caller_limit(&told(f.request().await).await, 10_800);
         assert_eq!(f.counts()[0], 0);
     }
 }
@@ -151,7 +167,7 @@ async fn only_a_reported_limit_that_still_runs_is_named() {
         f.rate_limit(0, 600).await;
         report(&f, 0, blocked, seconds).await;
         run(&f, sql).await;
-        vague(&told(f.request().await).await);
+        caller_limit(&told(f.request().await).await, 600);
     }
     // Signed out or offline: the limit is not what holds the Share back.
     let f = fixture(false).await;
@@ -205,15 +221,15 @@ async fn the_share_that_returns_first_sets_the_wait_and_others_are_named() {
     );
     assert!(t.message.contains("queue-1 预计 ") && t.message.contains("UTC 恢复"));
 
-    // A backup without a limit is back sooner than the first Share.
+    // Without an official limit only this caller's own 429 remains.
     report(&f, 1, false, None).await;
     let t = told(f.request().await).await;
-    assert_eq!((t.status, t.stop, t.after), (503, false, 60));
+    assert_eq!((t.status, t.stop, t.after), (429, true, -1));
     assert!((1_000..=1_200).contains(&t.body["details"]["retryAfterSeconds"].as_i64().unwrap()));
     assert_eq!(t.body["details"]["targetShareId"], "queue-1");
     assert!(
         t.message
-            .contains("queue-0 账号限额用完；queue-1 暂时不可用")
+            .contains("queue-0 账号限额用完；queue-1 达到上游限额")
     );
     assert_eq!(&f.counts()[..2], &[0, 0]);
 }

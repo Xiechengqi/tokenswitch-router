@@ -293,10 +293,12 @@ export function providerRankingHref(providerId?: string) {
     : DASHBOARD_PROVIDERS_PATH;
 }
 
-/** Deep-link into Client Market, optionally filtering to one public Market Provider. */
-export function clientMarketHref(options?: { providerId?: string }) {
+/** Deep-link into Client Market by public provider and country. */
+export function clientMarketHref(options?: { providerId?: string; country?: string }) {
   const params = new URLSearchParams();
   if (options?.providerId) params.set("provider", options.providerId);
+  const country = options?.country?.trim().toUpperCase();
+  if (country && /^[A-Z]{2}$/.test(country)) params.set("country", country);
   return buildDashboardHref(DASHBOARD_CLIENT_MARKET_PATH, params);
 }
 

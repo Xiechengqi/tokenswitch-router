@@ -804,6 +804,7 @@ async fn run() -> Result<()> {
                 config.web_origin(),
                 config.tunnel_url("api"),
                 config.api_addr,
+                state.store.clone(),
             ),
         )
     });
@@ -1787,7 +1788,11 @@ async fn try_handle_cli() -> Result<bool> {
             let env_path = ensure_default_env_file()?;
             load_env_file(&env_path)?;
             ensure_startup_config(&env_path, StartupConfigMode::SetupOnly)?;
-            validate_runtime_config(&Config::from_env())?;
+            let config = Config::from_env();
+            validate_runtime_config(&config)?;
+            if !config.use_localhost {
+                println!("{}", entry_health::setup::next_steps(&config));
+            }
             Ok(true)
         }
         "check-config" => {

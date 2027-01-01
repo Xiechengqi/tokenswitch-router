@@ -145,11 +145,13 @@ async fn static_offers_route_matches_detail_and_shop_and_only_exposes_public_fie
     assert_eq!(response.headers()["cache-control"], "public, max-age=5");
     assert!(response.headers().contains_key("etag"));
     let page = body(response).await;
-    only_keys(&page, &["offers", "modelFamilies"]);
+    only_keys(&page, &["offers", "modelFamilies", "clients"]);
+    assert_eq!(page["clients"], json!({}));
     assert_eq!(page["modelFamilies"], json!({"gpt-6.1-terra":"openai"}));
     only_keys(&page["offers"], &[id]);
     let items = &page["offers"][id];
     let detail = body(get(&state, &format!("/{id}")).await).await;
+    assert!(detail.get("clientOffers").is_none());
     assert_eq!(items, &detail["dailySupply"]);
     let offer = &items[0];
     only_keys(
@@ -229,6 +231,14 @@ async fn retired_profiles_and_sellers_outside_the_generation_are_not_public() {
     {
         let c = state.store.conn.lock().await;
         listings::peer(&c, "new-share", TERMS, None);
+        for seller in ["seller", "bob"] {
+            crate::test_support::online_listing(
+                &c,
+                &format!("host-{seller}"),
+                seller,
+                &buyer(seller).email,
+            );
+        }
         c.execute(
             "UPDATE market_provider_profiles SET status='retired' WHERE user_id='seller'",
             [],
@@ -236,10 +246,9 @@ async fn retired_profiles_and_sellers_outside_the_generation_are_not_public() {
         .unwrap();
     }
     assert_eq!(body(get(&state, "").await).await["providers"], json!([]));
-    assert_eq!(
-        body(get(&state, "/offers").await).await["offers"],
-        json!({})
-    );
+    let page = body(get(&state, "/offers").await).await;
+    assert_eq!(page["offers"], json!({}));
+    assert_eq!(page["clients"], json!({}));
     for remove_profile in [false, true] {
         if remove_profile {
             state
@@ -288,12 +297,196 @@ async fn failed_offers_do_not_poison_the_ranking_or_the_cache_and_closed_sales_a
         .unwrap();
     assert_eq!(
         body(get(&state, "/offers").await).await,
-        json!({"offers":{},"modelFamilies":{}})
+        json!({"offers":{},"modelFamilies":{},"clients":{}})
     );
 }
 
 #[tokio::test]
+async fn client_groups_match_public_listing_terms_and_access_without_identifying_machines() {
+    let state = published().await;
+    let list = body(get(&state, "").await).await;
+    let id = list["providers"][0]["id"].as_str().unwrap();
+    {
+        let c = state.store.conn.lock().await;
+        for (host, country, price, days, trial) in [
+            ("private-free", "us", 0, None, 0),
+            ("private-days", " US ", 0, Some(7), 0),
+            ("private-paid", "de", 900, None, 1),
+            ("private-busy", " DE ", 900, None, 1),
+            ("private-no-trial", "DE", 900, None, 0),
+            ("private-other", "JP", 900, None, 0),
+            ("private-higher", "AU", 2000, None, 0),
+            ("private-occupied", "", 0, None, 0),
+            ("private-unlisted", "FR", 100, None, 0),
+        ] {
+            crate::test_support::online_listing(&c, host, "seller", "seller@example.org");
+            c.execute(
+                "INSERT INTO installation_client_tunnels(installation_id,owner_email,subdomain,created_at,updated_at)
+                 VALUES(?1,'seller@example.org',?2,'now','now')",
+                params![host, format!("tunnel-{host}")],
+            ).unwrap();
+            c.execute(
+                "UPDATE online_client_listings SET country_code=?2,cycle_price_minor=?3,free_days=?4,
+                 trial_hours=?5,title='Private title',egress_ip='192.0.2.44' WHERE installation_id=?1",
+                params![host, country, price, days, trial],
+            ).unwrap();
+        }
+        c.execute("UPDATE online_client_listings SET state='unlisted' WHERE installation_id='private-unlisted'", []).unwrap();
+        for host in ["private-busy", "private-occupied"] {
+            crate::test_support::online_lease(
+                &c,
+                &format!("lease-{host}"),
+                host,
+                "seller",
+                "ann",
+                &Utc::now().to_rfc3339(),
+            );
+        }
+    }
+    for (free, paid) in [(false, false), (false, true), (true, false)] {
+        if free || paid {
+            let c = state.store.conn.lock().await;
+            c.execute(
+                "INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,created_at,updated_at)
+                 VALUES('seller','seller@example.org','client_host','free',?1,'now','now'),
+                       ('seller','seller@example.org','client_host','paid',?2,'now','now')
+                 ON CONFLICT DO UPDATE SET mode=excluded.mode",
+                params![if free { "whitelist" } else { "blacklist" }, if paid { "whitelist" } else { "blacklist" }],
+            ).unwrap();
+        }
+        *state.store.market_provider_offers.lock().await = Default::default();
+        let page = body(get(&state, "/offers").await).await;
+        let response = get(&state, &format!("/{id}")).await;
+        assert_eq!(response.headers()["cache-control"], "public, max-age=5");
+        let detail = body(response).await;
+        let groups = &page["clients"][id];
+        assert_eq!(groups, &detail["clientOffers"]);
+        assert_eq!(detail["inventory"]["hostTotal"], 8);
+        assert_eq!(detail["inventory"]["idleHostTotal"], 6);
+        let group = |country: &str,
+                     price: i64,
+                     days: Option<i64>,
+                     trial: i64,
+                     idle: i64,
+                     total: i64| {
+            json!({
+                "countryCode":country,"cyclePriceMinor":price,"freeDays":days,"trialHours":trial,
+                "needsApproval":if price == 0 {free} else {paid},"idleHosts":idle,"totalHosts":total
+            })
+        };
+        assert_eq!(
+            groups,
+            &json!([
+                group("US", 0, None, 0, 1, 1),
+                group("US", 0, Some(7), 0, 1, 1),
+                group("DE", 900, None, 0, 1, 1),
+                group("DE", 900, None, 1, 1, 2),
+                group("JP", 900, None, 0, 1, 1),
+                group("AU", 2000, None, 0, 1, 1),
+                group("—", 0, None, 0, 0, 1),
+            ])
+        );
+        let shop = crate::online_client_market::public_listings_value(&state)
+            .await
+            .unwrap();
+        let listings = shop["listings"].as_array().unwrap();
+        assert_eq!(listings.len(), 8);
+        for listing in listings {
+            let country = listing["country"].as_str().unwrap().trim().to_uppercase();
+            let group = groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| {
+                    g["countryCode"] == if country.is_empty() { "—" } else { &country }
+                        && ["cyclePriceMinor", "freeDays", "trialHours"]
+                            .iter()
+                            .all(|k| g[*k] == listing[*k])
+                })
+                .unwrap();
+            assert_eq!(
+                group["needsApproval"],
+                listing["accessPolicy"] == "approval"
+            );
+        }
+        for private in [
+            "private-",
+            "tunnel-",
+            "@",
+            "\"seller\"",
+            "Private title",
+            "192.0.2.44",
+            "installationId",
+            "userId",
+        ] {
+            assert!(!page.to_string().contains(private), "{private}");
+            assert!(!detail.to_string().contains(private), "{private}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_client_terms_leave_daily_offers_and_country_counts_intact() {
+    let state = published().await;
+    {
+        let c = state.store.conn.lock().await;
+        crate::test_support::online_listing(&c, "broken", "seller", "seller@example.org");
+        // Within SQLite's range check, but cannot be decoded as whole hours.
+        c.execute("UPDATE online_client_listings SET trial_hours=1.5", [])
+            .unwrap();
+    }
+    let page = body(get(&state, "/offers").await).await;
+    assert!(page.get("clients").is_none());
+    let id = page["offers"].as_object().unwrap().keys().next().unwrap();
+    let detail = body(get(&state, &format!("/{id}")).await).await;
+    assert!(detail.get("clientOffers").is_none());
+    assert_eq!(detail["clientSupply"][0]["idleHosts"], 1);
+    assert_eq!(detail["dailySupply"], page["offers"][id]);
+}
+
+#[test]
+fn changing_client_terms_does_not_change_rank_or_stored_metrics() {
+    use crate::market_provider_rank::{latest_rank_projections, tests::tied_sellers};
+    let mut c = crate::test_support::database().unwrap();
+    let at = tied_sellers(&c);
+    crate::test_support::online_listing(&c, "private-client", "a", "a@example.com");
+    let metrics =
+        |c: &Connection| {
+            c.query_row(
+        "SELECT metrics_json FROM market_provider_rank_entries WHERE market_provider_id='mp_a'
+         ORDER BY created_at DESC LIMIT 1", [], |r| r.get::<_, String>(0)
+    ).unwrap()
+        };
+    generate_conn(&c, at, None).unwrap();
+    let before = latest_rank_projections(&c).unwrap();
+    assert!(before["mp_a"].score_bps.is_some());
+    let stored = metrics(&c);
+    c.execute_batch(
+        "UPDATE online_client_listings SET cycle_price_minor=900,trial_hours=1;
+         INSERT INTO market_supplier_access_policies(supplier_user_id,supplier_email,product_kind,pricing_kind,mode,created_at,updated_at)
+         VALUES('a','a@example.com','client_host','paid','whitelist','now','now');"
+    ).unwrap();
+    c.query_log = Some(Default::default());
+    generate_conn(&c, at + chrono::Duration::seconds(1), None).unwrap();
+    let log = c.query_log.take().unwrap();
+    assert!(log.lock().unwrap().iter().all(|q| !q.contains("market_supplier_access_policies") && !q.contains("l.trial_hours")));
+    assert_eq!(latest_rank_projections(&c).unwrap(), before);
+    assert_eq!(metrics(&c), stored);
+}
+
+#[tokio::test]
 async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() {
+    fn clients(c: &Connection, id: &str, email: &str) {
+        for price in [0, 900] {
+            let host = format!("host-{id}-{price}");
+            crate::test_support::online_listing(c, &host, id, email);
+            c.execute(
+                "UPDATE online_client_listings SET cycle_price_minor=?2 WHERE installation_id=?1",
+                params![host, price],
+            )
+            .unwrap();
+        }
+    }
     let state = published().await;
     let mut counts = Vec::new();
     let mut catalog_counts = Vec::new();
@@ -302,6 +495,9 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
         {
             let mut c = state.store.conn.lock().await;
             c.query_log = None;
+            if size == 1 {
+                clients(&c, "seller", "seller@example.org");
+            }
             for n in 1..size {
                 let seller = offers::Seller {
                     id: format!("private-{n}"),
@@ -313,6 +509,7 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
                      VALUES(?1,?2,?3,?3,?3)",
                     params![seller.id, seller.email, time(T).unwrap()],
                 ).unwrap();
+                clients(&c, &seller.id, &seller.email);
                 share(&c, &key);
                 custom_source::relay(&c, &key);
                 c.execute(
@@ -345,8 +542,15 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
         let page = body(first).await;
         assert_eq!(page, body(second).await);
         assert_eq!(page["offers"].as_object().unwrap().len(), size);
+        assert_eq!(page["clients"].as_object().unwrap().len(), size);
         {
             let mut sql = log.lock().unwrap();
+            assert_eq!(
+                sql.iter()
+                    .filter(|q| q.contains("market_supplier_access_policies"))
+                    .count(),
+                2
+            );
             assert_eq!(
                 sql.iter()
                     .filter(|q| q.contains("token_market_verifications"))

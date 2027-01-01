@@ -597,6 +597,8 @@ pub struct ModelRouteCooldown {
     pub reason: &'static str,
     pub opened_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<&'static str>,
     pub route_id: String,
     pub target_share_id: String,

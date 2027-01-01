@@ -1082,6 +1082,7 @@ pub struct AppStore {
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     pub(crate) client_clock: Arc<crate::client_clock::ClientClock>,
+    pub(crate) last_tunnel_at: Arc<std::sync::atomic::AtomicI64>,
     pub(crate) tunnel_gets: Arc<TunnelGets>,
     /// The public Token Market catalog, shared by every visitor for a moment.
     pub(crate) token_market_catalog:
@@ -2029,6 +2030,7 @@ impl AppStore {
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             client_clock: Default::default(),
+            last_tunnel_at: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
             market_provider_offers: Default::default(),
@@ -2327,6 +2329,7 @@ impl AppStore {
             route_affinity: Arc::new(crate::route_affinity::RouteAffinity::default()),
             catalogs: Default::default(),
             client_clock: Default::default(),
+            last_tunnel_at: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
             market_provider_offers: Default::default(),
@@ -7444,7 +7447,7 @@ impl AppStore {
 
         let code = generate_numeric_code(AUTH_CODE_DIGITS);
         let provider_message_id = send_login_code_email(
-            &self.platform_email,
+            self,
             resend,
             config,
             &email,
@@ -11730,6 +11733,7 @@ impl AppStore {
                 "tunnel lease changed before candidate became ready".into(),
             ));
         }
+        self.note_live_tunnel();
         Ok(())
     }
 
@@ -11889,6 +11893,7 @@ impl AppStore {
             }
             Ok(())
         })?;
+        self.note_live_tunnel();
         Ok(RenewLeaseResponse {
             protocol_epoch: input.renewal.protocol_epoch,
             router_id: input.renewal.router_id,
@@ -32733,7 +32738,7 @@ fn render_login_code_email(code: &str, ttl_secs: i64) -> (&'static str, String, 
 }
 
 async fn send_login_code_email(
-    platform_email: &crate::email_health::PlatformEmail,
+    store: &AppStore,
     resend: Option<&Resend>,
     config: &Config,
     email: &str,
@@ -32750,7 +32755,10 @@ async fn send_login_code_email(
         message = message.with_reply(reply_to);
     }
     let result = resend.emails.send(message).await;
-    platform_email.record_login(&result);
+    let outcome = store.platform_email.record_login(&result);
+    if result.is_err() {
+        store.record_failed_login_email(outcome).await;
+    }
     let response =
         result.map_err(|e| AppError::Internal(format!("send verification email failed: {e}")))?;
     Ok(Some(response.id.to_string()))
@@ -33908,6 +33916,7 @@ fn model_route_cooldowns(
                 scope: info.scope,
                 reason: info.reason,
                 opened_at_ms: info.opened_at_ms,
+                resets_at_ms: info.resets_at_ms,
                 window: info.window,
             });
         }

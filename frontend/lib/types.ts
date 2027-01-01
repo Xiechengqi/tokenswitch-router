@@ -1,4 +1,5 @@
 import type { SellerRecord } from "@/components/market/daily/model";
+import type { SellerRentalRecord } from "@/lib/online-client-market";
 import type { ShareOperation, ShareCapabilityPolicy, CapabilityConsent } from "@/lib/share-capabilities";
 import type { MessageKey } from "@/lib/i18n";
 export type AuthUser = {
@@ -828,6 +829,8 @@ export type ModelRouteCooldown = {
   reason?: "rate_limited" | "unauthorized" | "offline" | "failure" | "unfinished" | "no_response";
   window?: "5h" | "7d" | "both";
   openedAtMs?: number;
+  /** Retry-After from this user's 429, independent of remainingSecs. */
+  resetsAtMs?: number;
   routeId: string;
   targetShareId: string;
   /** Seconds left. Only breakers can wait for a probe at 0. */
@@ -981,7 +984,7 @@ export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "tim
 export type ModelRouteAttempt = {
   /** Fixed model at dispatch, only when different from the requested model. */
   answerModel?: string;
-  reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "history" | "own_limit" | "busy";
+  reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "history" | "own_limit" | "busy" | "rate_limited";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "waiting" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */
@@ -3638,6 +3641,7 @@ export type MarketProvider = {
     fulfillmentSuccesses: number;
     fulfillmentTotal: number;
     forcedRefunds?: number;
+    clientReclaims?: Pick<SellerRentalRecord, "reclaimed" | "rentals">;
   };
   performance: {
     averageTtftMs?: number;
@@ -3676,13 +3680,26 @@ export type MarketProviderDailySupply = {
   steady: boolean;
 };
 
+export type MarketProviderClientOffer = {
+  countryCode: string;
+  cyclePriceMinor: number;
+  freeDays: number | null;
+  trialHours: number;
+  needsApproval: boolean;
+  idleHosts: number;
+  totalHosts: number;
+};
+
 export type MarketProviderOffers = {
   offers: Record<string, MarketProviderDailySupply[]>;
   modelFamilies: Record<string, string>;
+  clients?: Record<string, MarketProviderClientOffer[]>;
 };
 
 export type MarketProviderDetail = MarketProvider & {
   sellerRecord?: SellerRecord;
+  clientRecord?: SellerRentalRecord;
+  clientOffers?: MarketProviderClientOffer[];
   dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;

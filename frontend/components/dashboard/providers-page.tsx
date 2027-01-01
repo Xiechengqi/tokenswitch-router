@@ -31,6 +31,7 @@ import { Discount, InterruptionTag, discountText, useWords } from "@/components/
 import { field } from "@/components/market/token/common";
 import { forcedRefundText, money, percent } from "@/components/market/daily/model";
 import { SellerHistory } from "@/components/market/daily/seller-record";
+import { ClientSellerRecord } from "@/components/dashboard/client-market/seller-record-block";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -47,6 +48,7 @@ import { clientMarketHref, shareMarketHref, tokenMarketModelHref } from "@/lib/d
 import { providerCategoryIdentity, providerCategoryLabel } from "@/lib/provider-presentation";
 import type {
   MarketProvider,
+  MarketProviderClientOffer,
   MarketProviderDailySupply,
   MarketProviderDetail,
   MarketProviderList,
@@ -58,6 +60,8 @@ import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   actorBoundValue,
   canReuseProviderOffers,
+  clientOfferText,
+  clientReclaimText,
   dailySupplyHref,
   dailySupplySoldOut,
   dailySupplySummary,
@@ -65,6 +69,7 @@ import {
   formatBasisPointScore,
   isFormallyRanked,
   PROVIDER_OFFERS_MAX_AGE_MS,
+  providerClientRecord,
   providerLoadError,
   providerMarketFilter,
   providerResults,
@@ -145,19 +150,23 @@ function ScoreComponents({ provider }: { provider: MarketProvider }) {
   );
 }
 
-function SupplySummary({ provider, items }: { provider: MarketProvider; items?: MarketProviderDailySupply[] }) {
+function SupplySummary({ provider, items, clients }: {
+  provider: MarketProvider;
+  items?: MarketProviderDailySupply[];
+  clients?: MarketProviderClientOffer[];
+}) {
   const { t } = useLocaleText();
   const w = useWords();
-  const supply = providerSupplySummary(provider.inventory, items, t, w);
+  const supply = providerSupplySummary(provider.inventory, items, t, w, clients);
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       {supply.length ? supply.map((item) => (
-        <span key={item.key} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span key={item.key} className="inline-flex min-w-0 max-w-full items-center gap-1.5">
           <span
-            className={cn("h-1.5 w-1.5 rounded-full", item.available > 0 ? "bg-emerald-500" : "bg-slate-300")}
+            className={cn("h-1.5 w-1.5 shrink-0 rounded-full", item.available > 0 ? "bg-emerald-500" : "bg-slate-300")}
             aria-hidden="true"
           />
-          {item.label}
+          <span className="min-w-0 wrap-anywhere">{item.label}</span>
         </span>
       )) : items ? (
         <span className="whitespace-nowrap">{t("providers.supply.noneAvailable")}</span>
@@ -196,12 +205,14 @@ function ProviderRankRow({
   provider,
   generation,
   items,
+  clients,
   summaryItems,
   sort,
   onOpen,
 }: {
   provider: MarketProvider;
   items?: MarketProviderDailySupply[];
+  clients?: MarketProviderClientOffer[];
   summaryItems: MarketProviderDailySupply[];
   sort: ProviderSort;
   generation: MarketProviderRankGeneration;
@@ -212,6 +223,7 @@ function ProviderRankRow({
   const ranked = isFormallyRanked(provider);
   const quality = rowQuality(provider, locale);
   const refunds = forcedRefundText(provider.quality.forcedRefunds, t);
+  const reclaims = clientReclaimText(provider.quality.clientReclaims, t);
   return (
     <button
       type="button"
@@ -248,7 +260,8 @@ function ProviderRankRow({
             }) : <RankProgressChips provider={provider} generation={generation} />}
           </span>
           {refunds ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{refunds}</span> : null}
-          <SupplySummary provider={provider} items={items} />
+          {reclaims ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{reclaims}</span> : null}
+          <SupplySummary provider={provider} items={items} clients={clients} />
         </span>
         {ranked ? (
           <span className="flex shrink-0 items-baseline gap-1.5" title={t("providers.score")}>
@@ -383,39 +396,23 @@ function SupplyBlock({
 
 const SUPPLY_CHIP = "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-md bg-slate-100 px-2 text-xs";
 
-function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySupply; inDialog?: boolean }) {
-  const { t } = useLocaleText();
-  const w = useWords();
-  const href = dailySupplyHref(item);
-  const verified = item.source?.verification;
+function OfferRow({ href, inDialog, title, unavailable, children }: {
+  href: string | null;
+  inDialog: boolean;
+  title: React.ReactNode;
+  unavailable: string;
+  children: React.ReactNode;
+}) {
   const row = (
     <>
       <span className={cn("col-span-2 flex min-w-0 items-center gap-2", !inDialog && "lg:col-span-1")}>
-        <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
-        <span className="min-w-0 wrap-anywhere">
-          <span className="font-medium">{dailySupplyTitle(item, w)}</span>
-          <span className="text-slate-500"> · {item.shareName}</span>
-        </span>
+        {title}
       </span>
-      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        {verified && verified.expiresMs > Date.now() ? <span>{t("providers.offers.verified")}</span> : null}
-        {!item.source?.custom && item.models?.length === 0 && !item.fixedModel ? (
-          <span className="text-slate-500">{t("providers.offers.upstream")}</span>
-        ) : null}
-        <Discount rate={item.rateMilli} burn={item.burnMilli} />
-        {item.monthlyUnits ? (
-          <span className="tabular-nums">
-            {t(item.whole ? "providers.offers.wholePrice" : "providers.offers.startPrice", { price: money(item.monthlyUnits) })}
-          </span>
-        ) : item.whole ? <span>{t("providers.detail.whole")}</span> : null}
-        <span className="tabular-nums">
-          {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
-        </span>
-        <InterruptionTag steady={item.steady} w={w} />
-        {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
+      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 wrap-anywhere">
+        {children}
       </span>
       {href ? <ArrowUpRight className="size-3.5 text-primary" aria-hidden /> : (
-        <span className="whitespace-nowrap">{t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}</span>
+        <span className="whitespace-nowrap">{unavailable}</span>
       )}
     </>
   );
@@ -433,6 +430,104 @@ function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySu
         <div className={cn(layout, "text-slate-500 grayscale")}>{row}</div>
       )}
     </li>
+  );
+}
+
+function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySupply; inDialog?: boolean }) {
+  const { t } = useLocaleText();
+  const w = useWords();
+  const verified = item.source?.verification;
+  return (
+    <OfferRow
+      href={dailySupplyHref(item)}
+      inDialog={inDialog}
+      unavailable={t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}
+      title={(
+        <>
+          <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
+          <span className="min-w-0 wrap-anywhere">
+            <span className="font-medium">{dailySupplyTitle(item, w)}</span>
+            <span className="text-slate-500"> · {item.shareName}</span>
+          </span>
+        </>
+      )}
+    >
+      {verified && verified.expiresMs > Date.now() ? <span>{t("providers.offers.verified")}</span> : null}
+      {!item.source?.custom && item.models?.length === 0 && !item.fixedModel ? (
+        <span className="text-slate-500">{t("providers.offers.upstream")}</span>
+      ) : null}
+      <Discount rate={item.rateMilli} burn={item.burnMilli} />
+      {item.monthlyUnits ? (
+        <span className="tabular-nums">
+          {t(item.whole ? "providers.offers.wholePrice" : "providers.offers.startPrice", { price: money(item.monthlyUnits) })}
+        </span>
+      ) : item.whole ? <span>{t("providers.detail.whole")}</span> : null}
+      <span className="tabular-nums">
+        {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
+      </span>
+      <InterruptionTag steady={item.steady} w={w} />
+      {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
+    </OfferRow>
+  );
+}
+
+export function ProviderClientSupply({ detail }: {
+  detail: Pick<MarketProviderDetail, "id" | "clientSupply" | "clientOffers">;
+}) {
+  const { locale, t } = useLocaleText();
+  const regionNames = React.useMemo(() => {
+    try {
+      return new Intl.DisplayNames([locale], { type: "region" });
+    } catch {
+      return null;
+    }
+  }, [locale]);
+  if (detail.clientOffers?.length) {
+    return (
+      <ul className="min-w-0 divide-y divide-slate-200">
+        {detail.clientOffers.map((item) => {
+          const { country, name, price, trial, approval, hosts } = clientOfferText(item, locale, t);
+          return (
+            <OfferRow
+              key={[item.countryCode, item.cyclePriceMinor, item.freeDays, item.trialHours, item.needsApproval].join(":")}
+              href={item.idleHosts > 0 ? clientMarketHref({ providerId: detail.id, country }) : null}
+              inDialog
+              unavailable={t("providers.client.unavailable")}
+              title={(
+                <>
+                  {country ? <CountryFlag code={country} title={name} /> : null}
+                  <span className="min-w-0 wrap-anywhere font-medium">{name}</span>
+                </>
+              )}
+            >
+              <span className="tabular-nums">{price}</span>
+              {trial ? <span>{trial}</span> : null}
+              {approval ? <span>{approval}</span> : null}
+              <span className="tabular-nums">{hosts}</span>
+            </OfferRow>
+          );
+        })}
+      </ul>
+    );
+  }
+  return (
+    <ul className="flex min-w-0 flex-wrap gap-1.5">
+      {detail.clientSupply.map((supply) => {
+        const known = supply.countryCode.length === 2;
+        const name = known ? regionNames?.of(supply.countryCode) || supply.countryCode : supply.countryCode;
+        const label = `${name} · ${t("providers.detail.hostsValue", { idle: supply.idleHosts, total: supply.totalHosts })}`;
+        return (
+          <li key={supply.countryCode} className={SUPPLY_CHIP} title={label}>
+            {known ? <CountryFlag code={supply.countryCode} title={name} /> : <span className="text-slate-500">{name}</span>}
+            <span className="font-mono tabular-nums text-slate-700" aria-hidden="true">
+              <strong className="font-semibold">{supply.idleHosts}</strong>
+              <span className="text-slate-400">/{supply.totalHosts}</span>
+            </span>
+            <span className="sr-only">{label}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -458,13 +553,6 @@ function ProviderDetailDialog({
   const provider = detail ?? summary;
   const w = useWords();
   const ranked = provider ? isFormallyRanked(provider) : false;
-  const regionNames = React.useMemo(() => {
-    try {
-      return new Intl.DisplayNames([locale], { type: "region" });
-    } catch {
-      return null;
-    }
-  }, [locale]);
   const shareGroups = React.useMemo(() => shareSupplyGroups(detail?.shareSupply ?? []), [detail]);
   const performance = provider?.performance;
   const hasPerformance = performance?.averageTtftMs != null || performance?.averageTps != null;
@@ -605,25 +693,10 @@ function ProviderDetailDialog({
                 <SupplyBlock
                   title={t("providers.detail.clientSupply")}
                   href={detail.inventory.hasClientMarket ? clientMarketHref({ providerId: detail.id }) : undefined}
-                  empty={detail.clientSupply.length ? undefined : t("providers.detail.noClientSupply")}
+                  empty={detail.clientOffers?.length || detail.clientSupply.length ? undefined : t("providers.detail.noClientSupply")}
                 >
-                  <ul className="flex min-w-0 flex-wrap gap-1.5">
-                    {detail.clientSupply.map((supply) => {
-                      const known = supply.countryCode.length === 2;
-                      const name = known ? regionNames?.of(supply.countryCode) || supply.countryCode : supply.countryCode;
-                      const label = `${name} · ${t("providers.detail.hostsValue", { idle: supply.idleHosts, total: supply.totalHosts })}`;
-                      return (
-                        <li key={supply.countryCode} className={SUPPLY_CHIP} title={label}>
-                          {known ? <CountryFlag code={supply.countryCode} title={name} /> : <span className="text-slate-500">{name}</span>}
-                          <span className="font-mono tabular-nums text-slate-700" aria-hidden="true">
-                            <strong className="font-semibold">{supply.idleHosts}</strong>
-                            <span className="text-slate-400">/{supply.totalHosts}</span>
-                          </span>
-                          <span className="sr-only">{label}</span>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  <ProviderClientSupply detail={detail} />
+                  <ClientSellerRecord inline record={providerClientRecord(detail)} />
                 </SupplyBlock>
               </div>
             ) : null}
@@ -892,7 +965,10 @@ export function ProvidersPage() {
 
   const generation = providerList?.generation ?? null;
   const providers = providerList?.providers;
-  const showOffers = showsDailyOffers(marketFilter);
+  const showDaily = showsDailyOffers(marketFilter);
+  const clientOnly = marketFilter === "client";
+  const showOffers = showDaily || clientOnly;
+  const hasOffers = clientOnly ? !!offers?.clients : !!offers;
   const visibleProviders = React.useMemo(
     () => providerResults(providers ?? [], { query, market: marketFilter, nameOf, offers, sort }),
     [marketFilter, nameOf, offers, providers, query, sort],
@@ -973,8 +1049,8 @@ export function ProvidersPage() {
             <select
               aria-label={t("providers.sort.label")}
               className={cn(field, "pl-1.5 pr-3 text-xs lg:pl-2.5 lg:pr-8")}
-              value={offers ? sort : "rank"}
-              disabled={!offers}
+              value={hasOffers ? providerSort(sort, marketFilter) : "rank"}
+              disabled={!hasOffers}
               onChange={(event) => {
                 const next = providerSort(event.target.value);
                 setSort(next);
@@ -983,7 +1059,7 @@ export function ProvidersPage() {
             >
               <option value="rank">{t("providers.sort.rank")}</option>
               <option value="price">{t("providers.sort.price")}</option>
-              <option value="uptime">{t("providers.sort.uptime")}</option>
+              {showDaily ? <option value="uptime">{t("providers.sort.uptime")}</option> : null}
             </select>
           ) : null}
           <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1">
@@ -1033,11 +1109,11 @@ export function ProvidersPage() {
           </div>
         </div>
 
-        {showOffers && providerList && (!offers || offersFailed) ? (
+        {showOffers && providerList && (!hasOffers || offersFailed) ? (
           <p className="text-xs text-slate-600" role="status">
-            {offers && offerSnapshot
+            {hasOffers && offerSnapshot
               ? t("providers.offers.stale", { time: new Intl.DateTimeFormat(locale, { timeStyle: "short" }).format(offerSnapshot.receivedAt) })
-              : t(offersFailed ? "providers.offers.failed" : "providers.offers.loading")}
+              : t(offersFailed || offers ? "providers.offers.failed" : "providers.offers.loading")}
           </p>
         ) : null}
         <div className="min-w-0 overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_3px_rgba(0,0,0,0.06)]" aria-busy={providerLoading}>
@@ -1083,13 +1159,14 @@ export function ProvidersPage() {
               ) : undefined}
             />
           ) : null}
-          {generation ? visibleProviders.map(({ provider, items, summaryItems, matches, more }, index) => (
+          {generation ? visibleProviders.map(({ provider, items, clients, summaryItems, matches, more }, index) => (
             <div key={provider.id} className={cn("min-w-0", index > 0 && "border-t border-border/60")}>
               <ProviderRankRow
                 provider={provider}
                 generation={generation}
                 onOpen={updateProviderQuery}
-                items={showOffers && offers ? items : undefined}
+                items={showDaily && offers ? items : undefined}
+                clients={clients}
                 summaryItems={matches.length ? [] : summaryItems}
                 sort={sort}
               />

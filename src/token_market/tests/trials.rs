@@ -152,7 +152,9 @@ async fn no_supply_counts_once_per_request_before_and_after_using_the_trial() {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "model_temporarily_unavailable");
         assert_eq!(body["details"], json!({"reason":"no_supply"}));
-        assert_eq!(body["message"], format!("目前没有卖家能提供 {MODEL}。"));
+        assert!(body["message"].as_str().unwrap().starts_with(&format!(
+            "目前没有卖家能提供 {MODEL}。可为这把密钥设置备用模型"
+        )));
         let c = state.store.conn.lock().await;
         let refusals: i64 = c.query_row(
             "SELECT sum(requests) FROM token_market_refusals WHERE model=?1 AND reason='model_temporarily_unavailable'",
@@ -432,12 +434,43 @@ fn missing_or_smaller_observations_keep_the_reservation_and_paid_orders_never_ra
 // The first two calls use MODEL. The queued key calls a different model so
 // only a buyer-slot notification can wake it before the ordinary slow check.
 pub(super) async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
+    listed_api(buyer, Api::Responses).await
+}
+
+pub(super) async fn listed_api(buyer: &str, api: Api) -> (crate::ServerState, String) {
     use crate::proxy::tests::{proxy_test_config, proxy_test_state};
     let state = proxy_test_state(&proxy_test_config("trial-queue"), Default::default());
     let c = fresh();
     let ts = now();
     let at = time(ts).unwrap();
     let market = state.store.market_email.as_ref();
+    let (supplier, profile, driver, protocol) = match api {
+        Api::Responses | Api::Chat => (
+            "codex",
+            "codex.openai_api_key",
+            "http.openai_responses",
+            "open_ai_responses",
+        ),
+        Api::Messages => (
+            "claude",
+            "claude.anthropic_api_key",
+            "http.anthropic_messages",
+            "anthropic_messages",
+        ),
+        Api::Gemini => (
+            "gemini",
+            "gemini.google_api_key",
+            "http.gemini_native",
+            "gemini_native",
+        ),
+    };
+    if api != Api::Responses {
+        c.execute(
+            "INSERT INTO token_market_api_rules VALUES('',json_object(?1,json_array(?2)))",
+            params![supplier, api.id()],
+        )
+        .unwrap();
+    }
     // Isolate buyer wake-ups from concurrent tests using the shared queue.
     c.execute(
         "INSERT INTO users(id,email_normalized,created_at,last_login_at,email_verified_at)
@@ -455,18 +488,48 @@ pub(super) async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
         let revision = grant.revision;
         share.user_grants.insert(market.clone(), grant);
         let source = share.market_source.as_mut().unwrap();
-        source.profile = "codex.openai_api_key".into();
+        source.profile = profile.into();
+        source.driver = driver.into();
+        source.protocol = protocol.into();
+        source.execution.as_mut().unwrap().apis = vec![api.id().into()];
+        let mut provider = share.app_providers.codex.pop().unwrap();
+        provider.app = api.app().into();
+        provider.provider_type = Some(supplier.into());
+        if api == Api::Gemini {
+            provider.model_policy = Some(crate::models::ShareProviderModelPolicy::Passthrough {
+                request_filter: None,
+            });
+            let models = ["astra".to_owned()].into();
+            let seed = state
+                .store
+                .catalogs
+                .seed_app_catalog(id, "i", 0, api.app(), models);
+            seed.await;
+        }
+        share.bindings.clear();
+        share.bindings.insert(api.app().into(), provider.id.clone());
+        match api {
+            Api::Responses | Api::Chat => share.app_providers.codex.push(provider),
+            Api::Messages => share.app_providers.claude.push(provider),
+            Api::Gemini => share.app_providers.gemini.push(provider),
+        }
         source.listing = Some(id.into());
-        let scope = json!([{"api":"responses","supplier":"codex","model":"astra","follow":false,"binding":source.binding}]);
+        let scope = json!([{"api":api,"supplier":supplier,"model":"astra","follow":false,"binding":source.binding}]);
         c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,
             created_ms,applied_ms,grant_revision,consent,allow_trial)
             VALUES(?1,?1,'i','seller@example.org','s',?2,?1,?3,1,2,?4,?5,?6)",
             params![id,market,scope.to_string(),revision,source.consent,trial]).unwrap();
         c.execute("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,app_type,token_limit,parallel_limit,tokens_used,requests_count,share_status,
-            created_at,expires_at,updated_at,subdomain,share_access_policy_version,enabled_codex,app_providers_json,bindings_json,user_grants_json,market_source_json)
-            VALUES(?1,?1,'i',?1,'seller@example.org','codex',-1,1,0,0,'active',?2,'2099-01-01T00:00:00Z',?2,?1,16,1,?3,?4,?5,?6)",
+            created_at,expires_at,updated_at,subdomain,share_access_policy_version,enabled_codex,enabled_claude,enabled_gemini,app_providers_json,bindings_json,user_grants_json,market_source_json)
+            VALUES(?1,?1,'i',?1,'seller@example.org',?7,-1,1,0,0,'active',?2,'2099-01-01T00:00:00Z',?2,?1,16,?7='codex',?7='claude',?7='gemini',?3,?4,?5,?6)",
             params![id,at,encode(&share.app_providers).unwrap(),encode(&share.bindings).unwrap(),
-                encode(&share.user_grants).unwrap(),encode(&share.market_source).unwrap()]).unwrap();
+                encode(&share.user_grants).unwrap(),encode(&share.market_source).unwrap(),api.app()]).unwrap();
+        c.execute(
+            "INSERT INTO share_bindings(share_id,app_type,provider_id,gemini_profile_id,gemini_driver_id)
+             SELECT ?1,'gemini',?2,?3,?4 WHERE ?5='gemini'",
+            params![id, share.bindings[api.app()], profile, driver, api.app()],
+        )
+        .unwrap();
         let health = crate::store::request_health::evidence_scope_key(&c, id)
             .unwrap()
             .unwrap();
@@ -488,8 +551,8 @@ pub(super) async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
             .await;
     }
     c.execute(
-        "INSERT INTO token_market_products VALUES('astra',?1,1,?2,1)",
-        params![MODEL, json!({"codex":100000}).to_string()],
+        "INSERT INTO token_market_products VALUES('astra',?1,1,json_object(?2,100000),1)",
+        params![MODEL, supplier],
     )
     .unwrap();
     let mut rules = rules(None, "day");

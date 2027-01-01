@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::ServerState;
 use crate::db::{OptionalExtension, params};
 use crate::error::AppError;
+use crate::market_access;
 use crate::market_provider_rank as rank;
 use crate::share_daily::supply::{self, DailySupply};
 use crate::token_market::listing_notices::ReadyShares;
@@ -87,6 +88,12 @@ pub struct MarketProviderInventoryView {
     pub has_client_market: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ClientReclaims {
+    pub(crate) reclaimed: i64,
+    pub(crate) rentals: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketProviderQualityView {
@@ -100,6 +107,8 @@ pub struct MarketProviderQualityView {
     pub fulfillment_total: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forced_refunds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) client_reclaims: Option<ClientReclaims>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +175,18 @@ pub struct MarketProviderClientSupplyView {
     pub total_hosts: i64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientOffer {
+    country_code: String,
+    cycle_price_minor: i64,
+    free_days: Option<i64>,
+    trial_hours: i64,
+    needs_approval: bool,
+    idle_hosts: i64,
+    total_hosts: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketProviderDetailView {
@@ -173,6 +194,8 @@ pub struct MarketProviderDetailView {
     pub provider: MarketProviderView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) seller_record: Option<crate::share_daily::SellerRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) client_record: Option<crate::online_client_market::RentalRecord>,
     pub daily_supply: Vec<DailySupply>,
     pub share_supply: Vec<MarketProviderShareSupplyView>,
     pub client_supply: Vec<MarketProviderClientSupplyView>,
@@ -199,6 +222,8 @@ struct StoredMetrics {
     fulfillment_total: i64,
     #[serde(default)]
     forced_refunds: Option<i64>,
+    #[serde(default)]
+    client_reclaims: Option<ClientReclaims>,
     #[serde(flatten)]
     inventory: MarketProviderInventoryView,
     #[serde(default)]
@@ -490,6 +515,7 @@ fn internal_provider_views(
                     fulfillment_successes: metrics.fulfillment_successes,
                     fulfillment_total: metrics.fulfillment_total,
                     forced_refunds: metrics.forced_refunds,
+                    client_reclaims: metrics.client_reclaims,
                 },
                 performance: MarketProviderPerformanceView {
                     average_ttft_ms: row.15,
@@ -706,7 +732,7 @@ async fn market_provider_offers(
                     let offers = supply::for_providers(c, &generation.id, ts)?;
                     // Classify the public model IDs once using the market guide's rules.
                     // In particular, a relay's declared provider says nothing about its models.
-                    let families: std::collections::BTreeMap<_, _> = offers
+                    let families: BTreeMap<_, _> = offers
                         .values()
                         .flatten()
                         .flat_map(|item| &item.models)
@@ -717,13 +743,18 @@ async fn market_provider_offers(
                         .collect();
                     let mut view = json!({"offers": offers, "modelFamilies": families});
                     crate::share_daily::source::attach(c, &market, &mut view, ts)?;
+                    attach_client_offers(c, &generation.id, None, &mut view);
                     Ok(view)
                 })
                 .await?;
             Ok::<_, AppError>((std::time::Instant::now(), value))
         })
         .await?;
-    let mut response = public_json(&headers, value)?;
+    offers_json(&headers, value)
+}
+
+fn offers_json(headers: &HeaderMap, value: &serde_json::Value) -> Result<Response, AppError> {
+    let mut response = public_json(headers, value)?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(OFFERS_CACHE_CONTROL),
@@ -833,13 +864,82 @@ fn client_supply(
     .map_err(map_db("read Market Provider Client supply"))
 }
 
+// Approval depends only on the seller and whether the price is zero, so each
+// SQL group has one policy. Keep this read out of the rank inventory path.
+fn client_offers(
+    conn: &crate::db::Connection,
+    generation: &str,
+    only: Option<&str>,
+) -> Result<BTreeMap<String, Vec<ClientOffer>>, AppError> {
+    let rows = conn.prepare(
+        "SELECT p.id,l.seller_id,COALESCE(NULLIF(upper(trim(l.country_code)), ''), '—') AS country,
+                l.cycle_price_minor,l.free_days,l.trial_hours,SUM(l.availability='available'),COUNT(*)
+           FROM online_client_supply l JOIN market_provider_profiles p ON p.user_id=l.seller_id
+           JOIN market_provider_rank_entries e ON e.market_provider_id=p.id
+          WHERE e.generation_id=?1 AND p.status IN ('active','paused') AND l.state='listed'
+            AND (?2 IS NULL OR p.id=?2)
+          GROUP BY p.id,l.seller_id,country,l.cycle_price_minor,l.free_days,l.trial_hours
+          ORDER BY country,l.free_days,l.trial_hours",
+    )?
+    .query_map(params![generation, only], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?,
+            r.get::<_, i64>(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    })?
+    .collect::<crate::db::Result<Vec<_>>>()?;
+    let page = conn.page();
+    page.page_keys(crate::db::By::Seller, rows.iter().map(|r| r.1.as_str()));
+    let mut groups = BTreeMap::<String, Vec<ClientOffer>>::new();
+    for (id, seller, country_code, price, free_days, trial_hours, idle_hosts, total_hosts) in rows {
+        let mode = market_access::product_policy_mode_tx(
+            &page,
+            &seller,
+            market_access::PRODUCT_CLIENT_HOST,
+            market_access::pricing_kind_for_rate((price > 0).then_some(price)),
+        )?;
+        groups.entry(id).or_default().push(ClientOffer {
+            country_code,
+            cycle_price_minor: price,
+            free_days,
+            trial_hours,
+            needs_approval: mode == market_access::MODE_WHITELIST,
+            idle_hosts,
+            total_hosts,
+        });
+    }
+    for offers in groups.values_mut() {
+        // Stable ties retain the country and term order from SQL.
+        offers.sort_by_key(|o| (o.idle_hosts == 0, o.cycle_price_minor, o.needs_approval));
+    }
+    Ok(groups)
+}
+
+fn attach_client_offers(
+    conn: &crate::db::Connection,
+    generation: &str,
+    only: Option<&str>,
+    view: &mut serde_json::Value,
+) {
+    match client_offers(conn, generation, only) {
+        Ok(mut groups) => match only {
+            Some(id) => {
+                if let Some(offers) = groups.remove(id) {
+                    view["clientOffers"] = json!(offers);
+                }
+            }
+            None => view["clients"] = json!(groups),
+        },
+        Err(error) => tracing::warn!(%error, "Client offers unavailable for Market Providers"),
+    }
+}
+
 async fn get_market_provider(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
     let conn = state.store.conn.lock().await;
-    let generation = latest_generation_view(&conn, Utc::now())?;
+    let now = Utc::now();
+    let generation = latest_generation_view(&conn, now)?;
     let provider = published_providers(
         &conn,
         &generation.id,
@@ -849,7 +949,7 @@ async fn get_market_provider(
     .find(|provider| provider.id == id)
     .cloned()
     .ok_or_else(provider_not_found)?;
-    let ts = Utc::now().timestamp_millis();
+    let ts = now.timestamp_millis();
     let ready = state.store.token_market_readiness.snapshot(ts);
     let mut detail = json!(
         live_supply(&conn, Some(&id), ts, ready.as_deref())?
@@ -858,8 +958,9 @@ async fn get_market_provider(
             .detail(&conn, provider, ts)?
     );
     crate::share_daily::source::attach(&conn, &state.store.market_email, &mut detail, ts)?;
+    attach_client_offers(&conn, &generation.id, Some(&id), &mut detail);
     drop(conn);
-    public_json(&headers, &detail)
+    offers_json(&headers, &detail)
 }
 
 #[derive(Default)]
@@ -879,6 +980,13 @@ impl LiveSupply {
         mut provider: MarketProviderView,
         ts: i64,
     ) -> Result<MarketProviderDetailView, AppError> {
+        let client_record = self
+            .seller_id
+            .as_deref()
+            .filter(|_| self.inventory.has_client_market)
+            .and_then(|id| {
+                crate::online_client_market::rental_records(conn, [id], ts / 1000).remove(id)
+            });
         let seller_record = match self.seller_id {
             Some(id) => crate::share_daily::provider_record(conn, &id, ts, !self.daily.is_empty())?,
             None => None,
@@ -891,6 +999,7 @@ impl LiveSupply {
         Ok(MarketProviderDetailView {
             provider,
             seller_record,
+            client_record,
             daily_supply: self.daily,
             share_supply: self.seats,
             client_supply: self.clients,
@@ -1337,6 +1446,7 @@ mod tests {
                     fulfillment_successes: 1,
                     fulfillment_total: 1,
                     forced_refunds: None,
+                    client_reclaims: None,
                 },
                 performance: MarketProviderPerformanceView {
                     average_ttft_ms: None,
@@ -1429,6 +1539,7 @@ mod tests {
             serde_json::from_str(r#"{"activeShareCount":2,"availableShareSeats":1,"hostTotal":3}"#)
                 .unwrap();
         assert_eq!(saved.forced_refunds, None);
+        assert!(saved.client_reclaims.is_none());
         assert_eq!(
             (saved.share_service_seconds, saved.share_down_seconds),
             (0, 0)

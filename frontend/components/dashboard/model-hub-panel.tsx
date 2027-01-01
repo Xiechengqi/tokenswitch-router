@@ -260,7 +260,7 @@ export function ModelHubPanel({ controller, focus }: {
         <ModelHubLayerLogo layer={layer} />
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-lg font-semibold leading-snug tracking-[-0.01em] text-slate-900">{modelHubLayerName(layer, t)}</h2>
-          <p className="text-[13px] leading-5 text-slate-600"><OutletSentence outlet={outlet} t={t} /></p>
+          <p className="text-[13px] leading-5 text-slate-600"><OutletSentence outlet={outlet} locale={locale} t={t} /></p>
         </div>
         <div className="flex min-w-0 flex-wrap gap-2 max-sm:w-full max-sm:[&>*]:grow">
           {agentKey ? <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("connect")}>
