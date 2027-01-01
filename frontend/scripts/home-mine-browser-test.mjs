@@ -66,6 +66,9 @@ async function scenario(browser, locale, width) {
   let hold;
   const guideGate = Promise.withResolvers();
   let shop;
+  let sellerShare = owned;
+  let delayedPath;
+  const late = Promise.withResolvers();
   let connectionGate;
   let trials = true;
   let tokenKey;
@@ -91,6 +94,7 @@ async function scenario(browser, locale, width) {
       return route.fulfill({ path: fileURLToPath(asset) }).catch(() => route.abort());
     }
     const id = /^Bearer test-(\w+)$/.exec(request.headers().authorization ?? "")?.[1];
+    if (path === delayedPath) await late.promise;
     if (path.includes("/me/")) personal.push([id, path]);
     if (request.method() !== "GET" && [keys, "/v1/share-daily/trials"].includes(path)) writes.push(path);
     const send = json => route.fulfill({ json });
@@ -101,7 +105,7 @@ async function scenario(browser, locale, width) {
     });
     if (path === "/v1/auth/session/me") return send({ authenticated: !!id, isAdmin: false, user: id && { id, email: id + "@example.test" } });
     if (path === "/v1/dashboard") return send({
-      generatedAt: new Date().toISOString(), clients: [], shares: shop?.shares ?? (id === "seller" ? [share, owned] : [share]),
+      generatedAt: new Date().toISOString(), clients: [], shares: shop?.shares ?? (id === "seller" ? [share, sellerShare] : [share]),
       stats: { clients: 0, activeShares: shop?.shares.length ?? 1, totalActiveRequests: 0 }, map: { countries: [] },
       mapDisplay: { showFlows: false, showHeat: false, viewport: { visibleStartPx: 0 }, revision: "1" },
     });
@@ -615,6 +619,67 @@ async function scenario(browser, locale, width) {
       }
     }
   }
+  shop = undefined;
+  sellerShare = { ...owned, isOnline: true, routeState: "active", operationalSummary: { state: "degraded", additionalReasonCount: 0 } };
+  await page.setViewportSize({ width, height: 900 });
+  await switchTo("seller");
+  await page.evaluate(key => {
+    scrollTo(0, 0);
+    localStorage.setItem(key, "1");
+    localStorage.removeItem("tokenswitch.home-frame");
+  }, guideKey);
+  await page.goto(origin);
+  await issue.waitFor();
+  await settle();
+  await page.waitForFunction(() => localStorage.getItem("tokenswitch.home-frame"));
+  const frame = JSON.parse(await saved("tokenswitch.home-frame"));
+  const baseline = await mine.boundingBox();
+  assert.equal(frame[0], width);
+  assert.equal(frame[4].length, 3);
+  for (const [i, node] of [mine, guide, page.locator("#home-live-map")].entries())
+    assert.ok(Math.abs(frame[4][i][1] - await location(node)) <= 2);
+  assert.equal(JSON.parse(await saved("tokenswitch.home-mine")).height, baseline.height);
+
+  await page.addInitScript(() => {
+    window.__routerUiContext = { mode: "router" };
+    const trace = window.sellerTrace = { heights: [], reserved: false, button: false, footer: false };
+    const sample = () => {
+      const mine = document.querySelector('section[aria-labelledby="home-mine-title"]');
+      const slot = mine?.parentElement || document.querySelector('#main-content main > div[style*="min-height"]');
+      if (slot) {
+        trace.reserved ||= !mine;
+        const height = slot.getBoundingClientRect().height;
+        if (trace.heights.at(-1) !== height) trace.heights.push(height);
+        trace.button ||= !!mine?.querySelector("button");
+      }
+      if (document.querySelector('main[aria-busy="true"] > [role="status"]'))
+        trace.footer ||= document.querySelector("footer")?.getBoundingClientRect().top < innerHeight;
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  delayedPath = width === 390 ? "/v1/dashboard" : "/v1/share-daily/me/offers";
+  const waiting = page.waitForRequest(req => new URL(req.url()).pathname === delayedPath);
+  const others = width === 390 ? [] : [subscriptions, "/v1/share-daily/me/spare", "/v1/client-market/me/rentals"]
+    .map(path => page.waitForResponse(res => new URL(res.url()).pathname === path));
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await Promise.all([waiting, ...others]);
+  await page.waitForTimeout(500);
+  assert.equal(await mine.count(), 0);
+  if (width === 390) {
+    const loading = page.locator('main[aria-busy="true"] > [role="status"]');
+    assert.ok(await loading.isVisible());
+    assert.equal(await loading.evaluate(node => node.previousElementSibling.offsetHeight), 44);
+    assert.ok((await page.locator("footer").boundingBox()).y >= 900);
+  }
+  late.resolve();
+  await issue.waitFor();
+  await settle();
+  const trace = await page.evaluate(() => window.sellerTrace);
+  assert.ok(trace.reserved && !trace.button, JSON.stringify(trace));
+  assert.ok(trace.heights.every(height => Math.abs(height - baseline.height) <= 1), JSON.stringify(trace.heights));
+  assert.ok(Math.abs((await mine.boundingBox()).height - baseline.height) <= 1);
+  if (width === 390) assert.ok(!trace.footer);
   assert.deepEqual(errors, []);
   await page.close();
 }
