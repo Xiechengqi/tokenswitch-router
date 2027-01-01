@@ -1556,6 +1556,14 @@ fn offer_view(
         "escrowUnits": number(waiting),
         "createdMs": o.created,
     });
+    if o.status == "closed" && c.batch_scalar::<bool>(
+        By::Offer,
+        "SELECT EXISTS(SELECT 1 FROM share_daily_events WHERE subject=?1 AND kind='offer_status'
+           AND created_ms>=?2 AND detail_json->>'reason'='client_gone')",
+        params![o.id, ts.saturating_sub(30 * DAY_MS)],
+    )? {
+        view["closeReason"] = json!("client_gone");
+    }
     view["watchedMs"] = json!(uptime.watched_ms);
     if let Some(source) = shown.source {
         view["source"] = source;

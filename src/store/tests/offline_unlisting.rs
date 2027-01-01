@@ -331,3 +331,85 @@ async fn abandoned_pending_offline_event_cannot_pin_an_expired_client_forever() 
         .unwrap();
     assert_eq!(result.deleted_installations, 1);
 }
+
+#[tokio::test]
+async fn cleanup_keeps_an_unsold_offer_and_heartbeat_and_sync_restore_orders() {
+    use crate::share_daily::{
+        tests::{self as daily, SHARE},
+        views,
+    };
+    let (_dir, store, config) = fixture();
+    let now = Utc::now();
+    let lost = now - Duration::hours(7);
+    let mut descriptor = test_share_descriptor(SHARE, "retained");
+    descriptor.owner_email = Some("seller@example.org".into());
+    descriptor.contract_version = crate::models::GRANT_CAPABILITY_CONTRACT_VERSION;
+    descriptor.config_revision = 2;
+    let offer = {
+        let c = store.conn.lock().await;
+        let offer = daily::stock(&c);
+        c.execute(
+            "UPDATE installations SET owner_email='seller@example.org',owner_verified_at=?1,
+                   client_activated_at=?1,last_seen_at=?1 WHERE id='client-a'",
+            params![lost.to_rfc3339()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE shares SET subdomain=?1,updated_at=?2 WHERE share_id=?3",
+            params![descriptor.subdomain, lost.to_rfc3339(), SHARE],
+        )
+        .unwrap();
+        offer
+    };
+    insert_client_tunnel(
+        &store,
+        "client-a",
+        "seller@example.org",
+        TEST_CLIENT_SUBDOMAIN,
+    )
+    .await;
+    let result = store
+        .cleanup_expired_data(&config, &ProxyRegistry::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (result.deleted_installations, result.deleted_shares),
+        (0, 0)
+    );
+    heartbeat_at(&store, "client-a", now).await;
+    store.upsert_share("client-a", descriptor).await.unwrap();
+    let c = store.conn.lock().await;
+    daily::alive(&c, now.timestamp_millis());
+    let catalog = views::catalog(&c, None, 30, None, now.timestamp_millis()).unwrap();
+    assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["items"][0]["id"], offer);
+    assert!(catalog["items"][0]["blockedReason"].is_null());
+    assert_eq!(
+        market_restore_by_tx(&c, &config, SHARE, now.timestamp_millis()).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cleanup_keeps_only_the_token_listing_then_records_its_removal() {
+    let (_dir, store, config) = fixture();
+    let proxy = ProxyRegistry::default();
+    insert_installation(&store, "token-only").await;
+    insert_share(&store, "token-only", "on", "listed", "active").await;
+    insert_share(&store, "token-only", "off", "unlisted", "active").await;
+    {
+        let c = store.conn.lock().await;
+        c.execute("INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms,retired_ms)
+                   VALUES('a','on','token-only','owner@example.com','seller','market@example.com','on','[]',1,1,NULL),
+                         ('b','off','token-only','owner@example.com','seller','market@example.com','off','[]',1,1,2)",[]).unwrap();
+    }
+    mark_installation_last_seen(&store, "token-only", Utc::now() - Duration::hours(7)).await;
+    let kept = store.cleanup_expired_data(&config, &proxy).await.unwrap();
+    assert_eq!((kept.deleted_shares, kept.deleted_installations), (1, 0));
+    mark_installation_last_seen(&store, "token-only", Utc::now() - Duration::days(8)).await;
+    let gone = store.cleanup_expired_data(&config, &proxy).await.unwrap();
+    assert_eq!((gone.deleted_shares, gone.deleted_installations), (1, 1));
+    let c = store.conn.lock().await;
+    assert!(c.query_row("SELECT retired_ms IS NOT NULL AND reason='client_gone' FROM token_market_listings WHERE operation='a'",
+        [],|r|r.get::<_,bool>(0)).unwrap());
+}
