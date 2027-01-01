@@ -1,4 +1,4 @@
-use super::super::tests::{daily_share, debit, topup};
+use super::super::tests::{assert_settlement_lookup, daily_share, debit, share_refunds, topup};
 use super::*;
 use crate::market_wallet::{
     capture_hold_tx, credit_wallet_from_liability_tx, debit_available_tx, reserve_wallet_tx,
@@ -416,6 +416,91 @@ fn subscription_lots_merge_whole_and_pool_stay_separate_and_claim_arrives_next_m
     assert_eq!(view(&c, "seller", "2026-12")["incomeUnits"], "300");
 }
 
+#[tokio::test]
+async fn share_refund_reasons_only_change_the_type_column_in_the_export() {
+    let c = crate::test_support::database().unwrap();
+    share_refunds(&c);
+    let nov = view(&c, "buyer", "2026-11");
+    assert_eq!(nov["count"], 9);
+    assert_eq!(
+        nov["spend"],
+        json!({
+            "count":9, "grossUnits":"0", "refundUnits":"349920", "netUnits":"-349920"
+        })
+    );
+    assert_eq!(nov["previousNetUnits"], "1814400");
+    assert_eq!(nov["items"].as_array().unwrap().len(), 2);
+    for (i, (target, count, refund)) in [("sub-b", 1, "1728"), ("sub-a", 8, "348192")]
+        .into_iter()
+        .enumerate()
+    {
+        let item = &nov["items"][i];
+        assert_eq!(item["kind"], "share_refund");
+        assert_eq!(item["targetId"], target);
+        assert_eq!(item["count"], count);
+        assert_eq!(item["refundUnits"], refund);
+    }
+    for (zh, down, unused, claim, fallback) in [
+        (
+            true,
+            "Share 中断退款",
+            "Share 没用的天数退款",
+            "Share 申诉退款",
+            "Share 退款",
+        ),
+        (
+            false,
+            "Share downtime refund",
+            "Refund for unused Share days",
+            "Share claim refund",
+            "Share refund",
+        ),
+    ] {
+        let body = csv::Export::new(
+            c.clone(),
+            "buyer".into(),
+            Month::parse("2026-11").unwrap(),
+            zh,
+        )
+        .unwrap()
+        .body();
+        let data =
+            String::from_utf8(axum::body::to_bytes(body, 5000).await.unwrap().to_vec()).unwrap();
+        let mut rows = data.lines().skip(1);
+        // Every journal in posting order, including two lots on the same service day.
+        for (minute, (name, amount)) in [
+            (down, "0001"),
+            (down, "0002"),
+            (down, "0003"),
+            (down, "0001"),
+            (claim, "0097"),
+            (unused, "0100"),
+            (unused, "0100"),
+            (unused, "0100"),
+            (fallback, "0001"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+            assert_eq!(fields.len(), 8);
+            assert_eq!(fields[0], format!("\"2026-11-01 00:{minute:02}:00\""));
+            assert_eq!(fields[1], "\"Share\"");
+            assert_eq!(fields[2], format!("\"{name}\""));
+            assert_eq!(
+                fields[3],
+                if minute == 1 {
+                    "\"studio-lite\""
+                } else {
+                    "\"studio-pro\""
+                }
+            );
+            assert_eq!(fields[6], format!("+0.{amount}00000000000"));
+        }
+        assert!(rows.next().is_none());
+    }
+}
+
 #[test]
 fn seat_dispute_and_client_early_returns_follow_the_original_rental() {
     let c = crate::test_support::database().unwrap();
@@ -691,8 +776,13 @@ async fn endpoints_use_only_the_login_and_reject_invalid_months() {
 fn statement_uses_indexed_postings_journals_and_orders() {
     let c = crate::test_support::database().unwrap();
     for view in [View::Month, View::Previous, View::Export] {
+        let sql = entries_sql(view);
+        assert_eq!(
+            sql.contains("share_daily_settlements"),
+            view == View::Export
+        );
         let plan = c
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", entries_sql(view)))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
             .query_map(
                 params!["buyer", "2026-10", "", "2026-11", i64::MAX, 512],
@@ -702,6 +792,9 @@ fn statement_uses_indexed_postings_journals_and_orders() {
             .collect::<db::Result<Vec<_>>>()
             .unwrap()
             .join("\n");
+        if view == View::Export {
+            assert_settlement_lookup(&plan);
+        }
         for index in [
             "wallet_statement_postings",
             "wallet_statement_journals",

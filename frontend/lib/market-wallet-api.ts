@@ -98,6 +98,11 @@ export type MarketWalletTransaction = {
     dailyUsd?: number;
     /** UTC calendar day, only for a daily total. */
     day?: string;
+    /** UTC service date for a Share interruption or claim. */
+    serviceDay?: string;
+    shares?: number;
+    days?: number;
+    downSeconds?: number;
   };
   sourceKind: string;
   action: string;
