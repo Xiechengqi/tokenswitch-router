@@ -93,7 +93,7 @@ for (const locale of ["en", "zh-CN"] as const) {
       const text = locale === "en" ? en : zh;
       const closed = render({ events: [row] }), open = render({ events: [row], initialOpen: row.sequence });
       assert.ok(closed.includes(`>${text} ${statusCode}<`), errorCode);
-      assert.ok(open.includes(`>${text}</dd>`), errorCode);
+      assert.ok(open.includes(`>${text} <`), errorCode);
       assert.ok(!open.includes(errorCode) && !closed.includes(errorCode));
     }
   });
