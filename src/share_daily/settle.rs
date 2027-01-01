@@ -130,13 +130,74 @@ pub(super) fn exit_clock(
     }))
 }
 
+fn exit_detail(c: &Connection, share: &str, clock: Exit, ts: i64) -> Result<Value> {
+    if let Some(cause) = clock.breach {
+        return Ok(json!({"at": ts, "cause": cause}));
+    }
+    let (window, down, from) = clock.window.expect("allowed outage exit");
+    let mut detail = json!({"at": ts, "cause": "outage", "window": window, "downMs": down});
+    // Short recoveries count towards the continuous clock, but cannot be
+    // attributed to either side. Only classify actual interruptions.
+    let mut platform = 0;
+    let mut seller = 0;
+    for (span, reason) in rows(
+        c,
+        "SELECT started_ms,ended_ms,reason FROM share_daily_outages WHERE share_id=?1
+         AND started_ms<?3 AND (ended_ms IS NULL OR ended_ms>?2)",
+        params![share, from, ts],
+        |r| {
+            Ok((
+                Span {
+                    from: r.get(0)?,
+                    to: r.get(1)?,
+                },
+                r.get::<_, String>(2)?,
+            ))
+        },
+    )? {
+        let ms = down_ms(&[span], from, ts);
+        if outage::is_platform(&reason) {
+            platform += ms;
+        } else {
+            seller += ms;
+        }
+    }
+    if platform > 0 {
+        if seller == 0 {
+            detail["platform"] = json!(true);
+        } else {
+            detail["platformMs"] = json!(platform);
+        }
+    }
+    Ok(detail)
+}
+
+pub(super) fn exit_sql(subject: &str) -> String {
+    format!(
+        "SELECT detail_json FROM share_daily_events WHERE subject={subject} AND kind='exit'
+             ORDER BY seq DESC LIMIT 1"
+    )
+}
+
+/// Seller-only facts. Older events contain just the timestamp.
+pub(super) fn attach_exit(target: &mut Value, raw: Option<String>) {
+    let Some(mut detail) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+        return;
+    };
+    for key in ["cause", "downMs", "window", "platform", "platformMs"] {
+        if let Some(value) = detail.get_mut(key) {
+            target[key] = value.take();
+        }
+    }
+}
+
 pub(super) fn exit(c: &Connection, buyer: &orders::Buyer, id: &str, ts: i64) -> Result<()> {
     let s = orders::owned_by(c, buyer, id)?;
     if s.end_reason.as_deref() == Some("exit") {
         return Ok(());
     }
     let clock = exit_view(c, &s, ts)?;
-    if !clock.is_some_and(|clock| clock.allowed()) {
+    let Some(allowed) = clock.filter(Exit::allowed) else {
         return Err(conflict(
             "DAILY_EXIT_NOT_ALLOWED",
             "Early exit is not available for this subscription",
@@ -146,8 +207,15 @@ pub(super) fn exit(c: &Connection, buyer: &orders::Buyer, id: &str, ts: i64) -> 
                 "requiredMs": EXIT_MS,
             }),
         ));
-    }
-    event(c, &s.id, &buyer.id, "exit", json!({"at": ts}), ts)?;
+    };
+    event(
+        c,
+        &s.id,
+        &buyer.id,
+        "exit",
+        exit_detail(c, &s.share, allowed, ts)?,
+        ts,
+    )?;
     stop(c, &s, "exit", ts)?;
     if let Some(lot) = open_lot(c, &s.id)? {
         orders::fail(c, &sub(c, &s.id)?, &lot, "exit", ts)?;

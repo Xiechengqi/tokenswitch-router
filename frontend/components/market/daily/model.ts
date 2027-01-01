@@ -319,6 +319,23 @@ export type SellerSubscription = Omit<Subscription, "seller" | "outageReason"> &
   outageReason?: string | null;
   usage?: { avgPicos: string; days: number; idleDays: number };
 };
+export type DepartedBuyer = {
+  id: string;
+  buyerEmail: string;
+  dailyUsd: number | null;
+  whole: boolean;
+  startedMs: number;
+  endedMs: number;
+  reason: string | null;
+  cause?: string;
+  downMs?: number;
+  window?: "week" | "continuous";
+  platform?: boolean;
+  platformMs?: number;
+  earnedUnits: string;
+  refundedUnits: string;
+  settling: boolean;
+};
 type OfferLoad = {
   todayPicos: string;
   avgPicos: string;
@@ -347,6 +364,10 @@ export type Offer = Offered &
     steady?: boolean;
     rentedUntilMs?: number | null;
     subscriptionIds?: string[];
+    departed30d?: number;
+    departedIds?: string[];
+    departed?: DepartedBuyer[];
+    departedTotal?: number;
     failures?: { code: "429" | "5xx"; count: number }[];
     ownLimits?: number;
     outage: boolean;
@@ -818,9 +839,9 @@ export function planName(
 /** What is down right now first, the rest in the order it came. */
 export const downFirst = <T extends { outage: boolean }>(list: T[]) => [...list].sort((a, b) => Number(b.outage) - Number(a.outage));
 
-/** Keep a closed offer while buyers are still using it. */
-export function listedOffers<T extends Pick<Offer, "status" | "buyers" | "outage">>(items: T[]) {
-  return downFirst(items.filter((o) => o.status !== "closed" || o.buyers > 0));
+/** After relisting, buyers is Share-wide but subscriptionIds is per listing. */
+export function listedOffers<T extends Pick<Offer, "status" | "buyers" | "outage" | "subscriptionIds">>(items: T[], linked?: T) {
+  return downFirst(items.filter(o => o.status !== "closed" || (o.subscriptionIds?.length ?? o.buyers) > 0 || o === linked));
 }
 
 export const closedWithBuyers = (w: Words) => w("已下架，还有买家", "Closed, still used");

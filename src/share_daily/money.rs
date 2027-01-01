@@ -101,19 +101,32 @@ pub(super) fn down_since(spans: &[Span], now: i64) -> Option<i64> {
 pub(super) struct Exit {
     pub continuous_ms: i64,
     pub week_ms: i64,
+    /// Qualifying window, elapsed downtime and start for attribution.
+    pub window: Option<(&'static str, i64, i64)>,
     /// A reason that does not depend on downtime.
     pub breach: Option<&'static str>,
 }
 impl Exit {
     pub fn new(spans: &[Span], since: i64, now: i64) -> Self {
+        let week_from = since.max(now - WEEK_MS);
+        let continuous_ms = down_since(spans, now).map_or(0, |start| now - start.max(since));
+        let week_ms = down_ms(spans, week_from, now);
+        let window = if continuous_ms >= EXIT_MS {
+            Some(("continuous", continuous_ms, now - continuous_ms))
+        } else if week_ms >= EXIT_MS {
+            Some(("week", week_ms, week_from))
+        } else {
+            None
+        };
         Self {
-            continuous_ms: down_since(spans, now).map_or(0, |start| now - start.max(since)),
-            week_ms: down_ms(spans, since.max(now - WEEK_MS), now),
+            continuous_ms,
+            week_ms,
+            window,
             breach: None,
         }
     }
     pub fn allowed(&self) -> bool {
-        self.breach.is_some() || self.continuous_ms >= EXIT_MS || self.week_ms >= EXIT_MS
+        self.breach.is_some() || self.window.is_some()
     }
 }
 

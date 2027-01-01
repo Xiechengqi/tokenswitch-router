@@ -1250,7 +1250,8 @@ pub(super) fn client_sale(c: &Connection, candidate: &Candidate, policy: &Policy
 // subscription can have a buyer before its first settlement. Covers can
 // still be due after the entire day's service fee has been refunded.
 const SELLING_INCOME: &str = "WITH income AS (
-    SELECT s.provider_user_id,s.offer_id,s.share_id,s.buyer_user_id,s.status,d.day,d.fee_units,x.cover_units,
+    SELECT s.id AS subscription_id,s.provider_user_id,s.offer_id,s.share_id,s.buyer_user_id,s.status,d.day,d.fee_units,x.cover_units,
+        d.payout IN ('pending','disputed') OR x.status='pending' AS settling,
         CASE WHEN d.payout='refunded' THEN d.fee_units ELSE d.refund_units END AS refunded,
         CASE WHEN d.payout='credited' THEN d.commission_units ELSE 0 END AS commission,
         CASE WHEN d.payout='credited' THEN d.fee_units-d.refund_units-d.commission_units ELSE 0 END
@@ -1280,6 +1281,100 @@ fn selling_summary(c: &Connection, seller: &str, ts: i64) -> crate::db::Result<V
     })
 }
 
+// Every paid start has a base lot. Expansions can only follow it. Use the
+// partial period index for eligibility, including lots already paid out.
+const DEPARTED: &str = "s.provider_user_id=?1 AND s.kind='paid' AND s.status='ended'
+    AND s.ended_ms BETWEEN ?2 AND ?3 AND EXISTS (
+        SELECT 1 FROM share_daily_lots l INDEXED BY share_daily_record_period WHERE l.subscription_id=s.id AND l.kind='base'
+        AND l.status IN ('active','closed') AND l.applied_ms IS NOT NULL)";
+
+pub(super) fn departed_list_sql() -> String {
+    format!("SELECT offer_id,COUNT(DISTINCT buyer_user_id) FILTER (WHERE ended_ms>=?4),
+                    json_group_array(id) FILTER (WHERE pos<=50)
+        FROM (SELECT s.offer_id,s.id,s.buyer_user_id,s.ended_ms,
+                     row_number() OVER (PARTITION BY s.offer_id ORDER BY s.ended_ms DESC,s.id DESC) AS pos
+              FROM share_daily_subscriptions s INDEXED BY share_daily_record_seller
+              WHERE {DEPARTED} AND s.offer_id IN (SELECT value FROM json_each(?5))
+              ORDER BY s.offer_id,s.ended_ms DESC,s.id DESC)
+        GROUP BY offer_id")
+}
+
+fn departed_list(
+    c: &Connection,
+    seller: &str,
+    offers: &[Offer],
+    ts: i64,
+) -> Result<HashMap<String, (i64, Value)>> {
+    let ids: Vec<_> = offers.iter().map(|o| &o.id).collect();
+    let list = rows(
+        c,
+        &departed_list_sql(),
+        params![
+            seller,
+            ts - 90 * DAY_MS,
+            ts,
+            ts - 30 * DAY_MS,
+            json!(ids).to_string()
+        ],
+        |r| {
+            Ok((
+                r.get(0)?,
+                (
+                    r.get(1)?,
+                    serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                ),
+            ))
+        },
+    )?;
+    Ok(list.into_iter().collect())
+}
+
+pub(super) fn departed_detail_sql() -> String {
+    // Limit before reading settlement history. Include expansion lots via
+    // the buyer/request index, even when their first day has no ledger row.
+    let exit = settle::exit_sql("r.id");
+    format!("{SELLING_INCOME}, recent AS (
+        SELECT s.id,s.buyer_user_id,s.buyer_email,s.current_daily_usd,s.whole,s.ended_ms,s.end_reason,
+               count(*) OVER () AS total
+        FROM share_daily_subscriptions s INDEXED BY idx_share_daily_sub_share
+        WHERE {DEPARTED} AND s.offer_id=?4 AND s.share_id=?5
+        ORDER BY s.ended_ms DESC,s.id DESC LIMIT 50
+    )
+    SELECT r.id,r.buyer_email,CASE WHEN NOT r.whole THEN r.current_daily_usd END,r.whole,
+           (SELECT MIN(applied_ms) FROM share_daily_lots WHERE subscription_id=r.id
+            AND kind='base' AND status IN ('active','closed')),r.ended_ms,r.end_reason,
+           CASE WHEN r.end_reason='exit' THEN ({exit}) END,
+           SUM(i.credited+i.waiting),SUM(i.refunded),
+           COALESCE(MAX(i.settling),0) OR EXISTS (
+             SELECT 1 FROM share_daily_lots l WHERE l.buyer_user_id=r.buyer_user_id
+              AND l.subscription_id=r.id AND l.status NOT IN ('closed','failed')),r.total
+    FROM recent r CROSS JOIN income i ON i.subscription_id=r.id
+    GROUP BY r.id ORDER BY r.ended_ms DESC,r.id DESC")
+}
+
+fn departed_detail(c: &Connection, o: &Offer, ts: i64) -> Result<(Vec<Value>, i64)> {
+    let mut total = 0;
+    let items = rows(
+        c,
+        &departed_detail_sql(),
+        params![o.seller, ts - 90 * DAY_MS, ts, o.id, o.share],
+        |r| {
+            let mut item = json!({
+                "id": r.get::<_, String>(0)?, "buyerEmail": r.get::<_, String>(1)?,
+                "dailyUsd": r.get::<_, Option<i64>>(2)?, "whole": r.get::<_, bool>(3)?,
+                "startedMs": r.get::<_, i64>(4)?, "endedMs": r.get::<_, i64>(5)?,
+                "reason": r.get::<_, Option<String>>(6)?,
+                "earnedUnits": number(r.get(8)?), "refundedUnits": number(r.get(9)?),
+                "settling": r.get::<_, bool>(10)?,
+            });
+            settle::attach_exit(&mut item, r.get(7)?);
+            total = r.get(11)?;
+            Ok(item)
+        },
+    )?;
+    Ok((items, total))
+}
+
 pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     let offers = rows(
         c,
@@ -1295,6 +1390,11 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
     let policy = policy(c)?;
     let loads = load::Snapshot::read(c, seller, None, ts)?;
     let speeds = speed::selling(c, &offers, &policy, ts)?;
+    let mut departed = departed_list(c, seller, &offers, ts)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "could not load recent departures for listings");
+        })
+        .ok();
     let items = offers
         .iter()
         .map(|o| {
@@ -1314,6 +1414,11 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
                 item["rentedUntilMs"] = json!(live.iter().find_map(|v| v.2).map(|day| day * DAY_MS));
             }
             item["subscriptionIds"] = live.into_iter().map(|(_,id,_)| Value::String(id)).collect();
+            if let Some(list) = &mut departed {
+                let (count, ids) = list.remove(&o.id).unwrap_or_else(|| (0, json!([])));
+                item["departed30d"] = json!(count);
+                item["departedIds"] = ids;
+            }
             Ok(item)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1467,10 +1572,22 @@ fn offer_view(
 }
 
 pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
+    let mut view = selling_offer(c, o, ts)?;
+    match departed_detail(c, o, ts) {
+        Ok((items, total)) => {
+            view["departed"] = items.into();
+            view["departedTotal"] = json!(total);
+        }
+        Err(error) => tracing::warn!(%error, "could not load recent departures for listing"),
+    }
+    Ok(view)
+}
+
+pub(super) fn selling_offer(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
     let subs = rows(
         c,
         &format!(
-            "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 AND share_id=?2 ORDER BY status='ended',created_ms DESC LIMIT 200"
+            "SELECT {SUB} FROM share_daily_subscriptions WHERE offer_id=?1 AND share_id=?2 AND status!='ended' ORDER BY created_ms DESC LIMIT 200"
         ),
         params![o.id, o.share],
         sub_row,

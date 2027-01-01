@@ -11,7 +11,7 @@ import listing from "@/lib/token-listing.json";
 import { relativePrice } from "@/lib/market-price";
 import { aboutPpm } from "../actual-price";
 import { discountText } from "./share";
-import { cost, DAY, duration, HOUR, isPlatformOutage, money, percent, waitingStart, WHOLE, type DailyAccess, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, DAY, duration, HOUR, isPlatformOutage, money, percent, waitingStart, WHOLE, type DailyAccess, type DepartedBuyer, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function routerPerformance(speed: Offer["speed"], w: Words) {
   if (speed?.successMilli == null || speed.samples < 20) return;
@@ -535,6 +535,63 @@ export function outageReason(reason: string, w: Words) {
       return w("模型检测连续失败", "Model checks keep failing");
     default:
       return w("探测失败", "Checks failed") + ` (${reason})`;
+  }
+}
+
+/** Only the event snapshot can explain an early exit, never today's Share. */
+export function departedReason(
+  { reason, cause, downMs, window, platform, platformMs }: Pick<DepartedBuyer, "reason" | "cause" | "downMs" | "window" | "platform" | "platformMs">,
+  w: Words,
+) {
+  const ended = w("已结束", "Ended");
+  switch (reason) {
+    case "cancelled": return w("买家关了续订", "Buyer turned off renewal");
+    case "seller_declined": return w("你选了到期不续", "You declined renewal");
+    case "offer_closed":
+    case "share_deleted": return w("挂售已下架", "Listing closed");
+    case "content_not_confirmed": return w("没确认服务变更", "Service changes not confirmed");
+    case "price_not_confirmed": return w("没确认新价格", "New price not confirmed");
+    case "balance": return w("余额不够续订", "Insufficient balance to renew");
+    case "unavailable": return w("续订时 Share 一直不可用", "Share stayed unavailable during renewal");
+    case "owner_changed": return w("Share 已更换卖家", "Share changed sellers");
+    case "client_retired":
+    case "client_subdomain_takeover": return w("原设备已停止提供这个 Share", "Original device stopped serving this Share");
+    case "trial_over": return w("试用到期", "Trial expired");
+    case "trial_spent": return w("试用额度已用完", "Trial quota used up");
+    case "trial_failed": return w("试用没开通", "Trial did not start");
+    case "purchased": return w("已转为付费订阅", "Converted to a paid subscription");
+    case "start_cancelled": return w("买家取消了等待", "Buyer cancelled before activation");
+    case "start_unavailable": return w("开通时 Share 一直不可用", "Share stayed unavailable at activation");
+    case "client_silent": return w("你的 Client 没有响应", "Your Client did not respond");
+    case "client_refused": return w("你的 Client 没有接受", "Your Client declined the order");
+    case "period_over": return w("本期已结束", "Period ended");
+    case "plan_changed": return w("续订方案变了", "Renewal plan changed");
+    case "exit": break;
+    default: return ended;
+  }
+  const early = w("提前退出", "Left early");
+  const prefix = early + w("：", " · ");
+  switch (cause) {
+    case undefined:
+    case null: return early;
+    case "outage": {
+      if (!downMs || !window) return early;
+      const time = duration(downMs, w);
+      if (platform) return prefix + w(`平台停机 ${time}`, `platform down for ${time}`);
+      const down = window === "week" ? w(`7 天内共中断 ${time}`, `down for ${time} in 7 days`)
+        : w(`连续中断 ${time}`, `down for ${time} in a row`);
+      if (!platformMs) return prefix + down;
+      const part = duration(platformMs, w);
+      return prefix + down + w(`，其中平台停机 ${part}`, `, including ${part} of platform downtime`);
+    }
+    case "private_use": return prefix + w("租期内你自己也在用", "you also used the Share during the rental");
+    case "downgraded":
+    case "plan": return prefix + w("套餐变了", "plan changed");
+    case "provider": return prefix + w("供应商变了", "provider changed");
+    case "model": return prefix + w("固定模型变了", "fixed model changed");
+    case "removed": return prefix + w("用过的模型不能选了", "a previously used model became unavailable");
+    case "answered": return prefix + w("上游报告的回答模型与挂售不符", "upstream reported a different model from the one listed");
+    default: return ended;
   }
 }
 
