@@ -219,6 +219,13 @@ fn answered_queries_are_indexed_and_check_the_accepted_revision() {
     let (mut c, o) = setup();
     subscribed(&c, &buyer("ann"), &o, 30, T);
     five(&c, SHARE, T);
+    let lot: String = c
+        .query_row(
+            "SELECT id FROM share_daily_lots WHERE kind='base'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     c.record_request_sql();
     let mut log = test_share_request_log_entry("different-0", SHARE, T / 1000);
     log.actual_model.clear();
@@ -236,8 +243,8 @@ fn answered_queries_are_indexed_and_check_the_accepted_revision() {
            rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,debit_journal_id,status,applied_ms,created_ms,updated_ms)
          SELECT 'resumed',subscription_id,buyer_user_id,provider_user_id,period_seq+1,kind,daily_usd,
            rate_milli,first_day,days,amount_units,commission_bps,commission_version,'resumed',debit_journal_id,status,applied_ms,created_ms,updated_ms
-         FROM share_daily_lots WHERE kind='base'",
-        [],
+         FROM share_daily_lots WHERE id=?1",
+        params![lot],
     )
     .unwrap();
     assert_eq!(count(&c), Some(5));
