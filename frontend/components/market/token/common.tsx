@@ -114,6 +114,7 @@ export type Product = {
   revision?: number;
 };
 export type Supply = {
+  rentedClient?: { name: string; endingAt?: number | null };
   searchReason?: "client_upgrade_required" | "unsupported" | "no_price" | null;
   requests7d?: number;
   speed?: { firstMsP50: number; sourceFirstMsP50?: number };

@@ -1,12 +1,15 @@
 import { onlineRequest, type OnlineSellerItem, type SellerRentalRecord } from "./online-client-market";
 
+type ClientLink = { id: string; name: string; url: string };
+
 /** Whether the signed-in user sells on the Client market. The server decides
  * `canSell`: owning an active Client, or still having listings, rentals or
  * past rentals to look back on. */
 export type ClientSellerSummary = {
   ownedClients: number;
   onlineClients: number;
-  clients: { id: string; name: string; url: string }[];
+  clients: ClientLink[];
+  rentedClients?: ClientLink[];
   pendingClients: { name: string; url: string; createdAt: number }[];
   shareCount: number;
   hasTokenListings: boolean;
@@ -17,12 +20,15 @@ export type ClientSellerSummary = {
 };
 
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const validLink = (c: ClientLink) => c && [c.id, c.name, c.url].every((s) => typeof s === "string" && s.trim());
 
 export function parseClientSellerSummary(value: unknown): ClientSellerSummary {
   const v = value as ClientSellerSummary | null;
   if (!v || ![v.ownedClients, v.onlineClients, v.shareCount, v.listed, v.rented, v.history].every(count)
     || v.onlineClients > v.ownedClients || !Array.isArray(v.clients) || v.clients.length > v.onlineClients
-    || !v.clients.every((c) => c && [c.id, c.name, c.url].every((s) => typeof s === "string" && s.trim()))
+    || !v.clients.every(validLink)
+    || (v.rentedClients !== undefined && (!Array.isArray(v.rentedClients) || v.rentedClients.length > 3
+      || !v.rentedClients.every((c) => validLink(c) && /^https?:\/\//i.test(c.url))))
     || !Array.isArray(v.pendingClients) || v.pendingClients.length > 3
     || !v.pendingClients.every((c) => c && typeof c.name === "string" && c.name.trim()
       && typeof c.url === "string" && /^https?:\/\//i.test(c.url) && count(c.createdAt) && Number.isFinite(new Date(c.createdAt).getTime()))

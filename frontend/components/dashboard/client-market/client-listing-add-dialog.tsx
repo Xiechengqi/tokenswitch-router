@@ -6,6 +6,7 @@ import { ArrowUpRight, Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { CompactSelect } from "@/components/common/compact-select";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { useWords } from "@/components/market/token/common";
 import { ClientAiReachStatus } from "./client-ai-reach";
 import { ApiError, getDashboard } from "@/lib/api";
 import {
@@ -125,6 +126,7 @@ export function ClientListingAddDialog({
   sharedPaidAccess?: boolean;
 }) {
   const { t } = useLocaleText();
+  const w = useWords();
   const { session } = useAuth();
   const owner = session?.user?.email?.trim().toLowerCase();
   const formId = React.useId();
@@ -532,6 +534,9 @@ export function ClientListingAddDialog({
                     {!paidOnly && (
                       <div className="grid gap-1">
                         <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.listing.notice")}</p>
+                        <p className="text-xs leading-5 text-slate-600">
+                          {w("租客可以用自己的账号在 Token 市场卖额度。", "Tenants may sell their own account's quota on the Token Market.")}
+                        </p>
                         {paid && <p className="text-xs leading-5 text-muted-foreground">{t("clientMarket.change.rule")}</p>}
                         {selected?.installation.sharesOnSale && !selected.installation.shareBuyers ? (
                           <p className="text-xs leading-5 text-muted-foreground">

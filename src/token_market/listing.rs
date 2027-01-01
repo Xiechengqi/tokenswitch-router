@@ -203,7 +203,8 @@ pub(crate) fn stage(
 ) -> Result<(Vec<MarketTarget>, Option<bool>)> {
     let market = &**store.market_email;
     let ts = now();
-    crate::market_finance_auth::require_live_session_tx(c, ctx.user, &time(ts)?)?;
+    // Quota-only edits can preserve the scope without evaluating any offer.
+    let items = [schedule::owned(c, ctx.user, share, ts)?];
     if ctx.selected.is_empty() != ctx.preserve || ctx.selected.len() > 400 {
         return Err(invalid("select one or more published market offers"));
     }
@@ -216,8 +217,7 @@ pub(crate) fn stage(
     )? {
         return Err(changed());
     }
-    let items = crate::store::select_shares(c, Some(&ctx.user.email), None, Some(share))?;
-    let (i, s) = items.first().ok_or_else(changed)?;
+    let (i, s) = &items[0];
     let products = supply::products(c)?;
     let mut seen = BTreeSet::new();
     // A quota-only edit reuses the full confirmed scope, including

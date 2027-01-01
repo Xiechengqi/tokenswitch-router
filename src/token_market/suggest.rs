@@ -19,7 +19,7 @@ pub(super) async fn list(State(s): State<crate::ServerState>, h: HeaderMap) -> R
         [],
         |r| r.get(0),
     )?;
-    let items = crate::store::matching_shares(&c, None, None)?;
+    let items = supply::workspace_shares(&c, None, None)?;
     drop(c);
     Ok(Json(collect(&s.store, &items, &routes, revision, now())))
 }

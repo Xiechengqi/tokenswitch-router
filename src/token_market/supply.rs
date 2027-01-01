@@ -397,6 +397,40 @@ pub(super) fn listing_key(install: &str, s: &ShareDescriptor) -> String {
     json!([s.share_id, install, s.owner_email, s.capacity_pool_id]).to_string()
 }
 
+/// The signed Client inventory and admin suggestions only describe the live
+/// workspace. The seller page keeps frozen Shares to explain their status.
+pub(super) fn workspace_shares(
+    c: &Connection,
+    owner: Option<&str>,
+    installation: Option<&str>,
+) -> Result<Vec<(String, ShareDescriptor)>> {
+    let mut items = Vec::new();
+    for (id, s) in store::matching_shares(c, owner, None)? {
+        if installation.is_none_or(|i| i == id)
+            && crate::online_client_market::allow_traffic(c, &id, &s.share_id)?
+        {
+            items.push((id, s));
+        }
+    }
+    Ok(items)
+}
+
+pub(super) fn rental_blocked(c: &Connection, install: &str, s: &ShareDescriptor) -> Result<bool> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT NOT ({})
+             OR EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=(?1->>0) AND status='active' AND deleted_at IS NULL)
+             OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=(?1->>0) AND status NOT IN ('released','grant_failed'))",
+            crate::online_client_market::share_workspace_sql("(?1->>1)", "(?1->>0)")
+        )
+    });
+    Ok(c.batch_scalar::<bool>(
+        crate::db::By::Listing,
+        &SQL,
+        params![listing_key(install, s)],
+    )? || crate::share_daily::whole::occupies(c, &s.share_id)?)
+}
+
 pub(super) fn prepare(c: &Connection, items: &[(String, ShareDescriptor)]) -> Result<()> {
     use crate::db::By;
     if !c.is_page() {
@@ -873,6 +907,9 @@ pub(super) fn evaluate(
             if syncing {
                 return Ok("syncing");
             }
+            if rental_blocked(c, installation, s)? {
+                return Ok("rental");
+            }
             if !policy_match {
                 return Ok("model_mismatch");
             }
@@ -951,12 +988,6 @@ pub(super) fn evaluate(
                 }
                 return Ok(block.reason());
             }
-            if c.batch_scalar::<bool>(crate::db::By::Listing,
-              "SELECT EXISTS(SELECT 1 FROM share_market_listings WHERE share_id=(?1->>0) AND status='active' AND deleted_at IS NULL)
-              OR EXISTS(SELECT 1 FROM share_market_subscriptions WHERE share_id=(?1->>0) AND status NOT IN ('released','grant_failed'))
-              OR EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=(?1->>1) AND released_at IS NULL)",
-              params![listing_key(installation,s)])?
-                || crate::share_daily::whole::occupies(c,id)?{return Ok("rental")}
             let offline = !network.routes.contains_key(&s.subdomain);
             // Only admission can consider a returning Share. Apply the ordinary
             // grant, catalog and schedule checks before letting a buyer wait.

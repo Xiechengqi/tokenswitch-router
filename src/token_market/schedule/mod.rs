@@ -285,8 +285,8 @@ pub(super) fn owned(
     if item.1.contract_version < 16 || item.1.capacity_pool_id.is_empty() {
         return Err(invalid("TOKEN_MARKET_UPGRADE_REQUIRED"));
     }
-    if c.query_row("SELECT EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?1 AND released_at IS NULL)",params![item.0],|r|r.get::<_,bool>(0))? {
-        return Err(AppError::Forbidden("leased Client".into()))
+    if !crate::online_client_market::allow_traffic(c, &item.0, id)? {
+        return Err(AppError::Forbidden("leased Client".into()));
     }
     Ok(item)
 }

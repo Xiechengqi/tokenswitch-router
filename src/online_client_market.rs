@@ -41,7 +41,8 @@ mod seller;
 mod shares;
 mod upgrades;
 pub(crate) use shares::{
-    allow_traffic, bind_share, check_nonce, check_share_id, namespace, share_owner,
+    allow_traffic, bind_share, check_nonce, check_share_id, namespace, rented_shares, share_owner,
+    share_workspace_sql,
 };
 
 trait Database<T> {
@@ -2458,7 +2459,12 @@ fn buyer_leases(
           (r.state IN ('starting','active') AND r.cutoff_at IS NULL AND r.released_at IS NULL)
           OR coalesce(r.cutoff_at,r.released_at)>=?5) THEN r.seller_id END,
         (SELECT t.reason FROM client_market_terminations t WHERE t.installation_id=r.id AND t.reason IN ('idle','unused')),r.idle_days,
-        r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL AND l.probe_error IS 'console_unreachable'
+        r.state='active' AND r.cutoff_at IS NULL AND r.released_at IS NULL AND l.probe_error IS 'console_unreachable',
+        (SELECT json_group_array(b.share_id) FROM online_client_share_bindings b
+          JOIN token_market_listings t ON t.share_id=b.share_id AND t.installation=r.installation_id
+          WHERE b.lease_id=r.id AND r.state='active' AND r.cutoff_at IS NULL
+            AND t.seller=r.buyer_id AND t.applied_ms IS NOT NULL AND t.retired_ms IS NULL
+            AND (t.expires_ms IS NULL OR t.expires_ms>unixepoch()*1000))
         FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
         JOIN online_client_listings l ON l.installation_id=r.installation_id LEFT JOIN installations i ON i.id=r.installation_id
         LEFT JOIN client_rental_onboarding called ON called.lease_id=r.id AND called.event='called'
@@ -2501,6 +2507,7 @@ fn buyer_leases(
                 "egressDiffers": r.get::<_, bool>(28)?,
                 "canOpen": r.get::<_,bool>(35)?,
                 "shareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(36)?).unwrap_or_default(),
+                "tokenShareIds": serde_json::from_str::<Vec<String>>(&r.get::<_,String>(48)?).unwrap_or_default(),
                 "aiReach": ai_reach::public(&ai_reach::stored(r.get(37)?), stamp()),
                 "endingAt": r.get::<_,Option<i64>>(38)?,
                 "activationDeadline": r.get::<_, i64>(13)? + 600,

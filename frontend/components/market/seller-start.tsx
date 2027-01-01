@@ -6,14 +6,18 @@ import { Alert, Button } from "@heroui/react";
 import { ExternalLink } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useClientConsole } from "@/components/dashboard/client-console";
+import { CLIENT_MARKET_POLL_MS } from "@/components/dashboard/client-market/host-utils";
+import { useOpenMarkets } from "@/components/dashboard/client-market/rental-account";
 import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import { getClientSellerSummary, type ClientSellerSummary } from "@/lib/client-seller-summary";
 import { DASHBOARD_CLIENTS_PATH } from "@/lib/dashboard-nav";
+import { getOnlineListings } from "@/lib/online-client-market";
 import { formatDateTime, formatRelativeTime } from "@/lib/utils";
+import { bindVisibleInterval } from "@/lib/visible-interval";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
-import { sellerStartState, type SellerActivity, type SellerMarket } from "./seller-start-state";
+import { sellerRentalHint, sellerRentalStock, sellerStartState, type SellerActivity, type SellerMarket } from "./seller-start-state";
 import { SellBalanceLink, SellerSteps } from "./seller-steps";
 import { CopyValue, useWords } from "./token/common";
 
@@ -30,7 +34,9 @@ export function useSellerStart(market: SellerMarket, options: Options) {
   const { t } = useLocaleText();
   const w = useWords();
   const { enabled, version, refreshShares, hasShares } = options;
-  const [summary, setSummary] = React.useState<ClientSellerSummary>();
+  const viewer = session?.authenticated ? session.user?.id : undefined;
+  const [loaded, setSummary] = React.useState<{ viewer?: string; summary: ClientSellerSummary }>();
+  const summary = loaded?.viewer === viewer ? loaded?.summary : undefined;
   const [failed, setFailed] = React.useState(false);
   const { start, hasSales } = sellerStartState(market, session, summary, options);
   const read = enabled && !!session?.authenticated && !hasSales &&
@@ -46,7 +52,7 @@ export function useSellerStart(market: SellerMarket, options: Options) {
       try {
         const next = await getClientSellerSummary(controller.signal);
         if (controller.signal.aborted) return;
-        setSummary(next);
+        setSummary({ viewer, summary: next });
         setFailed(false);
         // A new Share may arrive between the market's much slower inventory polls.
         if (next.shareCount && !hasShares) refreshShares?.();
@@ -66,7 +72,7 @@ export function useSellerStart(market: SellerMarket, options: Options) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [read, version, hasShares, refreshShares]);
+  }, [read, viewer, version, hasShares, refreshShares]);
 
   const guide = !enabled ? null : start ? (
     <SellerStart start={start} onList={options.onList} commissionBps={options.commissionBps} />
@@ -78,6 +84,30 @@ export function useSellerStart(market: SellerMarket, options: Options) {
 }
 
 type Start = NonNullable<ReturnType<typeof sellerStartState>["start"]>;
+
+function RentalHint({ market }: { market: SellerMarket }) {
+  const w = useWords();
+  const { token } = useOpenMarkets(market === "share");
+  const [stock, setStock] = React.useState<ReturnType<typeof sellerRentalStock> | null>();
+  React.useEffect(() => {
+    if (market !== "token") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stop = bindVisibleInterval(() => {
+      void getOnlineListings(signal).then(({ listings }) => {
+        if (!signal.aborted) setStock(sellerRentalStock(listings));
+      }).catch(() => { if (!signal.aborted) setStock(null); });
+    }, CLIENT_MARKET_POLL_MS);
+    return () => { controller.abort(); stop(); };
+  }, [market]);
+  if (market === "token" && stock === undefined) return null;
+  const hint = sellerRentalHint(market, w, token, stock ?? undefined);
+  return hint && <p className="text-sm leading-5">
+    <Link className="rounded text-sky-800 underline underline-offset-2 hover:text-sky-950 focus-visible:outline-offset-[-2px]" href={hint.href}>
+      {hint.text}
+    </Link>
+  </p>;
+}
 
 function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: () => void; commissionBps?: number }) {
   const { market, steps, current, command, offline, clients, pendingClients } = start;
@@ -113,9 +143,9 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
     );
     if (steps[current] === "share") return (
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {clients.slice(0, 3).map(({ id, name, url }) => (
+        {clients.slice(0, 3).map(({ id, name, url, tenant }) => (
           <Button key={id} size="sm" variant="primary" className="h-9 max-w-full"
-            onPress={() => openConsole({ clientId: id, kind: "console", title: name, url: clientTunnelDisplayUrl(url) })}>
+            onPress={() => openConsole({ clientId: id, kind: "console", title: name, tenant, url: tenant ? url : clientTunnelDisplayUrl(url) })}>
             <ExternalLink aria-hidden className="size-4 shrink-0" />
             {w("打开 Client", "Open Client")} <span className="truncate">{name}</span>
           </Button>
@@ -169,11 +199,14 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
         )}
       </>
     );
-    return install || (
-      <Button size="sm" variant="primary" className="h-9 justify-self-start" onPress={() => window.dispatchEvent(new Event("router-open-login"))}>
-        {w("登录后开始", "Sign in to start")}
-      </Button>
-    );
+    return <>
+      {install || (
+        <Button size="sm" variant="primary" className="h-9 justify-self-start" onPress={() => window.dispatchEvent(new Event("router-open-login"))}>
+          {w("登录后开始", "Sign in to start")}
+        </Button>
+      )}
+      {start.showRentalHint && <RentalHint market={market} />}
+    </>;
   }
 
   return (

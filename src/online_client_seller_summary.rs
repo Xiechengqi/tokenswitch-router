@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::ServerState;
 use crate::db::{Connection, params};
 use crate::error::AppError;
+use crate::store::client_web_sessions::WORKSPACE_ACCESS;
 
 pub fn router() -> Router<ServerState> {
     Router::new()
@@ -80,6 +81,33 @@ fn summary_tx(
             }
         }
     }
+    // A tenant opens the lease, never the physical installation's console.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT r.installation_id,r.id,coalesce(r.host_label,r.alias)
+           FROM online_client_leases r JOIN online_client_listings l USING(installation_id)
+           JOIN installations i ON i.id=r.installation_id
+           JOIN public_hosts p ON p.label=r.alias AND p.subject_id=r.id
+          WHERE r.buyer_id=?1 AND r.tenant_email=?2 COLLATE NOCASE AND {WORKSPACE_ACCESS}
+            AND i.lifecycle='active' AND l.probe_error IS NOT 'console_unreachable'
+          ORDER BY r.created_at DESC,r.id"
+    ))?;
+    let mut rented_clients = Vec::new();
+    let rows = stmt.query_map(params![user_id, email], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (installation, id, name) = row?;
+        if online.contains(&installation) {
+            rented_clients.push(json!({"id":id, "name":name, "url":tunnel_url(&name)}));
+            if rented_clients.len() == 3 {
+                break;
+            }
+        }
+    }
     // A claim is only a sign-in hint. Never grant console access or count it as ownership.
     let mut stmt = conn.prepare(
         "SELECT c.installation_id,t.subdomain,unixepoch(c.created_at)*1000
@@ -127,6 +155,7 @@ fn summary_tx(
         "ownedClients": owned,
         "onlineClients": connected,
         "clients": clients,
+        "rentedClients": rented_clients,
         "pendingClients": pending,
         "shareCount": shares,
         "hasTokenListings": has_token_listings,
@@ -259,6 +288,51 @@ mod tests {
         assert_eq!(after["ownedClients"], 1);
         assert_eq!(after["onlineClients"], 1);
         assert_eq!(after["clients"][0]["id"], "mine");
+    }
+
+    #[test]
+    fn rented_clients_only_expose_open_online_workspaces_of_this_buyer() {
+        let c = db();
+        let ids = ["mine", "fenced", "offline", "other", "expired"];
+        for id in ids {
+            install(&c, id, "owner@example.test");
+            c.execute("INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,updated_at)
+                VALUES(?1,'host','owner@example.test','listed',1,1,0,unixepoch())", params![id]).unwrap();
+            let lease = format!("rent-{id}");
+            crate::test_support::online_lease(
+                &c,
+                &lease,
+                id,
+                "host",
+                if id == "other" { "other" } else { "user" },
+                &chrono::Utc::now().to_rfc3339(),
+            );
+            crate::public_hosts::claim(
+                &c,
+                crate::public_hosts::NewPublicHost {
+                    label: &lease,
+                    route_id: &format!("lease:{lease}"),
+                    subject_id: &lease,
+                    installation_id: Some(id),
+                    target_lane_id: &format!("client:{id}"),
+                    kind: crate::namespace::PublicHostKind::Client,
+                },
+            )
+            .unwrap();
+        }
+        c.execute_batch("UPDATE online_client_leases SET tenant_email='seller@example.test' WHERE buyer_id='user';
+            UPDATE online_client_leases SET cutoff_at=unixepoch(),state='ending' WHERE installation_id='fenced';
+            UPDATE online_client_leases SET grant_until=unixepoch() WHERE installation_id='expired'").unwrap();
+        let summary = read(&c, &["mine", "other", "fenced", "expired"]);
+        assert_eq!(
+            summary["rentedClients"],
+            json!([{"id":"rent-mine","name":"rent-mine","url":"https://rent-mine.example.test"}])
+        );
+        assert_eq!(summary["ownedClients"], 0);
+        assert_eq!(summary["canSell"], false);
+        assert_eq!(summary["clients"], json!([]));
+        c.execute("UPDATE online_client_leases SET cutoff_at=NULL,state='active',grant_until=unixepoch()+100",[]).unwrap();
+        assert_eq!(read(&c, &ids)["rentedClients"].as_array().unwrap().len(), 3);
     }
 
     #[test]

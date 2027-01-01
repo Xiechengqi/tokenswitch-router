@@ -23,6 +23,15 @@ test("seller summary accepts only whole counts and an explicit verdict", () => {
   assert.throws(() => parseClientSellerSummary(null));
 });
 
+test("tenant consoles are optional on older Routers and independent of owned counts", () => {
+  const rental = { id: "lease", name: "rent-one", url: "https://rent-one.example.test" };
+  const none = { ...summary, ownedClients: 0, onlineClients: 0, clients: [], canSell: false };
+  assert.equal(parseClientSellerSummary(none).rentedClients, undefined);
+  assert.deepEqual(parseClientSellerSummary({ ...none, rentedClients: [rental] }).rentedClients, [rental]);
+  for (const rentedClients of [null, Array(4).fill(rental), [{ ...rental, id: "" }], [{ ...rental, url: "invalid" }]])
+    assert.throws(() => parseClientSellerSummary({ ...none, rentedClients }));
+});
+
 test("selling accepts a direct link for everyone and only management falls back to the catalog", () => {
   const online = readFileSync(new URL("../components/dashboard/client-market/online-market.tsx", import.meta.url), "utf8");
   assert.match(online, /const view = requested === "manage" && !canAudit \? "catalog" : requested/);

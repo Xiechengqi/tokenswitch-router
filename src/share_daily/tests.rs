@@ -2303,6 +2303,34 @@ fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
 }
 
 #[test]
+fn a_tenants_bound_share_cannot_sell_prepaid_daily_or_whole_quota() {
+    let (c, _) = market();
+    client_lease(&c, "active");
+    c.execute(
+        "UPDATE online_client_leases SET grant_until=unixepoch()+3600",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO online_client_share_bindings VALUES(?1,'client-lease')",
+        params![SHARE],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE shares SET owner_email='renter@example.test' WHERE share_id=?1",
+        params![SHARE],
+    )
+    .unwrap();
+    assert!(crate::online_client_market::allow_traffic(&c, "client-a", SHARE).unwrap());
+    for whole in [false, true] {
+        assert_eq!(
+            offers::obstacle(&c, SHARE, "client-a", None, whole).unwrap(),
+            Some("client_lease")
+        );
+    }
+}
+
+#[test]
 fn a_starting_client_lease_refuses_daily_purchase_trial_and_group_binding() {
     let (c, offer) = market();
     user(&c, "renter", T);

@@ -31,6 +31,14 @@ export function supplyGroups(feed?: ScheduleFeed & { items: Supply[] }) {
 export const isListed = (list: Supply[]) =>
   list.some((x) => x.stopped || x.authorized || x.reason === "syncing" || x.reason === "schedule_unconfirmed");
 
+export function rentedClientText(w: Words, client: NonNullable<Supply["rentedClient"]>) {
+  const label = w("租用的 Client", "Rented Client");
+  if (!client.endingAt) return label;
+  const end = new Date(client.endingAt * 1000);
+  const date = [end.getMonth() + 1, end.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+  return label + w(" 到 ", " until ") + date;
+}
+
 export function listingParallel(s: Supply) {
   if (s.policy) return String(s.policy.parallelLimit ?? "");
   const limit = s.shareParallelLimit ?? 0;
@@ -225,7 +233,7 @@ export function listingHint(w: Words, s: Supply, list: Supply[], fix: string | u
       `最近 ${days} 天有 ${count}，${taken} 次由价格更低的「${source}」（${price}）接走。`,
       `Of ${count} in ${period(days)}, ${source} handled ${taken} at a lower price (${price}).`,
     );
-    if (s.schedule?.dailyListed) return { text };
+    if (s.rentedClient || s.schedule?.dailyListed) return { text };
     return {
       text: text + w("价格由站长统一定，想自己定价可去 ", " The site owner sets prices. To set your own daily rate, list on the "),
       link: { label: w("Share 市场", "Share Market"), href: "/share-market/?view=selling" },
@@ -310,10 +318,13 @@ export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.ca
     },
     identity_conflict: { tone: "danger", label: w("上游账号重复", "Duplicate account") },
     upgrade_required: { tone: "warn", label: w("请升级 Client", "Upgrade Client") },
-    rental: {
+    rental: s?.rentedClient ? {
+      tone: "idle",
+      label: w("租用的 Client 暂不可用", "Rented Client unavailable"),
+    } : {
       tone: "idle",
       label: w("出租中", "Rented"),
-      fix: w("整租、车位或 Client 租约结束并下架后可接单。", "Available after the rental ends and its listing closes."),
+      fix: w("Client 租约结束后可恢复接单。整租或车位需等租约结束并下架。", "Orders can resume when the Client rental ends. Whole Share and seat rentals must also be unlisted."),
     },
     free_share: {
       tone: "idle",

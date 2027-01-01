@@ -793,7 +793,8 @@ async fn market_sales(
         let c = state.store.conn.lock().await;
         let installation =
             crate::store::signed_installation(&c, &query, "get_installation_market_sales")?;
-        crate::store::verified_installation_owner_email(&installation)?
+        let owner = crate::store::verified_installation_owner_email(&installation)?;
+        crate::online_client_market::share_owner(&c, &query.installation_id, &owner)?
     };
     let id = &query.installation_id;
     let mut tokens = crate::token_market::control::installation_sales(&state, id, &owner).await?;

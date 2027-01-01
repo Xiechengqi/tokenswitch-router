@@ -69,6 +69,182 @@ async fn listed_shares(ids: &[&str]) -> (crate::ServerState, Product) {
 }
 
 #[tokio::test]
+async fn token_supply_follows_the_live_workspace_even_with_the_same_route_snapshot() {
+    use crate::market_finance_auth::test_session;
+    let ids = ["tenant-share", "owner-share"];
+    let (state, product) = listed_shares(&ids).await;
+    let store = &state.store;
+    let c = store.conn.lock().await;
+    let mut tenant = test_session(&c, "s");
+    tenant.email = SELLER.into();
+    let owner = test_session(&c, "owner");
+    crate::market_provider_identity::ensure_market_provider_identity_tx(
+        &c,
+        Some("owner"),
+        &owner.email,
+        &time(T).unwrap(),
+    )
+    .unwrap();
+    c.execute_batch("UPDATE shares SET owner_email='owner@example.test' WHERE share_id='owner-share';
+        UPDATE token_market_listings SET owner='owner@example.test',seller='owner' WHERE share_id='owner-share';
+        INSERT INTO online_client_listings(installation_id,seller_id,owner_email,state,revision,sequence,cycle_price_minor,updated_at)
+        VALUES('sample','owner','owner@example.test','listed',1,1,0,unixepoch())").unwrap();
+    let rent = |lease, buyer| {
+        crate::test_support::online_lease(
+            &c,
+            lease,
+            "sample",
+            "owner",
+            buyer,
+            &Utc::now().to_rfc3339(),
+        )
+    };
+    rent("first", "s");
+    c.execute(
+        "UPDATE online_client_leases SET tenant_email=?1",
+        params![SELLER],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO online_client_share_bindings VALUES('tenant-share','first')",
+        [],
+    )
+    .unwrap();
+    let snapshot = || {
+        let mut network = Snapshot::default();
+        for id in ids {
+            network.routes.insert(id.into(), None);
+            network.health.borrow_mut().insert(id.into(), Health::Good);
+        }
+        network
+    };
+    let network = snapshot();
+    let items = store::matching_shares(&c, None, Some(&store.market_email)).unwrap();
+    let read = |view| evaluate(&c, store, &network, &items, &product, T, view).unwrap();
+    let offered = || {
+        read(View::Dispatch)
+            .offers
+            .into_iter()
+            .map(|o| o.share)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offered(), ["tenant-share"]);
+    let rows = read(View::Manage).rows;
+    let row = |id: &str| rows.iter().find(|r| r["shareId"] == id).unwrap();
+    assert_eq!(row("owner-share")["reason"], "rental");
+    assert_eq!(row("tenant-share")["eligible"], true);
+    assert!(schedule::owned(&c, &owner, "owner-share", T).is_err());
+    assert!(schedule::owned(&c, &owner, "tenant-share", T).is_err());
+    assert!(schedule::owned(&c, &tenant, "owner-share", T).is_err());
+    let market = store.market_email.as_str();
+    assert!(authority::stop(&c, "tenant-share", &owner.email, market, 1, "host-stop").is_err());
+    assert!(authority::stop(&c, "owner-share", SELLER, market, 1, "tenant-stop").is_err());
+    assert!(
+        workspace_shares(&c, Some(&owner.email), Some("sample"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        workspace_shares(&c, Some(SELLER), Some("sample")).unwrap()[0]
+            .1
+            .share_id,
+        "tenant-share"
+    );
+    let selection = listing::Selection {
+        api: Api::Responses,
+        model: MODEL.into(),
+        supplier: "codex".into(),
+        quote: row("tenant-share")["quote"].as_str().unwrap().into(),
+        follow: false,
+    };
+    let list = listing::Intent::new(
+        &tenant,
+        snapshot(),
+        vec![selection],
+        false,
+        None,
+        None,
+        1,
+        None,
+    )
+    .unwrap();
+    listing::stage(&c, store, "tenant-share", "list", &list).unwrap();
+    // Even an edit preserving the entire scope must recheck workspace access.
+    let intent = listing::Intent::new(
+        &tenant,
+        Snapshot::default(),
+        vec![],
+        true,
+        None,
+        None,
+        1,
+        None,
+    )
+    .unwrap();
+    listing::stage(&c, store, "tenant-share", "renew", &intent).unwrap();
+    assert_eq!(
+        crate::online_client_market::rented_shares(&c, "s").unwrap()["tenant-share"]["endingAt"],
+        Value::Null
+    );
+    assert!(
+        crate::online_client_market::rented_shares(&c, "owner")
+            .unwrap()
+            .is_empty()
+    );
+    c.execute("UPDATE online_client_quotes SET free_days=1", [])
+        .unwrap();
+    assert!(
+        crate::online_client_market::rented_shares(&c, "s").unwrap()["tenant-share"]["endingAt"]
+            .is_i64()
+    );
+
+    let terms = best_quote(quotes(&c, store, &product, T).unwrap(), None).unwrap();
+    let attempt = start(&c, &terms, &read(View::Dispatch).offers, T).unwrap();
+    assert_eq!(attempt.offer.seller, "s");
+    c.execute(
+        "UPDATE online_client_leases SET grant_until=unixepoch()",
+        [],
+    )
+    .unwrap();
+    assert!(offered().is_empty());
+    c.execute("UPDATE online_client_leases SET grant_until=unixepoch()+3600,state='ending',cutoff_at=unixepoch()", []).unwrap();
+    assert!(offered().is_empty());
+    assert!(listing::stage(&c, store, "tenant-share", "late", &intent).is_err());
+    // A request sent before cutoff can still settle. Replaying its receipt
+    // cannot debit the buyer twice.
+    let balance = || {
+        crate::market_wallet::wallet_snapshot_tx(&c, "b")
+            .unwrap()
+            .posted_units
+    };
+    let before = balance();
+    let usage = crate::share_value_pricing::ValueTokens {
+        output: 1000,
+        ..Default::default()
+    };
+    let charge = terms.units(&usage, 0).unwrap().0;
+    assert!(charge > 0);
+    for _ in 0..2 {
+        atomic(&c, |c| {
+            billing::settle_tx(c, &attempt.order, billing::Outcome::Complete(usage), T + 1)
+        })
+        .unwrap();
+        assert_eq!(balance(), before - charge);
+    }
+    c.execute(
+        "UPDATE online_client_leases SET state='released',released_at=unixepoch()",
+        [],
+    )
+    .unwrap();
+    assert_eq!(offered(), ["owner-share"]);
+    schedule::owned(&c, &owner, "owner-share", T).unwrap();
+    // Even a stale Share descriptor and binding cannot supply the next lease.
+    rent("second", "next");
+    assert!(offered().is_empty());
+    assert!(schedule::owned(&c, &tenant, "tenant-share", T).is_err());
+}
+
+#[tokio::test]
 async fn slow_model_health_checks_keep_the_listing_available_until_a_failure_or_expiry() {
     use crate::store::tests::{
         model_health_slot_result, model_probe_epoch_input, test_provider_model_probe,

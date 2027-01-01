@@ -455,12 +455,19 @@ fn seller_rows(
             .is_some_and(|(_, step)| step != "removed" || active.is_some());
         let source = network.source(c, installation, s, email)?;
         if active.is_some() || stopped || !s.free_access {
+            let reason = if stopped {
+                "stopped"
+            } else if supply::rental_blocked(c, installation, s)? {
+                "rental"
+            } else {
+                admission::issue(s, email, ts).unwrap_or_else(|| source.mismatch(s, &products, ts))
+            };
             rows.push(json!({"shareId":s.share_id,"name":s.share_name,"subdomain":s.subdomain,"authorized":active.is_some(),
                 "stopped":stopped,"controlRevision":stop.as_ref().map(|s|s.0),
                 "syncState":stop.as_ref().map(|s|if s.1=="removed" && active.is_some(){"changed"}else{s.1.as_str()}),
                 "defaultExpiresAt":supply::date(&s.expires_at).unwrap_or(i64::MAX).min(ts+86_400_000),
                 "verification":source.badge(ts),
-                "reason":if stopped{"stopped"}else{admission::issue(s,email,ts).unwrap_or_else(||source.mismatch(s,&products,ts))},"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
+                "reason":reason,"needsConsent":active.is_some_and(|g|g.role=="token_market_paused"),
                 "policy":active.map(|g|&g.policy),"configRevision":s.config_revision,"grantRevision":grant.map_or(0,|g|g.revision)}));
         }
     }
@@ -547,8 +554,7 @@ pub(crate) async fn installation_sales(
 ) -> Result<BTreeMap<String, Value>> {
     let network = Snapshot::new(state).await;
     let c = state.store.conn.lock().await;
-    let mut items = crate::store::matching_shares(&c, Some(owner), None)?;
-    items.retain(|(id, _)| id == installation);
+    let items = supply::workspace_shares(&c, Some(owner), Some(installation))?;
     let rows = seller_rows(&c, state, &network, &items, owner, now())?;
     let open = network.open(&c, &state.store)?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -590,6 +596,7 @@ fn supply_page(
     let items = crate::store::matching_shares(c, Some(&user.email), None)?;
     supply::prepare(c, &items)?;
     let mut rows = seller_rows(c, state, &network, &items, &user.email, ts)?;
+    let rentals = crate::online_client_market::rented_shares(c, &user.user_id)?;
     let history = offer_changes::History::recent(c, ts)?;
     let given = trial::given(c, &user.user_id, ts, None)?.0.to_string();
     let mut schedules = serde_json::Map::new();
@@ -681,6 +688,9 @@ fn supply_page(
                 row["speed"] = own.clone();
             }
             row["shareParallelLimit"] = json!(s.parallel_limit);
+            if let Some(client) = rentals.get(&s.share_id) {
+                row["rentedClient"] = client.clone();
+            }
             row["busyToday"] = json!(busy.get(&s.share_id).copied().unwrap_or_default());
             let fixed = source_requests::fixed_models(s);
             if !fixed.is_empty() {
