@@ -3,6 +3,7 @@ use crate::models::UserModelRouteInput;
 
 mod account;
 mod agent_layers;
+mod answer_models;
 mod answers;
 mod base_paths;
 mod codex_catalog;
@@ -634,6 +635,7 @@ async fn model_route_queue_tries_deferred_probes_before_failing() {
     let mut statuses = [StatusCode::OK; 6];
     statuses[0] = StatusCode::BAD_GATEWAY;
     let f = QueueFixture::new([true; 6], statuses).await;
+    f.fix_answer_models().await;
     for index in 0..6 {
         f.open(index);
     }
@@ -661,6 +663,19 @@ async fn model_route_queue_tries_deferred_probes_before_failing() {
     assert!(outcome.success);
     assert_eq!(outcome.target_share_id.as_deref(), Some("queue-2"));
     assert_eq!(f.counts(), vec![1, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        outcome.attempts[0].answer_model.as_deref(),
+        Some("codex-queue-0")
+    );
+    assert!(
+        outcome.attempts[1..5]
+            .iter()
+            .all(|a| a.answer_model.is_none())
+    );
+    assert_eq!(
+        outcome.attempts[5].answer_model.as_deref(),
+        Some("codex-queue-2")
+    );
     // One entry per target in execution order; the retried deferral moved last.
     assert_eq!(
         outcome
@@ -1560,6 +1575,7 @@ async fn model_route_diagnostic_preparation_failures_do_not_consume_admission() 
 #[tokio::test]
 async fn model_route_local_acl_rejections_do_not_count_as_upstream_retries() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.fix_answer_models().await;
     let user = f
         .state
         .store
@@ -1602,6 +1618,11 @@ async fn model_route_local_acl_rejections_do_not_count_as_upstream_retries() {
     )
     .await;
     assert_eq!(execution.response.status(), StatusCode::OK);
+    assert!(execution.attempts[0].answer_model.is_none());
+    assert_eq!(
+        execution.attempts[1].answer_model.as_deref(),
+        Some("codex-queue-1")
+    );
     assert_eq!(f.counts(), vec![0, 1, 0, 0, 0, 0]);
     assert_eq!(f.state.metrics.model_route_failover_total_for_tests(), 0);
 }

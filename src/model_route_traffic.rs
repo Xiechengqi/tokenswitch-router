@@ -737,6 +737,7 @@ pub(crate) mod tests {
             attempts: vec![
                 ModelRouteAttempt {
                     target_share_id: "a".into(),
+                    answer_model: None,
                     position: 0,
                     outcome: "response",
                     reason: None,
@@ -746,6 +747,7 @@ pub(crate) mod tests {
                 },
                 ModelRouteAttempt {
                     target_share_id: "b".into(),
+                    answer_model: None,
                     position: 1,
                     outcome: "response",
                     reason: None,
