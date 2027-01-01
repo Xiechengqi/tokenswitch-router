@@ -1670,7 +1670,7 @@ export function ClientBoard({
           <Drawer.Dialog className={drawerDialogClassName}>
             <Drawer.CloseTrigger />
             <Drawer.Header>
-              <div>
+              <div className="min-w-0 pr-8">
                 <Drawer.Heading className="break-all font-mono text-base">
                   {selectedApi.apiUrl}
                 </Drawer.Heading>

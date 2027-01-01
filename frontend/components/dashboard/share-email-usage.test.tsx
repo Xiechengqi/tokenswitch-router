@@ -1,9 +1,12 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { ShareUsageTrend } from "./drawer-panels";
 import { ProviderCallerRow } from "./provider-usage-installations";
 import { ShareUsageEquivalent, ShareUsageTable, usageRowHitRate, visibleShareEmailUsage } from "./share-email-usage-table";
+import { scrolledAwayFromLatest } from "./use-start-at-latest";
 import { buildClientInstallCommand } from "@/lib/client-install";
 import { interpolate, messages } from "@/lib/i18n-all";
 import { shareDisplayName } from "@/lib/share-display-name";
@@ -110,6 +113,80 @@ test("the Hit column is the cache hit rate and two masked emails can share a val
   assert.match(html, />Hit<\/th>/);
   assert.match(html, />75%<\/td>/);
   assert.match(html, />-<\/td>/);
+});
+
+const usageByEmail: ShareUsageByEmailResponse = {
+  shareId: "share-1", period: "24h", days: 1, totalTokens: 12_600_000,
+  equivalentUsdMicros: "1230000", pricedCoveragePercent: 53.7,
+  rows: [
+    {
+      email: "owner@example.com", role: "owner", inputTokens: 2_000_000, outputTokens: 300_000,
+      cacheReadTokens: 6_000_000, cacheCreationTokens: 100_000, totalTokens: 8_400_000, percent: 66.67,
+      equivalentUsdMicros: "1230000", pricedCoveragePercent: 80.56, daily: [],
+    },
+    {
+      email: "other@example.com", role: "gateway", inputTokens: 0, outputTokens: 4_200_000,
+      cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 4_200_000, percent: 33.33,
+      equivalentUsdMicros: null, pricedCoveragePercent: 0, daily: [],
+    },
+  ],
+};
+
+test("each mobile definition names the same value shown in its table row", () => {
+  const text = (html: string) => html.replace(/<[^>]+>/g, "");
+  for (const locale of ["en", "zh-CN"] as const) {
+    const translate: typeof t = (key, values) => interpolate(messages[locale][key], values);
+    const html = renderToStaticMarkup(<ShareUsageTable usage={usageByEmail} t={translate} locale={locale} />);
+    const items = html.match(/<li\b.*?<\/li>/gs) ?? [];
+    const rows = html.match(/<tr\b[^>]*><td\b.*?<\/tr>/gs) ?? [];
+    assert.equal(items.length, 2);
+    assert.equal(rows.length, items.length);
+    const labels = [
+      translate("dashboard.usageEmail.email"), translate("dashboard.usageEmail.role"),
+      translate("dashboard.usageEmail.total"), translate("dashboard.usageEmail.percent"),
+      translate("dashboard.usageEmail.equivalentUsd"), translate("dashboard.usageEmail.input"),
+      translate("dashboard.usageEmail.output"), translate("dashboard.userLimit.byModel.cacheRead"),
+      translate("dashboard.userLimit.byModel.cacheWrite"), translate("dashboard.usageEmail.hitHint"),
+    ];
+    items.forEach((item, i) => {
+      const pairs = [...item.matchAll(/<dt\b[^>]*>(.*?)<\/dt><dd\b[^>]*>(.*?)<\/dd>/gs)];
+      assert.equal(pairs.length, labels.length);
+      assert.equal(item.match(/<dd\b/g)?.length, pairs.length);
+      pairs.forEach(([, name], j) => assert.ok(text(name).includes(labels[j]), labels[j]));
+      const [email, role, total, percent, usd, ...metrics] = pairs.map(([, , value]) => text(value));
+      const cells = [...rows[i].matchAll(/<td\b[^>]*>(.*?)<\/td>/gs)].map(([, value]) => text(value));
+      assert.deepEqual(cells, [email, role, ...metrics, total + usd, percent]);
+      assert.equal(percent, i ? "33%" : "67%");
+      assert.equal(usd, i ? "—" : "≈ $1.23 · 80.5%");
+      assert.equal(metrics[4], i ? "-" : "75%");
+      if (!i) assert.deepEqual([total, ...metrics.slice(0, 4)], locale === "en"
+        ? ["8.4M", "2M", "300K", "6M", "100K"]
+        : ["840万", "200万", "30万", "600万", "10万"]);
+    });
+  }
+});
+
+test("the expand button sits outside the scrolling trend plot", () => {
+  const html = renderToStaticMarkup(<ShareUsageTrend usage={usageByEmail} t={t} />);
+  assert.match(html, /<button\b[^>]*aria-label="Expand trend"/);
+  assert.doesNotMatch(html.slice(0, html.indexOf("</button>")), /overflow-x-auto/);
+  assert.match(html, /<\/button><div\b[^>]*overflow-x-auto[^>]*><svg\b/);
+});
+
+test("only moving away from the right edge stops following the latest data", () => {
+  const moved = (scrollLeft: number, clientWidth = 324, scrollWidth = 668) =>
+    scrolledAwayFromLatest(344, { scrollLeft, clientWidth, scrollWidth });
+  assert.equal(scrolledAwayFromLatest(null, { scrollLeft: 120, clientWidth: 324, scrollWidth: 668 }), false);
+  assert.equal(moved(344), false);
+  assert.equal(moved(343.5), false);
+  assert.equal(moved(0, 0), false);
+  assert.equal(moved(0, 700), false);
+  assert.equal(moved(344, 290), false);
+  assert.equal(moved(300, 368), false);
+  assert.equal(moved(344, 324, 720), false);
+  assert.equal(moved(276, 324, 600), false);
+  assert.equal(moved(215), true);
+  assert.equal(moved(0), true);
 });
 
 test("the install command carries only the Router origin and the shell-quoted owner", () => {
