@@ -510,13 +510,13 @@ fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Resu
     let sale = c.query_row(
         "SELECT o.seller,o.share_id,
             coalesce((SELECT coalesce(nullif(subdomain,''),CASE WHEN instr(share_name,'@')=0
-                THEN nullif(share_name,'') END) FROM shares WHERE share_id=o.share_id),o.share_id),
+                THEN nullif(share_name,'') END) FROM shares INDEXED BY shares_request_meta WHERE share_id=o.share_id),o.share_id),
             o.model
          FROM token_market_orders o WHERE o.id=?1 AND o.share_id IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
                AND subject=o.seller AND share_id=o.share_id AND model=o.model
                AND start_day=o.started_ms/86400000 AND settlement_day=?2/86400000 AND first_sale_ms IS NOT NULL)
-           AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
+           AND NOT EXISTS(SELECT 1 FROM token_market_daily INDEXED BY token_market_first_sale WHERE audience='seller'
                AND subject=o.seller AND share_id=o.share_id AND first_sale_ms IS NOT NULL)",
         params![id, now],
         |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?)),

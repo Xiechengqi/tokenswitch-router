@@ -295,3 +295,61 @@ async fn crash_recovery_charges_once_with_or_without_a_key_touch() {
         );
     }
 }
+
+#[tokio::test]
+async fn direct_share_query_plans_through_signed_accounting() {
+    let (store, _config) = setup_store("direct-share-plans").await;
+    let key = insert_signed_installation(&store, "inst").await;
+    insert_share(&store, "inst", "s", "direct", "active").await;
+    let hash = new_key(&store).await;
+    {
+        let mut c = store.conn.lock().await;
+        c.execute(
+            "UPDATE shares SET owner_email='buyer@example.org' WHERE share_id='s'",
+            [],
+        )
+        .unwrap();
+        c.record_request_sql();
+    }
+    let actor = store
+        .lookup_key_for_request(&hash, "share:invoke", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(actor.allows("s"));
+    let (allowed, _, _) = store
+        .share_invocation_access_checked(&actor.email, "s", Some("codex"), None, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(allowed);
+    store.ensure_not_blocked("s", &actor.email).await.unwrap();
+    let ms = Utc::now().timestamp_millis();
+    let mut log = test_share_request_log_entry("req_direct", "s", ms / 1000);
+    log.user_email = Some(actor.email);
+    log.export_sequence = 1;
+    log.usage_revision = 1;
+    store
+        .bind_share_key(&log.request_id, actor.key_id.as_ref().unwrap(), "s", "inst")
+        .await
+        .unwrap();
+    submit(&store, signed(&key, &log, ms, "direct-usage"))
+        .await
+        .unwrap();
+    let mut c = store.conn.lock().await;
+    c.assert_request_plans(&[
+        "user_api_tokens",
+        "share_bindings",
+        "share_key_requests",
+        "INSERT INTO share_request_logs",
+        "UPDATE share_key_requests",
+    ]);
+    assert!(
+        c.query_row(
+            "SELECT usage_picos IS NOT NULL FROM share_key_requests WHERE request_id=?1",
+            params![log.request_id],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}

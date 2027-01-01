@@ -14305,7 +14305,9 @@ impl AppStore {
                 .await?;
         }
 
-        let book = self.price_book(&input.installation_id).await?;
+        let book = self
+            .receipt_price_book(&input.installation_id, &input.logs)
+            .await?;
         let conn = self.conn.lock().await;
         let tx = conn.unchecked_transaction().map_err(|e| {
             AppError::Internal(format!("begin request log batch sync tx failed: {e}"))
@@ -14323,7 +14325,7 @@ impl AppStore {
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
-                "SELECT share_id, subdomain FROM shares
+                "SELECT share_id, subdomain FROM shares INDEXED BY shares_request_meta
                  WHERE installation_id = ? AND share_id IN ({placeholders})"
             );
             let values = std::iter::once(input.installation_id.clone())
@@ -15687,7 +15689,7 @@ impl AppStore {
     ) -> Result<(), AppError> {
         let next_sequence = i64::try_from(next_sequence)
             .map_err(|_| AppError::BadRequest("invalid Share history sequence".into()))?;
-        let book = self.price_book(installation_id).await?;
+        let book = self.receipt_price_book(installation_id, logs).await?;
         let conn = self.conn.lock().await;
         let tx = conn.unchecked_transaction().map_err(|error| {
             AppError::Internal(format!(

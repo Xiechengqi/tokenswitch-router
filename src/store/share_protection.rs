@@ -103,7 +103,7 @@ pub(crate) fn denied() -> AppError {
     )
 }
 pub(crate) fn blocked(c: &Connection, s: &str, email: &str) -> Result<bool, AppError> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id JOIN shares s
+    c.query_row("SELECT EXISTS(SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id JOIN shares s INDEXED BY shares_request_meta
              ON s.share_id=b.share_id WHERE b.share_id=?1 AND u.email_normalized=lower(?2) AND
              b.released_ms IS NULL AND s.free_access=1 AND lower(s.owner_email)<>u.email_normalized)",params![s,email],|r|r.get(0)).map_err(db)
 }

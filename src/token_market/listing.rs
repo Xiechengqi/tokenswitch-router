@@ -58,7 +58,7 @@ fn scope(targets: &[MarketTarget], allow: Option<bool>) -> Result<String> {
 impl Listing {
     pub fn read(c: &Connection, i: &str, s: &ShareDescriptor, market: &str) -> Result<Self> {
         let row=c.batch_row(crate::db::By::Listing,"SELECT l.operation,l.scope,l.grant_revision,l.applied_ms,l.consent,l.expires_ms,l.declined,l.seller,l.allow_trial,k.value
-         FROM json_each(?1) k JOIN token_market_listings l ON l.share_id=k.value->>0
+         FROM json_each(?1) k JOIN token_market_listings l INDEXED BY token_market_live_listings ON l.share_id=k.value->>0
          JOIN users u ON u.id=l.seller AND u.email_normalized=l.owner AND u.status='active' AND u.email_verified_at IS NOT NULL
          WHERE l.installation=k.value->>1 AND l.owner=k.value->>2 AND l.market=?2 AND l.pool=k.value->>3 AND l.retired_ms IS NULL
          ORDER BY l.applied_ms IS NULL",

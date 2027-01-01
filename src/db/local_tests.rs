@@ -34,6 +34,18 @@ fn exercise_local_connection() -> Result<()> {
 }
 
 #[test]
+fn local_readers_have_a_separate_smaller_page_cache() {
+    let c = crate::test_support::database().unwrap();
+    let reader = c.open_reader().unwrap();
+    let cache = |c: &Connection| {
+        c.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(cache(&reader), -8192);
+    assert_eq!(cache(&c), -32768);
+}
+
+#[test]
 fn local_on_plain_thread() -> Result<()> {
     exercise_local_connection()
 }

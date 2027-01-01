@@ -238,7 +238,7 @@ pub(super) fn publish(
 pub(super) fn read_resource_settings_meta(conn: &Connection) -> Result<SettingsMeta, AppError> {
     let row: Option<(i64,String,i64)> = conn.cached_row(
         "SELECT c.version,s.revision,s.effective_from_ms FROM share_value_resource_pricing_config c
-         JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1",
+         JOIN share_value_pricing_snapshots s INDEXED BY share_value_snapshot_meta ON s.revision=c.revision WHERE c.singleton=1",
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
     Ok(match row {
         Some((version, revision, at)) => SettingsMeta {
@@ -546,7 +546,12 @@ mod tests {
             )
             .unwrap();
         };
+        let market_price = || {
+            let snapshot = owner_prices::market_resources(&conn).unwrap().unwrap();
+            snapshot.models["text-model"].resources["tool.web_search"].clone()
+        };
         publish_fixture(1);
+        assert_eq!(market_price(), "1000000");
         let fetch = |resources: bool, at| {
             let operation = ValueOperation::Fetch(FetchPayload {
                 daily_web_search_shares: None,
@@ -643,6 +648,7 @@ mod tests {
         )
         .unwrap();
         publish_fixture(2);
+        assert_eq!(market_price(), "2000000");
         assert_eq!(fetch(true, 120).schema_version, 2);
         let archived = resource.revision().unwrap();
         conn.execute(

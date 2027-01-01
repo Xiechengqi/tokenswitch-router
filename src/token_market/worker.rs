@@ -452,9 +452,22 @@ pub(crate) fn start(state: ServerState) {
 
 #[cfg(test)]
 pub(super) fn mature_one_batch(c: &Connection, ts: i64) -> Result<usize> {
-    let ids = due(c, Task::Credit, ts)?;
+    run_batch(c, Task::Credit, ts)
+}
+
+#[cfg(test)]
+pub(super) fn settle_and_verify(c: &Connection, ts: i64) -> Result<(usize, usize)> {
+    Ok((
+        run_batch(c, Task::Evidence, ts)?,
+        run_batch(c, Task::Verify, ts)?,
+    ))
+}
+
+#[cfg(test)]
+fn run_batch(c: &Connection, kind: Task, ts: i64) -> Result<usize> {
+    let ids = due(c, kind, ts)?;
     for id in &ids {
-        atomic(c, |c| process(c, Task::Credit, id, ts))?;
+        atomic(c, |c| process(c, kind, id, ts))?;
     }
     Ok(ids.len())
 }

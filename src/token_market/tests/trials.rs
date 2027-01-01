@@ -1,6 +1,6 @@
 use super::*;
 
-fn fresh() -> Connection {
+pub(super) fn fresh() -> Connection {
     let c = crate::test_support::database().unwrap();
     c.execute("UPDATE token_market_settings SET enabled=1", [])
         .unwrap();
@@ -17,13 +17,19 @@ fn fresh() -> Connection {
     c
 }
 
-fn willing(pool: &str) -> Offer {
+pub(super) fn willing(pool: &str) -> Offer {
     let mut o = offer(pool, pool);
     o.allow_trial = true;
     o
 }
 
-fn buy(c: &Connection, api: Api, key: &str, offers: &[Offer], ts: i64) -> Result<Attempt> {
+pub(super) fn buy(
+    c: &Connection,
+    api: Api,
+    key: &str,
+    offers: &[Offer],
+    ts: i64,
+) -> Result<Attempt> {
     buy_as(c, "b", api, key, offers, ts)
 }
 fn buy_as(
@@ -425,7 +431,7 @@ fn missing_or_smaller_observations_keep_the_reservation_and_paid_orders_never_ra
 
 // The first two calls use MODEL. The queued key calls a different model so
 // only a buyer-slot notification can wake it before the ordinary slow check.
-async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
+pub(super) async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
     use crate::proxy::tests::{proxy_test_config, proxy_test_state};
     let state = proxy_test_state(&proxy_test_config("trial-queue"), Default::default());
     let c = fresh();
@@ -493,7 +499,7 @@ async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
     (state, key)
 }
 
-fn trial_request(key: &str) -> axum::extract::Request {
+pub(super) fn trial_request(key: &str) -> axum::extract::Request {
     axum::extract::Request::builder()
         .uri("/v1/responses")
         .method("POST")

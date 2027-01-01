@@ -716,6 +716,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         238,
         include_str!("../schema/0238_token_market_conversations.sql"),
     ),
+    (
+        239,
+        include_str!("../schema/0239_token_market_hot_queries.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -1489,6 +1493,17 @@ mod tests {
         c.execute_batch(MIGRATIONS.iter().find(|(v, _)| *v == 237).unwrap().1)
             .unwrap();
         assert_eq!(changes(), before);
+    }
+
+    #[test]
+    fn verification_view_survives_upgrade_from_238() {
+        let c = memory_connection();
+        install_schema_through(&c, 238);
+        check_compatibility(&c).unwrap();
+        apply(&c).unwrap();
+        let sql: String = c.query_row("SELECT sql FROM sqlite_schema WHERE type='view' AND name='token_market_verified_orders'", [], |r| r.get(0)).unwrap();
+        assert_eq!(sql.matches("CROSS JOIN market_journal_postings").count(), 3);
+        assert!(!crate::token_market::verified_tx(&c, "absent").unwrap());
     }
 
     #[test]

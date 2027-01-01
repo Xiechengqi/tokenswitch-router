@@ -377,6 +377,9 @@ pub struct Connection {
     test_directory: Option<Arc<crate::test_support::TestDirectory>>,
     #[cfg(test)]
     pub(crate) query_log: Option<Arc<Mutex<Vec<String>>>>,
+    // Existing read-count tests deliberately ignore writes.
+    #[cfg(test)]
+    log_writes: bool,
 }
 
 impl fmt::Debug for Connection {
@@ -388,6 +391,12 @@ impl fmt::Debug for Connection {
             .finish_non_exhaustive()
     }
 }
+
+// Negative cache_size is KiB, allocated on demand. Keep hot local pages in
+// SQLite instead of repeatedly copying them from the OS cache. Readers have
+// independent caches and several can be open at once on a 4 GiB host.
+const LOCAL_CACHE_KIB: i64 = -32 * 1024;
+const READER_CACHE_KIB: i64 = -8 * 1024;
 
 impl Connection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -449,7 +458,12 @@ impl Connection {
             test_directory: None,
             #[cfg(test)]
             query_log: None,
+            #[cfg(test)]
+            log_writes: false,
         };
+        if mode == ConnectionMode::Local {
+            connection.pragma_update(None, "cache_size", LOCAL_CACHE_KIB)?;
+        }
         connection.health.record_sync_success(frames_synced);
         Ok(connection)
     }
@@ -480,6 +494,7 @@ impl Connection {
             ..self.clone()
         };
         if self.mode == ConnectionMode::Local {
+            reader.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
             reader.pragma_update(None, "query_only", true)?;
             reader.pragma_update(None, "busy_timeout", 5_000_i64)?;
         }
@@ -499,6 +514,12 @@ impl Connection {
         P: Params,
     {
         let params = into_libsql_params(params)?;
+        #[cfg(test)]
+        if self.log_writes
+            && let Some(log) = &self.query_log
+        {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let sql = sql.to_string();
         let connection = self.inner.clone();
         let result = database_runtime().run(self.mode, async move {
@@ -510,6 +531,12 @@ impl Connection {
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.log_writes
+            && let Some(log) = &self.query_log
+        {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let sql = sql.to_string();
         let connection = self.inner.clone();
         let result = database_runtime().run(self.mode, async move {
@@ -626,6 +653,8 @@ impl Connection {
             test_directory: self.test_directory.clone(),
             #[cfg(test)]
             query_log: self.query_log.clone(),
+            #[cfg(test)]
+            log_writes: self.log_writes,
         };
         Ok(Transaction {
             inner: Some(transaction),
@@ -1092,6 +1121,8 @@ macro_rules! db_params {
 
 pub use crate::db_params as params;
 
+#[cfg(test)]
+mod hot_queries;
 #[cfg(test)]
 mod local_tests;
 
