@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { cn } from "@/lib/utils";
+import { useStartAtLatest } from "./use-start-at-latest";
 
 export const HEATMAP_CELL_SIZE = 9;
 export const HEATMAP_CELL_GAP = 3;
@@ -133,6 +134,7 @@ export function CalendarHeatmapGrid<T extends CalendarHeatmapDay>({
       weekdayFormatter.format(shiftUtcDate(monday, index)),
     );
   }, [weekdayFormatter]);
+  const scrollRef = useStartAtLatest(cells.length ? `${startDate}:${endDate}` : null);
 
   if (!cells.length) {
     return <div className="h-[104px] animate-pulse bg-slate-100" aria-label={loadingLabel} />;
@@ -140,7 +142,7 @@ export function CalendarHeatmapGrid<T extends CalendarHeatmapDay>({
 
   return (
     <>
-      <div className="overflow-x-auto pb-1">
+      <div ref={scrollRef} className="overflow-x-auto pb-1 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
         <div style={{ width: 28 + weekCount * HEATMAP_WEEK_WIDTH }}>
           <div className="relative ml-7 h-4" style={{ width: weekCount * HEATMAP_WEEK_WIDTH }}>
             {labels.map((label) => (

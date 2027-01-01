@@ -36,6 +36,7 @@ import { sharePriceAccess } from "@/lib/share-model-prices";
 import { InfoHint } from "@/components/common/info-hint";
 import { ShareModelPriceDialog, type ModelPriceSaved, type ModelPriceTarget } from "@/components/dashboard/share-model-price-dialog";
 import { ShareUsageEquivalent, ShareUsageTable, visibleShareEmailUsage } from "@/components/dashboard/share-email-usage-table";
+import { useStartAtLatest } from "./use-start-at-latest";
 import type { AppLocale } from "@/lib/i18n";
 import type {
   DashboardClient,
@@ -1648,26 +1649,21 @@ export function ShareUsageTrend({
   if (!rows.length)
     return <EmptyBlock>{t("dashboard.usageEmail.noData")}</EmptyBlock>;
   const colors = ["#2563eb", "#16a34a", "#d97706", "#9333ea", "#dc2626"];
+  const chart = { usage, rows, colors, t };
   return (
-    <div className="grid gap-2">
-      <div className="relative overflow-x-auto rounded-md border bg-muted/10 p-2">
+    <div className="grid min-w-0 grid-cols-1 gap-2">
+      <div className="relative rounded-md border bg-muted/10">
         <Button
           variant="outline"
           size="sm"
           isIconOnly
-          className="absolute right-2 top-2 z-10 h-7 w-7 min-w-0 rounded-md bg-background/90 p-0"
+          className="absolute right-2 top-2 z-10 h-7 w-7 min-w-0 rounded-md bg-background/90 p-0 !outline-offset-[-2px]"
           aria-label={t("dashboard.usageEmail.expandTrend")}
           onClick={() => setExpanded(true)}
         >
           <Maximize2 className="h-3.5 w-3.5" />
         </Button>
-        <ShareUsageTrendChart
-          usage={usage}
-          rows={rows}
-          colors={colors}
-          t={t}
-          size="compact"
-        />
+        <ScrollableTrend {...chart} size="compact" />
       </div>
       <div className="flex flex-wrap gap-2">
         {rows.map((row, idx) => (
@@ -1694,19 +1690,24 @@ export function ShareUsageTrend({
               </Modal.Heading>
             </Modal.Header>
             <Modal.Body className="grid gap-3 !text-slate-900">
-              <div className="overflow-x-auto rounded-md border bg-muted/10 p-3">
-                <ShareUsageTrendChart
-                  usage={usage}
-                  rows={rows}
-                  colors={colors}
-                  t={t}
-                  size="expanded"
-                />
-              </div>
+              <ScrollableTrend {...chart} size="expanded" />
             </Modal.Body>
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
+    </div>
+  );
+}
+
+function ScrollableTrend(props: React.ComponentProps<typeof ShareUsageTrendChart>) {
+  const scrollRef = useStartAtLatest(`${props.usage.shareId}:${props.usage.period}`);
+  const frame = props.size === "compact" ? "p-2" : "rounded-md border bg-muted/10 p-3";
+  return (
+    <div
+      ref={scrollRef}
+      className={`overflow-x-auto focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring ${frame}`}
+    >
+      <ShareUsageTrendChart {...props} />
     </div>
   );
 }

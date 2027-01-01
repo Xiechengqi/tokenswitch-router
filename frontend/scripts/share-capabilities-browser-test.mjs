@@ -13,6 +13,11 @@ const source = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { LocaleProvider, useLocaleText } from "@/components/i18n/locale-provider";
+import { ClientBoard } from "@/components/dashboard/client-board";
+import { DashboardDataProvider } from "@/components/dashboard/dashboard-data";
+import { DashboardFocusProvider } from "@/components/dashboard/dashboard-focus";
+import { DashboardViewStateProvider } from "@/components/dashboard/dashboard-view-state";
+import { OperationVerificationProvider } from "@/components/dashboard/operation-verification";
 import { ResourcePricesEditor } from "@/components/settings/resource-prices-editor";
 import { GrantCapabilityFields } from "@/components/dashboard/share-edit/grant-capability-fields";
 import { ShareRequestMetering } from "@/components/dashboard/share-request-metering";
@@ -90,7 +95,26 @@ function Harness() {
     <ShareRequestMetering requestId="one" shareId="share" load={meter} zh={false} />
   </main>;
 }
-createRoot(document.getElementById("root")).render(<LocaleProvider>{location.search === "?prices" ? <ResourcePricesEditor /> : <Harness />}</LocaleProvider>);
+function DrawerHarness() {
+  const share = {
+    shareId: "share", subdomain: "mobile-" + "w".repeat(50), description: "A long description " + "x".repeat(55),
+    userGrants: saved, shareName: "Fixture", appType: "codex", support: {codex: true}, bindings: {codex: "p"},
+    routeState: "active", isOnline: true, shareStatus: "active", createdAt: "2026-01-01T00:00:00Z",
+    tokenLimit: 0, parallelLimit: 1, tokensUsed: 0, activeRequests: 0, recentRequests: [],
+  };
+  return <DashboardDataProvider enabled={false}>
+    <DashboardFocusProvider data={null}>
+      <DashboardViewStateProvider>
+        <OperationVerificationProvider data={null}>
+          <ClientBoard clients={[]} shares={[share]} />
+        </OperationVerificationProvider>
+      </DashboardViewStateProvider>
+    </DashboardFocusProvider>
+  </DashboardDataProvider>;
+}
+const screen = location.search === "?prices" ? <ResourcePricesEditor />
+  : location.search.startsWith("?drawer") ? <DrawerHarness /> : <Harness />;
+createRoot(document.getElementById("root")).render(<LocaleProvider>{screen}</LocaleProvider>);
 `;
 const bundle = await build({
   stdin: { contents: source, loader: "tsx", resolveDir: root },
@@ -99,8 +123,22 @@ const bundle = await build({
   write: false,
   format: "iife",
   platform: "browser",
-  define: { "process.env.NODE_ENV": '"production"' },
+  define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" },
   tsconfig: root + "tsconfig.json",
+  plugins: [{
+    name: "dashboard-fixtures",
+    setup(builder) {
+      const fixtures = {
+        navigation: "const router = { push(){}, replace(){} }; export const useRouter = () => router, usePathname = () => location.pathname, useSearchParams = () => new URLSearchParams(location.search)",
+        "auth-provider": "export const useAuth = () => ({session: null})",
+        "client-console": "export const useClientConsole = () => ({windows: []})",
+        "client-chat": "export const useClientChat = () => ({unreadByInstallation: new Map()})",
+      };
+      builder.onResolve({filter: /^(next\/navigation|.*\/(auth-provider|client-console|client-chat))$/},
+        ({path}) => ({namespace: "fixture", path: path.split("/").pop()}));
+      builder.onLoad({filter: /.*/, namespace: "fixture"}, ({path}) => ({contents: fixtures[path]}));
+    },
+  }],
 });
 const css = await postcss([tailwind({ base: root })]).process(
   await readFile(root + "app/globals.css", "utf8"),
@@ -134,7 +172,7 @@ try {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(() =>
-    localStorage.setItem("tokenswitch_router_locale_v1", "en"),
+    localStorage.setItem("tokenswitch_router_locale_v1", new URLSearchParams(location.search).get("locale") || "en"),
   );
   await page.route("**/v1/**", (route) =>
     route.fulfill({ json: { mode: "router" } }),
@@ -280,9 +318,147 @@ try {
     await page.setViewportSize({width, height:750});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   }
+  await checkShareDrawer(page, "http://127.0.0.1:" + server.address().port);
   assert.deepEqual(errors, []);
   console.log("PASS individual media and tool grants, retry, new bindings, stale removal, request metering, default prices and scoped file search");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));
+}
+
+async function checkShareDrawer(page, origin) {
+  await page.route("**/v1/share-market/listings**", route => route.fulfill({json: {listings: []}}));
+  await page.route("**/v1/shares/share/request-logs**", route => route.fulfill({json: {logs: []}}));
+  await page.route("**/v1/shares/share/model-health-calendar**", route => route.fulfill({json: {
+    shareId: "share", startDate: "2026-01-01", endDate: "2026-12-31", timezone: "UTC",
+    expectedChecksPerFullDay: 48, evidenceVersion: 2,
+    days: [{date: "2026-12-31", active: true, expectedChecks: 48, successfulChecks: 48,
+      observedChecks: 48, successRate: 100, coverageRate: 100, upstreamFailureChecks: 0, monitoringGapChecks: 0}],
+  }}));
+  await page.route("**/v1/shares/share/usage-by-email**", route => {
+    const period = new URL(route.request().url()).searchParams.get("period");
+    const days = period === "24h" ? 1 : period === "1w" ? 7 : 30;
+    const tokens = {inputTokens: 8160000, outputTokens: 9150000, cacheReadTokens: 1400000000,
+      cacheCreationTokens: 100000, totalTokens: 1417410000};
+    const price = {equivalentUsdMicros: "12345678901234567890123456789012345678", pricedCoveragePercent: 87.6};
+    const count = days === 1 ? 24 : days;
+    const empty = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0};
+    const daily = Array.from({length: count}, (_, i) => ({
+      date: new Date(Date.UTC(2026, 11, 32 - days, days === 1 ? i : i * 24)).toISOString().slice(0, days === 1 ? 19 : 10),
+      ...(i === count - 1 ? tokens : empty),
+    }));
+    return route.fulfill({json: {
+      shareId: "share", period, days, totalTokens: tokens.totalTokens, ...price,
+      rows: [{email: "a" + "x".repeat(62) + "@example.com", role: "shareto", ...tokens, ...price, percent: 100, daily}],
+    }});
+  });
+
+  const resize = async width => {
+    await page.setViewportSize({width, height: 844});
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  const checkPage = async () => {
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
+  };
+  const position = locator => locator.evaluate(el => el.scrollLeft);
+  const checkLatest = async locator => {
+    const {left, max} = await locator.evaluate(el => ({left: el.scrollLeft, max: el.scrollWidth - el.clientWidth}));
+    assert.ok(max > 0 && Math.abs(left - max) <= 1, `expected right edge ${max}, got ${left}`);
+  };
+  const scrollLeft = async locator => {
+    const before = await position(locator);
+    await locator.hover();
+    await page.mouse.wheel(-140, 0);
+    await page.waitForFunction(({el, before}) => el.scrollLeft <= before - 139, {el: await locator.elementHandle(), before});
+    return position(locator);
+  };
+
+  for (const locale of ["zh-CN", "en"]) {
+    await resize(390);
+    await page.goto(`${origin}/?drawer&locale=${locale}`);
+    await page.locator('[data-share-id="share"] strong').first().click();
+    const drawer = page.locator(".drawer__dialog");
+    const list = drawer.locator('ul[role="list"]').filter({hasText: "@example.com"});
+    const calendar = drawer.locator("section .overflow-x-auto").filter({has: page.locator("span.bg-emerald-600[title]")});
+    await list.waitFor();
+    await calendar.waitFor();
+    assert.equal(await calendar.evaluate(el => {
+      const day = el.querySelector("span.bg-emerald-600[title]").getBoundingClientRect();
+      const view = el.getBoundingClientRect();
+      return day.left >= view.left && day.right <= view.right + 1;
+    }), true);
+    for (const width of [390, 320]) {
+      if (width === 320) await calendar.evaluate(el => { el.scrollLeft -= 80; });
+      await resize(width);
+      await checkLatest(calendar);
+      await checkPage();
+      const overlaps = await drawer.evaluate(dialog => {
+        const close = dialog.querySelector(".drawer__close-trigger").getBoundingClientRect();
+        const texts = dialog.querySelectorAll(".drawer__heading, .drawer__header p");
+        return [...texts].map(el => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return [...range.getClientRects()].some(r =>
+            r.top < close.bottom && r.bottom > close.top && r.left < close.right && r.right > close.left);
+        });
+      });
+      assert.deepEqual(overlaps, [false, false]);
+      assert.equal(await list.locator("dd").count(), 10);
+      assert.equal(await list.getByText("100%", {exact: true}).isVisible(), true);
+      const overflow = await list.evaluate(el => {
+        const panel = el.parentElement;
+        const edge = el.closest(".drawer__body").getBoundingClientRect().right;
+        return [panel, el, ...panel.querySelectorAll("li,dl,dl div,dd,span")]
+          .filter(node => node.clientWidth && !node.closest(".sr-only") &&
+            (node.scrollWidth > node.clientWidth || node.getBoundingClientRect().right > edge + 1))
+          .map(node => node.textContent);
+      });
+      assert.deepEqual(overflow, [], `${locale} ${width}px`);
+    }
+    if (locale === "en") {
+      const headers = drawer.locator("table").filter({hasText: "Percent"}).locator("th");
+      for (const width of [768, 1360]) {
+        await resize(width);
+        await checkPage();
+        assert.equal(await position(calendar), 0);
+        assert.equal(await headers.count(), 9);
+        assert.deepEqual(await headers.evaluateAll(cells => cells.filter(cell => {
+          const box = cell.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          return !box.width || cell.scrollWidth > cell.clientWidth ||
+            [...range.getClientRects()].some(r => r.left < box.left - 1 || r.right > box.right + 1);
+        }).map(cell => cell.textContent)), []);
+      }
+    }
+    await resize(390);
+    await drawer.getByRole("button", {name: locale === "en" ? "Trend" : "趋势", exact: true}).click();
+    const chart = drawer.locator(".overflow-x-auto:has(> svg[role=img])");
+    await chart.waitFor();
+    for (const width of [390, 350, 390]) {
+      await resize(width);
+      await checkLatest(calendar);
+      await checkLatest(chart);
+      await checkPage();
+    }
+    const day = await scrollLeft(calendar);
+    const bucket = await scrollLeft(chart);
+    await resize(350);
+    assert.equal(await position(calendar), day);
+    assert.equal(await position(chart), bucket);
+    await resize(390);
+    await drawer.getByRole("button", {name: locale === "en" ? "1w" : "1 周", exact: true}).click();
+    await chart.getByText("12-25", {exact: true}).waitFor();
+    await checkLatest(chart);
+    assert.equal(await position(calendar), day);
+    await scrollLeft(chart);
+    await drawer.getByRole("button", {name: locale === "en" ? "30d" : "30 天", exact: true}).click();
+    await chart.getByText("12-02", {exact: true}).waitFor();
+    await checkLatest(chart);
+    await drawer.getByRole("button", {name: locale === "en" ? "Expand trend" : "放大趋势图"}).click();
+    const expanded = page.locator(".modal__dialog .overflow-x-auto:has(> svg[role=img])");
+    await expanded.waitFor();
+    await checkLatest(expanded);
+    await checkPage();
+  }
 }
