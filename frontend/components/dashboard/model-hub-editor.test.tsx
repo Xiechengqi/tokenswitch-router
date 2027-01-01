@@ -1,13 +1,16 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Children, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
 import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
-import { gatewayToolList, protocolOutlet, routeTargetViews, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
+import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
+import { gatewayToolList, protocolOutlet, routeTargetViews, routingEdits, suggestedRouteTargets, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
 import { OutletSentence, ResolveResult } from "./model-hub-destination";
-import { ModelHubRuleEditor } from "./model-hub-rule-editor";
+import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
 import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
@@ -37,6 +40,54 @@ const never = () => { throw new Error("static render must not mutate"); };
 
 for (const locale of ["en", "zh-CN"] as const) {
   const t = translator(locale);
+  for (const exact of [false, true]) test(`${locale}: inherited ${exact ? "warning" : "empty API"} sets only the default rule and can undo`, async () => {
+    const codex = { id: "c", appType: "codex" as const, requestedModel: "*", targetShareId: "a", createdAt: "", updatedAt: "" };
+    const saved: UserModelRoutingResponse = {
+      enabled: true, revision: 1, apiBaseUrl: "", eligibleShares: ["a", "b"].map(id => share(id, { apps: ["claude", "codex"] })),
+      routes: exact ? [{ ...codex, id: "m", appType: "claude", requestedModel: "specific" }] : [],
+      agentLayers: [{ agentKey: "codex", routes: [codex] }, { agentKey: "claude-code", routes: [] }],
+    };
+    const session = new ModelRoutingSession({ getRouting: async () => saved, replaceRouting: never });
+    session.start();
+    await session.load();
+    const before = session.getSnapshot();
+    const outlet = () => protocolOutlet(saved, session.getSnapshot(), "claude-code", "claude");
+    const setup = (suggested = suggestedRouteTargets(saved, "claude")) => ModelHubRuleSetup({
+      outlet: outlet(), layer: "claude-code", protocolLabel: "Anthropic", suggested, nameOf: id => `Share-${id}`, disabled: false, t,
+      setPassthroughTargets: (appType, shareIds, options) => !!session.command({
+        kind: "set_default_targets", appType, shareIds, clientId: "new:default",
+      }, options?.layer)?.changed,
+    });
+    const noShares = renderToStaticMarkup(setup([]));
+    assert.ok(noShares.includes(t(exact ? "gateway.rule.missingOthers" : "gateway.rule.noShares", { protocol: "Anthropic" })));
+    assert.ok(!noShares.includes("<button"));
+    const box = setup()!;
+    const html = renderToStaticMarkup(box);
+    assert.equal(html.includes('role="note"'), exact);
+    assert.ok(html.includes(t("gateway.rule.setDefault")));
+    if (!exact) {
+      assert.ok(html.includes("Share-a › Share-b") && html.includes(t("gateway.rule.defaultScope")));
+    }
+    assert.equal(routingDraftIsDirty(session.getSnapshot()), false);
+    const button = Children.toArray(box.props.children).find(child =>
+      isValidElement<{ id: string }>(child) && child.props.id === RULE_SETUP_ID);
+    assert.ok(isValidElement<{ onPress: () => void }>(button));
+    button.props.onPress();
+    const after = session.getSnapshot();
+    assert.deepEqual(after.agentLayers, before.agentLayers);
+    assert.deepEqual(after.routes, [...before.routes, { clientId: "new:default", appType: "claude", requestedModel: "*", targetShareId: "a", candidates: ["b"] }]);
+    assert.equal(outlet().inherited, true);
+    assert.equal(outlet().wildcard?.clientId, "new:default");
+    assert.equal(setup(), null);
+    assert.equal(routingDraftIsDirty(after), true);
+    assert.deepEqual(routingEdits(before, after).map(edit => edit.layer), ["default"]);
+    assert.equal(await session.revert(), true);
+    assert.deepEqual(session.getSnapshot().routes, before.routes);
+    assert.equal(outlet().wildcard, null);
+    assert.equal(routingDraftIsDirty(session.getSnapshot()), false);
+    session.stop();
+  });
+
   test(`${locale}: a cooling Share is still named in the heading, tool list and preview`, () => {
     const draft = { routes: [{ ...rule, candidates: [] }], agentLayers: [] };
     for (const [scope, reason] of [["route", "failure"], ["account", "unauthorized"]] as const) {

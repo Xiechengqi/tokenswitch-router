@@ -364,6 +364,16 @@ fn the_seller_may_check_the_account_but_not_work_with_it() {
     assert_eq!(item["privateDays"], 1, "everyone sees it");
     leave(&c, T + 8 * HOUR_MS).unwrap();
     client(&c, true, T + 8 * HOUR_MS);
+    assert_eq!(
+        selling::exit_event(&c, &id),
+        json!({"at":T + 8 * HOUR_MS, "cause":"private_use"})
+    );
+    let detail =
+        views::selling_detail(&c, &super::offer(&c, &offer).unwrap(), T + 8 * HOUR_MS).unwrap();
+    let left = &detail["departed"][0];
+    assert_eq!(left["cause"], "private_use");
+    assert_eq!(left["whole"], true);
+    assert_eq!(left.get("dailyUsd"), Some(&Value::Null));
     // The 29 other days come back, and of today's 8 hours what it was down.
     let lost = HOUR_MS + 20_000;
     let refund = i128::from(COST / 30) * i128::from(lost) / i128::from(8 * HOUR_MS);
@@ -442,6 +452,12 @@ fn a_smaller_plan_lets_the_renter_leave() {
     assert!(pools::smaller("chatgpt_plus", "chatgpt_pro_5x"));
     assert!(!pools::smaller("claude_pro", "chatgpt_pro_5x"));
     assert!(!pools::smaller("chatgpt_pro_20x", "chatgpt_pro_5x"));
+    level("ChatGPT Plus");
+    atomic(&c, |c| settle::exit(c, &buyer("ann"), &id, T)).unwrap();
+    assert_eq!(
+        selling::exit_event(&c, &id),
+        json!({"at":T, "cause":"downgraded"})
+    );
 }
 
 #[test]

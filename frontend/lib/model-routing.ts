@@ -792,10 +792,16 @@ export function modelRouteDeepLinkShareId(
   return params.get("shareId")?.trim() || null;
 }
 
+export type GatewayRuleFocus = { protocol: ModelRoutingProtocol; layer: ModelRoutingLayer };
+
 export function consumeModelRouteDeepLink(currentSearch: string): string {
   const params = new URLSearchParams(currentSearch);
-  params.delete("shareId");
-  params.delete("action");
+  if (params.get("action") === "add-route") {
+    params.delete("shareId");
+    params.delete("action");
+  }
+  params.delete("protocol");
+  params.delete("tool");
   return params.toString();
 }
 

@@ -579,11 +579,14 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         let c = state.store.conn.lock().await;
         auth::require_live_session_tx(&c, &user, &time(now())?)?;
     }
-    state
+    let metrics = state.metrics.clone();
+    let (mut page, waiting) = state
         .store
         .clone()
         .read(move |c| supply_page(c, &state, &user, network))
-        .await
+        .await?;
+    waiting.annotate(metrics.store(), &mut page).await;
+    Ok(Json(page))
 }
 
 fn supply_page(
@@ -591,7 +594,7 @@ fn supply_page(
     state: &ServerState,
     user: &AuthSession,
     network: Snapshot,
-) -> Result<Json<Value>> {
+) -> Result<(Value, suggest::WaitingModels)> {
     let ts = now();
     let items = crate::store::matching_shares(c, Some(&user.email), None)?;
     supply::prepare(c, &items)?;
@@ -682,8 +685,12 @@ fn supply_page(
         .read()
         .unwrap_or_else(|e| e.into_inner());
     speeds.add_demand(c, &user.user_id, &mut rows, &mut schedules, ts)?;
+    let mut waiting = suggest::WaitingModels::default();
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
+            if row["reason"] == "market_waiting" {
+                waiting.add(&state.store, install, s, ts);
+            }
             if let Some(own) = speeds.own(&user.user_id, row, ts) {
                 row["speed"] = own.clone();
             }
@@ -708,8 +715,9 @@ fn supply_page(
             }
         }
     }
-    Ok(Json(
+    Ok((
         json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,"revision":c.query_row("SELECT revision FROM token_market_settings WHERE id=1",[],|r|r.get::<_,i64>(0))?}),
+        waiting,
     ))
 }
 
@@ -1954,8 +1962,7 @@ async fn update(
         }
         if config.enabled && (!config.rights_confirmed || !network.open(c, &state.store)?) {
             return Err(AppError::Conflict(
-                "market identity conflict, financial pause or supply permission not confirmed"
-                    .into(),
+                "market identity conflict or supply permission not confirmed".into(),
             ));
         }
         c.execute("DELETE FROM token_market_suppliers", [])?;

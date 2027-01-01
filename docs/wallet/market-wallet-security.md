@@ -168,7 +168,7 @@ USD 稳定币按 1 美元计价，此假设不保证稳定币不会脱锚。非�
 - 账户或全站核对期间，Token 付费 API 调用和 Share 续订照常扣款，Token 挂售继续接单。在线充值可以报价、建单和入账。钱包按预计扣款显示余额是否够用，有缺口时显示差额和充值入口。
 - 转账、买卖或兑换卡密、收入转余额、Token 收入到账和退款仍按原范围暂停。新买或扩容 Share、拼团参团、新租 Client 和 Token 免费试用仍受限。旧合约和 Client 租约沿用原规则。
 - `earningsOnly` 表示只限制卖家一侧。收入暂不转入余额，Share 和 Client 暂不接新买家，Token 照常卖。充值、转账和购买不受影响。
-- 站长仍可关闭市场、暂停新单（`new_orders_paused`）、暂停指定买家或卖家（`token_market_blocks`），或单独暂停新充值（`new_topups_paused`）。在线充值仍受渠道状态、限额、风控和限频约束。
+- 站长可分别暂停 Share 和 Client 新租用（`new_orders_paused`）、Token 市场接单、指定 Token 买家或卖家（`token_market_blocks`）和新充值（`new_topups_paused`）。在线充值仍受渠道状态、限额、风控和限频约束。
 
 购买卡密时，买家自身受限显示 `accountHold`，卖家受限只显示 `unavailable`。
 

@@ -318,6 +318,36 @@ fn outbox(c: &Connection, alert: &str) -> i64 {
 }
 
 #[test]
+fn a_rental_pause_between_match_and_writeback_preserves_alerts_until_resume() {
+    let c = market_db();
+    for (market, criteria) in [
+        ("share", json!({"whole":false,"dailyUsd":30})),
+        ("client", json!({"country":"US"})),
+    ] {
+        let alert = insert(&c, "ann", market, &criteria, T);
+        let hit = |n: i64| {
+            atomic(&c, |c| {
+                worker::writeback_tx(c, &alert, (true, Some(50), false), T + n * 60_000)
+            })
+            .unwrap()
+        };
+        hit(0);
+        c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
+        hit(1);
+        hit(2);
+        assert_eq!(outbox(&c, &alert.id), 0);
+        c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+            .unwrap();
+        hit(3);
+        assert_eq!(outbox(&c, &alert.id), 0);
+        hit(4);
+        hit(5);
+        assert_eq!(outbox(&c, &alert.id), 1);
+    }
+}
+
+#[test]
 fn two_consecutive_matches_notify_exactly_once() {
     let c = market_db();
     let alert = insert(&c, "ann", "token", &json!({}), T);
@@ -549,6 +579,14 @@ fn share_matching_follows_the_shop_rules() {
     let found = worker::share_available_tx(&c, &buyer("ann"), &wanted, T).unwrap();
     assert!(found.0);
     assert_eq!(found.1, Some(4500));
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    assert_eq!(
+        worker::share_available_tx(&c, &buyer("ann"), &wanted, T).unwrap(),
+        (false, None, false)
+    );
+    c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+        .unwrap();
     // With a usage finding it still matches, and still names its own price
     // while nothing else is on offer.
     crate::token_market::usage_check::test_finding(&c, "share", "seller", "share-a", "m", Some(3.));
@@ -875,6 +913,12 @@ fn client_stock_alerts_count_applicable_listings_but_prefer_directly_rentable_st
             &criteria,
         ),
         (true, Some(1200), true),
+    );
+    let mut paused = catalog(vec![row(&[("buyerAction", json!("rent"))])]);
+    paused["rentalsPaused"] = json!(true);
+    assert_eq!(
+        worker::client_matches(&paused, &criteria),
+        (false, None, false)
     );
     for reason in ["approval_pending", "access_denied"] {
         assert_eq!(

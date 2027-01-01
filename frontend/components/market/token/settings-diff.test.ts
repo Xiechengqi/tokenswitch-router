@@ -77,3 +77,19 @@ test("a removed supplier and a new model are one line each", () => {
     ],
   );
 });
+
+test("rental settings link to the separate paid API switch", async () => {
+  const { messages } = await import("@/lib/i18n-all");
+  const { readFileSync } = await import("node:fs");
+  const card = readFileSync(new URL("../../settings/official-topup-settings.tsx", import.meta.url), "utf8");
+  assert.match(card, /href="\/token-market\/\?view=manage&tab=settings"/);
+  assert.equal(messages["zh-CN"]["settings.wallet.marketRentals"], "新的 Share 和 Client 租用");
+  assert.equal(messages.en["market.token.stopRequests"], "All paid API requests from buyers will be refused at once.");
+  assert.equal(messages["zh-CN"]["market.rentalsPausedSeller"], "站长暂停了新租用，恢复前不会有新买家。已有买家照常续订。");
+});
+
+test("the settings hint covers both the market email and the reserved subdomain", async () => {
+  const { messages } = await import("@/lib/i18n-all");
+  assert.equal(messages["zh-CN"]["market.token.emailTaken"], "市场要用的邮箱或子域名 token 已被占用，腾出来才能接单");
+  assert.equal(messages.en["market.token.emailTaken"], "The email or the subdomain “token” that the market needs is in use. Free it up to take orders.");
+});

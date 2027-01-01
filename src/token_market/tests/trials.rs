@@ -793,12 +793,23 @@ fn a_review_starting_after_trial_admission_blocks_replacement() {
 }
 
 #[test]
+fn a_rental_pause_allows_paid_calls_and_trials() {
+    let paid = memory(100);
+    let trial = fresh();
+    for c in [&paid, &trial] {
+        c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
+    }
+    start(&paid, &terms(&paid), &[willing("a")], T).unwrap();
+    buy(&trial, Api::Responses, "web", &[willing("a")], T).unwrap();
+}
+
+#[test]
 fn paid_calls_still_obey_market_and_buyer_switches() {
     let c = memory(100);
     let t = terms(&c);
     for sql in [
         "UPDATE token_market_settings SET enabled=0",
-        "UPDATE market_finance_control SET new_orders_paused=1",
         "INSERT INTO token_market_blocks VALUES('buyer','b','test')",
     ] {
         c.execute(sql, []).unwrap();
@@ -824,7 +835,6 @@ fn disabled_unverified_blocked_and_search_only_cannot_start_a_trial() {
         "UPDATE users SET email_verified_at=NULL WHERE id='b'",
         "UPDATE users SET status='disabled' WHERE id='b'",
         "INSERT INTO token_market_blocks VALUES('buyer','b','test')",
-        "UPDATE market_finance_control SET new_orders_paused=1",
     ] {
         c.execute_batch("SAVEPOINT pause").unwrap();
         c.execute(sql, []).unwrap();
