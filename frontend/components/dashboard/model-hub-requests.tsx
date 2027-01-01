@@ -141,8 +141,8 @@ function RequestList(props: ViewProps & { total: number }) {
     ...protocolTrafficSummary(rows), switched: rows.filter(e => e.attempts.filter(wasForwarded).length > 1).length,
   };
   const now = useNow(visible.some(event => !trafficEnded(event)));
-  const { protocolLabel, ruleExists, onOpenRule } = props;
-  const context: RequestContext = { protocolLabel, ruleExists, onOpenRule, t, byId: new Map(shares.map(share => [share.shareId, share])) };
+  const { protocolLabel, ruleAction, onOpenRule } = props;
+  const context: RequestContext = { protocolLabel, ruleAction, onOpenRule, t, byId: new Map(shares.map(share => [share.shareId, share])) };
   const date = React.useMemo(() => new Intl.DateTimeFormat(locale, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
   }), [locale]);
