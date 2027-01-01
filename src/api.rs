@@ -13306,6 +13306,14 @@ async fn list_share_recent_errors(
             query,
         )
         .await?;
+    if !page.errors.is_empty() {
+        let viewer = session.as_ref().map(|actor| actor.email.as_str());
+        let (_, hosts) = log_upstream_access(&state, &share_id, viewer).await?;
+        for error in &mut page.errors {
+            hosts.mask(error.path.as_mut());
+            hosts.mask(Some(&mut error.body_text));
+        }
+    }
     apply_recent_error_email_visibility(
         &mut page.errors,
         page.reveal_email,
