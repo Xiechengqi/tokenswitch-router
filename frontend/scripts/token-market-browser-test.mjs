@@ -884,7 +884,7 @@ try {
   await page.goto("https://fixture.test/token-market/?offer=openrouter/fixture");
   await sellers.getByRole("button", { name: /^OpenRouter/, pressed: true }).waitFor();
   await button("体验").click();
-  await connection.getByText("market.token.closedNotice").waitFor();
+  await connection.getByText("Token 市场暂停接单").waitFor();
   assert.equal(await send.isDisabled(), true);
   await dismiss();
   open = true;
