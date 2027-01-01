@@ -3,7 +3,8 @@ use crate::agent_detect::{self, AgentKey::*};
 use serde_json::json;
 
 const PATH: &str = "/v1/responses";
-const RAW: &str = " { \"message\": \"限额。\\nhttps://example.org/\", \"error\":{\"code\":\"quota\",\"message\":\"限额。\\nhttps://example.org/\"} }\n";
+const RAW: &str = r#" { "message": "限额。\nhttps://example.org/", "error":{"type":"rate_limit_error","code":"quota","message":"限额。\nhttps://example.org/"} }
+"#;
 const TEXT: &str = "限额。\nhttps://example.org/";
 
 // Use the versioned positive, SDK-only and conflict samples, including their
@@ -68,24 +69,29 @@ fn local(status: u16, code: &str, stop: bool, delay: Option<&str>) -> Response {
 }
 
 async fn check(r: Response, mut h: HeaderMap, status: u16, expected: Option<Rewrite>) {
-    let mut body = RAW;
     if expected.is_some() {
         h.remove(header::RETRY_AFTER);
+        h.remove(header::CONTENT_LENGTH);
         if expected == Some(Rewrite::Text) {
             h.insert(
                 header::CONTENT_TYPE,
                 "text/plain; charset=utf-8".parse().unwrap(),
             );
-            h.remove(header::CONTENT_LENGTH);
-            body = TEXT;
         }
     }
     assert_eq!(r.status(), if expected.is_some() { 400 } else { status });
     assert_eq!(r.headers(), &h);
-    assert_eq!(
-        axum::body::to_bytes(r.into_body(), 4096).await.unwrap(),
-        body
-    );
+    let raw = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+    match expected {
+        None => assert_eq!(raw, RAW),
+        Some(Rewrite::Text) => assert_eq!(raw, TEXT),
+        Some(Rewrite::Json) => {
+            let mut original: Value = serde_json::from_str(RAW).unwrap();
+            original["error"]["type"] = json!("invalid_request_error");
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), original);
+        }
+        Some(Rewrite::Event) => unreachable!(),
+    }
 }
 
 #[tokio::test]
@@ -193,7 +199,7 @@ fn delay_must_be_unambiguous_valid_and_longer_than_one_minute() {
 
 #[tokio::test]
 async fn transient_failures_and_passthroughs_keep_every_header_and_byte() {
-    for agent in [Codex, OpenCode] {
+    for agent in [Codex, OpenCode, ClaudeCode] {
         for (status, code, stop, delay) in [
             (503, overflow::OFFLINE, false, Some("5")),
             (503, "share-tunnel-connection-lost", false, None),
@@ -202,6 +208,7 @@ async fn transient_failures_and_passthroughs_keep_every_header_and_byte() {
             (504, "tokenswitch_timeout", true, None),
             (503, overflow::ACCOUNT_UNAVAILABLE, false, Some("5")),
             (503, overflow::ACCOUNT_UNAVAILABLE, true, None),
+            (503, overflow::ACCOUNT_UNAVAILABLE, true, Some("14400")),
             (
                 409,
                 "tokenswitch_share_concurrency_limit_exceeded",
@@ -215,6 +222,7 @@ async fn transient_failures_and_passthroughs_keep_every_header_and_byte() {
                 Some("5"),
             ),
             (429, "value_quota_busy", false, Some("10")),
+            (429, overflow::ACCOUNT, true, Some("5")),
             (429, overflow::ACCOUNT, false, Some("60")),
             (429, overflow::ACCOUNT, true, Some("60")),
             (503, "user_model_route_target_unavailable", false, Some("5")),
@@ -268,6 +276,53 @@ async fn transient_failures_and_passthroughs_keep_every_header_and_byte() {
 }
 
 #[tokio::test]
+async fn codex_probe_leaves_non_auth_statuses_and_retryable_errors_alone() {
+    let (mut parts, _) = Request::builder()
+        .uri(PATH)
+        .body(Body::empty())
+        .unwrap()
+        .into_parts();
+    parts.extensions.insert(responses_ws::Probe);
+    for (status, code, stop, delay) in [
+        (400, "secret_detected", true, None),
+        (402, "payment_required", true, None),
+        (404, "share_address_unknown", true, None),
+        (409, share_queue::FULL, true, None),
+        (429, share_queue::FULL, false, Some("5")),
+        (429, overflow::ACCOUNT, true, Some("60")),
+        (429, "api_key_attempts_limited", false, Some("120")),
+        (
+            503,
+            "user_model_route_target_unavailable",
+            true,
+            Some("14400"),
+        ),
+        (503, overflow::OFFLINE, false, Some("5")),
+        (503, overflow::ACCOUNT_UNAVAILABLE, true, None),
+    ] {
+        let r = local(status, code, stop, delay);
+        let h = r.headers().clone();
+        check(
+            http(tag_request(r, Some(Codex), &parts)).await,
+            h,
+            status,
+            None,
+        )
+        .await;
+    }
+    let mut r = local(403, overflow::CODE, true, None);
+    r.extensions_mut().remove::<refusals::RouterRefusal>();
+    let h = r.headers().clone();
+    check(
+        http(tag_request(r, Some(Codex), &parts)).await,
+        h,
+        403,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn endpoint_and_method_restrict_the_change() {
     for (method, path, text, open) in [
         (Method::POST, PATH, true, true),
@@ -292,6 +347,7 @@ async fn endpoint_and_method_restrict_the_change() {
         };
         for (headers, expected) in [
             (codex(), text.then_some(Rewrite::Text)),
+            (fixture("claude-code/2.1.329.json", 0), None),
             (
                 fixture("opencode/1.19.6.json", index),
                 open.then_some(Rewrite::Json),
@@ -306,6 +362,132 @@ async fn endpoint_and_method_restrict_the_change() {
             let r = local(429, overflow::ACCOUNT, true, Some("300"));
             let h = r.headers().clone();
             check(http(tag(r, agent, &method, path)).await, h, 429, expected).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode_reclassifies_only_the_protocol_error_and_claude_keeps_every_byte() {
+    let cfg = crate::proxy::tests::proxy_test_config("tool-protocols");
+    for (path, app, index) in [
+        (PATH, "codex", 1),
+        ("/v1/chat/completions", "codex", 3),
+        ("/v1/messages", "claude", 0),
+        ("/v1beta/models/m-test:streamGenerateContent", "gemini", 2),
+    ] {
+        let headers = fixture("opencode/1.19.6.json", index);
+        let agent =
+            agent_detect::detect_agent(Some(app), &agent_detect::path_template(path), &headers)
+                .agent;
+        assert_eq!(agent, Some(OpenCode));
+        let limit = |status: StatusCode, code| {
+            let mut r = refusals::response(
+                status.into_response(),
+                app,
+                code,
+                TEXT.into(),
+                json!({"resetsAt":1_800_000_000_000_i64,"retryAfterSeconds":14400,"extra":[1,null]}),
+            );
+            r.headers_mut()
+                .insert("x-should-retry", "false".parse().unwrap());
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, "14400".parse().unwrap());
+            r
+        };
+        let replies = || {
+            [
+                KeyError::DailyLimit(1_800_000_000_000).response(&cfg, KeySite::Gateway, path),
+                limit(StatusCode::TOO_MANY_REQUESTS, overflow::ACCOUNT),
+                limit(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "user_model_route_target_unavailable",
+                ),
+            ]
+        };
+        for (mut r, claude) in replies().into_iter().zip(replies()) {
+            let status = r.status();
+            let raw = axum::body::to_bytes(std::mem::take(r.body_mut()), 4096)
+                .await
+                .unwrap();
+            let mut expected: Value = serde_json::from_slice(&raw).unwrap();
+            if app == "gemini" {
+                assert_eq!(expected["error"]["code"], status.as_u16());
+                assert_eq!(
+                    expected["error"]["status"],
+                    if status == 429 {
+                        "RESOURCE_EXHAUSTED"
+                    } else {
+                        "UNAVAILABLE"
+                    }
+                );
+                expected["error"]["status"] = json!("INVALID_ARGUMENT");
+                expected["error"]["code"] = json!(400);
+            } else {
+                let old = match (status.as_u16(), app) {
+                    (429, _) => "rate_limit_error",
+                    (_, "claude") => "overloaded_error",
+                    _ => "api_error",
+                };
+                assert_eq!(expected["error"]["type"], old);
+                expected["error"]["type"] = json!("invalid_request_error");
+            }
+            let mut h = r.headers().clone();
+            let claude = http(tag(claude, Some(ClaudeCode), &Method::POST, path)).await;
+            assert_eq!(claude.status(), status);
+            assert_eq!(claude.headers(), &h);
+            assert_eq!(
+                axum::body::to_bytes(claude.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                raw
+            );
+
+            r.headers_mut()
+                .insert(header::CONTENT_LENGTH, raw.len().into());
+            *r.body_mut() = Body::from(raw);
+            let r = http(tag(r, agent, &Method::POST, path)).await;
+            assert_eq!(r.status(), 400, "{path} {status}");
+            h.remove(header::RETRY_AFTER);
+            h.remove(header::CONTENT_LENGTH);
+            assert_eq!(r.headers(), &h);
+            let raw = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode_invalid_error_envelopes_keep_status_headers_and_original_bytes() {
+    for path in [
+        PATH,
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1beta/models/test:generateContent",
+    ] {
+        for status in [429, 503] {
+            for raw in [
+                r#" { "message": "limit" } "#,
+                r#" {"message":"limit","error":null} "#,
+                r#" {"error":{"message":"limit","code":"quota"}} "#,
+                r#" {"error":{"message":"limit","type":null}} "#,
+                r#" {"error":{"message":"limit","type":429}} "#,
+                r#" {"error":{"message":"limit","status":"RESOURCE_EXHAUSTED","code":"429"}} "#,
+                r#" {"error":{"message":"limit","status":429,"code":429}} "#,
+                r#" {"error":{"message":"limit","type":false,"status":"RESOURCE_EXHAUSTED","code":429}} "#,
+            ] {
+                let mut r = local(status, overflow::ACCOUNT, true, Some("14400"));
+                r.headers_mut()
+                    .insert(header::CONTENT_LENGTH, raw.len().into());
+                *r.body_mut() = Body::from(raw);
+                let h = r.headers().clone();
+                let r = http(tag(r, Some(OpenCode), &Method::POST, path)).await;
+                assert_eq!(r.status(), status);
+                assert_eq!(r.headers(), &h);
+                assert_eq!(
+                    axum::body::to_bytes(r.into_body(), 4096).await.unwrap(),
+                    raw
+                );
+            }
         }
     }
 }

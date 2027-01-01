@@ -889,7 +889,7 @@ pub(super) async fn upgrade(
         .dispatch(Request::from_parts(parts, Body::empty()))
         .await;
     if auth.status() != StatusCode::NO_CONTENT {
-        return auth;
+        return tool_refusal::http(auth).await;
     }
     if !unified {
         let Some(binding) = auth.extensions().get::<DirectBinding>() else {

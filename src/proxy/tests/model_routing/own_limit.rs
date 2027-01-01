@@ -279,6 +279,9 @@ async fn native_tools_keep_the_original_429_but_see_a_known_cooldown_immediately
         let message = if invited {
             let body: Value = serde_json::from_slice(&raw).unwrap();
             assert_eq!(body["details"]["reason"], "breaker_open");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert_eq!(body["error"]["code"], CODE);
+            assert_eq!(body["error"]["message"], body["message"]);
             body["message"].as_str().unwrap().to_owned()
         } else {
             assert!(!raw.starts_with(b"{"));
