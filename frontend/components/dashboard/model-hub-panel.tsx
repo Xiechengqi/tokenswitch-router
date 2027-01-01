@@ -5,7 +5,7 @@
 // turns their actions into draft commands.
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
-import { ChevronLeft, Copy, ListTree, Loader2, Play, Plug, Plus, Activity } from "lucide-react";
+import { ChevronLeft, Copy, History, ListTree, Loader2, Play, Plug, Plus, Activity } from "lucide-react";
 import Link from "next/link";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
@@ -32,11 +32,13 @@ import { ModelHubAddMenu, ModelHubAddShare } from "./model-hub-add-share";
 import { ModelHubConnectDrawer } from "./model-hub-connect-drawer";
 import type { ModelRoutingController } from "./model-hub-controller";
 import { OutletSentence } from "./model-hub-destination";
-import { ModelHubRequests } from "./model-hub-requests";
+import { ModelHubHistoryDrawer } from "./model-hub-history-drawer";
+import { ModelHubRequests, chip } from "./model-hub-requests";
 import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
+import { GatewayNoShares } from "./gateway-no-shares";
 import { ModelHubLayerLogo, ModelHubToolList, ModelHubToolOptions, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
 
 type View = "routes" | "requests";
@@ -46,8 +48,6 @@ const PROTOCOL_KEYS: Record<ModelRoutingProtocol, MessageKey> = {
 const isProtocol = (app: unknown): app is ModelRoutingProtocol => MODEL_ROUTING_PROTOCOLS.includes(app as ModelRoutingProtocol);
 const newRuleId = () => `new:${crypto.randomUUID()}`;
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
-  on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
 
 /** `#requests` keeps the request log reachable by link and across reloads. */
 function useGatewayView() {
@@ -81,7 +81,8 @@ export function ModelHubPanel({ controller, focus }: {
   const [openRules, setOpenRules] = React.useState<Record<string, boolean>>({});
   /** A rule the save bar led to; its problem shows even while the name is empty. */
   const [flagged, setFlagged] = React.useState("");
-  const [drawer, setDrawer] = React.useState<"connect" | "test" | null>(null);
+  const [drawer, setDrawer] = React.useState<"connect" | "test" | "history" | null>(null);
+  const [restored, setRestored] = React.useState(false);
   const [confirm, setConfirm] = React.useState<"reload" | null>(null);
   const [testModels, setTestModels] = React.useState<Record<string, string>>({});
   /** Own rules a tool had before it went back to the default ones. */
@@ -130,6 +131,7 @@ export function ModelHubPanel({ controller, focus }: {
 
   const busy = controller.busy || controller.loading;
   const edits = React.useMemo(() => routingEdits(saved, draft), [saved, draft]);
+  React.useEffect(() => { if (!edits.length) setRestored(false); }, [edits.length]);
   const problem = React.useMemo(() => firstRoutingProblem(draft), [draft]);
   const outlets = (target: ModelRoutingLayer) => visibleLayerProtocols(draft, target).map(item => protocolOutlet(profile, draft, target, item));
   const outlet = protocolOutlet(profile, draft, layer, app);
@@ -137,7 +139,7 @@ export function ModelHubPanel({ controller, focus }: {
   const full = (outlet.inherited ? routes : layerRoutes).length >= MAX_USER_MODEL_ROUTES || totalModelRouteCount(routes, agentLayers) >= MAX_TOTAL_MODEL_ROUTES;
   const suggested = suggestedRouteTargets(profile, app);
   const editLayer = layered ? { layer } : {};
-  const nameOf = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), id);
+  const nameOf = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), t("gateway.history.missing"));
 
   const copy = async (value: string) => {
     if (!value) return;
@@ -260,25 +262,20 @@ export function ModelHubPanel({ controller, focus }: {
           <h2 className="truncate text-lg font-semibold leading-snug tracking-[-0.01em] text-slate-900">{modelHubLayerName(layer, t)}</h2>
           <p className="text-[13px] leading-5 text-slate-600"><OutletSentence outlet={outlet} t={t} /></p>
         </div>
-        <div className="flex gap-2 max-sm:w-full max-sm:[&>*]:flex-1">
+        <div className="flex min-w-0 flex-wrap gap-2 max-sm:w-full max-sm:[&>*]:grow">
           {agentKey ? <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("connect")}>
             <Plug className="size-4" aria-hidden />{t("gateway.connect.open")}</Button> : null}
           <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("test")}>
             <Play className="size-4" aria-hidden />{t("gateway.test.open")}</Button>
+          {profile.revision > 0 && <Button size="sm" variant="outline" className={cn("h-9 !outline-offset-[-2px] pointer-coarse:h-11", focusRing)} onPress={() => setDrawer("history")}>
+            <History className="size-4" aria-hidden />{t("gateway.history.title")}</Button>}
         </div>
       </header>
 
       {agentKey && detection && detection !== "route" ? <p role="note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
         {t(detection === "off" ? "modelHub.agent.detection.off" : "modelHub.agent.detection.observe")}</p> : null}
 
-      {noShares && !layerRoutes.length ? <div className={emptyBox}>
-        <strong className="font-semibold text-slate-900">{t("gateway.noShare.title")}</strong>
-        <p className="max-w-md">{t("gateway.noShare.description")}</p>
-        <div className="flex flex-wrap justify-center gap-2">
-          <LinkButton href="/share-market/">{t("gateway.noShare.market")}</LinkButton>
-          <LinkButton href="/clients/?tab=mine" quiet>{t("gateway.noShare.client")}</LinkButton>
-        </div>
-      </div> : nothingYet ? <div className={emptyBox}>
+      {noShares && !layerRoutes.length ? <GatewayNoShares className={emptyBox} /> : nothingYet ? <div className={emptyBox}>
         <strong className="font-semibold text-slate-900">{t("gateway.start.title")}</strong>
         <p className="max-w-md">{t("gateway.start.description")}</p>
         <ul className="grid min-w-0 gap-2 text-left text-[13px] text-slate-700">
@@ -389,7 +386,7 @@ export function ModelHubPanel({ controller, focus }: {
           {editor}
         </div>}
 
-      {edits.length ? <ModelHubSaveBar edits={edits} problem={problem} error={controller.error} conflict={controller.conflict} busy={busy}
+      {edits.length ? <ModelHubSaveBar edits={edits} restored={restored} t={t} problem={problem} error={controller.error} conflict={controller.conflict} busy={busy}
         protocolLabel={protocolLabel} shareName={nameOf} onUndo={undo} onUndoAll={() => controller.conflict ? setConfirm("reload") : void controller.revert()}
         onSave={() => void save()} onReload={() => setConfirm("reload")}
         onFix={item => { setFlagged(item.clientId); openRule({ layer: item.layer, protocol: item.app, clientId: item.clientId }); }} /> : null}
@@ -399,6 +396,16 @@ export function ModelHubPanel({ controller, focus }: {
         allowWebSearch={outlet.targets.length > 0 && outlet.targets.every(({ share }) => share?.allowWebSearch)}
         viaSeller={outlet.rules.some(rule => routeTargetViews(profile, rule).some(({ share }) => share && share.access !== "owner"))}
         requests={trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
+      {drawer === "history" && <ModelHubHistoryDrawer key={`${controller.actorKey}:${profile.revision}`} layer={layer} saved={saved}
+        shares={profile.eligibleShares} unsaved={controller.dirty || !!edits.length} busy={busy} conflict={controller.conflict}
+        locale={locale} t={t} protocolLabel={protocolLabel} onClose={() => setDrawer(null)}
+        onRestore={({ draft, droppedShares }) => {
+          if (!controller.restoreDraft(profile, draft)) return;
+          setRestored(true);
+          setDrawer(null);
+          showView("routes");
+          toast.success(t("gateway.history.restored") + (droppedShares ? ` ${t(droppedShares === 1 ? "gateway.history.skippedOne" : "gateway.history.skipped", { count: droppedShares })}` : ""));
+        }} />}
       <ModelHubTestDrawer open={drawer === "test"} onOpenChange={open => setDrawer(open ? "test" : null)} actorKey={controller.actorKey}
         app={app} protocol={protocolLabel(app)} layer={layer} profile={profile} blocked={controller.conflict} disabled={busy} unsaved={!!edits.length}
         model={testModel} suggestions={modelIdeas} onModel={value => setTestModels(current => ({ ...current, [testKey]: value }))}
@@ -410,9 +417,4 @@ export function ModelHubPanel({ controller, focus }: {
         onOpenChange={open => setConfirm(open ? "reload" : null)} />
     </section>
   );
-}
-
-function LinkButton({ href, quiet = false, children }: { href: string; quiet?: boolean; children: React.ReactNode }) {
-  return <Link href={href} className={cn("inline-flex h-9 items-center rounded-lg border px-3 text-[13px] font-medium text-slate-900 transition-colors duration-200 hover:bg-slate-50 pointer-coarse:h-11", focusRing,
-    quiet ? "border-slate-200" : "border-slate-300 bg-white shadow-sm hover:border-slate-400")}>{children}</Link>;
 }

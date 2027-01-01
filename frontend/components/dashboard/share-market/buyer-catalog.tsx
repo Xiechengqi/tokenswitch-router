@@ -2,6 +2,7 @@
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
+import { MarketNetwork } from "@/components/market/guide/market-network";
 import { PublicItemList } from "@/components/market/public-item-list";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
@@ -369,6 +370,9 @@ export function ShareMarketBuyerCatalog({
         pageCount: Math.max(1, Math.ceil(directory.total / directory.limit)),
       }
     : paginateListings(filtered, page, MARKET_CATALOG_PAGE_SIZE);
+  // The server filters the list, so it is empty for sale only without any filter.
+  const nothingOnSale = !error && !catalog.listings.length && !(directory?.total)
+    && !query.trim() && !owners.length && !families.length && !rentableOnly && !marketProviderId;
   const focusedCatalogListing = catalog.listings.find((listing) => listing.shareId === focusedShareId);
   const rentalListing = focusedRental?.shareId === focusedShareId ? focusedRental?.listing : undefined;
   const listed = catalog.listings.find((listing) => listing.id === selected?.listingId)
@@ -487,6 +491,7 @@ export function ShareMarketBuyerCatalog({
           <ShareRentalHistory model={leases} onChanged={() => { rentals.retry(); return onChanged(); }} />
         </>}
       </DashboardDataProvider>
+      {!mine && nothingOnSale && <MarketNetwork market="share" />}
       {mine ? null : paged.items.length ? (
         <>
           <p aria-live="polite" className="text-xs tabular-nums text-slate-600">{t("shareMarket.catalog.listingCount", { count: paged.total })}</p>
@@ -499,7 +504,7 @@ export function ShareMarketBuyerCatalog({
         </>
       ) : (
         <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-600">
-          <p>{t("shareMarket.catalog.empty")}</p>
+          <p>{t(nothingOnSale ? "shareMarket.catalog.none" : "shareMarket.catalog.empty")}</p>
           {rentableOnly ? <Button size="sm" variant="outline" className="h-9" onPress={() => { setRentableOnly(false); setPage(1); }}>{t("shareMarket.catalog.availability.all")}</Button> : null}
         </div>
       )}

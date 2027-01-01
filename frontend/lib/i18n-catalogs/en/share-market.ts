@@ -264,6 +264,7 @@ export default {
  "shareMarket.catalog.coverageInsufficient": "Coverage is still limited ({count} observed minutes)",
  "shareMarket.catalog.details": "Details",
  "shareMarket.catalog.empty": "No Shares match this search.",
+ "shareMarket.catalog.none": "No Shares are on sale right now.",
  "shareMarket.catalog.enabledApps": "Enabled Apps included",
  "shareMarket.catalog.familyCountHint": "{family}: {count} Shares",
  "shareMarket.catalog.familyFilter": "Filter by provider type",

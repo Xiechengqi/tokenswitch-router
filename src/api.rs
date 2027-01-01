@@ -574,6 +574,10 @@ pub fn router(state: ServerState) -> Router {
             get(get_my_gateway_requests),
         )
         .route(
+            "/v1/me/model-routing/history",
+            get(crate::store::model_routing_history::get),
+        )
+        .route(
             "/v1/me/usage-card",
             get(get_my_usage_card_settings).patch(update_my_usage_card_settings),
         )
@@ -10424,6 +10428,15 @@ pub(crate) fn notification_session_tx(
     c: &crate::db::Connection,
     headers: &HeaderMap,
 ) -> Result<Option<AuthSession>, AppError> {
+    read_router_session_tx(state, c, headers, true)
+}
+
+pub(crate) fn read_router_session_tx(
+    state: &ServerState,
+    c: &crate::db::Connection,
+    headers: &HeaderMap,
+    allow_dev_bypass: bool,
+) -> Result<Option<AuthSession>, AppError> {
     if headers.contains_key(header::AUTHORIZATION) {
         let Some(bearer) = extract_bearer_token(headers)
             .filter(|_| headers.get_all(header::AUTHORIZATION).iter().count() == 1)
@@ -10444,7 +10457,7 @@ pub(crate) fn notification_session_tx(
     if let Some(cookie) = extract_router_access_cookie(headers, state.config.use_localhost) {
         return crate::store::resolve_browser_session_tx(c, cookie);
     }
-    Ok(dev_auth_bypass_enabled().then(dev_auth_session))
+    Ok((allow_dev_bypass && dev_auth_bypass_enabled()).then(dev_auth_session))
 }
 
 pub(crate) async fn resolve_router_session(

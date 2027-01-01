@@ -545,7 +545,7 @@ try {
   assert.equal(await confirmation.getByRole("button", { name: /verification|code/i }).count(), 0);
   await confirmation.getByRole("button", { name: /^Send \$/ }).click();
   const passwordDialog = page.getByRole("dialog", { name: "Confirm with your password" });
-  await passwordDialog.getByText(/A transfer credits instantly and cannot be undone/).waitFor();
+  await passwordDialog.getByText("Send this transfer. It arrives instantly and can't be undone.", { exact: true }).waitFor();
   await passwordDialog.getByLabel("Login password", { exact: true }).fill("typo");
   await passwordDialog.getByRole("button", { name: "Confirm", exact: true }).click();
   await passwordDialog.getByRole("alert").filter({ hasText: "The password is incorrect. Try again." }).waitFor();

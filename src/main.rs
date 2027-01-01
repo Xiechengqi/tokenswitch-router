@@ -1554,6 +1554,12 @@ async fn run_route_health_probe_cycle(
     .buffer_unordered(ROUTE_HEALTH_PROBE_CONCURRENCY)
     .collect::<Vec<_>>()
     .await;
+    if let Err(err) = store
+        .reconcile_share_presence_chat(chrono::Utc::now())
+        .await
+    {
+        tracing::warn!("reconcile Share presence chat failed: {err}");
+    }
     if let Some(entries) = &metrics.entry_health {
         entries.record_shares(
             reasons.into_iter().flatten(),

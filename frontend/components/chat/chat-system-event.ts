@@ -711,9 +711,14 @@ export function chatSystemEventText(message: StructuredChatMessage, t: TFn, loca
     case "share_provider_changed":
       return providerChangeText(payload, t, locale);
     case "service_offline":
-      return t("chat.event.serviceOffline");
-    case "service_recovered":
-      return t("chat.event.serviceRecovered");
+    case "service_recovered": {
+      const legacy = message.eventType === "service_offline"
+        ? t("chat.event.serviceOffline")
+        : t("chat.event.serviceRecovered");
+      const zh = payloadString(payload, "summaryZh", "");
+      if (!zh) return legacy;
+      return locale.startsWith("zh") ? zh : payloadString(payload, "summary", message.body.trim() || legacy);
+    }
     default:
       return t("chat.event.unknown", { event: message.eventType || message.body || "-" });
   }

@@ -20,14 +20,16 @@ import {
   ReservedAddressesDialog, preloadDrawers, preloadInstall, preloadReserved, preloadShareEdit,
 } from "./lazy-board";
 import { ShareCard } from "@/components/dashboard/share-card";
-import { ShareOfferRow } from "./share-offer-row";
-import type { GuideShareOffer, MarketGuideResponse } from "@/components/market/guide/compare";
+import { ShareBuyingHint, ShareOfferRow } from "./share-offer-row";
+import { marketStock, type GuideShareOffer } from "@/components/market/guide/compare";
+import type { useMarketGuide } from "@/components/market/guide/use-market-guide";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import {
   BOARD_VIEWS,
   boardProviderTabs,
   boardShareOffers,
   boardViewFrom,
+  showShareBuyingHint,
   groupSharesByClient,
   matchesProviders,
   providerSelectionFrom,
@@ -278,6 +280,7 @@ function shareMatchesQuery(share: ShareView, query: string) {
 const ShareScroller = React.memo(function ShareScroller({
   shares,
   offers,
+  buyingHint,
   totalCount = shares.length,
   onOpenShare,
   onEditShare,
@@ -285,6 +288,7 @@ const ShareScroller = React.memo(function ShareScroller({
 }: {
   shares: ShareView[];
   offers: ReadonlyMap<string, GuideShareOffer>;
+  buyingHint?: React.ReactNode;
   totalCount?: number;
   onOpenShare: (share: ShareView) => void;
   onEditShare: (share: ShareView, focusLimits?: boolean) => void;
@@ -309,14 +313,14 @@ const ShareScroller = React.memo(function ShareScroller({
   return (
     <div className="grid min-w-0 gap-3 rounded-lg bg-slate-50/80 p-3">
       <div className="flex items-center justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <span className="font-semibold text-foreground">{t("dashboard.shares")}</span>
           <span>{shares.length === totalCount ? shares.length : `${shares.length}/${totalCount}`}</span>
           <span aria-hidden>·</span>
           {enabledCount > 0 ? (
             <>
-              <span className="text-emerald-700">{t("dashboard.service")}: {availableCount}/{enabledCount} {t("dashboard.available")}</span>
-              {issueCount > 0 ? <span className="text-rose-700">{issueCount} {t("dashboard.unavailable")}</span> : null}
+              <span className="text-emerald-700">{t("dashboard.service")}: {availableCount}/{enabledCount} {t("dashboard.working")}</span>
+              {issueCount > 0 ? <><span aria-hidden>·</span><span className="text-rose-700">{issueCount} {t("dashboard.notWorking")}</span></> : null}
               <span aria-hidden>·</span>
               <span className={degradedCount > 0 ? "text-amber-700" : undefined}>
                 {t("dashboard.operationalQuality")}: {degradedCount > 0 ? t("dashboard.warningCount", { count: degradedCount }) : t("dashboard.noWarnings")}
@@ -328,6 +332,7 @@ const ShareScroller = React.memo(function ShareScroller({
           {disabledCount > 0 ? <span>{disabledCount} {t("common.disabled")}</span> : null}
         </div>
       </div>
+      {buyingHint}
         <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4" aria-label={t("dashboard.shares")}
           onPointerOver={preloadCard} onFocus={preloadCard} onPointerDown={preloadCard}>
           {shares.map((share) => (
@@ -383,15 +388,16 @@ function ClientCard({
   const shareAvailability = summarizeShareAvailability(allShares);
   const { enabledCount: enabledShareCount, availableCount, issueCount, routeOnlineCount, degradedCount } = shareAvailability;
   const sharesMetricTitle = enabledShareCount
-    ? t("dashboard.sharesAvailableDetail", {
-        available: availableCount,
+    ? t("dashboard.sharesWorkingDetail", {
+        working: availableCount,
+        issues: issueCount,
         total: enabledShareCount,
         routeOnline: routeOnlineCount,
         warnings: degradedCount,
       })
     : t("dashboard.noEnabledShares");
   const sharesMetricValue = enabledShareCount
-    ? `${availableCount}/${enabledShareCount} ${t("dashboard.available")}`
+    ? `${availableCount}/${enabledShareCount} ${t("dashboard.working")}`
     : t("dashboard.noEnabledShares");
   const sharesMetricTone = !enabledShareCount ? "default" : issueCount ? "danger" : degradedCount ? "warning" : "success";
   const subdomain = client.clientTunnel?.subdomain || "";
@@ -617,13 +623,15 @@ export function ClientBoard({
   clients,
   pendingClients,
   shares,
-  shareGuide,
+  guide,
+  tokenTrial,
   onChanged,
 }: {
   clients: DashboardClient[];
   pendingClients?: DashboardPendingClient[];
   shares: ShareView[];
-  shareGuide?: MarketGuideResponse["share"];
+  guide: ReturnType<typeof useMarketGuide>;
+  tokenTrial?: string;
   onChanged?: () => Promise<void> | void;
 }) {
   const { locale, t } = useLocaleText();
@@ -756,6 +764,8 @@ export function ClientBoard({
     [defaultExpandedClientId, expandedClientIds],
   );
   const shareById = React.useMemo(() => new Map(shares.map((share) => [share.shareId, share])), [shares]);
+  const shareGuide = guide.data?.share;
+  const stock = marketStock(guide.data);
   const { offers, rentableIds } = React.useMemo(
     () => boardShareOffers(shareById, shareGuide, rentableShareIds, personal),
     [shareById, shareGuide, rentableShareIds, personal],
@@ -1182,6 +1192,10 @@ export function ClientBoard({
     { value: "offline", label: t("common.offline"), count: clientSummary.offline },
   ];
   const listsShares = boardView === "share";
+  const buyingHint = listsShares && !personal && !favoritesScope && shares.length > 0 && showShareBuyingHint(shares, authed) && (
+    <ShareBuyingHint t={t} count={offers.size} total={shareById.size} settled={guide.settled}
+      elsewhere={stock?.share} token={stock?.token} trial={tokenTrial} />
+  );
   const mineCount = listsShares ? mineShares.length : mineClients.count;
   const mineIsEmpty = personal && mineCount === 0;
   const showWorkspaces = personal && !listsShares &&
@@ -1494,6 +1508,7 @@ export function ClientBoard({
             <ShareScroller
               shares={visibleBoardShares}
               offers={offers}
+              buyingHint={buyingHint}
               totalCount={shares.length}
               onOpenShare={openShare}
               onEditShare={openEditShare}
@@ -1501,6 +1516,7 @@ export function ClientBoard({
             />
           ) : (
             <EmptyBlock>
+              {buyingHint}
               <div className="grid justify-items-center gap-2">
                 <span>{favoritesScope && !favoriteCount ? t("dashboard.noFavorites") : shares.length ? t("dashboard.noFilterResults") : t("dashboard.noShares")}</span>
                 {shares.length && !(favoritesScope && !favoriteCount) ? (
@@ -1684,7 +1700,9 @@ export function ClientBoard({
             <Drawer.Body className="overflow-y-auto">
               {selectedShare ? (
                 <div className="grid gap-5">
-                  <ShareOfferRow offer={offers.get(selectedShare.shareId)} locale={locale} />
+                  <ShareOfferRow offer={offers.get(selectedShare.shareId)} locale={locale} detail={stock && {
+                    share: selectedShare, listed: stock.listed, seats: shareGuide?.open === false ? rentableShareIds : undefined, t,
+                  }} />
                   {selectedShare.activeEdit?.status === "rejected" ? (
                     <ShareEditStatusBanner share={selectedShare} t={t} refresh={() => handleSaved({ appliedSynchronously: false })} />
                   ) : null}

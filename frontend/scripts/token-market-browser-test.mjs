@@ -19,7 +19,7 @@ const stubs = new Map([
   ],
   ["@/components/i18n/locale-provider", 'export const useLocaleText=()=>({locale:"zh-CN",t:(s)=>s})'],
   ["@/lib/auth", `
-    export { AuthError, callerAbortError, readAuthState, waitForCaller } from "./lib/auth";
+    export { AuthError, authBearerHeaders, callerAbortError, readAuthState, waitForCaller } from "./lib/auth";
     export const authFetch = (url, init) => fetch(url, init);
   `],
   [
@@ -884,7 +884,7 @@ try {
   await page.goto("https://fixture.test/token-market/?offer=openrouter/fixture");
   await sellers.getByRole("button", { name: /^OpenRouter/, pressed: true }).waitFor();
   await button("体验").click();
-  await connection.getByText(/市场已暂停/).waitFor();
+  await connection.getByText("market.token.closedNotice").waitFor();
   assert.equal(await send.isDisabled(), true);
   await dismiss();
   open = true;

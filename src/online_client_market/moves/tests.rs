@@ -15,7 +15,7 @@ fn fixture() -> Connection {
         INSERT INTO online_client_listings SELECT installation_id,1 FROM online_client_leases;
         INSERT INTO public_hosts SELECT id,alias,'active' FROM online_client_leases;
         INSERT INTO online_client_share_bindings VALUES('one','old'),('two','old');
-        CREATE TABLE user_model_routes(id TEXT PRIMARY KEY,user_id TEXT,agent_key TEXT,target_share_id TEXT,app_type TEXT DEFAULT 'codex',
+        CREATE TABLE user_model_routes(id TEXT PRIMARY KEY,user_id TEXT,agent_key TEXT,target_share_id TEXT,app_type TEXT DEFAULT 'codex',expiring_first INTEGER NOT NULL DEFAULT 0,
           requested_model TEXT DEFAULT '*',strategy TEXT DEFAULT 'priority',created_at TEXT DEFAULT '2026-01-01T00:00:00Z',updated_at TEXT DEFAULT '2026-01-01T00:00:00Z');
         CREATE TABLE user_model_route_candidates(id TEXT,route_id TEXT,target_share_id TEXT,priority INTEGER,created_at TEXT,updated_at TEXT, UNIQUE(route_id,target_share_id));
         CREATE TABLE user_api_tokens(id TEXT,user_id TEXT,share_ids_json TEXT,client_binding TEXT,revoked_at TEXT);
