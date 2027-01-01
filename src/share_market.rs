@@ -3483,6 +3483,43 @@ impl AppMetadata {
     }
 }
 
+/// Public card identity for one binding, even on a mixed Share.
+pub(crate) fn public_provider_type_name(
+    app: &str,
+    id: &str,
+    providers: &crate::models::ShareAppProviders,
+    source: Option<&serde_json::Value>,
+) -> Option<String> {
+    let bindings = BTreeMap::from([(app.to_owned(), id.to_owned())]);
+    let mut matched = app_provider_candidates(providers, app)
+        .iter()
+        .filter(|p| p.app == app && p.id == id);
+    let provider = matched.next()?;
+    let profile = source.map(|s| {
+        let interface = s["interfaces"].get(app).unwrap_or(s);
+        serde_json::json!({"profile": interface["profile"]})
+    });
+    if matched.next().is_some()
+        || crate::provider_presentation::is_custom(&bindings, providers, profile.as_ref())
+        || provider
+            .gemini_ingress
+            .as_ref()
+            .is_some_and(|i| i.profile_id == "gemini.custom_http")
+    {
+        return None;
+    }
+    let identity = AppMetadata {
+        bindings,
+        runtimes: Default::default(),
+        providers: providers.clone(),
+    }
+    .public_identity();
+    let family = identity.family_id.as_deref()?;
+    (identity.category != "unknown"
+        && crate::provider_presentation::known_type_name(&identity.display_name, Some(family)))
+    .then_some(identity.display_name)
+}
+
 fn provider_identity_for_viewer(
     bindings: &str,
     runtimes: Option<&str>,

@@ -142,7 +142,7 @@ export function ClientChatDock({
         </header>
       )}
       {selectedRoom ? (
-        <ClientChatRoomPanel room={selectedRoom} onRoomUpdate={onRoomChange} onRoomsRefresh={onRoomsRefresh} />
+        <ClientChatRoomPanel key={selectedRoom.id} room={selectedRoom} onRoomUpdate={onRoomChange} onRoomsRefresh={onRoomsRefresh} />
       ) : (
         <ClientChatRoomList
           rooms={rooms}

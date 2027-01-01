@@ -9,6 +9,7 @@ import {
   LocalChatMessage,
   MAX_BODY_LENGTH,
   mergeMessages,
+  nextChatCursor,
   upsertAnonymousVisit,
 } from "@/components/chat/client-chat-helpers";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -215,6 +216,7 @@ export function ClientChatRoomPanel({
   const [deleteTarget, setDeleteTarget] = React.useState<LocalChatMessage | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const latestSeqRef = React.useRef(0);
+  const roomSignalRef = React.useRef<AbortSignal | null>(null);
   const activeRoomIdRef = React.useRef(room.id);
   const sseConnectedRef = React.useRef(false);
   activeRoomIdRef.current = room.id;
@@ -231,7 +233,7 @@ export function ClientChatRoomPanel({
   );
 
   const pullAfter = React.useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal: AbortSignal) => {
       const scroll = scrollRef.current;
       const nearBottom = !!scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
       let cursor = latestSeqRef.current;
@@ -242,18 +244,20 @@ export function ClientChatRoomPanel({
           limit: 100,
           signal,
         });
+        if (signal.aborted || activeRoomIdRef.current !== room.id) return;
         const pageMessages = Array.isArray(response.messages) ? response.messages : [];
-        if (!pageMessages.length) break;
         incoming = mergeMessages(incoming, pageMessages);
-        const nextCursor = pageMessages.at(-1)?.seq || cursor;
+        const nextCursor = nextChatCursor(cursor, response, "after");
         if (nextCursor <= cursor) break;
         cursor = nextCursor;
         if (!response.hasMore) break;
       }
-      if (!incoming.length || signal?.aborted) return;
+      if (cursor > latestSeqRef.current) {
+        latestSeqRef.current = cursor;
+        void markRead(cursor).catch(console.error);
+      }
+      if (!incoming.length) return;
       setMessages((current) => mergeMessages(current, incoming));
-      latestSeqRef.current = Math.max(latestSeqRef.current, cursor);
-      void markRead(cursor).catch(console.error);
       if (nearBottom) {
         requestAnimationFrame(() => {
           const node = scrollRef.current;
@@ -272,19 +276,23 @@ export function ClientChatRoomPanel({
     }
     setMessages([]);
     setLoading(true);
+    setLoadingOlder(false);
+    setHasMore(false);
     setError(null);
     const controller = new AbortController();
+    roomSignalRef.current = controller.signal;
     void getClientChatMessages(room.id, { limit: 50, signal: controller.signal })
       .then((response) => {
+        if (controller.signal.aborted || activeRoomIdRef.current !== room.id) return;
         setMessages(Array.isArray(response.messages) ? response.messages : []);
-        setHasMore(response.hasMore);
-        latestSeqRef.current = response.latestSeq;
+        setHasMore(response.hasMore && !!response.messages?.length);
+        latestSeqRef.current = nextChatCursor(latestSeqRef.current, response, "latest");
         requestAnimationFrame(() => {
           const node = scrollRef.current;
           if (node) node.scrollTop = node.scrollHeight;
           textareaRef.current?.focus();
         });
-        return markRead(response.latestSeq);
+        return markRead(latestSeqRef.current);
       })
       .catch((cause) => {
         if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
@@ -308,13 +316,16 @@ export function ClientChatRoomPanel({
   }, [body, room.id]);
 
   React.useEffect(() => {
-    if (typeof window === "undefined" || typeof EventSource === "undefined") return;
+    if (loading || typeof window === "undefined" || typeof EventSource === "undefined") return;
+    const controller = new AbortController();
     const source = new EventSource(
       `/v1/chat/rooms/${encodeURIComponent(room.id)}/stream?afterSeq=${latestSeqRef.current}`,
     );
     sseConnectedRef.current = true;
     const onUpdate = () => {
-      void pullAfter().catch(console.error);
+      void pullAfter(controller.signal).catch((cause) => {
+        if (!controller.signal.aborted) console.error(cause);
+      });
     };
     source.addEventListener("update", onUpdate);
     source.addEventListener("ready", onUpdate);
@@ -322,14 +333,16 @@ export function ClientChatRoomPanel({
       sseConnectedRef.current = false;
     };
     return () => {
+      controller.abort();
       sseConnectedRef.current = false;
       source.removeEventListener("update", onUpdate);
       source.removeEventListener("ready", onUpdate);
       source.close();
     };
-  }, [pullAfter, room.id]);
+  }, [loading, pullAfter, room.id]);
 
   React.useEffect(() => {
+    if (loading) return;
     const controller = new AbortController();
     let inFlight = false;
     let pollCount = 0;
@@ -354,28 +367,29 @@ export function ClientChatRoomPanel({
       controller.abort();
       window.clearInterval(interval);
     };
-  }, [onRoomUpdate, pullAfter, room.id, room.installationId]);
+  }, [loading, onRoomUpdate, pullAfter, room.id, room.installationId]);
 
   async function loadOlder() {
     const firstSeq = messageList.find((message) => !message.__pending)?.seq;
-    if (!firstSeq || loadingOlder) return;
+    const signal = roomSignalRef.current;
+    if (!firstSeq || loadingOlder || !signal || signal.aborted) return;
     const roomId = room.id;
     setLoadingOlder(true);
     const scroll = scrollRef.current;
     const previousHeight = scroll?.scrollHeight || 0;
     try {
-      const response = await getClientChatMessages(roomId, { beforeSeq: firstSeq, limit: 50 });
-      if (activeRoomIdRef.current !== roomId) return;
+      const response = await getClientChatMessages(roomId, { beforeSeq: firstSeq, limit: 50, signal });
+      if (signal.aborted || activeRoomIdRef.current !== roomId) return;
       setMessages((current) => mergeMessages(response.messages || [], current));
-      setHasMore(response.hasMore);
+      setHasMore(response.hasMore && !!response.messages?.length);
       requestAnimationFrame(() => {
         const node = scrollRef.current;
         if (node) node.scrollTop += node.scrollHeight - previousHeight;
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoadingOlder(false);
+      if (!signal.aborted) setLoadingOlder(false);
     }
   }
 
@@ -389,6 +403,7 @@ export function ClientChatRoomPanel({
     setSending(true);
     setError(null);
     const roomId = room.id;
+    const signal = roomSignalRef.current;
     const clientMessageId = retryMessage?.clientMessageId || crypto.randomUUID();
     const optimisticId = retryMessage?.id || `pending-${clientMessageId}`;
     const optimistic: LocalChatMessage = {
@@ -421,7 +436,7 @@ export function ClientChatRoomPanel({
       } catch {
         // Optional.
       }
-      if (activeRoomIdRef.current !== roomId) {
+      if (signal?.aborted || activeRoomIdRef.current !== roomId) {
         onRoomsRefresh();
         return;
       }
@@ -432,7 +447,7 @@ export function ClientChatRoomPanel({
         ),
       );
       latestSeqRef.current = Math.max(latestSeqRef.current, message.seq);
-      await markRead(message.seq);
+      await markRead(latestSeqRef.current);
       requestAnimationFrame(() => {
         const node = scrollRef.current;
         if (node) node.scrollTop = node.scrollHeight;

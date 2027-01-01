@@ -36,6 +36,51 @@ enum ChatDeliveryOutcome<'a> {
 const SHARE_OFFLINE_CONFIRM_SECS: i64 = 180;
 const SHARE_RECOVERY_CONFIRM_SECS: i64 = 120;
 
+#[cfg(test)]
+mod visibility_tests;
+
+// json_array_length returns zero for non-arrays. CASE keeps malformed legacy
+// payloads out of JSON extraction. Sequence and unread queries stay unfiltered.
+const DISPLAY_MESSAGES: &str = "FROM chat_messages INDEXED BY idx_chat_messages_room_seq
+    WHERE (event_type IS NOT 'share_provider_changed' OR
+    CASE WHEN json_valid(event_payload_json)
+         THEN json_array_length(event_payload_json, '$.changes') > 0 ELSE 0 END)";
+
+enum MessagePage {
+    Latest,
+    Before,
+    After,
+}
+
+fn message_list_sql(page: MessagePage) -> String {
+    let range = match page {
+        MessagePage::Latest => "ORDER BY seq DESC LIMIT ?2",
+        MessagePage::Before => "AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        MessagePage::After => "AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+    };
+    format!(
+        "SELECT id, seq, body, author_user_id, author_label, author_kind,
+                message_kind, event_type, event_payload_json, status, created_at
+         {DISPLAY_MESSAGES} AND room_id = ?1 {range}"
+    )
+}
+
+fn preview_sql() -> String {
+    format!(
+        "SELECT seq, body, author_label, author_kind, message_kind, event_type,
+                event_payload_json, status, created_at
+         {DISPLAY_MESSAGES} AND room_id = ?1 ORDER BY seq DESC LIMIT 1"
+    )
+}
+
+fn visited_room_times_sql() -> String {
+    format!(
+        "SELECT (SELECT created_at {DISPLAY_MESSAGES} AND room_id = v.room_id
+                 ORDER BY seq DESC LIMIT 1), v.last_opened_at, v.room_id
+         FROM chat_visits v WHERE v.user_id = ?1"
+    )
+}
+
 /// Preserve the original Client discussion without reactivating a cleaned
 /// installation. Claims and financial notes must never be copied into this
 /// public chat history. Only the two financial parties can post after archive.
@@ -601,6 +646,11 @@ fn is_public_market_source_kind(source_kind: &str) -> bool {
 /// events in their own tables; the outbox and materializer only accept this
 /// allowlisted projection for the public room.
 pub(crate) fn market_event_for_chat(payload: &serde_json::Value) -> serde_json::Value {
+    if payload["marketKind"] == "share"
+        && let Some(changes) = payload["changes"].as_array()
+    {
+        return super::provider_change::chat_payload(payload, changes);
+    }
     let mut public = serde_json::Map::new();
     for field in [
         "summary",
@@ -1065,24 +1115,18 @@ impl AppStore {
         user_id: &str,
     ) -> Result<ClientChatRoomListResponse, AppError> {
         let conn = self.conn.lock().await;
-        let room_ids = {
-            let mut statement = conn
-                .prepare(
-                    "SELECT r.id
-                     FROM chat_rooms r
-                     INNER JOIN chat_visits v ON v.room_id = r.id AND v.user_id = ?1
-                     ORDER BY COALESCE(r.last_message_at, v.last_opened_at, r.created_at) DESC,
-                              r.id DESC
-                     LIMIT ?2",
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("prepare recent chat rooms failed: {error}"))
-                })?;
+        let mut visits = {
+            let mut statement = conn.prepare(&visited_room_times_sql()).map_err(|error| {
+                AppError::Internal(format!("prepare recent chat rooms failed: {error}"))
+            })?;
             statement
-                .query_map(
-                    params![user_id, CHAT_PUBLIC_LOOKUP_MAX_ROOMS as i64],
-                    |row| row.get::<_, String>(0),
-                )
+                .query_map(params![user_id], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
                 .map_err(|error| {
                     AppError::Internal(format!("query recent chat rooms failed: {error}"))
                 })?
@@ -1091,8 +1135,10 @@ impl AppStore {
                     AppError::Internal(format!("read recent chat rooms failed: {error}"))
                 })?
         };
-        let mut rooms = Vec::with_capacity(room_ids.len());
-        for room_id in room_ids {
+        // Rank before limiting. Rooms with no displayable message come last.
+        visits.sort_unstable_by(|a, b| b.cmp(a));
+        let mut rooms = Vec::with_capacity(visits.len().min(CHAT_PUBLIC_LOOKUP_MAX_ROOMS));
+        for (_, _, room_id) in visits.into_iter().take(CHAT_PUBLIC_LOOKUP_MAX_ROOMS) {
             if let Some(room) = load_room_by_id(&conn, &room_id, Some(user_id))? {
                 rooms.push(room);
             }
@@ -1232,20 +1278,20 @@ impl AppStore {
         }
         let limit = limit.clamp(1, CHAT_MESSAGE_PAGE_MAX);
         let fetch_limit = (limit + 1) as i64;
-        let select = "SELECT id, seq, body, author_user_id, author_label, author_kind,
-                             message_kind, event_type, event_payload_json, status, created_at
-                      FROM chat_messages m";
+        // Sample first so an insert concurrent with this read cannot be skipped
+        // by a client advancing past a final page of hidden messages.
+        let latest_seq = latest_visible_seq(&conn, room_id)?;
         let mut messages = if let Some(after_seq) = after_seq {
             query_messages(
                 &conn,
-                &format!("{select} WHERE room_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3"),
+                &message_list_sql(MessagePage::After),
                 params![room_id, after_seq.max(0), fetch_limit],
                 viewer_user_id,
             )?
         } else if let Some(before_seq) = before_seq {
             let mut rows = query_messages(
                 &conn,
-                &format!("{select} WHERE room_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"),
+                &message_list_sql(MessagePage::Before),
                 params![room_id, before_seq.max(0), fetch_limit],
                 viewer_user_id,
             )?;
@@ -1254,7 +1300,7 @@ impl AppStore {
         } else {
             let mut rows = query_messages(
                 &conn,
-                &format!("{select} WHERE room_id = ?1 ORDER BY seq DESC LIMIT ?2"),
+                &message_list_sql(MessagePage::Latest),
                 params![room_id, fetch_limit],
                 viewer_user_id,
             )?;
@@ -1269,7 +1315,6 @@ impl AppStore {
                 messages.truncate(limit);
             }
         }
-        let latest_seq = latest_visible_seq(&conn, room_id)?;
         Ok(ClientChatMessageListResponse {
             messages,
             latest_seq,
@@ -2796,7 +2841,7 @@ fn load_room_by_id(
         .query_row(
             "SELECT r.id, r.installation_id,
                     COALESCE(NULLIF(t.subdomain, ''), r.client_label_snapshot),
-                    r.status, r.last_message_at, r.archived_at
+                    r.status, r.archived_at
              FROM chat_rooms r
              LEFT JOIN installation_client_tunnels t ON t.installation_id = r.installation_id
              WHERE r.id = ?1",
@@ -2808,14 +2853,12 @@ fn load_room_by_id(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| AppError::Internal(format!("read chat room summary failed: {error}")))?;
-    let Some((id, installation_id, client_label, status, last_message_at, archived_at)) = row
-    else {
+    let Some((id, installation_id, client_label, status, archived_at)) = row else {
         return Ok(None);
     };
     let can_post = if let Some(user) = viewer_user_id {
@@ -2841,7 +2884,7 @@ fn load_room_by_id(
         read_only: !can_post,
         latest_seq,
         unread_count,
-        last_message_at: parse_optional_timestamp(last_message_at, "chat room activity")?,
+        last_message_at: last_message.as_ref().map(|message| message.created_at),
         last_message,
         archived_at: parse_optional_timestamp(archived_at, "chat room archive")?,
     }))
@@ -2860,9 +2903,6 @@ fn latest_visible_message_preview(
     conn: &Connection,
     room_id: &str,
 ) -> Result<Option<ClientChatMessagePreview>, AppError> {
-    let sql = "SELECT seq, body, author_label, author_kind, message_kind, event_type,
-                      event_payload_json, status, created_at
-               FROM chat_messages WHERE room_id = ?1 ORDER BY seq DESC LIMIT 1";
     let read = |row: &crate::db::Row<'_>| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -2877,7 +2917,7 @@ fn latest_visible_message_preview(
         ))
     };
     let stored = conn
-        .query_row(sql, params![room_id], read)
+        .query_row(&preview_sql(), params![room_id], read)
         .optional()
         .map_err(|error| {
             AppError::Internal(format!("read chat message preview failed: {error}"))
