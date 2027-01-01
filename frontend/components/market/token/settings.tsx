@@ -86,7 +86,7 @@ export function TokenMarketSettings({
     [stored, draft],
   );
   const [saved, setSaved] = React.useState<"first" | "saved">();
-  const [editing, edit] = React.useState<Editing>(initialSuggest ? "suggest" : undefined);
+  const [editing, edit] = React.useState<Editing | undefined>(initialSuggest ? "suggest" : undefined);
   const summary = data && suggestions.data?.revision === data.revision && !suggestions.error && !suggestions.loading
     ? unlistedSummary(w, data, suggestions.data.suppliers)
     : undefined;
