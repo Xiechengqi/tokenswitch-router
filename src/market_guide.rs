@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+pub(crate) mod plans;
+
 const GUIDE_TTL: Duration = Duration::from_secs(30);
 const DAILY_TIERS: [i64; 4] = [15, 30, 60, 120];
 
@@ -54,11 +56,25 @@ async fn build_guide(state: &ServerState) -> Value {
         (Ok(token), Ok(share)) => comparison_families(token, share),
         _ => Vec::new(),
     };
+    let plans = {
+        let c = state.store.conn.lock().await;
+        plans::read(
+            &c,
+            Utc::now().timestamp_millis(),
+            share.as_ref().ok(),
+            token.as_ref().ok(),
+        )
+    }
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "market guide plans section failed");
+        Vec::new()
+    });
     json!({
         "token": token.as_ref().map(TokenGuide::json).unwrap_or(Value::Null),
         "share": share.as_ref().map(ShareGuide::json).unwrap_or(Value::Null),
         "client": client.as_ref().map(ClientGuide::json).unwrap_or(Value::Null),
         "families": families,
+        "plans": plans,
     })
 }
 
@@ -85,6 +101,7 @@ struct ShareGuide {
     steady30: Option<bool>,
     trial: Option<Value>,
     items: Vec<Value>,
+    rates: BTreeMap<String, i64>,
     families: BTreeMap<String, BTreeMap<i64, Option<SharePrice>>>,
 }
 
@@ -341,6 +358,7 @@ fn share_guide_from_catalogs(catalogs: &BTreeMap<i64, Value>) -> ShareGuide {
             guide.open = catalog["policy"]["salesEnabled"].as_bool() == Some(true);
             if guide.open {
                 guide.trial = share_trial(catalog);
+                guide.rates = plans::share_rates(catalog);
             }
             guide.offers = tier.offers;
             guide.from30 = tier.lowest.map(|price| price.cents);

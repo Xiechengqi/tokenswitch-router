@@ -23,6 +23,15 @@ export type GuideShareOffer = {
   trial: boolean;
 };
 
+export type GuidePlan = {
+  provider: string;
+  plan: string;
+  label: string;
+  dailyUsd: number;
+  shareRateMilli: number | null;
+  tokenRatePpm: number | null;
+};
+
 export type MarketGuideResponse = {
   token: { open: boolean; models: number; lowestPpm: number | null; trial?: { model: string; supplier: string } | null } | null;
   share: {
@@ -31,6 +40,7 @@ export type MarketGuideResponse = {
   } | null;
   client: { available: number; fromCents: number | null; approval: boolean } | null;
   families: MarketGuideFamily[];
+  plans?: GuidePlan[];
 };
 
 export type MarketComparison = {

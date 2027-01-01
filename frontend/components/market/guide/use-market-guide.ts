@@ -4,11 +4,12 @@ import * as React from "react";
 import { moneyCents } from "../daily/model";
 import type { Words } from "../token/common";
 import { priceBadge } from "../token/pricing";
-import type { MarketGuideResponse } from "./compare";
+import type { GuidePlan, MarketGuideResponse } from "./compare";
 
 export type NetworkSite = {
   name: string;
   origin: string;
+  plans?: GuidePlan[];
   token: { models: number; lowestPpm: number | null } | null;
   share: { offers: number; from30: number | null } | null;
   client: { available: number; fromCents: number | null } | null;
@@ -16,13 +17,18 @@ export type NetworkSite = {
 
 type Stock = MarketGuideResponse | NetworkSite;
 
-export function useMarketGuide(keepLast = true) {
-  return useMarketData<MarketGuideResponse>("/v1/market-guide", keepLast);
+export function useMarketGuide(keepLast = true, enabled = true) {
+  return useMarketData<MarketGuideResponse>("/v1/market-guide", keepLast, enabled);
 }
 
-export function useMarketData<T>(path: string, keepLast: boolean) {
+export function useMarketNetwork(enabled = true) {
+  return useMarketData<{ sites: NetworkSite[] }>("/v1/market-network", false, enabled);
+}
+
+function useMarketData<T>(path: string, keepLast: boolean, enabled: boolean) {
   const [state, setState] = React.useState<{ data?: T; settled: boolean; failed?: boolean }>({ settled: false });
   React.useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let running = false;
     let controller: AbortController | undefined;
@@ -54,8 +60,8 @@ export function useMarketData<T>(path: string, keepLast: boolean) {
       document.removeEventListener("visibilitychange", refresh);
       controller?.abort();
     };
-  }, [path, keepLast]);
-  return state;
+  }, [path, keepLast, enabled]);
+  return enabled ? state : { data: undefined, settled: false, failed: undefined };
 }
 
 export function tokenStat(guide: Stock | undefined, w: Words, where: "home" | "share" | "network" = "home") {
