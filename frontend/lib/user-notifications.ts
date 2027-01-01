@@ -13,7 +13,7 @@ import { validId as dailyId } from "@/components/market/daily/route";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
-import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH, shareCardHref } from "./dashboard-nav";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH, shareCardHref, shareLimitsHref } from "./dashboard-nav";
 
 export type UserNotification = {
   id: string;
@@ -460,7 +460,7 @@ export function notificationHref(item: UserNotification): string {
     if (item.eventKind === "share_access_ended" || typeof id !== "string" || !/^[!-~]+$/.test(id) || id.includes("@")) return "/?tab=mine";
     if (ownShareLimit(item)) {
       if (id.length > 320 || isIpLiteral(id)) return "/?tab=mine";
-      return "/?" + new URLSearchParams({ limits: id });
+      return shareLimitsHref(id);
     }
     return "/?focusKind=share&focusId=" + encodeURIComponent(id);
   }
