@@ -134,3 +134,38 @@ async fn share_value_market_metering_origin_rejects_unissued_scopes_and_same_ren
         Err(AppError::Conflict(_))
     ));
 }
+
+#[tokio::test]
+async fn share_value_market_metering_origin_accepts_the_ended_rental_of_a_restored_client() {
+    let (store, next) = market_metering_scope_fixture().await;
+    let conn = store.conn.lock().await;
+    conn.execute(
+        "INSERT INTO share_control_operations(id,share_id,share_sequence,entitlement_id,subscription_id,action,email,status,attempts,created_at,updated_at)
+         SELECT 'old-upsert',share_id,2,'old-entitlement','old-rental',action,email,'applied',1,created_at,updated_at
+         FROM share_control_operations WHERE id='new-upsert'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE shares SET user_grants_json=?1,config_revision=5 WHERE share_id='metering-share'",
+        params![serde_json::to_string(&next.user_grants).unwrap()],
+    )
+    .unwrap();
+    let back = |entitlement: &str, revision| {
+        let mut share = next.clone();
+        share.config_revision = revision;
+        let grant = share.user_grants.get_mut("buyer@example.com").unwrap();
+        grant.entitlement_id = Some(entitlement.into());
+        let metering = grant.value_metering.as_mut().unwrap();
+        metering.value_metered_from_ms = 1000;
+        metering.effective_from_ms = 1000;
+        share
+    };
+    merge_account_quota_projections(&conn, &mut back("old-entitlement", 6)).unwrap();
+    for mut share in [back("old-entitlement", 5), back("invented-entitlement", 6)] {
+        assert!(matches!(
+            merge_account_quota_projections(&conn, &mut share),
+            Err(AppError::Conflict(_))
+        ));
+    }
+}

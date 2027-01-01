@@ -454,12 +454,15 @@ fn alert(c: &Connection, subscription: &str, s: &Statement, summary: &str, ts: i
 
 /// The same buyer came back to this Share after an earlier subscription, of
 /// either product, had ended: metering starts over with the new entitlement.
+/// A Client restored from a backup (`newer` snapshot) may also return the ended
+/// one. Accepting it lets the grant check see what is missing and send it again.
 pub(crate) fn new_scope_tx(
     c: &Connection,
     share: &str,
     previous: &str,
     next: &str,
     email: &str,
+    newer: bool,
 ) -> Result<bool> {
     exists(
         c,
@@ -473,8 +476,9 @@ pub(crate) fn new_scope_tx(
          SELECT EXISTS(SELECT 1 FROM sales old JOIN sales next ON next.installation=old.installation
             JOIN share_control_operations op ON op.entitlement_id=next.entitlement AND op.share_id=?1
               AND op.email=next.buyer AND op.action='upsert' AND op.attempts>0
-            WHERE old.entitlement=?2 AND old.over AND next.entitlement=?3 AND next.created>=old.created)",
-        params![share, previous, next, email],
+            WHERE old.entitlement=?2 AND next.entitlement=?3
+              AND (old.over AND next.created>=old.created OR ?5 AND next.over AND next.created<=old.created))",
+        params![share, previous, next, email, newer],
     )
 }
 

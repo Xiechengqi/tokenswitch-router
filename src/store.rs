@@ -21160,6 +21160,7 @@ fn merge_account_quota_projections(
                     &share.share_id,
                     prior,
                     grant,
+                    share.config_revision > revision,
                 )? {
                     return Err(AppError::Conflict(
                         "value metering origin is immutable".into(),
