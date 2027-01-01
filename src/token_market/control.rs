@@ -1230,7 +1230,7 @@ pub(super) fn order_sql(role: &str, review: Option<&str>, by_session: bool) -> S
     let buyer_prices = if role == "seller" {
         ""
     } else {
-        ",'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
+        ",'requestedModel',o.requested_model,'cancelMs',o.cancel_ms,'stop',(SELECT json(stop_json) FROM token_market_contracts WHERE order_id=o.id),'ceilingPpm',coalesce((SELECT json_extract(decision_json,'$.ceilingPpm') FROM token_market_attempts WHERE id=o.attempt_id),o.max_coefficient_ppm),
            'lowestCost',(SELECT decision_json->>'lowestCost' FROM token_market_attempts WHERE id=o.attempt_id),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };

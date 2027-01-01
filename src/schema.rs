@@ -722,6 +722,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (240, include_str!("../schema/0240_share_daily_answers.sql")),
     (241, include_str!("../schema/0241_model_route_expiring.sql")),
+    (
+        242,
+        include_str!("../schema/0242_token_market_fallback.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

@@ -1,12 +1,15 @@
 import { ApiError } from "@/lib/api";
 import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH } from "@/lib/dashboard-nav";
-import type { MessageKey, MessageValues } from "@/lib/i18n";
+import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
+import { formatUsdMoney } from "@/lib/market-money";
+import { regionName, SHOP_UNKNOWN_COUNTRY, shopCountryKey } from "./client-market/host-utils";
 import { actualRate, cheapest, choices, family, familyKeyName, MAJOR_FAMILIES, percent, planName, type Words } from "@/components/market/daily/model";
 import { modelName } from "@/components/market/token/model-groups";
 import { offerParams } from "@/components/market/daily/route";
 import { PROVIDER_CATEGORY_ORDER, providerCategory } from "@/lib/provider-presentation";
 import type {
   MarketProvider,
+  MarketProviderClientOffer,
   MarketProviderDailySupply,
   MarketProviderDetail,
   MarketProviderOffers,
@@ -25,7 +28,8 @@ export function providerMarketFilter(value: string | null | undefined): Provider
 
 export type ProviderSort = "rank" | "price" | "uptime";
 
-export function providerSort(value: string | null): ProviderSort {
+export function providerSort(value: string | null, market: ProviderMarketFilter = "all"): ProviderSort {
+  if (market === "token" || (market === "client" && value === "uptime")) return "rank";
   return value === "price" || value === "uptime" ? value : "rank";
 }
 
@@ -76,18 +80,67 @@ export function tokenSupplyDetail(inventory: MarketProvider["inventory"], t: Tra
   return t(count === 1 ? "providers.detail.tokenSupplyReadyOne" : "providers.detail.tokenSupplyReady", { count, ready });
 }
 
+function idleClients(inventory: MarketProvider["inventory"], clients?: MarketProviderClientOffer[]) {
+  return clients?.reduce((sum, item) => sum + item.idleHosts, 0) ?? inventory.idleHostTotal;
+}
+
+function cheapestClient(clients: MarketProviderClientOffer[]) {
+  let best: MarketProviderClientOffer | undefined;
+  for (const item of clients) {
+    if (!item.idleHosts) continue;
+    if (!best || item.cyclePriceMinor < best.cyclePriceMinor
+      || (item.cyclePriceMinor === best.cyclePriceMinor && !item.needsApproval)) best = item;
+  }
+  return best;
+}
+
+function clientPrice(price: number, t: Translate, from = false) {
+  if (price === 0) return t("providers.client.free");
+  return t(from ? "providers.client.fromMonthly" : "providers.client.monthly", {
+    price: formatUsdMoney(price, "en-US"),
+  });
+}
+
+function clientSummary(count: number, t: Translate, clients?: MarketProviderClientOffer[]) {
+  const label = t("providers.supply.clientAvailable", { count });
+  const best = clients && cheapestClient(clients);
+  if (!best) return label;
+  const from = clients.some((item) => item.idleHosts > 0 && item.cyclePriceMinor !== best.cyclePriceMinor);
+  return [label, clientPrice(best.cyclePriceMinor, t, from), best.needsApproval && t("providers.client.approval")]
+    .filter(Boolean).join(" · ");
+}
+
+export function clientOfferText(item: MarketProviderClientOffer, locale: AppLocale, t: Translate) {
+  const country = shopCountryKey(item.countryCode);
+  const duration = (unit: "day" | "hour", count: number) =>
+    new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" })
+      .formatToParts(count).filter((part) => part.type !== "literal").map((part) => part.value).join(" ");
+  return {
+    country: country === SHOP_UNKNOWN_COUNTRY ? undefined : country,
+    name: country === SHOP_UNKNOWN_COUNTRY ? t("providers.client.unknownCountry") : regionName(country, locale, t),
+    price: !item.cyclePriceMinor && item.freeDays
+      ? t("providers.client.freeDays", { duration: duration("day", item.freeDays) })
+      : clientPrice(item.cyclePriceMinor, t),
+    trial: item.trialHours ? t("lease.trial", { duration: duration("hour", item.trialHours) }) : null,
+    approval: item.needsApproval ? t("providers.client.approval") : null,
+    hosts: t("providers.client.hosts", { idle: item.idleHosts, total: item.totalHosts }),
+  };
+}
+
 export function providerSupplySummary(
   inventory: MarketProvider["inventory"], items: MarketProviderDailySupply[] | undefined, t: Translate, w: Words,
+  clients?: MarketProviderClientOffer[],
 ) {
   const shares = availableShares(inventory, items);
-  const { availableShareSeats: free, idleHostTotal: idle } = inventory;
+  const { availableShareSeats: free } = inventory;
+  const idle = idleClients(inventory, clients);
   return [
     hasShareListings(inventory, items) && (items !== undefined || shares > 0)
       ? { key: "share", available: shares, label: t("providers.supply.shareAvailable", { count: shares }) }
       : null,
     inventory.hasTokenMarket ? tokenSupplySummary(inventory, t) : null,
-    inventory.hasClientMarket
-      ? { key: "client", available: idle, label: t("providers.supply.clientAvailable", { count: idle }) }
+    inventory.hasClientMarket || clients?.length
+      ? { key: "client", available: idle, label: clientSummary(idle, t, clients) }
       : null,
     inventory.seatsRetired && free > 0
       ? { key: "seats", available: free, label: w(`旧车位 · ${free} 个空闲`, `Old seats · ${free} free`) }
@@ -95,12 +148,15 @@ export function providerSupplySummary(
   ].filter((item) => item !== null);
 }
 
-export function hasAvailableSupply({ inventory }: MarketProvider, market: ProviderMarketFilter = "all", items?: MarketProviderDailySupply[]) {
+export function hasAvailableSupply(
+  { inventory }: MarketProvider, market: ProviderMarketFilter = "all", items?: MarketProviderDailySupply[],
+  clients?: MarketProviderClientOffer[],
+) {
   const share = inventory.seatsRetired
     ? availableShares(inventory, items) > 0
     : inventory.hasShareMarket && availableShares(inventory) > 0;
   const token = inventory.hasTokenMarket && availableTokens(inventory) > 0;
-  const client = inventory.hasClientMarket && inventory.idleHostTotal > 0;
+  const client = (inventory.hasClientMarket || !!clients?.length) && idleClients(inventory, clients) > 0;
   return { share, token, client, all: share || token || client }[market];
 }
 
@@ -241,13 +297,16 @@ export function providerResults(providers: MarketProvider[], filters: ProviderFi
   const search = query.trim().toLowerCase();
   const terms = search.split(/\s+/).filter(Boolean);
   const page = showsDailyOffers(market) ? filters.offers : null;
-  const sort = page ? filters.sort ?? "rank" : "rank";
+  const clientOffers = market === "all" || market === "client" ? filters.offers?.clients : undefined;
+  const sort = page || clientOffers ? providerSort(filters.sort ?? null, market) : "rank";
   const results = providers.flatMap((provider) => {
     const items = page && Object.hasOwn(page.offers, provider.id) ? page.offers[provider.id] : [];
+    // Missing field means an older Router or a failed read. A missing seller means zero listings.
+    const clients = clientOffers && (Object.hasOwn(clientOffers, provider.id) ? clientOffers[provider.id] : []);
     if (market === "share" && !hasShareListings(provider.inventory, items)) return [];
     if (market === "token" && !provider.inventory.hasTokenMarket) return [];
-    if (market === "client" && !provider.inventory.hasClientMarket) return [];
-    if (availableOnly && !hasAvailableSupply(provider, market, page ? items : undefined)) return [];
+    if (market === "client" && !provider.inventory.hasClientMarket && !clients?.length) return [];
+    if (availableOnly && !hasAvailableSupply(provider, market, page ? items : undefined, clients)) return [];
 
     const name = [provider.displayName, nameOf?.(provider)].join(" ").toLowerCase();
     const remaining = terms.filter((term) => !name.includes(term));
@@ -260,7 +319,10 @@ export function providerResults(providers: MarketProvider[], filters: ProviderFi
     if (remaining.length && !matches.length) return [];
     const compared = terms.length ? matches : items;
     return [{
-      provider, items, value: sortValue(compared, sort),
+      provider, items, clients,
+      value: market === "client" && sort === "price"
+        ? cheapestClient(clients ?? [])?.cyclePriceMinor ?? Infinity
+        : sortValue(compared, sort),
       summaryItems: sort === "rank" ? items : compared,
       matches: sortedDailySupply(matches, sort).slice(0, 3),
       more: Math.max(0, matches.length - 3),

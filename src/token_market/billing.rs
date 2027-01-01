@@ -229,25 +229,51 @@ fn require_coverage_tx(c: &Connection, p: &Purchase<'_>, available: i64, now: i6
     Ok(())
 }
 
+// The public nonce is hashed first. No caller can supply a prefixed digest.
+pub(super) fn fallback_idem(idem: &str) -> String {
+    format!("fallback:{idem}")
+}
+
 pub(super) fn replay_tx(
     c: &Connection,
     buyer: &str,
     idem: &str,
     hash: &str,
 ) -> Result<Option<Value>> {
-    let existing=c.query_row("SELECT id,request_hash,status,paid_units,trial_value_units FROM token_market_orders WHERE buyer=?1 AND idem=?2",
-        params![buyer,idem],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<i64>>(4)?))).optional()?;
+    // One indexed statement, including after the owner clears the fallback.
+    let existing = c
+        .query_row(
+            "SELECT id,request_hash,status,paid_units,trial_value_units,
+        CASE WHEN requested_model IS NOT NULL THEN model END FROM token_market_orders
+        WHERE buyer=?1 AND idem IN (?2,?3)
+        ORDER BY status IN ('failed','interrupted'), idem=?3 DESC LIMIT 1",
+            params![buyer, idem, fallback_idem(idem)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
     match existing {
-        Some((_, h, _, _, _)) if hash != h => Err(AppError::coded_conflict(
+        Some((_, h, ..)) if hash != h => Err(AppError::coded_conflict(
             "idempotency_conflict",
             "Idempotency key already used for a different request",
             json!({}),
         )),
-        Some((id, _, status, paid, trial)) => {
+        Some((id, _, status, paid, trial, model)) => {
             let mut v =
                 json!({"orderId":id,"status":status,"paidUnits":paid.to_string(),"replayed":true});
             if let Some(value) = trial {
                 v["trialValueUnits"] = json!(value.to_string());
+            }
+            if let Some(model) = model {
+                v["fallbackModel"] = json!(model);
             }
             Ok(Some(v))
         }
