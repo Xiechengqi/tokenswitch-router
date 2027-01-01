@@ -41,6 +41,27 @@ test("equal, missing and unsafe types, missing subdomain and legacy events", () 
   assert.equal(notice("en", []), "Provider or model binding changed.");
 });
 
+test("Share presence in messages and previews uses bilingual summaries and keeps legacy text", () => {
+  for (const [eventType, oldZh, oldEn] of [
+    ["service_offline", "Share 服务已确认离线。", "Share service is confirmed offline."],
+    ["service_recovered", "Share 服务已恢复。", "Share service has recovered."],
+  ]) {
+    const render = (locale: AppLocale, eventPayload?: Record<string, unknown>, body = "old body") =>
+      chatSystemEventText({ messageKind: "market_event", eventType, eventPayload, body },
+        (key, values) => interpolate(messages[locale][key], values), locale);
+    const payload = { summary: "English summary.", summaryZh: "中文摘要。" };
+    assert.equal(render("zh-CN", payload), payload.summaryZh);
+    assert.equal(render("en", payload), payload.summary);
+    assert.equal(render("zh-CN", { summary: "old market summary" }), oldZh);
+    assert.equal(render("en", { summary: "old market summary" }), oldEn);
+    assert.equal(render("zh-CN"), oldZh);
+    assert.equal(render("en", { summaryZh: " " }), oldEn);
+    assert.equal(render("zh-CN", { summaryZh: 1 }), oldZh);
+    assert.equal(render("en", { summaryZh: payload.summaryZh }, payload.summary), payload.summary);
+    assert.equal(render("en", { summaryZh: payload.summaryZh }, ""), oldEn);
+  }
+});
+
 test("advance through hidden tails only after the last forward page, never backwards", () => {
   const empty = { latestSeq: 91, hasMore: false, messages: [] };
   const page = { ...empty, messages: [{ seq: 31 }, { seq: 37 }], hasMore: true };

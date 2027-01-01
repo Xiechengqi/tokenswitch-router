@@ -285,6 +285,7 @@ const fn base(
 
 const NO_FLAP: i64 = 0;
 pub(crate) const CLIENT_STABLE_SECS: i64 = 60 * 60;
+pub(crate) const CLIENT_LONG_OFFLINE_SECS: i64 = 30 * 60;
 /// Resource metrics flap around thresholds; fold re-fires inside 15 minutes.
 const METRIC_FLAP_SECS: i64 = 15 * 60;
 

@@ -23,6 +23,7 @@ export function StatsStrip({
 }) {
   const { t } = useLocaleText();
   const mine = myInFlight !== undefined;
+  const shares = data?.stats?.activeShares || 0;
   const inFlight = mine ? myInFlight : data?.stats?.totalActiveRequests || 0;
 
   return (
@@ -38,8 +39,8 @@ export function StatsStrip({
         <strong className="text-foreground">{formatNumber(countDistinctCountries(data))}</strong> {t("nav.countries")}
       </span>
       <span className="opacity-40">·</span>
-      <span title={t("nav.activeSharesTitle")}>
-        <strong className="text-foreground">{formatNumber(data?.stats?.activeShares || 0)}</strong> {t("nav.activeShares")}
+      <span title={t("nav.enabledSharesTitle")}>
+        <strong className="text-foreground">{formatNumber(shares)}</strong> {t(shares === 1 ? "nav.enabledShare" : "nav.enabledShares")}
       </span>
       <span className="opacity-40">·</span>
       <span title={t(mine ? "nav.myInFlightTitle" : "nav.inFlightTitle")}>
