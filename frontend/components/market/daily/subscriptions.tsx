@@ -26,6 +26,7 @@ import { firstUse } from "./connection";
 import { OverflowSettings } from "./overflow";
 import { Adjust } from "./adjust";
 import { Switch } from "./switch";
+import { SellerName } from "./seller-record";
 import { SpeedLine } from "./speed";
 import { card, daily, DailyBuyer, Facts, Notice, QuotaBar, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { buyerCause, changeText, continuationMessage, endReason, nextPeriod, renewalPause, renewalSummary, subscriptionOutage } from "./messages";
@@ -367,7 +368,12 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
   );
   const end = s.periodEndMs ?? 0;
   const sellerRow: [string, React.ReactNode][] = canContactSeller(s.seller)
-    ? [[w("卖家", "Seller"), <ProviderContactButton key="seller" seller={s.seller} />]]
+    ? [[t("shareMarket.catalog.seller"), s.seller.sellerProfile ? (
+      <span key="seller" className="flex min-w-0 flex-wrap items-center justify-end gap-x-2">
+        <SellerName profile={s.seller.sellerProfile} />
+        <ProviderContactButton seller={s.seller} />
+      </span>
+    ) : <ProviderContactButton key="seller" seller={s.seller} />]]
     : [];
   // What leaving gives back: the days that have not begun. Today is settled
   // on top, for the part that could not be used.

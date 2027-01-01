@@ -105,6 +105,9 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
                 <input type="radio" name="daily-switch-to" className="sr-only" checked={item === chosen} onChange={() => pick(item.id)} />
                 <Who offered={item === chosen ? { ...item, ...quote?.service } : item} tag={<>{(item === chosen && quote?.service ? quote.service.fixedModel : item.fixedModel) ? <Tag tone="idle">{w("固定模型", "One model")}</Tag> : null}{item.steady ? null : <Tag tone="warn">{w("常中断", "Often down")}</Tag>}</>}>
                   {item.shareName}<SellerNamed source={item.source} /> · {item.uptimeMilli === null ? w("刚上架", "New") : w(`近 7 天可用 ${percent(item.uptimeMilli)}`, `${percent(item.uptimeMilli)} uptime`)}
+                  {item.sellerProfile?.id && item.sellerProfile.id === from.seller?.sellerProfile?.id && (
+                    <span className="block">{t("shareMarket.switch.sameSeller")}</span>
+                  )}
                   <SpeedLine speed={item === chosen && quote ? quote.speed : item.speed} showModel />
                 </Who>
                 <span className="ml-auto flex items-center gap-2 tabular-nums">
@@ -132,7 +135,7 @@ export function Switch({ from, shop, policy, close, done }: { from: Subscription
         <>
           <MaintenanceLine plan={quote ? quote.maintenance : chosen.maintenance} shop />
           <LimitLine source={quote ?? chosen} context={chosen.whole ? "whole" : "daily"} />
-          <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} />
+          <SellerHistory record={quote?.sellerRecord ?? chosen.sellerRecord} profile={chosen.sellerProfile} />
           <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : chosen.webSearchPricePicos, chosen.whole, w)}</p>
           {chosen.allowSevenDays && <TermPicker value={days} onChange={setTerm} dailyUsd={amount} rate={quote?.rateMilli ?? chosen.rateMilli} />}
           <div className="grid gap-2 rounded-lg bg-slate-50 px-4 py-3">

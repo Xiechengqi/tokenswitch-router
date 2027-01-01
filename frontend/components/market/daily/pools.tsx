@@ -187,7 +187,7 @@ function Group({ pool, wanted, tool, deadline, fresh, join, bind, changed }: { p
         {reached ? <Tag tone="ok">{w("已成团", "Going ahead")}</Tag> : null}
       </header>
       <ToolLine offered={onlyApp(pool)} tool={pool.own || mine ? "" : tool} className="-mt-2 pl-12" />
-      <SellerHistory record={pool.sellerRecord} />
+      <SellerHistory record={pool.sellerRecord} profile={pool.sellerProfile} />
       <div className="grid gap-2">
         <Block total={pool.totalDailyUsd} sold={rest(pool)} mine={mine?.dailyUsd} target={pool.targetDailyUsd} />
         <p className={cn(sub, "flex flex-wrap justify-between gap-x-3 tabular-nums")}>
@@ -341,7 +341,7 @@ function Join({ pool, wanted, tool, hours, close, done }: { pool: Pool; wanted: 
       )}
     >
       <ToolSentence offered={onlyApp(pool)} />
-      <SellerHistory record={quote?.sellerRecord ?? pool.sellerRecord} />
+      <SellerHistory record={quote?.sellerRecord ?? pool.sellerRecord} profile={pool.sellerProfile} />
       {!pool.own && <SellerRequestNotice />}
       <div className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">

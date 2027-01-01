@@ -526,6 +526,19 @@ mod tests {
     }
 
     #[test]
+    fn seller_profiles_do_not_change_the_share_guide_or_home_cards() {
+        let page = share_catalog(true, vec![daily_item(30, 120, None)]);
+        let mut named = page.clone();
+        named["items"][0]["sellerProfile"] =
+            json!({"id":"mp_a","displayName":"Maple","official":false,"rankPosition":1});
+        assert_eq!(cards(&page), cards(&named));
+        assert_eq!(
+            share_guide_from_catalogs(&BTreeMap::from([(30, page)])),
+            share_guide_from_catalogs(&BTreeMap::from([(30, named)]))
+        );
+    }
+
+    #[test]
     fn share_cards_use_the_smallest_order_even_when_thirty_is_refused() {
         for (min, left, reason, daily, more, cents) in [
             (30, 40, Some("remainder"), 40, false, 3360),

@@ -223,7 +223,7 @@ export function Buy({ item, tool = "", trialUsd, wanted, initialStart, initialDa
       <UsageTrend value={item.usageComparison} showModel wrap />
       <MaintenanceLine plan={quote ? quote.maintenance : item.maintenance} shop />
       <LimitLine source={quote ?? item} context={item.whole ? "whole" : "daily"} />
-      <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} />
+      <SellerHistory record={quote?.sellerRecord ?? item.sellerRecord} profile={item.sellerProfile} />
       <ToolSentence offered={item} />
       <p className={sub}>{searchTerms(quote ? quote.webSearchPricePicos : item.webSearchPricePicos, item.whole, w)}</p>
       {!item.own && <SellerNotice source={offered.source} trialUsd={trialUsd} />}
@@ -406,7 +406,7 @@ export function Trial({ item, tool = "", policy, close, done }: { item: Item; to
       <UsageTrend value={item.usageComparison} showModel />
       <MaintenanceLine plan={item.maintenance} shop />
       <LimitLine source={item} context="trial" />
-      <SellerHistory record={item.sellerRecord} />
+      <SellerHistory record={item.sellerRecord} profile={item.sellerProfile} />
       {!item.own && <SellerNotice source={item.source} />}
       <ToolSentence offered={item} />
       <p className={sub}>{searchTerms(item.webSearchPricePicos, item.whole, w)}</p>
