@@ -7464,7 +7464,11 @@ pub(crate) mod tests {
         another.product_ref = "subscription-2";
         assert!(matches!(
             prepare_contract_tx(&tx, &another, start),
-            Err(AppError::ServiceUnavailable(_))
+            Err(AppError::Coded {
+                status: axum::http::StatusCode::CONFLICT,
+                code: "MARKET_RENTALS_PAUSED",
+                ..
+            })
         ));
         let contract_count: i64 = tx
             .query_row(
@@ -7594,6 +7598,8 @@ pub(crate) mod tests {
             wallet_snapshot_tx(&tx, "buyer").unwrap().available_units,
             86_400_000
         );
+        tx.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
         let end = "2026-02-28T00:00:00+00:00";
         settle_monthly_segment_tx(&tx, &id, "control-1", start, end, true, end).unwrap();
         assert!(renew_monthly_contract_tx(&tx, &id, end).unwrap());

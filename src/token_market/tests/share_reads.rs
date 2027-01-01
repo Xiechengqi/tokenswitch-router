@@ -129,6 +129,9 @@ async fn token_supply_follows_the_live_workspace_even_with_the_same_route_snapsh
             .collect::<Vec<_>>()
     };
     assert_eq!(offered(), ["tenant-share"]);
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    assert_eq!(offered(), ["tenant-share"]);
     let rows = read(View::Manage).rows;
     let row = |id: &str| rows.iter().find(|r| r["shareId"] == id).unwrap();
     assert_eq!(row("owner-share")["reason"], "rental");

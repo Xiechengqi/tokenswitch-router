@@ -182,7 +182,7 @@ Router Owner 可配置 DujiaoPay、Binance Pay 和 [PerPay 支付宝](market-per
 
 钱包高风险操作、设备签名、登录密码确认、支付密钥、审计和异常恢复见 [钱包安全与异常恢复](market-wallet-security.md)。财务会话通知和历史 Passkey/C2C 边界见 [资金登录授权与通知契约](market-financial-session-notifications.md)。
 
-Owner 可以暂停新充值、新订单或相关资金子流程来处理严重对账、身份冲突、外部付款证据或审计异常。暂停不能改写已经发生的 journal，也不能伪造已完成的外部付款。
+Owner 可以暂停新充值、新租用或相关资金子流程来处理严重对账、身份冲突、外部付款证据或审计异常。暂停新租用（`new_orders_paused`）只拦截 Share 和 Client 的新租用、试用、扩容和拼团，已有租约的续订、补款、退款和结算照常，Token 市场单独控制接单。暂停不能改写已经发生的 journal，也不能伪造已完成的外部付款。
 
 ## 相关权威文档
 

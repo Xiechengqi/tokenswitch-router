@@ -230,11 +230,31 @@ fn switching_after_a_change_refunds_exactly_as_downtime_does() {
         }
         let q = switch::quote(&c, &ann, &id, &better, 30, None, at).unwrap();
         refunds.push(q.refund_units);
+        assert_eq!(
+            total(
+                &c,
+                "SELECT COUNT(*) FROM share_daily_events WHERE kind='exit'"
+            ),
+            0
+        );
         let new = atomic(&c, |c| {
             switch::order(c, &ann, &id, &q.quote.id, "switch-change", at)
         })
         .unwrap();
         assert_eq!(status(&c, &new), "pending");
+        let detail = selling::exit_event(&c, &id);
+        if outage {
+            assert_eq!(
+                detail,
+                json!({"at":at,"cause":"outage","window":"continuous","downMs":EXIT_MS})
+            );
+        } else {
+            assert_eq!(detail, json!({"at":at,"cause":"model"}));
+        }
+        assert_eq!(
+            payload(&c, "seller", "share_daily_ended")["cause"],
+            detail["cause"]
+        );
         assert_eq!(
             wallet_of(&c, "ann").0,
             1000 * USD - 5 * MONTH / 30 - 36 * USD

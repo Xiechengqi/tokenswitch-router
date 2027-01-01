@@ -353,6 +353,7 @@ fn legacy_finance_hold_resumes_or_starts_a_full_day_for_funding() {
 #[test]
 fn a_whole_share_renews_through_a_global_review() {
     let (c, _, id) = whole_share::rented();
+    pause_rentals(&c);
     let before = wallet_of(&c, "ann").0;
     hold(&c);
     pass(&c, end());

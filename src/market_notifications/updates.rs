@@ -160,6 +160,63 @@ fn ended(reason: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn seller_exit(p: &Value) -> Option<(String, String)> {
+    let (zh, en) = match p["cause"].as_str()? {
+        "outage" => {
+            let minutes = p["downMs"].as_i64()?.checked_add(30_000)? / 60_000;
+            let zh = outage_duration(minutes, true);
+            let en = outage_duration(minutes, false);
+            let (mut zh, mut en) = match (p["window"].as_str()?, p["platform"] == true) {
+                ("continuous" | "week", true) => (
+                    format!("平台停机 {zh}"),
+                    format!("the platform was down for {en}"),
+                ),
+                ("continuous", false) => (
+                    format!("你的 Share 连续中断 {zh}"),
+                    format!("your Share was down for {en} in a row"),
+                ),
+                ("week", false) => (
+                    format!("你的 Share 7 天内共中断 {zh}"),
+                    format!("your Share was down for a total of {en} in 7 days"),
+                ),
+                _ => return None,
+            };
+            if let Some(ms) = p["platformMs"].as_i64() {
+                let part = ms.checked_add(30_000)? / 60_000;
+                zh.push_str(&format!("，其中平台停机 {}", outage_duration(part, true)));
+                en.push_str(&format!(
+                    ", including {} of platform downtime",
+                    outage_duration(part, false)
+                ));
+            }
+            return Some((
+                format!("买家已提前退出：{zh}。"),
+                format!("The buyer left early because {en}."),
+            ));
+        }
+        "private_use" => (
+            "租期内你自己也在用",
+            "you also used the Share during the rental",
+        ),
+        "downgraded" | "plan" => ("套餐变了", "the plan changed"),
+        "provider" => ("供应商变了", "the provider changed"),
+        "model" => ("固定模型变了", "the fixed model changed"),
+        "removed" => (
+            "用过的模型不能选了",
+            "a previously used model was no longer available",
+        ),
+        "answered" => (
+            "上游报告的回答模型与挂售不符",
+            "the upstream reported a different model from the one listed",
+        ),
+        _ => return None,
+    };
+    Some((
+        format!("买家已提前退出：{zh}。"),
+        format!("The buyer left early because {en}."),
+    ))
+}
+
 fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
     let buyer = p["role"] == "buyer";
     let (zh, en) = match reason {
@@ -176,6 +233,12 @@ fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
         ),
         _ => ended(reason),
     };
+    let cause = (reason == "exit" && p["role"] == "provider")
+        .then(|| seller_exit(p))
+        .flatten();
+    let (zh, en) = cause
+        .as_ref()
+        .map_or((zh, en), |(zh, en)| (zh.as_str(), en.as_str()));
     match client::positive_units(p, "refundUnits") {
         Some(amount) if buyer => (
             format!("{zh}服务已停止，剩余时间的费用 {amount} 已退回钱包，不会再扣续订费。"),

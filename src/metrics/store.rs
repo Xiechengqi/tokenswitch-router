@@ -19,6 +19,7 @@ pub struct MetricsStore {
     pub(super) pool: Pool,
     retention_days: u32,
     llm_cache: Arc<llm::cache::Cache>,
+    pub(super) share_replies: super::market_routes::ShareRepliesCache,
 }
 
 pub(super) fn metrics_error(err: rusqlite::Error) -> AppError {
@@ -31,6 +32,7 @@ impl MetricsStore {
             pool: Pool::new(path, Schema::Metrics),
             retention_days,
             llm_cache: Arc::new(llm::cache::Cache::new()),
+            share_replies: Default::default(),
         }
     }
 

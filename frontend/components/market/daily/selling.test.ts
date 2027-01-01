@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { DAY, listedOffers, type Offer, type Words } from "./model";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -163,4 +163,30 @@ test("a full account only says it sold over capacity when that is what the amoun
   };
   assert.equal(sold(150), "快到上限，先别多卖");
   assert.equal(sold(180), "已售超过估算，先别多卖");
+});
+
+test("pausing new rentals also disables the group shortcut on the selling page", () => {
+  const selling = readFileSync(new URL("./selling.tsx", import.meta.url), "utf8");
+  assert.match(selling, /isDisabled=\{rentalsPaused\} onPress=\{startGroup\}/);
+});
+
+test("active buyers take precedence, then departures, then the visible Share or the missing listing notice", () => {
+  const retired = offer("retired", { shareId: "s", status: "closed", buyers: 0, subscriptionIds: [], departedIds: ["gone", "duplicate"] });
+  const active = offer("current", { shareId: "s", subscriptionIds: ["live", "duplicate"], departedIds: ["left"] });
+  const closed = offer("used", { status: "closed", subscriptionIds: ["still-here"], departedIds: ["last"] });
+  const all = [retired, active, closed];
+  const visible = (focus?: string, buyer?: string) => listedOffers(all, linkedDeparture(all, focus, buyer));
+  assert.deepEqual(visible(), [active, closed]);
+  assert.deepEqual(visible("s", "duplicate"), [active, closed]);
+  assert.equal(sellingTarget(all, "s", "duplicate"), active);
+  assert.equal(sellingTarget(visible("s", "left"), "s", "left"), active);
+  assert.equal(sellingTarget(visible("used", "last"), "used", "last"), closed);
+  assert.equal(sellingTarget(visible("s", "gone"), "s", "gone"), retired);
+  assert.equal(sellingTarget(visible(undefined, "gone"), undefined, "gone"), retired);
+  assert.equal(sellingTarget(visible("s", "old"), "s", "old"), active);
+  assert.equal(sellingTarget(visible("other", "gone"), "other", "gone"), undefined);
+  assert.equal(sellingTarget(listedOffers([retired]), "s", "expired"), undefined);
+  // A new buyer on the same Share is counted for both rows in the list API.
+  assert.deepEqual(listedOffers([{ ...retired, buyers: 1 }, active]), [active]);
+  assert.equal(linkedDeparture(all, "s", "live"), undefined);
 });

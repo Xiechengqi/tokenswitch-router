@@ -2,7 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KeyInfo, Model, Spend } from "./common";
 import { offersByApi } from "./endpoints";
-import { firstCall, firstKeyOffer, keyHint, openingOffer, trialOffer } from "./first-call";
+import { messages } from "@/lib/i18n-all";
+import { firstCall, firstKeyOffer, keyHint, openingOffer, pauseText, trialOffer } from "./first-call";
+
+test("only a refused first call mentions that the buyer was not charged", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(messages["zh-CN"]["market.token.closedNotice"], "Token 市场暂停接单，请联系站长。恢复后 Key 照常可用。");
+  assert.equal(messages.en["market.token.closedNotice"], "The Token Market isn't taking requests right now. Contact the site owner. Your key works again once it reopens.");
+  assert.equal(pauseText(zh, "market_closed"), messages["zh-CN"]["market.token.closed"]);
+  assert.equal(pauseText(en, "market_closed"), messages.en["market.token.closed"]);
+  assert.match(messages.en["market.token.closed"], /You weren't charged/);
+  assert.equal(pauseText(zh, "token_market_buyer_paused"), messages["zh-CN"]["market.token.buyerPaused"]);
+  assert.equal(pauseText(zh, "no_supply"), undefined);
+});
 
 const key = (over: Partial<KeyInfo> = {}) => ({ id: "k", state: "active", lastUsedMs: null, ...over }) as KeyInfo;
 
