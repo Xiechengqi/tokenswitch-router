@@ -1,6 +1,8 @@
 use super::*;
 use crate::market_finance_auth::test_session;
+use crate::models::{ClientWebVerifyEmailCodeRequest, ModelRouteStrategy};
 use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+use crate::store::tests::{insert_installation, insert_share, insert_test_login_challenge};
 use crate::store::{hash_token, move_targets};
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
@@ -118,6 +120,91 @@ fn page_limit_and_move_snapshot_after_pruning_to_the_last_hundred() {
     assert_eq!(page.versions.len(), 98);
     assert_eq!(page.versions.last().unwrap().revision, 3);
     assert_eq!(page.next, None);
+}
+
+#[tokio::test]
+async fn priority_and_expiring_round_trip_through_saved_history() {
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let mut config = proxy_test_config("routing-history-strategy");
+    config.database.path = dir.path().join("router.db");
+    config.metrics.db_path = dir.path().join("metrics.db");
+    let state = proxy_test_state(&config, Default::default());
+    let store = &state.store;
+    let email = "owner@example.com";
+    insert_installation(store, "inst").await;
+    for id in ["first", "second", "third"] {
+        insert_share(store, "inst", id, id, "active").await;
+    }
+    insert_test_login_challenge(store, &config, email, "inst", "123456", chrono::Utc::now()).await;
+    let session = store
+        .verify_client_web_email_code(
+            &config,
+            ClientWebVerifyEmailCodeRequest {
+                email: email.into(),
+                installation_id: "inst".into(),
+                code: "123456".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let app = crate::api::router(state.clone());
+    let history = async || {
+        let request = Request::get("/v1/me/model-routing/history")
+            .header(header::HOST, &config.tunnel_domain)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", session.access_token),
+            )
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    let save = async |revision, rules: &Value| {
+        store
+            .replace_user_model_routing_layers(
+                &config,
+                email,
+                revision,
+                serde_json::from_value(rules["routes"].clone()).unwrap(),
+                serde_json::from_value(rules["agentLayers"].clone()).unwrap(),
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+    };
+    let priority = json!({"routes": [{
+        "appType":"codex", "requestedModel":"*", "targetShareId":"first", "candidates":["third","second"]
+    }], "agentLayers":[]});
+    let mut expiring = priority.clone();
+    expiring["routes"][0]["strategy"] = json!("expiring");
+    let reordered = json!({"routes": [{
+        "appType":"codex", "requestedModel":"*", "targetShareId":"second", "candidates":["first","third"]
+    }], "agentLayers":[]});
+    let inputs = [priority, expiring, reordered];
+    for (i, input) in inputs.iter().enumerate() {
+        assert_eq!(save(i as u64, input).await.revision, i as u64 + 1);
+    }
+    let page = history().await;
+    let versions = page["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), inputs.len());
+    for (i, (version, input)) in versions.iter().rev().zip(&inputs).enumerate() {
+        assert_eq!(version["revision"], i + 1);
+        assert_eq!(version["routes"], input["routes"]);
+        assert_eq!(version["agentLayers"], input["agentLayers"]);
+    }
+
+    let restored = save(3, &versions[1]).await;
+    assert_eq!(restored.revision, 4);
+    assert_eq!(restored.routes[0].strategy, ModelRouteStrategy::Expiring);
+    let page = history().await;
+    let latest = &page["versions"][0];
+    assert_eq!(latest["revision"], 4);
+    assert_eq!(latest["routes"], versions[1]["routes"]);
+    assert_eq!(latest["agentLayers"], versions[1]["agentLayers"]);
 }
 
 #[tokio::test]

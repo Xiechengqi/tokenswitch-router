@@ -271,17 +271,21 @@ export function suggestedRouteTargets(profile: RoutingProfile | null, app: Model
     .slice(0, limit).map(item => item.id);
 }
 
+function ruleWithTargets(rule: DraftModelRoute, clientId: string, targets: string[]): DraftModelRoute {
+  const [targetShareId, ...candidates] = targets;
+  return {
+    clientId, appType: rule.appType, requestedModel: rule.requestedModel, targetShareId, candidates,
+    ...(candidates.length || rule.strategy === "expiring" ? routeStrategyFields(rule) : {}),
+  };
+}
+
 /** Default-layer rules as a tool's own starting point. Targets the viewer can
  * no longer use are left out: a new rule may not introduce them. */
 export function copyRulesForLayer(rules: DraftModelRoute[], eligibleShares: UserModelRoutingShare[], newId: () => string): DraftModelRoute[] {
   return rules.flatMap(rule => {
     const eligible = new Set(sharesForProtocol(eligibleShares, rule.appType).map(share => share.shareId));
-    const [targetShareId, ...candidates] = modelRouteTargets(rule).filter(id => eligible.has(id));
-    if (!targetShareId) return [];
-    return [{
-      clientId: newId(), appType: rule.appType, requestedModel: rule.requestedModel, targetShareId, candidates,
-      ...(candidates.length || rule.strategy === "expiring" ? routeStrategyFields(rule) : {}),
-    }];
+    const targets = modelRouteTargets(rule).filter(id => eligible.has(id));
+    return targets.length ? [ruleWithTargets(rule, newId(), targets)] : [];
   });
 }
 
@@ -360,8 +364,7 @@ export function restoreRoutingVersion(
         return previous ? [previous] : [];
       }
       restoredRules++;
-      const [targetShareId, ...candidates] = targets;
-      return [{ ...rule, clientId: previous?.clientId ?? rule.clientId, targetShareId, candidates }];
+      return [ruleWithTargets(rule, previous?.clientId ?? rule.clientId, targets)];
     });
   };
   const routes = restore(DEFAULT_MODEL_ROUTING_LAYER, saved.routes);

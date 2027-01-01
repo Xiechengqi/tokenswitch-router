@@ -1,6 +1,9 @@
+import "./heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { draftAgentLayers, hasNewUnavailableRouteTarget, modelRouteTargets, type DraftModelRoute } from "./model-routing";
+import { routingEditText } from "@/components/dashboard/model-hub-save-bar";
+import { interpolate, messages, type MessageKey, type MessageValues } from "./i18n-all";
+import { canonicalModelRoutes, draftAgentLayers, hasNewUnavailableRouteTarget, modelRouteTargets, type DraftModelRoute } from "./model-routing";
 import { ModelRoutingSession, routingDrafts, routingDraftIsDirty } from "./model-routing-session";
 import { restoreRoutingVersion, routingEdits, routingHistoryDraft, routingHistoryRows, type RoutingDraft } from "./model-routing-view";
 import type { ModelRoutingApp, ModelRoutingVersion, ReplaceUserModelRoutingRequest, UserModelRouteInput, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
@@ -44,6 +47,37 @@ test("one tool, default and all tools restore by layer, API and exact model, kee
   assert.deepEqual(all.draft.agentLayers![1].routes, [live("codex", rule("b"))]);
   assert.equal(restoreRoutingVersion(all.draft, shares, earlier, "all").changed, false);
   assert.deepEqual(saved, original);
+});
+
+test("restoring between priority and expiring preserves the saved ID, snapshot order and edit text", () => {
+  const priority = rule("b", ["c", "a"], "*", "claude");
+  const expiring: UserModelRouteInput = { ...rule("c", ["b", "a"], "*", "claude"), strategy: "expiring" };
+  const t = (key: MessageKey, values?: MessageValues) => interpolate(messages["zh-CN"][key], values);
+  for (const [from, to, text] of [
+    [priority, expiring, ["队列改为 先用快到期的（c · b · a）", "改为先用快到期的"]],
+    [expiring, priority, ["队列改为 b › c › a", "改为按顺序"]],
+  ] as const) {
+    const current = { routes: [live("r", from)], agentLayers: null };
+    const earlier = routingHistoryDraft({ routes: [to], agentLayers: [] });
+    const { draft } = restoreRoutingVersion(current, shares, earlier, "default");
+    assert.deepEqual(draft.routes, [live("r", to)]);
+    assert.deepEqual(canonicalModelRoutes(draft.routes), [to]);
+    const edits = routingEdits(current, draft);
+    assert.deepEqual(edits.map(edit => edit.change?.kind), ["targets", "strategy"]);
+    assert.deepEqual(edits.map(edit => routingEditText(edit, "Anthropic", id => id, t).text), text);
+  }
+});
+
+test("only expiring survives a single Share, whether saved alone or left after filtering", () => {
+  for (const input of [rule("b"), rule("gone", ["b"])]) {
+    for (const strategy of ["expiring", "balanced"] as const) {
+      const earlier = routingHistoryDraft({ routes: [{ ...input, strategy }], agentLayers: [] });
+      const result = restoreRoutingVersion(saved, shares, earlier, "default");
+      assert.equal(result.droppedShares, input.targetShareId === "gone" ? 1 : 0);
+      const expected = strategy === "expiring" ? { ...rule("b"), strategy } : rule("b");
+      assert.deepEqual(result.draft.routes, [live("default", expected)]);
+    }
+  }
 });
 
 test("keeps queue order, promotes the next eligible Share and leaves a fully lost rule alone", () => {

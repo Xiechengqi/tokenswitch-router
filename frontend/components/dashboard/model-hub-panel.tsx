@@ -266,7 +266,7 @@ export function ModelHubPanel({ controller, focus }: {
             <Plug className="size-4" aria-hidden />{t("gateway.connect.open")}</Button> : null}
           <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("test")}>
             <Play className="size-4" aria-hidden />{t("gateway.test.open")}</Button>
-          {profile.revision > 0 && <Button size="sm" variant="outline" className={cn("h-9 !outline-offset-[-2px]", focusRing)} onPress={() => setDrawer("history")}>
+          {profile.revision > 0 && <Button size="sm" variant="outline" className={cn("h-9 !outline-offset-[-2px] pointer-coarse:h-11", focusRing)} onPress={() => setDrawer("history")}>
             <History className="size-4" aria-hidden />{t("gateway.history.title")}</Button>}
         </div>
       </header>

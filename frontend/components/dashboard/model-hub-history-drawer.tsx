@@ -20,7 +20,7 @@ type Props = {
   onClose: () => void; onRestore: (result: ReturnType<typeof restoreRoutingVersion>) => void;
   protocolLabel: (app: ModelRoutingApp) => string; locale: AppLocale; t: (key: MessageKey, values?: MessageValues) => string;
 };
-const action = `h-9 !outline-offset-[-2px] ${focusRing}`;
+const action = `h-9 !outline-offset-[-2px] pointer-coarse:h-11 ${focusRing}`;
 
 /** One instance per opening and signed-in actor. A failed append keeps both
  * the earlier page and its cursor so Retry makes the same request. */
