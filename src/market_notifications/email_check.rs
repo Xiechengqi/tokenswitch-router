@@ -72,24 +72,6 @@ async fn queue(
     tx.commit().map_err(db_error("commit test email"))
 }
 
-pub(super) fn render() -> (String, String, String) {
-    let entry = kind("email_check").expect("registered test email");
-    let title = format!("{} / {}", entry.subject_zh, entry.subject_en);
-    let zh = "这是你在通知设置里发送的测试邮件。收到这封邮件，说明你的邮箱可以接收通知了。";
-    let en = "You sent this test from notification settings. If you received it, your inbox can receive notifications.";
-    let html = crate::store::render_email_layout_with_footer(
-        &title,
-        zh,
-        &format!("<p>{zh}</p><p>{en}</p>"),
-        "TokenSwitch",
-    );
-    (
-        format!("TokenSwitch: {title}"),
-        html,
-        format!("{zh}\n\n{en}"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

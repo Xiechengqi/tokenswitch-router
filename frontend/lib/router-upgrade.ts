@@ -1,4 +1,5 @@
-import type { RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeSettings, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
+import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
+import type { RouterUpgradeIdleWait, RouterUpgradeLog, RouterUpgradeOptions, RouterUpgradeSettings, RouterUpgradeStatus, RouterUpgradeTask } from "@/lib/types";
 
 export const SINA_GITHUB_PROXY = "https://sina.dev";
 const BYTES_PER_MB = 1_000_000;
@@ -44,6 +45,28 @@ export function upgradeIdleMinutes(input: string) {
   const minutes = /^\d{1,4}$/.test(value) ? Number(value) : NaN;
   const invalid = !(minutes >= 1 && minutes <= MAX_UPGRADE_IDLE_MINUTES);
   return { minutes: invalid ? null : minutes, invalid };
+}
+
+export function upgradeIdleRelaxMinutes(minutes: number | null) {
+  return Math.max(10, minutes ?? 0);
+}
+
+export function upgradeIdleWaitText(
+  wait: RouterUpgradeIdleWait, now: number, locale: AppLocale,
+  t: (key: MessageKey, values?: MessageValues) => string,
+) {
+  const since = Date.parse(wait.since ?? "");
+  const elapsed = Number.isFinite(since) ? Math.max(0, Math.floor((now - since) / 60_000)) : 0;
+  const { minutes, inFlight: count } = wait;
+  if (wait.relaxedAt) return t("version.upgradeWaitingIdleRelaxed", { elapsed, minutes, count });
+
+  const clock = (at: string | null) => at ? new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "--";
+  const status = wait.readyAt
+    ? t("version.upgradeWaitingIdleReady", { elapsed, last: clock(wait.lastActivityAt), ready: clock(wait.readyAt) })
+    : t("version.upgradeWaitingIdleBusy", { elapsed, count });
+  // Only the server can confirm the switch, even if the local clock runs ahead.
+  const remaining = upgradeIdleRelaxMinutes(minutes) - elapsed;
+  return remaining > 0 ? t("version.upgradeWaitingIdleFallback", { status, remaining, minutes }) : status;
 }
 
 export const ROUTER_UPGRADE_DISMISSED_PREFIX = "tokenswitch_router_upgrade_dismissed_v1:";

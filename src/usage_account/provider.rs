@@ -18,24 +18,39 @@ impl AppStore {
     ) -> Result<ProviderUsageResponse, AppError> {
         let email = normalize_usage_email(email)?;
         let window = normalize_account_usage_period(period)?;
-        self.account_usage
-            .provider
-            .get(&email, &window.period, self.provider_usage(&email, &window))
-            .await
+        let period = window.period.clone();
+        let owner = email.clone();
+        let market = self.market_email.trim().to_ascii_lowercase();
+        let read = self.with_usage_snapshot(
+            window,
+            move |c, catalog, window| {
+                let mut usage = Usage::new(window, true);
+                usage.installations = Some(BTreeMap::new());
+                usage.people = Some(people::People::default());
+                let mut labels = BTreeMap::new();
+                let shares = usage.owned(c, &owner, &mut labels)?;
+                usage.scan_shares(c, catalog, &shares, window)?;
+                Ok((usage, labels, owner))
+            },
+            move |(usage, labels, owner), window| {
+                Ok(usage.provider(window, labels, &owner, &market))
+            },
+        );
+        self.account_usage.provider.get(&email, &period, read).await
     }
+}
 
-    async fn provider_usage(
-        &self,
+impl Usage {
+    fn owned(
+        &mut self,
+        c: &Connection,
         email: &str,
-        window: &AccountUsagePeriodWindow,
-    ) -> Result<ProviderUsageResponse, AppError> {
-        let mut usage = Usage::new(window, true);
-        usage.installations = Some(BTreeMap::new());
-        let mut labels = BTreeMap::new();
+        labels: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<String>, AppError> {
+        let mut shares = Vec::new();
+        let mut statement = c.prepare(OWNED)?;
         let mut cursor = 0i64;
         loop {
-            let c = self.conn.lock().await;
-            let mut statement = c.prepare(OWNED)?;
             let rows = statement.query_map(params![cursor, email, PAGE_SIZE as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -53,31 +68,22 @@ impl AppStore {
                     ),
                 ))
             })?;
-            drop(c);
             let mut count = 0;
             for row in rows {
                 let (id, share, installation, detail, label) = row?;
                 cursor = id;
                 count += 1;
                 labels.entry(installation.clone()).or_insert(label);
-                usage.shares.insert((installation, share.clone()), detail);
-                usage.read_share(self, &share, window).await?;
-                tokio::task::yield_now().await;
+                self.shares.insert((installation, share.clone()), detail);
+                shares.push(share);
             }
             if count < PAGE_SIZE {
                 break;
             }
         }
-        Ok(usage.provider(
-            window,
-            labels,
-            email,
-            &self.market_email.trim().to_ascii_lowercase(),
-        ))
+        Ok(shares)
     }
-}
 
-impl Usage {
     fn provider(
         self,
         window: &AccountUsagePeriodWindow,
@@ -87,6 +93,9 @@ impl Usage {
     ) -> ProviderUsageResponse {
         let daily = self.buckets(window);
         let unpriced_models = self.unpriced();
+        let people = self.people.unwrap_or_default();
+        let (failed_requests, cancelled_requests) = (people.failed, people.cancelled);
+        let (split, people, people_rest) = people.finish(window, owner, market, &self.shares);
         let mut totals = self.installations.unwrap_or_default();
         let mut grouped = BTreeMap::<String, Vec<ProviderShareUsage>>::new();
         for ((installation, share_id), share) in self.shares {
@@ -94,13 +103,7 @@ impl Usage {
                 .callers
                 .into_iter()
                 .map(|(email, c)| {
-                    let kind = if email == market {
-                        Some("tokenMarket".into())
-                    } else if email == owner {
-                        Some("owner".into())
-                    } else {
-                        None
-                    };
+                    let kind = people::kind(&email, owner, market).map(str::to_owned);
                     let t = c.tokens;
                     UsageCallerRow {
                         email,
@@ -170,6 +173,12 @@ impl Usage {
             empty_requests: self.empty,
             unpriced_models,
             installations,
+            failed_requests,
+            cancelled_requests,
+            split,
+            people_total: people.len() + people_rest.count,
+            people,
+            people_rest,
             daily,
         }
     }

@@ -10052,11 +10052,7 @@ async fn refresh_share_runtime(
         )));
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("tokenswitch-router/0.1 share-runtime-refresh")
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| AppError::Internal(format!("create runtime refresh client failed: {e}")))?;
+    let client = crate::tunnel_http::runtime()?;
     let snapshot = crate::store::fetch_share_runtime_snapshot_from_route(
         &state.store,
         &state.config,

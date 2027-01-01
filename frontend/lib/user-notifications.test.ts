@@ -185,8 +185,8 @@ test("delivery history translates market and legacy reasons without displaying u
 test("password notices use the localized bell copy and always open account security", () => {
   const eventKind = "login_password_changed";
   const payload = { titleZh: "登录密码已设置", title: "Login password set",
-    summaryZh: "所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。",
-    summaryEn: "All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now.",
+    summaryZh: "以后可以用邮箱加密码登录，邮箱验证码仍然可用。其他设备上的登录已退出。如果不是你设的，请立即用邮箱验证码登录并重设密码。",
+    summaryEn: "You can now sign in with your email and password. Email codes still work. Other devices were signed out. If this wasn't you, sign in with an email code and reset your password now.",
     href: "https://example.test" };
   const entry: UserNotification = { ...item, category: "service", eventKind, objectKind: "auth_password_event", payload };
   assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));

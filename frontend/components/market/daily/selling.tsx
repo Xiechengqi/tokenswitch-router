@@ -31,7 +31,7 @@ import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
 import { SpeedLine } from "./speed";
-import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerRecord, type SellerSubscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerProfile, type SellerRecord, type SellerSubscription, type Terms, WHOLE } from "./model";
 import { idleFirst, idleText, moreIdle, spareText, startTerms, type SpareSum } from "./spare";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 
@@ -217,7 +217,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const feedback = useDaily<ClaimFeed>(authed ? "me/claims" : null, version, 30_000);
   const shares = useDaily<{ policy: Policy; items: Candidate[] }>(authed ? "me/candidates" : null, version, 60_000);
-  const offers = useDaily<{ items: Offer[]; summary?: SellingSummary; sellerRecord: SellerRecord; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
+  const offers = useDaily<{ items: Offer[]; summary?: SellingSummary; sellerRecord: SellerRecord; sellerProfile?: SellerProfile; approvalRequired: boolean }>(authed ? "me/offers" : null, version, 20_000);
   const approval = offers.data?.approvalRequired ? t("marketAccess.approvalRequired") : "";
   // The check of a self-entered address is asked for in the Token Market.
   const custom = [...(shares.data?.items ?? []), ...(offers.data?.items ?? [])].some((item) => item.source?.custom);
@@ -273,7 +273,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           )}
         </AccountNotice>
       )}
-      {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} />}
+      {offers.data?.sellerRecord && <SellerPreview record={offers.data.sellerRecord} profile={offers.data.sellerProfile} />}
       {feedback.error && <Alert status="danger">{feedback.error}</Alert>}
       <SellerClaims market="share" items={feedback.data?.items} refresh={refresh} />
       {overview && (

@@ -154,6 +154,9 @@ export function ProviderStandingCard() {
               </Button>
             ) : null}
           </div>
+          {!editing && !profile.official && profile.displayName === profile.defaultDisplayName ? (
+            <p className="text-xs text-muted-foreground">{t("providerStanding.name.generated")}</p>
+          ) : null}
           {saved ? <p role="status" className="text-xs text-emerald-700">{t("providerStanding.name.saved")}</p> : null}
         </div>
         {standing ? (

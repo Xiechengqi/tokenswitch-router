@@ -294,13 +294,8 @@ impl AppStore {
             "providerId": key.provider, "model": q.model, "scope": key.scope
         }))
         .map_err(|_| unavailable())?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| unavailable())?;
-        let request = client
-            .post(format!("{}{PATH}", config.tunnel_url(&key.domain)))
+        let request = crate::tunnel_http::zen(format!("{}{PATH}", config.tunnel_url(&key.domain)))
+            .map_err(|_| unavailable())?
             .header(
                 "accept",
                 if diagnostics_v2 {

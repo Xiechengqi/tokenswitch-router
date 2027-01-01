@@ -27,6 +27,7 @@ pub(super) struct Request {
     pub tier: String,
     pub tokens: TokenSplit,
     pub failed: bool,
+    pub failure: Option<people::Failure>,
     pub order: Option<Order>,
 }
 
@@ -71,7 +72,31 @@ pub(super) enum LogScope {
     Provider,
 }
 
+// Only failed provider rows need these fields. Keep JSON operations inside
+// the CASE so a normal request never touches the terminal document.
+fn failure_columns(status: &str, stream: &str, message: &str) -> String {
+    format!(
+        ",CASE WHEN {status}>=400 THEN CASE WHEN json_valid(l.service_terminal_json)
+                  THEN CAST(l.service_terminal_json->>'failureKind' AS TEXT) END END,
+              CASE WHEN {status}>=400 THEN {stream} END,
+              CASE WHEN {status}>=400 THEN {message} END"
+    )
+}
+
 pub(super) fn log_sql(scope: LogScope) -> String {
+    let extra = match scope {
+        LogScope::Consumer | LogScope::Conversation => {
+            ",l.session_id,l.agent_key,l.client_family,l.latency_ms,l.first_token_ms,l.started_at_ms"
+        }
+        LogScope::Provider => {
+            &failure_columns("l.status_code", "l.stream_status", "l.error_message")
+        }
+        _ => "",
+    };
+    log_query(scope, extra)
+}
+
+fn log_query(scope: LogScope, extra: &str) -> String {
     // capacity_request_observations is Gateway-only, with NULL user_email.
     // Such requests belong in the provider view, never under a buyer identity.
     let (index, filter, skip) = match scope {
@@ -98,12 +123,6 @@ pub(super) fn log_sql(scope: LogScope) -> String {
     };
     let session = match scope {
         LogScope::Conversation => "AND trim(coalesce(l.session_id,''),?6)=?5",
-        _ => "",
-    };
-    let extra = match scope {
-        LogScope::Consumer | LogScope::Conversation => {
-            ",l.session_id,l.agent_key,l.client_family,l.latency_ms,l.first_token_ms,l.started_at_ms"
-        }
         _ => "",
     };
     format!(
@@ -155,6 +174,7 @@ fn log_row(r: &Row<'_>) -> crate::db::Result<PageRow> {
     if r.get::<_, bool>(2)? {
         return Ok((cursor, None));
     }
+    let status_code = r.get(11)?;
     let n = |i: usize| r.get::<_, i64>(i).map(|x| x.max(0) as u64);
     Ok((
         cursor,
@@ -169,7 +189,8 @@ fn log_row(r: &Row<'_>) -> crate::db::Result<PageRow> {
             app: r.get(8)?,
             supplier: r.get(9)?,
             tier: r.get(10)?,
-            failed: r.get::<_, i64>(11)? >= 400,
+            status_code,
+            failed: status_code >= 400,
             tokens: TokenSplit {
                 input: n(12)?,
                 output: n(13)?,
@@ -190,7 +211,6 @@ fn consumer_row(row: &Row<'_>, filter: Option<&str>) -> crate::db::Result<PageRo
     }
     let (cursor, mut request) = log_row(row)?;
     if let Some(r) = &mut request {
-        r.status_code = row.get(11)?;
         r.session = session;
         r.agent_key = row.get(20)?;
         r.client_family = row.get(21)?;
@@ -265,6 +285,7 @@ impl Usage {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn read_share(
         &mut self,
         store: &AppStore,
@@ -273,7 +294,7 @@ impl Usage {
     ) -> Result<(), AppError> {
         self.pages(
             store,
-            &log_sql(LogScope::Provider),
+            &log_query(LogScope::Provider, ""),
             share,
             Value::Integer(window.start_at.timestamp()),
             (Value::Integer(window.end.timestamp()), 0),
@@ -282,7 +303,7 @@ impl Usage {
         .await?;
         self.pages(
             store,
-            &gateway_sql(),
+            &gateway_query(""),
             share,
             Value::Text(window.start_at.to_rfc3339()),
             (Value::Text(window.end.to_rfc3339()), i64::MAX),
@@ -332,6 +353,14 @@ impl Usage {
 // The Gateway reports raw Codex input. Fall back to the receipt as a unit
 // when the observation has no counters. Never invent a caller for a gateway.
 pub(super) fn gateway_sql() -> String {
+    gateway_query(&failure_columns(
+        "coalesce(g.status_code,l.status_code,0)",
+        "coalesce(nullif(l.stream_status,''),g.status)",
+        "coalesce(nullif(g.error_message,''),l.error_message)",
+    ))
+}
+
+fn gateway_query(extra: &str) -> String {
     format!("SELECT coalesce(unixepoch(g.created_at),0),g.rowid,unixepoch(g.created_at) IS NULL,
                 coalesce(s.installation_id,''),g.share_id,coalesce(s.share_name,''),nullif(trim(s.subdomain),''),
                 coalesce(nullif(trim(g.actual_model),''),nullif(trim(l.actual_model),''),nullif(trim(g.model),''),
@@ -340,7 +369,7 @@ pub(super) fn gateway_sql() -> String {
                 coalesce(l.input_tokens,0),coalesce(l.output_tokens,0),coalesce(l.cache_read_tokens,0),
                 coalesce(l.cache_creation_tokens,0),coalesce(l.cache_creation_5m_tokens,0),
                 coalesce(l.cache_creation_1h_tokens,0),'',g.created_at,
-                lower(g.request_agent)='codex',g.input_tokens,g.output_tokens,g.cache_read_tokens,g.cache_creation_tokens
+                lower(g.request_agent)='codex',g.input_tokens,g.output_tokens,g.cache_read_tokens,g.cache_creation_tokens{extra}
          FROM gateway_request_observations g INDEXED BY idx_gateway_request_observations_share_time
          JOIN shares s ON s.share_id=g.share_id
          LEFT JOIN share_request_logs l ON l.request_id=g.request_id AND l.share_id=g.share_id AND l.is_health_check=0
@@ -387,8 +416,8 @@ const SPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}
 fn walk_snapshot(
     c: &Connection,
     sql: &str,
-    email: &str,
-    start: i64,
+    key: &str,
+    start: Value,
     mut cursor: Cursor,
     session: Option<&str>,
     map: impl Fn(&Row<'_>) -> crate::db::Result<PageRow>,
@@ -398,8 +427,8 @@ fn walk_snapshot(
     loop {
         let mut count = 0;
         let args = match session {
-            Some(id) => params![email, start, cursor.0, cursor.1, id, SPACE],
-            None => params![email, start, cursor.0, cursor.1],
+            Some(id) => params![key, start, cursor.0, cursor.1, id, SPACE],
+            None => params![key, start, cursor.0, cursor.1],
         };
         for row in stmt.query_map(args, &map)? {
             let (next, request) = row?;
@@ -415,7 +444,58 @@ fn walk_snapshot(
     }
 }
 
+fn provider_row(row: &Row<'_>, (cursor, mut request): PageRow) -> crate::db::Result<PageRow> {
+    if let Some(r) = &mut request
+        && r.failed
+    {
+        let first = row.column_count() - 3;
+        let field = |i: usize| {
+            row.get::<_, Option<String>>(first + i)
+                .map(Option::unwrap_or_default)
+        };
+        r.failure = people::failure(r.status_code, &field(0)?, &field(1)?, &field(2)?);
+    }
+    Ok((cursor, request))
+}
+
+pub(crate) fn provider_queries() -> (String, String) {
+    (log_sql(LogScope::Provider), gateway_sql())
+}
+
 impl Usage {
+    pub(super) fn scan_shares(
+        &mut self,
+        c: &Connection,
+        catalog: &Arc<crate::model_price_catalog::PricingCatalog>,
+        shares: &[String],
+        window: &AccountUsagePeriodWindow,
+    ) -> Result<(), AppError> {
+        let (logs, gateway) = provider_queries();
+        for share in shares {
+            walk_snapshot(
+                c,
+                &logs,
+                share,
+                Value::Integer(window.start_at.timestamp()),
+                (Value::Integer(window.end.timestamp()), 0),
+                None,
+                |row| provider_row(row, log_row(row)?),
+                |r| self.record_snapshot(c, catalog, r),
+            )?;
+            walk_snapshot(
+                c,
+                &gateway,
+                share,
+                Value::Text(window.start_at.to_rfc3339()),
+                (Value::Text(window.end.to_rfc3339()), i64::MAX),
+                None,
+                |row| provider_row(row, gateway_row(row)?),
+                |r| self.record_snapshot(c, catalog, r),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn scan(
         &mut self,
         c: &Connection,
@@ -445,7 +525,7 @@ impl Usage {
             c,
             &consumer_log_sql(session.is_some()),
             email,
-            start,
+            Value::Integer(start),
             (Value::Integer(end), i64::MAX),
             session,
             |row| consumer_row(row, filter),
@@ -471,7 +551,7 @@ impl Usage {
             c,
             &orders_sql(),
             email,
-            window.start_at.timestamp_millis(),
+            Value::Integer(window.start_at.timestamp_millis()),
             (Value::Integer(window.end.timestamp_millis()), 0),
             None,
             order_row,

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import type { useLocaleText } from "@/components/i18n/locale-provider";
+import { PROVIDER_INCOME_HREF } from "@/lib/dashboard-nav";
 import { shareDisplayName } from "@/lib/share-display-name";
 import type {
   AccountUsagePeriod, AccountUsageResponse, ProviderUsageResponse,
@@ -55,28 +56,66 @@ export function modelName(model: string, t: Translate) {
   return !model || model === "unknown" ? t("account.usage.unknown") : model;
 }
 
-export function UsageTotalsStrip({ totals, t }: { totals: UsageSummary; t: Translate }) {
+export function providerAmount(row: ValueRow, total: UsageValue, t: Translate) {
+  if (!row.totalTokens) return t("account.providerUsage.empty");
+  const value = formatUsageValue(row.usdMicros, row.unpriced);
+  if (!value) return t("account.providerUsage.noPrice");
+  const amount = parseUsdMicros(row.usdMicros);
+  const grand = parseUsdMicros(total.usdMicros);
+  if (total.unpriced || row.unpriced || !grand || amount == null) return value;
+  const n = amount > 0n && amount * 100n < grand ? "<1" : Math.round(percent(amount, grand));
+  return t("account.providerUsage.percent", { value, n });
+}
+
+function ProviderSplit({ usage, t }: { usage: ProviderUsageResponse; t: Translate }) {
+  const { split } = usage;
+  if (!split || !usage.totalTokens) return null;
+  const parts = [
+    [split.owner, t("account.providerUsage.self")],
+    [split.others, t(split.others.count === 1 ? "account.providerUsage.oneOther" : "account.providerUsage.others",
+      { n: formatNumber(split.others.count) })],
+    [split.tokenMarket, t("account.providerUsage.tokenMarket")],
+    [split.unnamed, t("account.providerUsage.unnamedShort")],
+  ] as const;
+  return (
+    <div className="mt-0.5 flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-xs leading-5 text-slate-700">
+      {parts.filter(([group]) => group.totalTokens > 0).map(([group, label]) => (
+        <span key={label} className="whitespace-nowrap">
+          {label}<strong className="ml-1 font-semibold">{providerAmount(group, usage, t)}</strong>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export function UsageTotalsStrip({ totals, t }: { totals: UsageSummary | ProviderUsageResponse; t: Translate }) {
   const value = usageAmount(totals.usdMicros, totals.unpriced);
   const names = (totals.unpricedModels || []).map((model) => modelName(model, t)).join(", ");
-  const [before, after] = t("account.usage.official", { wallet: "|" }).split("|");
-  const balance = t("account.usage.balance");
+  const provider = "installations" in totals ? totals : null;
+  const [before, after] = (provider ? t("account.providerUsage.official", { center: "|" })
+    : t("account.usage.official", { wallet: "|" })).split("|");
+  const link = provider ? t("account.nav.providerSettings") : t("account.usage.balance");
   return (
     <section className="grid min-w-0 grid-cols-2 items-start gap-4 rounded-xl border border-border bg-card p-4 tabular-nums md:grid-cols-[minmax(0,1fr)_auto_auto] md:gap-8">
       <div className="col-span-2 grid min-w-0 gap-1.5 md:col-span-1">
         {value ? (
-          <>
-            <div className="whitespace-nowrap text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
-              {totals.unpriced ? `≥ ${value}` : t("account.usage.about", { value })}
-            </div>
-            <p className="text-xs leading-5 text-slate-600">
-              {before}<a href="/account/wallet/" aria-label={balance} className="font-medium text-primary hover:underline">{balance.toLowerCase()}</a>{after}
-            </p>
-            {names && (
-              <p className="break-words text-xs leading-5 text-amber-800">{t("account.usage.partial", { value, models: names })}</p>
-            )}
-          </>
+          <div className="whitespace-nowrap text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
+            {totals.unpriced ? `≥ ${value}` : t("account.usage.about", { value })}
+          </div>
         ) : (
           <p className="text-sm text-slate-600">{t(totals.totalTokens ? "account.usage.noPrices" : "account.usage.empty")}</p>
+        )}
+        {(value || (provider && totals.totalTokens > 0)) && (
+          <p className="text-xs leading-5 text-slate-600">
+            {before}<a href={provider ? PROVIDER_INCOME_HREF : "/account/wallet/"} aria-label={link}
+              className="font-medium text-primary hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              {provider ? link : link.toLowerCase()}
+            </a>{after}
+          </p>
+        )}
+        {provider && <ProviderSplit usage={provider} t={t} />}
+        {value && names && (
+          <p className="break-words text-xs leading-5 text-amber-800">{t("account.usage.partial", { value, models: names })}</p>
         )}
       </div>
       <div>
@@ -263,11 +302,12 @@ export function FailedUsage({ count, t }: { count?: number; t: Translate }) {
   return count ? <p className="text-xs text-slate-600">{t("account.usage.failed", { n: formatNumber(count) })}</p> : null;
 }
 
-export function UsageModelTable({ models, emptyRequests, t }: {
-  models: UsageModelRow[]; emptyRequests?: number; t: Translate;
+export function UsageModelTable({ models, emptyRequests, total, t }: {
+  models: UsageModelRow[]; emptyRequests?: number; total?: UsageValue; t: Translate;
 }) {
   const rows = sortedModels(models);
-  const grand = rows.reduce((sum, row) => sum + (parseUsdMicros(row.usdMicros) ?? 0n), 0n);
+  const grand = total ? (total.unpriced ? undefined : parseUsdMicros(total.usdMicros) ?? undefined)
+    : rows.reduce((sum, row) => sum + (parseUsdMicros(row.usdMicros) ?? 0n), 0n);
   return (
     <>
       {rows.length ? (
@@ -309,7 +349,6 @@ export function bucketLabel(date: string, hourly: boolean) {
 
 export function UsageTrendChart({ usage, t }: { usage: AccountUsageResponse | ProviderUsageResponse; t: Translate }) {
   const [unit, setUnit] = React.useState<"value" | "tokens">("value");
-  const [active, setActive] = React.useState<number | null>(null);
   const daily = usage.daily;
   const hourly = usage.bucketGranularity === "hour" || usage.period === "24h";
   const title = t(hourly ? "account.usage.hourly" : "account.consumerUsage.trend");
@@ -328,8 +367,6 @@ export function UsageTrendChart({ usage, t }: { usage: AccountUsageResponse | Pr
     return { label, values, sum: values.reduce((a, b) => a + b, 0n), detail: [label, total, ...detail].join(" · ") };
   }), [daily, hourly, money, t]);
   if (!daily || !bars.length) return null;
-  const max = bars.reduce((peak, bar) => bar.sum > peak ? bar.sum : peak, 0n);
-  const ticks = new Set(Array.from({ length: 5 }, (_, i) => Math.round(i * (bars.length - 1) / 4)));
   return (
     <section aria-labelledby="usage-trend" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -337,36 +374,49 @@ export function UsageTrendChart({ usage, t }: { usage: AccountUsageResponse | Pr
         {canPrice && <UsageChips options={["value", "tokens"] as const} value={unit} onChange={setUnit}
           label={t("account.usage.unit")} text={(item) => t(`account.usage.${item}`)} />}
       </div>
-      <div className="grid min-w-0 gap-2 rounded-xl border border-border bg-card p-3 text-[11px] tabular-nums text-slate-600">
-        <div>{money ? formatUsageValue(max.toString()) : compactTokens(Number(max))}</div>
-        <div className="flex h-36 min-w-0 gap-px border-y border-slate-200 pb-px sm:gap-1" onMouseLeave={() => setActive(null)}>
-          {bars.map(({ values, detail }, i) => (
-            <div key={daily[i].date} role="img" aria-label={detail} tabIndex={0}
-              onMouseEnter={() => setActive(i)} onFocus={() => setActive(i)} onBlur={() => setActive(null)}
-              onPointerDown={() => setActive(i)}
-              className={cn("flex min-w-0 flex-1 flex-col-reverse focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                active != null && i !== active && "opacity-40")}>
-              {values.map((n, j) => n > 0n && (
-                <span key={j} className="min-h-px" style={{ height: percent(n, max) + "%", background: SERIES[j].color }} />
-              ))}
-            </div>
-          ))}
-        </div>
-        <div className="relative h-4" aria-hidden>
-          {bars.map(({ label }, i) => ticks.has(i) && (
-            <span key={i} className={cn("absolute", i === 0 ? "left-0" : i === bars.length - 1 ? "right-0" : "-translate-x-1/2")}
-              style={i > 0 && i < bars.length - 1 ? { left: (i + .5) / bars.length * 100 + "%" } : undefined}>
-              {label}
-            </span>
-          ))}
-        </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1">
-          {SERIES.map(({ label, color }) => <span key={label} className="inline-flex items-center gap-1.5">
-            <span className="size-2 rounded-sm" style={{ background: color }} />{t(label)}
-          </span>)}
-        </div>
-        <p className="min-h-4">{active == null ? t("account.usage.trendHint") : bars[active]?.detail}</p>
-      </div>
+      <UsageBars bars={bars} money={money} t={t} />
     </section>
+  );
+}
+
+export function UsageBars({ bars, money, compact, t }: {
+  bars: { label: string; sum: bigint; values: bigint[]; detail: string }[];
+  money: boolean; compact?: boolean; t: Translate;
+}) {
+  const [active, setActive] = React.useState<number | null>(null);
+  const max = bars.reduce((peak, bar) => bar.sum > peak ? bar.sum : peak, 0n);
+  const ticks = new Set(Array.from({ length: 5 }, (_, i) => Math.round(i * (bars.length - 1) / 4)));
+  return (
+    <div className={cn("grid min-w-0 gap-2 text-[11px] tabular-nums text-slate-600",
+      !compact && "rounded-xl border border-border bg-card p-3")}>
+      <div>{money ? formatUsageValue(max.toString()) : compactTokens(Number(max))}</div>
+      <div className={cn("flex min-w-0 gap-px border-y border-slate-200 pb-px sm:gap-1", compact ? "h-16" : "h-36")} onMouseLeave={() => setActive(null)}>
+        {bars.map(({ values, detail }, i) => (
+          <div key={i} role="img" aria-label={detail} tabIndex={0}
+            onMouseEnter={() => setActive(i)} onFocus={() => setActive(i)} onBlur={() => setActive(null)}
+            onPointerDown={() => setActive(i)}
+            className={cn("flex min-w-0 flex-1 flex-col-reverse focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              active != null && i !== active && "opacity-40")}>
+            {values.map((n, j) => n > 0n && (
+              <span key={j} className="min-h-px" style={{ height: percent(n, max) + "%", background: SERIES[j].color }} />
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="relative h-4" aria-hidden>
+        {bars.map(({ label }, i) => ticks.has(i) && (
+          <span key={i} className={cn("absolute", i === 0 ? "left-0" : i === bars.length - 1 ? "right-0" : "-translate-x-1/2")}
+            style={i > 0 && i < bars.length - 1 ? { left: (i + .5) / bars.length * 100 + "%" } : undefined}>
+            {label}
+          </span>
+        ))}
+      </div>
+      {!compact && <div className="flex flex-wrap gap-x-4 gap-y-1">
+        {SERIES.map(({ label, color }) => <span key={label} className="inline-flex items-center gap-1.5">
+          <span className="size-2 rounded-sm" style={{ background: color }} />{t(label)}
+        </span>)}
+      </div>}
+      <p className="min-h-4">{active == null ? t(compact ? "account.providerUsage.trendHint" : "account.usage.trendHint") : bars[active]?.detail}</p>
+    </div>
   );
 }

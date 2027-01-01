@@ -130,6 +130,7 @@ mod telegram;
 #[cfg(test)]
 mod test_support;
 mod token_market;
+mod tunnel_http;
 mod usage_account;
 mod user_cli;
 mod user_notification_health;
@@ -347,6 +348,9 @@ async fn run() -> Result<()> {
         &config,
         federation.clone(),
     )?;
+    // Bind before the backup, migrations and other slow startup work: callers
+    // then wait in the accept queue instead of being refused.
+    let http_listener = TcpListener::bind(config.api_addr).await?;
     let startup_config = config.clone();
     let store = tokio::task::spawn_blocking(move || AppStore::new(&startup_config))
         .await??
@@ -562,7 +566,6 @@ async fn run() -> Result<()> {
     let database_sync_enabled = config.database.mode == DatabaseMode::Turso;
     let shutdown_ip_blacklist_stats = state.ip_blacklist_stats.clone();
 
-    let http_listener = TcpListener::bind(config.api_addr).await?;
     let ssh_listener = TcpListener::bind(config.ssh_addr).await?;
     let upgrade_recovery_address = http_listener.local_addr()?;
     let upgrade_recovery_ssh_address = ssh_listener.local_addr()?;

@@ -114,6 +114,18 @@ test("the row keeps one warning with its count and a link opens all details", ()
   assert.doesNotMatch(row({ maintenance: { ...item.maintenance!, startMs: now + 73 * HOUR, endMs: now + 74 * HOUR } }), /Maintenance/);
 });
 
+test("the public seller appears only inside the open offer details", () => {
+  const sellerRecord = { sellingDays: 5, deliveredDays: 3, renewals: null, claims: { pending: false } };
+  const sellerProfile = { id: "mp_maple", displayName: "Maple", official: false };
+  const item = { sellerRecord, sellerProfile };
+  assert.equal(row(item), row({ sellerRecord }));
+  const opened = row(item, { open: true });
+  const split = opened.indexOf('id="daily-example"');
+  assert.ok(split > 0);
+  assert.doesNotMatch(opened.slice(0, split), /Maple|mp_maple/);
+  assert.match(opened.slice(split), /Seller record.*mp_maple.*Maple/);
+});
+
 test("tool icons have names, stop at three and disappear once a tool is picked", () => {
   const tools = toolsFor(offer).filter((one) => one.fits);
   const icons = (html: string) => tools.filter(({ name }) => html.includes(`aria-label="${name}"`));

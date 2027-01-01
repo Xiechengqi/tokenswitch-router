@@ -1,8 +1,5 @@
 export const clientShareMessagesEn = {
   "home.loadError": "Unable to determine this site's page. Please retry.",
-  "home.empty": "Get started",
-  "home.buyShare": "Find a Share seat",
-  "home.rentClient": "Rent a Client",
   "clientShares.rent": "Rent",
   "clientShares.manage": "Manage seats",
   "clientShares.managementError": "Unable to refresh seat management. Reload before making changes.",
@@ -32,9 +29,6 @@ export const clientShareMessagesEn = {
 } as const;
 export const clientShareMessagesZh: Record<keyof typeof clientShareMessagesEn, string> = {
   "home.loadError": "暂时无法确认当前站点页面，请重试。",
-  "home.empty": "开始使用",
-  "home.buyShare": "选购拼车位",
-  "home.rentClient": "租用 Client",
   "clientShares.rent": "租用",
   "clientShares.manage": "管理车位",
   "clientShares.managementError": "暂时无法刷新车位管理，请重新加载后再操作。",

@@ -115,6 +115,20 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 - 公开接口使用强 ETag。挂售接口使用 `public, max-age=5`，在同一个只读快照里批量读取，并发请求共用 5 秒内的成功结果。列表和详情沿用 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
 - 公开名仍为 2–32 个字符，折叠空白，忽略大小写判重。不能包含邮箱、链接、控制字符或冒用官方及系统名称。改名写入身份事件。
 
+## Share 商品中的卖家
+
+商品详情、购买、试用、拼团、换购和卖家预览在「卖家记录」下显示卖家名称，点名称在新标签页打开对应的供应商详情。有正式名次时加「供应商第 N 名」。我的订阅在联系按钮旁显示名称。选购列表行和卡片头保持原样。
+
+以下位置可有 `sellerProfile`，仅含公开编号 `id`、名称 `displayName`、官方标记 `official` 和可选的 `rankPosition`。仅 `rank_state='ranked'` 时返回名次。官方名称沿用供应商页的翻译。
+
+| GET 接口 | 字段位置 |
+|---|---|
+| `/v1/share-daily/catalog`、`/v1/share-daily/pools` | `items[].sellerProfile`，含可见的历史拼团 |
+| `/v1/share-daily/me/subscriptions`、该订阅详情 | 买家本人的 `seller.sellerProfile`，沿用卖家联系方式的可见时间窗 |
+| `/v1/share-daily/me/offers` | 与 `sellerRecord` 并列 |
+
+每页单独批量读取一次，只取最新已发布代次中档案仍为 `active` 或 `paused` 的卖家。即使命中匿名目录缓存，也按当前档案显示改名结果。未公开或读取失败时省略整个字段。读取失败只记一条脱敏警告，商品和拼团照常返回。报价、换购报价和下单不读取或返回此字段。
+
 ## 前端导航
 
 `/providers/?market=share|token|client` 记录市场筛选，`provider=<公开编号>` 打开详情。`sort=price` 和摘要都用商店的 `cheapest` 从匹配且可买的挂售中选最低实际折扣，优先无用量偏差、稳定的挂售，整租也用折扣。`sort=uptime` 按其中最高的近 7 天可用率排序。没有可比数据的排最后，同分保留榜单顺序。名次仍显示原排名。默认或无效的排序按排名显示。搜索词只在页面内使用，搜索框的 × 只清空搜索词，空状态的「清除筛选」同时重置市场和排序。

@@ -1066,8 +1066,9 @@ fn build_dashboard_country_aggregation(
     (country_map_points, country_boards, country_counts)
 }
 
-type DailyCatalogEntry = Arc<tokio::sync::OnceCell<(StdInstant, serde_json::Value)>>;
-type DailyCatalog = HashMap<(i64, Option<String>), DailyCatalogEntry>;
+type DailyCatalogEntry<T = serde_json::Value> = Arc<tokio::sync::OnceCell<(StdInstant, T)>>;
+type DailyCatalog =
+    HashMap<(i64, Option<String>), DailyCatalogEntry<crate::share_daily::views::SellerPage>>;
 
 #[derive(Clone)]
 pub struct AppStore {
@@ -1922,8 +1923,8 @@ impl AppStore {
             if send.is_closed() {
                 return;
             }
-            let c = reader.as_ref().or(main.as_deref()).unwrap();
-            let _ = send.send((|| {
+            let c = reader.as_deref().or(main.as_deref()).unwrap();
+            let result = (|| {
                 // Remote replicas keep the existing primary connection semantics.
                 if !c.is_local() {
                     return read(&c.page());
@@ -1932,7 +1933,10 @@ impl AppStore {
                 let value = read(&tx.page())?;
                 tx.commit()?;
                 Ok(value)
-            })());
+            })();
+            // Make the handle available before the caller can start its next read.
+            drop(reader);
+            let _ = send.send(result);
         });
         receive
             .await
@@ -5020,7 +5024,6 @@ impl AppStore {
             let storm_suppressed = storm_suppressed && lane == NotificationLane::Registration;
             let rendered = if incident && lane == NotificationLane::Registration {
                 render_digest_email(&DigestEmailData {
-                    event_label: "registrations".into(),
                     incident: true,
                     clients: incident_clients,
                     occurred_at: now.to_rfc3339(),
@@ -15461,20 +15464,12 @@ impl AppStore {
             .into_iter()
             .filter(|target| active_subdomains.contains(&target.subdomain))
             .collect::<Vec<_>>();
-        let client = reqwest::Client::builder()
-            .user_agent("tokenswitch-router/0.1 share-log-recovery")
-            .timeout(StdDuration::from_secs(5))
-            .build()
-            .map_err(|error| {
-                AppError::Internal(format!("build share log recovery client failed: {error}"))
-            })?;
         let results = stream::iter(targets.into_iter().map(|target| {
             let store = self.clone();
             let config = config.clone();
-            let client = client.clone();
             async move {
                 let result = store
-                    .recover_share_request_logs_for_target(&config, &client, &target)
+                    .recover_share_request_logs_for_target(&config, &target)
                     .await;
                 (target, result)
             }
@@ -15510,7 +15505,6 @@ impl AppStore {
     async fn recover_share_request_logs_for_target(
         &self,
         config: &Config,
-        client: &reqwest::Client,
         target: &ShareRouteTarget,
     ) -> Result<(usize, usize), AppError> {
         let mut cursor = self
@@ -15522,7 +15516,6 @@ impl AppStore {
             let response = fetch_share_request_logs_from_route(
                 self,
                 config,
-                client,
                 &target.subdomain,
                 &target.share_id,
                 &target.installation_id,
@@ -15581,15 +15574,9 @@ impl AppStore {
         installation: &str,
         cursor: u64,
     ) -> Result<(usize, u64, bool), AppError> {
-        let client = reqwest::Client::builder()
-            .timeout(StdDuration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
         let page = fetch_share_request_logs_from_route(
             self,
             config,
-            &client,
             subdomain,
             share,
             installation,
@@ -18408,7 +18395,6 @@ pub struct AdminAuditEntry {
 async fn fetch_share_request_logs_from_route(
     store: &AppStore,
     config: &Config,
-    client: &reqwest::Client,
     subdomain: &str,
     share_id: &str,
     installation_id: &str,
@@ -18436,7 +18422,7 @@ async fn fetch_share_request_logs_from_route(
     let response = store
         .tunnel_gets
         .authorize(
-            client.get(&url),
+            crate::tunnel_http::logs(&url, image_history)?,
             &path,
             installation_id,
             &control_secret,
@@ -23115,7 +23101,6 @@ fn render_client_notification_batch(
                 )
                 .or_else(|| notification_snapshot_string(&first.snapshot, "registeredAt"))
                 .unwrap_or_else(|| first.occurred_at.to_rfc3339()),
-                owner_email: first.verified_owner_email.clone(),
                 client_url,
                 dashboard_url: dashboard_url.to_string(),
             })),
@@ -23125,7 +23110,6 @@ fn render_client_notification_batch(
         };
     }
     Ok(render_digest_email(&DigestEmailData {
-        event_label: "registrations".into(),
         incident,
         clients: events
             .iter()
@@ -32570,6 +32554,32 @@ fn parse_string_vec(value: Option<String>) -> Result<Vec<String>, crate::db::Err
     })
 }
 
+const ROUTER_EMAIL_FOOTER: &str = "TokenSwitch 通知。如果不是你发起的，可以忽略这封邮件。 / TokenSwitch router notification. If this email was unexpected, no action is required.";
+
+fn render_login_code_email(code: &str, ttl_secs: i64) -> (&'static str, String, String) {
+    let subject = "TokenSwitch 登录验证码 / Your TokenSwitch verification code";
+    let title = "登录验证码 / Your verification code";
+    let intro = "用这个验证码登录 TokenSwitch，或修改密码。\n\nUse this code to sign in to TokenSwitch or to change your password.";
+    let minutes = (ttl_secs / 60).max(1);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let note = format!(
+        "{minutes} 分钟内有效。如果不是你要的，忽略这封邮件就行。不要把验证码告诉任何人。\n\nThis code expires in {minutes} {unit}. If you did not request it, you can ignore this email. Never share this code."
+    );
+    let body = format!(
+        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">{}</p>\
+         {}\
+         <p style=\"margin:0;color:#64748b;font-size:14px;line-height:1.6\">{}</p>",
+        escape_html(intro)
+            .replace("TokenSwitch", "<span translate=\"no\">TokenSwitch</span>")
+            .replace("\n\n", "<br><br>"),
+        render_verification_code_block(code),
+        escape_html(&note).replace("\n\n", "<br><br>"),
+    );
+    let html = render_email_layout(title, intro, &body);
+    let text = format!("{title}\n\n{intro}\n\n{code}\n\n{note}\n\n{ROUTER_EMAIL_FOOTER}");
+    (subject, html, text)
+}
+
 async fn send_login_code_email(
     platform_email: &crate::email_health::PlatformEmail,
     resend: Option<&Resend>,
@@ -32580,22 +32590,10 @@ async fn send_login_code_email(
 ) -> Result<Option<String>, AppError> {
     let resend = resend.ok_or_else(|| AppError::Internal("resend is not configured".into()))?;
     let from = resend_from_address(config)?;
-    let ttl_minutes = (ttl_secs / 60).max(1);
-    let body = format!(
-        "<p style=\"margin:0 0 18px;color:#475569;font-size:15px;line-height:1.6\">Use this code to sign in to <span translate=\"no\">TokenSwitch</span> or to change your password.</p>\
-         {}\
-         <p style=\"margin:0;color:#64748b;font-size:14px;line-height:1.6\">This code expires in {} minutes. If you did not request it, you can safely ignore this email.</p>",
-        render_verification_code_block(code),
-        ttl_minutes
-    );
-    let html = render_email_layout(
-        "Your verification code",
-        "Use this code to sign in to TokenSwitch or to change your password.",
-        &body,
-    );
-    let mut message =
-        CreateEmailBaseOptions::new(&from, [email], "Your TokenSwitch verification code")
-            .with_html(&html);
+    let (subject, html, text) = render_login_code_email(code, ttl_secs);
+    let mut message = CreateEmailBaseOptions::new(&from, [email], subject)
+        .with_html(&html)
+        .with_text(&text);
     if let Some(reply_to) = config.resend_reply_to.as_deref() {
         message = message.with_reply(reply_to);
     }
@@ -32664,12 +32662,7 @@ fn render_verification_code_block(code: &str) -> String {
 }
 
 pub(crate) fn render_email_layout(title: &str, preheader: &str, body_html: &str) -> String {
-    render_email_layout_with_footer(
-        title,
-        preheader,
-        body_html,
-        "TokenSwitch router notification. If this email was unexpected, no action is required.",
-    )
+    render_email_layout_with_footer(title, preheader, body_html, ROUTER_EMAIL_FOOTER)
 }
 
 pub(crate) fn render_email_layout_with_footer(
@@ -32689,7 +32682,7 @@ pub(crate) fn render_email_layout_with_footer(
                  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"width:100%;max-width:560px;margin:28px auto 0;background:#ffffff;border:1px solid #e5e7eb;border-bottom:0;border-radius:18px 18px 0 0;border-collapse:separate;box-shadow:0 16px 40px rgba(15,23,42,0.08)\">\
                    <tr><td style=\"padding:26px 28px 18px;border-bottom:1px solid #eef2f7;background:#ffffff;border-radius:18px 18px 0 0\">\
                      <div translate=\"no\" style=\"font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#2563eb\">TokenSwitch</div>\
-                     <h1 style=\"margin:10px 0 0;font-size:24px;line-height:1.25;color:#0f172a\">{title}</h1>\
+                     <h1 style=\"margin:10px 0 0;font-size:24px;line-height:1.25;color:#0f172a;overflow-wrap:anywhere\">{title}</h1>\
                    </td></tr>\
                  </table>\
                  <table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"width:100%;max-width:560px;margin:0 auto;background:#ffffff;border-left:1px solid #e5e7eb;border-right:1px solid #e5e7eb;border-collapse:collapse\">\
@@ -32706,11 +32699,8 @@ pub(crate) fn render_email_layout_with_footer(
          </html>",
         preheader = escape_html(preheader),
         title = escape_html(title),
-        footer = escape_html(footer).replacen(
-            "TokenSwitch",
-            "<span translate=\"no\">TokenSwitch</span>",
-            1,
-        ),
+        footer = escape_html(footer)
+            .replace("TokenSwitch", "<span translate=\"no\">TokenSwitch</span>",),
         body_html = body_html
     )
 }
@@ -35067,18 +35057,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn email_layout_sections_carry_their_own_width() {
-        let html = render_email_layout(
-            "Your verification code",
-            "Use this code to finish signing in.",
-            "<p>Body</p>",
+    fn login_code_has_one_copy_of_the_code_in_each_body_and_none_in_the_subject() {
+        let (subject, html, text) = render_login_code_email("784058", 300);
+        assert_eq!(
+            subject,
+            "TokenSwitch 登录验证码 / Your TokenSwitch verification code"
         );
+        assert!(!subject.contains("784058"));
+        for body in [&html, &text] {
+            assert_eq!(body.matches("784058").count(), 1);
+            for part in [
+                "登录验证码 / Your verification code",
+                "用这个验证码登录",
+                "Use this code to sign in",
+                "或修改密码。",
+                "or to change your password.",
+                "5 分钟内有效",
+                "expires in 5 minutes",
+                "不要把验证码告诉任何人",
+                "Never share this code.",
+                "可以忽略这封邮件",
+                "no action is required",
+            ] {
+                assert!(body.contains(part), "{part}");
+            }
+        }
+        assert!(html.contains(&render_verification_code_block("784058")));
+        assert!(text.ends_with(ROUTER_EMAIL_FOOTER));
+        let footer = html.rsplit_once("background:#f8fafc").unwrap().1;
+        assert_eq!(
+            footer
+                .matches("<span translate=\"no\">TokenSwitch</span>")
+                .count(),
+            2
+        );
+        assert!(
+            render_login_code_email("<code>", 60)
+                .1
+                .contains("&lt;code&gt;")
+        );
+    }
+
+    #[test]
+    fn email_layout_sections_carry_their_own_width() {
+        let (_, html, _) = render_login_code_email("784058", 300);
 
         assert!(html.contains("x-apple-disable-message-reformatting"));
         assert!(html.contains("<html lang=\"en\">"));
         assert!(html.matches("max-width:560px").count() >= 3);
         assert!(html.contains("border-radius:18px 18px 0 0"));
         assert!(html.contains("border-radius:0 0 18px 18px"));
+        assert!(html.contains("<span translate=\"no\">TokenSwitch</span> 通知。"));
         assert!(html.contains("<span translate=\"no\">TokenSwitch</span> router notification"));
     }
 
@@ -47852,10 +47881,9 @@ pub(crate) mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(
-                body.contains("activationclient.router.example.com")
-                    && body.contains("sign in on the Router with your email code or password")
-            );
+            assert!(body.contains("activationclient.router.example.com"));
+            assert!(body.contains("在 Router 上用邮箱验证码或密码登录。"));
+            assert!(body.contains("Sign in on the Router with an email code or password."));
             let tx = conn.transaction().unwrap();
             tx.execute(
                 "UPDATE client_owner_claims SET state='rejected' WHERE installation_id=?1",
@@ -48140,10 +48168,9 @@ pub(crate) mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(
-            body.contains("sign in on the Router with your email code or password")
-                && body.contains("https://figode.router.example.com/")
-        );
+        assert!(body.contains("https://figode.router.example.com/"));
+        assert!(body.contains("在 Router 上用邮箱验证码或密码登录。"));
+        assert!(body.contains("Sign in on the Router with an email code or password."));
         // Router sign-in can use a password. This Client has no local password.
         assert!(!body.contains("Client password"));
         assert!(!body.contains("password hint"));
@@ -58334,11 +58361,8 @@ pub(crate) mod tests {
                 .expect("claim unaffected registration batch"),
             "unaffected registration batch",
         );
-        assert!(
-            registration_batch
-                .subject
-                .starts_with("TokenSwitch Client installed: ")
-        );
+        assert!(registration_batch.subject.starts_with("Client 已装好："));
+        assert!(registration_batch.subject.contains(" / Client installed: "));
         assert!(registration_batch.text.contains("TokenSwitch Router"));
         let _ = std::fs::remove_file(&config.database.path);
     }

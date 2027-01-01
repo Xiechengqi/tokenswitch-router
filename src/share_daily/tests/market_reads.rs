@@ -171,6 +171,17 @@ const PATHS: [&str; 10] = [
     "client-market/online/listings",
 ];
 
+fn sessions(c: &Connection) {
+    for name in ["seller", "ann", "bob"] {
+        let session = crate::market_finance_auth::test_session(c, name);
+        c.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+            params![crate::store::hash_token(name), session.session_id],
+        )
+        .unwrap();
+    }
+}
+
 async fn pages() -> crate::ServerState {
     let mut state = proxy_test_state(&proxy_test_config("market-reads"), Default::default());
     state.store.subscription_usage = Arc::new(crate::subscription_usage::Book::counted(0, &[]));
@@ -178,14 +189,7 @@ async fn pages() -> crate::ServerState {
     let offer = stock(&c);
     subscribed(&c, &buyer("ann"), &offer, 30, T);
     pools::create(&c, &seller(), &group(), T).unwrap();
-    for name in ["seller", "ann"] {
-        let session = crate::market_finance_auth::test_session(&c, name);
-        c.execute(
-            "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
-            params![crate::store::hash_token(name), session.session_id],
-        )
-        .unwrap();
-    }
+    sessions(&c);
     let prices = state
         .store
         .pricing_catalog()
@@ -204,7 +208,7 @@ async fn pages() -> crate::ServerState {
     state
 }
 
-async fn request(state: &crate::ServerState, path: &str) -> Value {
+async fn get_as(state: &crate::ServerState, path: &str, token: &str) -> axum::response::Response {
     let router = if path.starts_with("share-") {
         routes::router()
     } else if path.starts_with("token-") {
@@ -212,12 +216,7 @@ async fn request(state: &crate::ServerState, path: &str) -> Value {
     } else {
         crate::online_client_market::router()
     };
-    let token = if path.ends_with("subscriptions") {
-        "ann"
-    } else {
-        "seller"
-    };
-    let response = router
+    router
         .with_state(state.clone())
         .oneshot(
             Request::builder()
@@ -227,13 +226,161 @@ async fn request(state: &crate::ServerState, path: &str) -> Value {
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn request(state: &crate::ServerState, path: &str) -> Value {
+    let token = if path.contains("me/subscriptions") {
+        "ann"
+    } else {
+        "seller"
+    };
+    let response = get_as(state, path, token).await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 8 << 20)
         .await
         .unwrap();
     assert_eq!(status, StatusCode::OK, "{path}");
     serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn public_seller_fields_follow_the_buyer_window_and_include_past_groups() {
+    let state = pages().await;
+    let past = {
+        let c = state.store.conn.lock().await;
+        let at = now().max(T);
+        let past = pools::create(&c, &seller(), &group(), at).unwrap();
+        pools::cancel(&c, "seller", &past, at).unwrap();
+        crate::market_provider_rank::generate_conn(&c, Utc::now(), None).unwrap();
+        c.execute(
+            "UPDATE market_provider_rank_entries SET rank_state='ranked',rank_position=1",
+            [],
+        )
+        .unwrap();
+        past
+    };
+    let catalog = request(&state, "share-daily/catalog").await;
+    let expected = &catalog["items"][0]["sellerProfile"];
+    provider_offers::check_profile(expected);
+    assert_eq!(expected["rankPosition"], 1);
+    let groups = request(&state, "share-daily/pools").await;
+    let items = groups["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|p| p["id"] == past && p["status"] == "failed")
+    );
+    assert!(items.iter().any(|p| p["status"] == "open"));
+    for item in items {
+        provider_offers::check_profile(&item["sellerProfile"]);
+        assert_eq!(&item["sellerProfile"], expected);
+    }
+    let mine = request(&state, "share-daily/me/offers").await;
+    provider_offers::check_profile(&mine["sellerProfile"]);
+    assert_eq!(&mine["sellerProfile"], expected);
+    assert!(mine["sellerRecord"].is_object());
+
+    let subscriptions = "share-daily/me/subscriptions";
+    let ann = request(&state, subscriptions).await;
+    let sub = &ann["items"][0];
+    let detail = format!("{subscriptions}/{}", sub["id"].as_str().unwrap());
+    for seller in [&sub["seller"], &request(&state, &detail).await["seller"]] {
+        provider_offers::check_profile(&seller["sellerProfile"]);
+        assert_eq!(&seller["sellerProfile"], expected);
+        assert_eq!(seller["installationId"], "client-a");
+    }
+    assert_eq!(
+        get_as(&state, &detail, "bob").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let other = get_as(&state, subscriptions, "bob").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(other.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["items"],
+        json!([])
+    );
+    let c = state.store.conn.lock().await;
+    assert!(
+        !views::buyer_detail(&c, "ann", sub["id"].as_str().unwrap(), now())
+            .unwrap()
+            .to_string()
+            .contains("sellerProfile")
+    );
+    assert!(
+        !views::catalog(&c, None, 30, None, now())
+            .unwrap()
+            .to_string()
+            .contains("sellerProfile")
+    );
+    assert!(
+        !public_pools(&c, now())
+            .unwrap()
+            .to_string()
+            .contains("sellerProfile")
+    );
+}
+
+#[tokio::test]
+async fn missing_rank_table_only_removes_profiles_and_does_not_block_checkout() {
+    let state = proxy_test_state(&proxy_test_config("missing-share-rank"), Default::default());
+    let (offer, pool) = {
+        let c = state.store.conn.lock().await;
+        let offer = stock(&c);
+        share(&c, "second");
+        alive(&c, T);
+        offers::create(&c, &seller(), "second", &TERMS, T).unwrap();
+        subscribed(&c, &buyer("ann"), &offer, 30, T);
+        let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+        pools::create(&c, &seller(), &group(), T).unwrap();
+        sessions(&c);
+        crate::market_provider_rank::generate_conn(&c, Utc::now(), None).unwrap();
+        (offer, pool)
+    };
+    for failed in [false, true] {
+        if failed {
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute("DROP TABLE market_provider_rank_entries", [])
+                .unwrap();
+        }
+        for path in ["share-daily/catalog", "share-daily/pools"] {
+            let page = request(&state, path).await;
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            for item in items {
+                assert_eq!(item.get("sellerProfile").is_none(), failed);
+                assert!(item["sellerRecord"].is_object());
+            }
+        }
+        let offers = request(&state, "share-daily/me/offers").await;
+        assert_eq!(offers.get("sellerProfile").is_none(), failed);
+        let mine = request(&state, "share-daily/me/subscriptions").await;
+        let seller = &mine["items"][0]["seller"];
+        assert_eq!(seller["installationId"], "client-a");
+        assert_eq!(seller.get("sellerProfile").is_none(), failed);
+    }
+    let c = state.store.conn.lock().await;
+    let bob = buyer("bob");
+    alive(&c, T);
+    assert!(
+        pools::quote(&c, &bob, &pool, 30, T)
+            .unwrap()
+            .get("sellerProfile")
+            .is_none()
+    );
+    let quote = orders::quote(&c, &bob, &offer, 30, PERIOD_DAYS, false, T).unwrap();
+    assert!(json!(quote).get("sellerProfile").is_none());
+    atomic(&c, |c| {
+        orders::purchase(c, &bob, &quote.id, "missing-rank-order", T)
+    })
+    .unwrap();
 }
 
 #[tokio::test]
@@ -305,6 +452,8 @@ async fn pages_finish_while_the_writer_is_locked_after_authentication() {
     let db = &state.store.conn;
     assert_eq!(db.readers.available_permits(), 4);
     for path in PATHS {
+        // Drain any permit left by the previous page's seller profile read.
+        let _ = futures_util::poll!(Box::pin(db.reader_wait.notified()));
         let gate = db.readers.clone().acquire_many_owned(4).await.unwrap();
         let mut page = Box::pin(request(&state, path));
         tokio::select! {
@@ -387,7 +536,8 @@ async fn read_handles_reject_writes_and_cancel_queued_work() {
 
 #[tokio::test]
 async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results() {
-    let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+    let state = proxy_test_state(&proxy_test_config("anonymous-catalog"), Default::default());
+    let store = &state.store;
     let log = Arc::new(Mutex::new(Vec::new()));
     let id = {
         let mut c = store.conn.lock().await;
@@ -395,7 +545,7 @@ async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results(
         c.query_log = Some(log.clone());
         id
     };
-    let page = |user: Option<&str>| routes::catalog_page(&store, user.map(buyer), 30, None);
+    let page = |user: Option<&str>| routes::catalog_page(&state, user.map(buyer), 30, None);
     let (a, b) = tokio::join!(page(None), page(None));
     let cached = a.unwrap();
     assert_eq!(cached, b.unwrap());
@@ -446,11 +596,11 @@ async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results(
     assert_eq!(page(Some("seller")).await.unwrap()["items"], json!([]));
     assert_eq!(page(None).await.unwrap(), cached);
     assert_eq!(
-        routes::catalog_page(&store, None, 35, None).await.unwrap()["items"],
+        routes::catalog_page(&state, None, 35, None).await.unwrap()["items"],
         json!([])
     );
     assert_eq!(
-        routes::catalog_page(&store, None, 30, Some("other".into()))
+        routes::catalog_page(&state, None, 30, Some("other".into()))
             .await
             .unwrap()["providers"],
         json!({})

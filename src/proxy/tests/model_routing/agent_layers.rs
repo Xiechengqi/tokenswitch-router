@@ -188,7 +188,7 @@ fn check_opencode_rules(f: &QueueFixture) -> futures_util::future::BoxFuture<'_,
                 [],
             )
             .unwrap();
-        let url = format!("{}/gateway/", f.config.web_origin());
+        let url = format!("{}/gateway/?protocol=codex", f.config.web_origin());
         // No OpenCode rules yet. The default wildcard still applies.
         assert_eq!(
             f.send_with_headers(path, &[ua, session]).await.status(),
@@ -203,6 +203,7 @@ fn check_opencode_rules(f: &QueueFixture) -> futures_util::future::BoxFuture<'_,
         .await;
         assert_eq!(status, 404);
         assert_eq!(doc["details"]["strict"], false);
+        assert_eq!(doc["details"]["url"], url);
         assert_eq!(
             doc["message"],
             format!("没有匹配的规则。你有 6 份可用的 Share，请到统一网关配置规则：{url}")
@@ -225,6 +226,7 @@ fn check_opencode_rules(f: &QueueFixture) -> futures_util::future::BoxFuture<'_,
             )
             .await
             .unwrap();
+        let url = format!("{url}&tool=opencode");
         for (lang, message) in [
             (
                 "zh-CN",

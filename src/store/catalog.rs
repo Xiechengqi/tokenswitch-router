@@ -346,14 +346,13 @@ impl AppStore {
             .filter(|s| !s.is_empty())
             .ok_or(false)?;
         let path = purpose.path(key);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| false)?;
+        let request =
+            crate::tunnel_http::catalog(format!("{}{path}", config.tunnel_url(&key.domain)))
+                .map_err(|_| false)?;
         let mut response = self
             .tunnel_gets
             .authorize(
-                client.get(format!("{}{path}", config.tunnel_url(&key.domain))),
+                request,
                 &path,
                 &key.installation,
                 &secret,

@@ -14,10 +14,10 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
-import { pauseNotice } from "./first-call";
+import { firstKeyOffer, pauseNotice } from "./first-call";
 import { FirstCallGuide, PreviewRefusal, useFirstCall } from "./first-call-guide";
 import { hasTrial, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
-import { pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
+import { idOf, offerFrom, pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
 import type { KeyAccess, KeyDialog as KeyDialogComponent, Keys as KeysComponent, ModelConnection as ModelConnectionComponent } from "./keys";
 import type { Manage as ManageComponent } from "./manage";
 import type { Orders as OrdersComponent } from "./orders";
@@ -75,9 +75,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     );
   items.push({ id: "selling", label: w("挂售", "Sell") });
   if (owner) items.push({ id: "manage", label: w("管理", "Manage") });
-  const [offer, setOffer] = React.useState(
-    params.get("offer") ?? (params.get("model") ? "_/" + params.get("model") : ""),
-  );
+  const [offer, setOffer] = React.useState(() => offerFrom(params));
   const earnings = params.get("tab") === "earnings" && ["usage", "selling"].includes(params.get("view") ?? "");
   const [requested, setView] = React.useState(() => (offer ? "catalog" : earnings ? "selling" : params.get("view")));
   const signInFor = !authed && signInTarget("token", params);
@@ -187,6 +185,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   React.useEffect(() => reportRefusal(undefined), [details]);
   const pause = pauseNotice(w, catalog.data?.open, spend, refusal);
   const guided = !!progress && catalog.data?.open && catalog.data.models.length > 0;
+  const first = progress?.current === "key" && catalog.data?.open ? firstKeyOffer(catalog.data.models, user, spend) : undefined;
   const intro: Record<View, string> = {
     catalog: t("market.token.catalogIntro"),
     keys: w("创建 Key，限定额度和模型，再接入你的工具。", "Create a key, cap its spending and models, then connect your tools."),
@@ -226,7 +225,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       {view === "catalog" ? (
         <PreviewRefusal.Provider value={{ reportRefusal, pauseReason: pause?.reason }}>
           {pause ? <Alert status="warning">{pause.text}</Alert> : guided ? (
-            <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess} />
+            <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess}
+              create={first && (() => select(idOf(first)))} />
           ) : null}
           <Models
             data={catalog.data}

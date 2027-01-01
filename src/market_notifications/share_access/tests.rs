@@ -865,7 +865,7 @@ fn granted_token_allowances_put_the_period_first_in_chinese() {
 }
 
 #[test]
-fn rental_quota_subject_buttons_link_and_telegram_are_unchanged() {
+fn rental_quota_subject_buttons_link_and_telegram_share_the_same_notice() {
     for (kind, title) in [
         (LOW, "Share allowance running low"),
         (FULL, "Share allowance used up"),
@@ -873,15 +873,21 @@ fn rental_quota_subject_buttons_link_and_telegram_are_unchanged() {
         let mut item = example(kind, json!([]));
         item.payload = json!({"notificationObjectKind":"share_subscription","share":"rental","subscriptionId":"seat"});
         let (subject, html, text) = render_email(&item, HOST);
-        assert_eq!(subject, format!("TokenSwitch: {title}"));
-        assert!(html.contains("View rental") && text.contains("Share rental"));
+        let zh = if kind == LOW {
+            "Share 额度快用完了"
+        } else {
+            "Share 额度已用完"
+        };
+        assert_eq!(subject, format!("TokenSwitch: {zh} / {title}"));
+        assert!(html.contains("查看租约 / View rental") && text.contains("Share rental"));
         let url = format!("{HOST}/share-market/?scope=mine&subscriptionId=seat");
         assert_eq!(email::destination(&item, HOST).unwrap(), url);
-        let k = super::super::kind(kind).unwrap();
-        assert_eq!(
-            render(&item, HOST).1,
-            format!("rental · {} / {}\n\n{url}", k.subject_zh, k.subject_en)
-        );
+        let telegram = render(&item, HOST).1;
+        assert!(telegram.starts_with(&format!("{zh} / {title}\n\n")));
+        assert!(telegram.ends_with(&format!(
+            "名称 / Share: rental\n\n查看租约 / View rental\n{url}"
+        )));
+        assert!(text.contains(&telegram));
     }
 }
 

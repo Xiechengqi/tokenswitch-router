@@ -14,13 +14,14 @@ mod conversations;
 mod detail;
 mod misses;
 mod pages;
+mod people;
 mod provider;
 mod snapshot;
 pub(crate) use cache::Cache;
 use conversations::Conversations;
 use pages::Request;
 #[cfg(test)]
-pub(crate) use pages::consumer_log_sql;
+pub(crate) use pages::{consumer_log_sql, provider_queries};
 use snapshot::ConsumerView;
 #[cfg(test)]
 mod account_tests;
@@ -553,6 +554,7 @@ struct Usage {
     daily: Vec<Counts>,
     shares: BTreeMap<(String, String), Share>,
     installations: Option<BTreeMap<String, Counts>>,
+    people: Option<people::People>,
     market: Option<Counts>,
     paid: i128,
     conversations: Conversations,
@@ -581,6 +583,7 @@ impl Usage {
             models: Breakdown::new(),
             shares: BTreeMap::new(),
             installations: None,
+            people: None,
             market: None,
             paid: 0,
             conversations: Conversations::default(),
@@ -596,7 +599,17 @@ impl Usage {
             }
         }
         let consumer_log = self.consumer_log && r.order.is_none();
-        if r.tokens.is_empty() {
+        let idx = (r.at.div_euclid(self.bucket_seconds) - self.first) as usize;
+        let empty = r.tokens.is_empty();
+        let price = self
+            .prices
+            .as_ref()
+            .filter(|_| !empty)
+            .and_then(|prices| prices.quote(&r, self.now));
+        if let Some(people) = &mut self.people {
+            people.record(&r, price, idx);
+        }
+        if empty {
             self.empty += u64::from(r.failed);
             if consumer_log && r.failed {
                 self.conversations
@@ -604,18 +617,13 @@ impl Usage {
             }
             return;
         }
-        let price = self
-            .prices
-            .as_ref()
-            .and_then(|prices| prices.quote(&r, self.now));
         if self.conversations.rows.is_some() {
             self.conversations
                 .record(r, price, self.prices.as_ref().unwrap(), self.now);
             return;
         }
         self.totals.add(&r.tokens, price);
-        let idx = r.at.div_euclid(self.bucket_seconds) - self.first;
-        if let Some(day) = self.daily.get_mut(idx as usize) {
+        if let Some(day) = self.daily.get_mut(idx) {
             day.add(&r.tokens, price);
         }
         self.models

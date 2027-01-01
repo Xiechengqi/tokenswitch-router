@@ -7,7 +7,6 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { AccountInlineLoading, AccountSectionError, AccountSectionHeader } from "@/components/dashboard/account-section";
 import {
   UsageModelTable,
-  FailedUsage,
   USAGE_PERIODS,
   UsageChips,
   UsageSourceTable,
@@ -20,6 +19,7 @@ import {
 import { useUsageNavigation } from "./account-usage-navigation";
 import { UsageDetailPage } from "./account-usage-detail";
 import { UsageConversations } from "./account-usage-conversations";
+import { ProviderUsagePeople } from "./provider-usage-people";
 import { ProviderUsageInstallations } from "@/components/dashboard/provider-usage-installations";
 import { UsageCardSettings } from "@/components/dashboard/usage-card-settings";
 import { AccountModerationEvents } from "@/components/dashboard/account-moderation-events";
@@ -103,8 +103,8 @@ export function AccountUsagePage() {
           <UsageTrendChart usage={shown} t={t} />
           {"installations" in shown ? (
             <>
+              <ProviderUsagePeople key={shown.period} usage={shown} t={t} locale={locale} />
               <ProviderUsageInstallations installations={shown.installations} />
-              <FailedUsage count={shown.emptyRequests} t={t} />
             </>
           ) : (
             <>

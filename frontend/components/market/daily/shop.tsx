@@ -651,7 +651,7 @@ function More({ item, wanted, reset, lowest, trialUsd, tool, reason }: {
       </div>
       <SpeedDetails speed={item.speed} />
       <LimitWindows windows={item.officialLimits?.windows} />
-      <SellerHistory record={item.sellerRecord} />
+      <SellerHistory record={item.sellerRecord} profile={item.sellerProfile} />
       {!item.own && <SellerNotice source={item.source} trialUsd={trialUsd} />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
         {toolsFor(item).length ? (

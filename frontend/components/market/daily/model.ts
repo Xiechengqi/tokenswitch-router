@@ -36,6 +36,12 @@ export type Policy = {
 };
 /** What the account behind a Share can roughly serve. A hint for the seller. */
 export type Capacity = { dailyUsd: number; windowDays: number; usedMilli: number; observedMs: number };
+export type SellerProfile = {
+  id: string;
+  displayName: string;
+  official: boolean;
+  rankPosition?: number;
+};
 export type SellerRecord = {
   sellingDays: number | null;
   deliveredDays: number;
@@ -98,6 +104,7 @@ export type Item = Offered & {
   creditsUsedUp?: boolean;
   webSearchPricePicos?: string | null;
   sellerRecord?: SellerRecord;
+  sellerProfile?: SellerProfile;
   allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   burnMilli?: Burn;
@@ -194,7 +201,7 @@ export type ServiceChange = { before: string; after: string } & (
 );
 export type Subscription = Offered & {
   ownLimits?: number;
-  seller?: SellerContact;
+  seller?: SellerContact & { sellerProfile?: SellerProfile };
   allowWebSearch?: boolean;
   /** Null while the seller's account cannot search. */
   webSearchPricePicos?: string | null;
@@ -410,6 +417,7 @@ export type Plan = { id: string; subscriptionLevel: string; appType: string; cat
  * them have come. */
 export type Pool = {
   sellerRecord?: SellerRecord;
+  sellerProfile?: SellerProfile;
   id: string;
   plan: string;
   subscriptionLevel: string;

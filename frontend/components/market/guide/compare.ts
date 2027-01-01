@@ -24,8 +24,11 @@ export type GuideShareOffer = {
 };
 
 export type MarketGuideResponse = {
-  token: { open: boolean; models: number; lowestPpm: number | null } | null;
-  share: { open: boolean; offers: number; from30: number | null; steady30?: boolean | null; items?: GuideShareOffer[] } | null;
+  token: { open: boolean; models: number; lowestPpm: number | null; trial?: { model: string; supplier: string } | null } | null;
+  share: {
+    open: boolean; offers: number; from30: number | null; steady30?: boolean | null; items?: GuideShareOffer[];
+    trial?: { offerId: string; dailyUsd: number; usdMicros: number; count: number } | null;
+  } | null;
   client: { available: number; fromCents: number | null; approval: boolean } | null;
   families: MarketGuideFamily[];
 };

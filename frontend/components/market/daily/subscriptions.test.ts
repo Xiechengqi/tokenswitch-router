@@ -9,9 +9,10 @@ import { ClientChatProvider } from "@/components/chat/client-chat";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { Adjust } from "./adjust";
 import { DailyBuyer } from "./common";
-import { DAY, HOUR, subscriptionDetailPath, type Claim, type Subscription } from "./model";
+import { DAY, HOUR, replacements, subscriptionDetailPath, type Claim, type Item, type Subscription } from "./model";
 import { Subscriptions } from "./subscriptions";
 import { OverflowSettings } from "./overflow";
+import { Switch } from "./switch";
 import { RentalPauseNotice } from "./workspace";
 
 const now = Date.now();
@@ -120,6 +121,54 @@ test("a trial counts toward folding but keeps its own actions together without a
   checkToggle(a, false);
   assert.match(trial, /Buy it.*Contact seller.*<\/header>.*trial quota/);
   assert.doesNotMatch(trial, /aria-expanded/);
+});
+
+test("the expanded seller row adds the public name before the same contact control", () => {
+  const seller = { installationId: "client-a", contacts: [] };
+  const sellerProfile = { id: "mp_maple", displayName: "Maple", official: false, rankPosition: 1 };
+  const [named] = cards([{ ...paid, seller: { ...seller, sellerProfile } }]);
+  const [plain] = cards([{ ...paid, seller }]);
+  const [hidden] = cards([paid]);
+  assert.match(named, />Seller<\/dt>.*href="\/providers\/\?provider=mp_maple".*>Maple<.*Contact seller/);
+  assert.doesNotMatch(named.slice(0, named.indexOf("</header>")), /Maple|mp_maple/);
+  assert.doesNotMatch(named, /Supplier rank/);
+  assert.match(plain, />Seller<\/dt>.*Contact seller/);
+  assert.doesNotMatch(plain, /\/providers\//);
+  assert.doesNotMatch(hidden, />Seller<\/dt>|Contact seller/);
+});
+
+test("switch labels only a known match and preserves eligibility, order and the checked option", () => {
+  const profile = { id: "mp_now", displayName: "Maple", official: false };
+  const from = { ...paid, offerId: "now", seller: { installationId: "client-a", contacts: [], sellerProfile: profile } };
+  const offer: Item = {
+    ...paid, totalDailyUsd: 120, availableDailyUsd: 120, soldParts: [], minDailyUsd: 15, rateMilli: 20,
+    privateDays: 0, maxParallel: 8, maxBuyers: 10, uptimeMilli: 980, uptimeDays: [], steady: true,
+    blockedReason: null, trial: false, own: false, subscriptionId: null,
+  };
+  const shop = [
+    { ...offer, id: "other", shareName: "Different", rateMilli: 40, sellerProfile: { ...profile, id: "mp_other" } },
+    { ...offer, id: "now", shareName: "Current", rateMilli: 10, sellerProfile: profile },
+    { ...offer, id: "unknown", shareName: "Unknown", rateMilli: 30 },
+    { ...offer, id: "same", shareName: "Another", rateMilli: 20, sellerProfile: { ...profile, displayName: "Renamed" } },
+  ];
+  const render = (current: Subscription, items: Item[]) => {
+    const dialog = createElement(Switch, { from: current, shop: items, close() {}, done() {} });
+    const html = renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: dialog }) }));
+    return (html.match(/<label\b[\s\S]*?<\/label>/g) ?? []).filter(label => label.includes('name="daily-switch-to"'));
+  };
+  const bare = shop.map(item => ({ ...item, sellerProfile: undefined }));
+  for (const items of [shop, bare]) {
+    assert.deepEqual(replacements(items, from, 30).map(item => item.id), ["same", "unknown", "other"]);
+    const choices = render(from, items);
+    assert.equal(choices.length, 3);
+    assert.match(choices[0], /<input[^>]*checked.*Another/);
+    assert.match(choices[1], /Unknown/);
+    assert.match(choices[2], /Different/);
+    assert.doesNotMatch(choices.join(""), /disabled/);
+    assert.doesNotMatch(choices.slice(1).join(""), /Same seller as now|<input[^>]*checked/);
+    assert.equal(choices[0].includes("Same seller as now"), items === shop);
+  }
+  assert.doesNotMatch(render({ ...from, seller: undefined }, shop).join(""), /Same seller as now/);
 });
 
 test("folding keeps reminders, open claims and savings while hiding details and settings", () => {

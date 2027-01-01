@@ -67,12 +67,14 @@ export function FirstCallGuide({
   trial,
   close,
   connect,
+  create,
 }: {
   progress: Progress;
   guest: boolean;
   trial: boolean;
   close: () => void;
   connect: (key: KeyInfo) => void;
+  create?: () => void;
 }) {
   const w = useWords();
   const names: Record<Step, string> = {
@@ -119,7 +121,11 @@ export function FirstCallGuide({
           {trial && <strong className="block font-medium text-slate-900">{w("新用户可以先免费试 $0.10，不用充值", "New users can try $0.10 free. No top-up needed.")}</strong>}
           {hints[current]}
         </p>
-        {current === "funds" ? (
+        {current === "key" && create ? (
+          <Button size="sm" variant="primary" className="h-9 shrink-0 rounded-lg px-4 outline-offset-[-2px]! focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onPress={create}>
+            {w("创建 Key", "Create a key")}
+          </Button>
+        ) : current === "funds" ? (
           <a
             href={walletTopupHref("864000", "/token-market/?view=catalog")}
             className="inline-flex h-9 shrink-0 items-center rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-900 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-slate-100"

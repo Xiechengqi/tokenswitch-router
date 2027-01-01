@@ -1,11 +1,12 @@
 use super::*;
 use crate::alerting::models::{AlertIncident, AlertTransition};
 use crate::metrics::llm_held;
+use crate::metrics::pool::Guard;
 use serde_json::json;
 use std::time::Instant;
 
 struct Site {
-    c: Connection,
+    c: Guard,
     metrics: MetricsStore,
     alerts: AlertStore,
     _dir: TestDirectory,

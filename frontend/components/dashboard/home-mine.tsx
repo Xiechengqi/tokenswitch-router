@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import { Button } from "@heroui/react";
+import { X } from "lucide-react";
+import Link from "next/link";
 import { useAuth } from "@/components/auth/auth-provider";
 import { lazyModule, preloadOnIntent } from "@/components/common/lazy-module";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -12,10 +14,15 @@ import { nextPeriod, renewalSummary } from "@/components/market/daily/messages";
 import { duration, used, type Catalog, type Policy, type RenewalSummary, type Subscription } from "@/components/market/daily/model";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
 import { canConnect, subscriptionLimit, subscriptionState, wholeUsage } from "@/components/market/daily/subscription-state";
+import type { GuideTrials } from "@/components/market/guide/trials";
+import type { useMarketGuide } from "@/components/market/guide/use-market-guide";
+import { api as tokenApi, type KeyInfo, type Spend } from "@/components/market/token/common";
+import { getShareMarketSubscriptions } from "@/lib/api";
 import { getClientRentals } from "@/lib/client-rentals";
 import { clientMarketTenantHref, shareDailyHref, shareMarketHref } from "@/lib/dashboard-nav";
 import { useDashboardData } from "./dashboard-data";
 import { useDashboardFocus } from "./dashboard-focus";
+import { firstCallDismissed, homeFirstCall, keySetupHref } from "./home-first-call";
 import { rememberMine } from "./home-mine-preview";
 import { homeMineState, ownedShares, type HomeOffers } from "./home-mine-state";
 
@@ -28,9 +35,18 @@ const button = "h-9 shrink-0 rounded-lg px-2 text-xs outline-offset-[-2px]! focu
 const mine = shareDailyHref("mine");
 const selling = shareDailyHref("selling");
 
-export type MineInfo = { visible: boolean; ready: boolean; spare?: SpareSum };
+export type MineInfo = { visible: boolean; ready: boolean; spare?: SpareSum; trials?: GuideTrials; firstCall: boolean };
 type Subscriptions = { items: Subscription[]; renewalSummary: RenewalSummary | null };
 type Connection = { s: Subscription; trigger: HTMLOrSVGElement; closed?: boolean };
+
+async function firstCallHistory(signal: AbortSignal) {
+  const [keys, spend, seats] = await Promise.all([
+    tokenApi<{ items: KeyInfo[] }>("me/keys", "GET", undefined, signal),
+    tokenApi<Spend>("me/spend", "GET", undefined, signal),
+    getShareMarketSubscriptions(signal, undefined, 1),
+  ]);
+  return { keys: keys.items, spend, hadSeat: !!(seats.subscriptions.length || seats.historyTotal) };
+}
 
 function MineCard({ s, now, policy, connect, release }: {
   s: Subscription; now: number; policy?: Policy; connect: (next: Connection) => void; release?: () => void;
@@ -115,9 +131,38 @@ function MineLinks({ state, idle }: { state: ReturnType<typeof homeMineState>; i
   );
 }
 
-export function HomeMine({ publish }: { publish: (info: MineInfo) => void }) {
+function FirstCall({ setup, trials, dismiss }: { setup: boolean; trials: GuideTrials; dismiss: () => void }) {
+  const w = useWords();
+  const action = (href: string, text: string) => (
+    <Link href={href} className={"button button--primary " + button}>{text}</Link>
+  );
+  return (
+    <>
+      <div className="min-w-0 flex-1 basis-48">
+        <h2 id="home-first-call" className="text-sm font-semibold leading-5 text-slate-900">
+          {setup ? w("Key 已建好，还没调用过", "Key ready, no calls yet") : w("先免费调用一次", "Make your first call for free")}
+        </h2>
+        {!setup && <p className="text-xs leading-5 text-slate-600">{w("不用充值", "No top-up needed")}</p>}
+      </div>
+      <div className="flex min-w-0 flex-wrap gap-2">
+        {setup ? action(keySetupHref, w("查看接入方法", "Show the setup")) : <>
+          {trials.share && action(trials.share.href, w(`免费试 ${trials.share.amount} 每日额度`, `Try ${trials.share.amount} of daily quota free`))}
+          {trials.token && action(trials.token, w("免费试 $0.10", "Try $0.10 free"))}
+        </>}
+      </div>
+      <Button isIconOnly size="sm" variant="outline" aria-label={w("不再显示", "Do not show again")}
+        className={button + " absolute right-2 top-2 w-9 border-slate-300 bg-white text-slate-700"} onPress={dismiss}>
+        <X aria-hidden className="size-4" />
+      </Button>
+    </>
+  );
+}
+
+export function HomeMine({ userId, guide, publish }: {
+  userId: string; guide: ReturnType<typeof useMarketGuide>; publish: (info: MineInfo) => void;
+}) {
   const { session } = useAuth();
-  const { data, loading } = useDashboardData();
+  const { data, loading, error, stale } = useDashboardData();
   const w = useWords();
   const now = useNow();
   const clock = useClock();
@@ -127,21 +172,47 @@ export function HomeMine({ publish }: { publish: (info: MineInfo) => void }) {
   const subscriptions = useDaily<Subscriptions>("me/subscriptions", version, poll);
   const offers = useDaily<HomeOffers>(owned.length ? "me/offers" : null, 0, poll);
   const rentals = useDaily(rentalCount, 0, poll);
-  const spare = useDaily<SpareSum>("me/spare", 0, poll).data;
+  const spare = useDaily<SpareSum>("me/spare", 0, poll);
   const state = homeMineState({
     owned, subscriptions: subscriptions.data?.items, offers: offers.data, rentals: rentals.data, triggerId: connection?.s.id,
   }, now, w);
   const { visible, buyer } = state;
   const policy = useDaily<Catalog>(buyer.cards.some(s => s.kind === "trial") ? "catalog" : null, 0, poll).data?.policy;
-  const pending = (!data && loading) || [subscriptions, offers, rentals].some(r => r.loading && r.data === undefined);
+  const [dismissed, dismiss] = React.useState(() => firstCallDismissed(userId));
+  const total = subscriptions.data?.items?.length;
+  const hasMine = visible || owned.length > 0;
+  const failed = !!(error || stale || guide.failed || subscriptions.error || offers.error || rentals.error || spare.error);
+  const empty = !hasMine && total === 0 && rentals.data === 0 && !!data && !failed;
+  const candidate = empty && !!(guide.data?.token?.trial || guide.data?.share?.trial);
+  // A refresh of the public guide or the existing summaries must not restart these reads.
+  const [requested, request] = React.useState(false);
+  React.useEffect(() => { if (candidate) request(true); }, [candidate]);
+  const history = useDaily(requested ? firstCallHistory : null);
+  const checking = candidate && (!requested || history.loading || (spare.loading && !spare.data));
+  const pending = (!data && loading) || [subscriptions, offers, rentals].some(r => r.loading && r.data === undefined)
+    || (empty && !guide.settled) || checking;
+  const unavailable = failed || !data || pending || !!history.error;
+  const first = React.useMemo(() => homeFirstCall({
+    guide: guide.data, hasMine, subscriptions: total, ...history.data, failed: unavailable, dismissed,
+  }), [guide.data, hasMine, total, history.data, unavailable, dismissed]);
+  const firstCall = !!first?.step;
   React.useLayoutEffect(() => {
-    if (visible || !pending) publish({ visible, ready: !pending, spare });
-  }, [visible, pending, spare, publish]);
+    if (visible || !pending) publish({ visible, ready: !pending, spare: spare.data, firstCall, trials: first?.trials });
+  }, [visible, pending, spare.data, firstCall, first, publish]);
   const place = React.useRef<HTMLElement>(null);
   React.useEffect(() => {
-    if (!pending) rememberMine(place.current?.offsetHeight ?? 0);
+    if (!pending) rememberMine(place.current?.offsetHeight ?? 0, firstCall);
   });
 
+  if (first?.step) return (
+    <section ref={place} aria-labelledby="home-first-call"
+      className="relative flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white py-2 pl-3 pr-14 shadow-sm">
+      <FirstCall setup={first.step === "setup"} trials={first.trials} dismiss={() => {
+        dismiss(true);
+        firstCallDismissed(userId, true);
+      }} />
+    </section>
+  );
   if (!visible) return null;
   const forecast = renewalSummary(subscriptions.data?.renewalSummary, w, clock.day);
   return (
@@ -166,7 +237,7 @@ export function HomeMine({ publish }: { publish: (info: MineInfo) => void }) {
         </div>
       )}
       {buyer.more && <a className={link + " w-fit max-w-full text-xs text-accent"} href={mine}>{buyer.more}</a>}
-      <MineLinks state={state} idle={idleAccounts(spare, w)} />
+      <MineLinks state={state} idle={idleAccounts(spare.data, w)} />
       {connection && !connection.closed && (
         <DailyBuyer.Provider value={{ items: subscriptions.data?.items, policy }}>
           <ConnectDialog s={connection.s} changed={refresh} close={() => {

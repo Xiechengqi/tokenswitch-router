@@ -1358,14 +1358,21 @@ mod tests {
         assert_eq!(set["title"], "Login password set");
         assert_eq!(changed["titleZh"], "登录密码已修改");
         assert_eq!(changed["title"], "Login password changed");
-        let zh = "所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。";
-        let en = "All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now.";
-        assert_eq!(set["summaryZh"], zh);
-        assert_eq!(set["summaryEn"], en);
-        assert_eq!(changed["summaryZh"], format!("由站长在服务器上修改。{zh}"));
+        assert_eq!(
+            set["summaryZh"],
+            "以后可以用邮箱加密码登录，邮箱验证码仍然可用。其他设备上的登录已退出。如果不是你设的，请立即用邮箱验证码登录并重设密码。"
+        );
+        assert_eq!(
+            set["summaryEn"],
+            "You can now sign in with your email and password. Email codes still work. Other devices were signed out. If this wasn't you, sign in with an email code and reset your password now."
+        );
+        assert_eq!(
+            changed["summaryZh"],
+            "由站长在服务器上操作，所有登录已退出。如果你不知情，请用邮箱验证码登录并重设密码，再联系站长。"
+        );
         assert_eq!(
             changed["summaryEn"],
-            format!("Changed by the operator on the server. {en}")
+            "The site owner did this on the server. All devices were signed out. If you did not expect this, sign in with an email code, reset your password and contact the site owner."
         );
         assert!(feed_tx(&c, &owner(), None).unwrap().items.is_empty());
         assert_eq!(unread_tx(&c, &owner()).unwrap(), 0);

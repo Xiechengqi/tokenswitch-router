@@ -1225,14 +1225,18 @@ pub(super) fn no_route(
     } else {
         Refusal::NoRoute(0)
     };
-    let url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
-    details["url"] = json!(url);
+    let mut url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
+    if count > 0 {
+        url.push_str(&format!("?protocol={app}"));
+    }
     let (en, zh) = if count > 0
         && details["strict"] == true
         && let Some(agent) = details["agentKey"]
             .as_str()
             .and_then(crate::agent_detect::AgentKey::parse)
     {
+        url.push_str("&tool=");
+        url.push_str(agent.as_str());
         let name = agent.display_name();
         (
             format!(
@@ -1245,6 +1249,7 @@ pub(super) fn no_route(
     } else {
         refusal.copy(&facts, app, now)
     };
+    details["url"] = json!(url);
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: UNCONFIGURED,

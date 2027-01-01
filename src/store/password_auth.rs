@@ -744,6 +744,8 @@ impl AppStore {
 
 #[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct NoticeEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
     from: String,
     recipient: String,
     html: String,
@@ -801,34 +803,19 @@ fn render_notice(
     email: &str,
     at: &str,
     source: &str,
-    password: Option<&str>,
     template: &NotificationTemplateContext,
 ) -> NoticeEnvelope {
-    let password_text = Zeroizing::new(password.map(|value| format!(
-        "\nNew password: {value}\nKeep this email private. Save your password in a password manager, then delete this email.\n"
-    )).unwrap_or_default());
-    let password_html = Zeroizing::new(password.map(|value| format!(
-        "<p>New password:</p><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;background:#f1f5f9;border-radius:8px;\">{}</pre><p>Keep this email private. Save your password in a password manager, then delete this email.</p>",
-        escape_html(value)
-    )).unwrap_or_default());
+    let (subject, html, text) = crate::market_notifications::render_legacy_password_email(
+        at,
+        source,
+        &template.dashboard_url,
+    );
     NoticeEnvelope {
+        subject: Some(subject),
         from: sender.into(),
         recipient: email.into(),
-        html: render_email_layout(
-            "Login password changed",
-            "Your account security settings changed.",
-            &format!(
-                "<p>Your TokenSwitch login password was changed.</p>{}<p>Recorded: {}</p><p>Source: {}</p><p>All previous login sessions were revoked.</p><p>If this was not you, sign in with an email code and reset your password, or contact the Router operator.</p><p><a href=\"{}\">Open TokenSwitch</a></p>",
-                &*password_html,
-                escape_html(at),
-                escape_html(source),
-                escape_html(&template.dashboard_url)
-            ),
-        ),
-        text: format!(
-            "Your TokenSwitch login password was changed.\n{}Recorded: {at}\nSource: {source}\nAll previous login sessions were revoked.\nIf this was not you, sign in with an email code and reset your password, or contact the Router operator.\n{}",
-            &*password_text, template.dashboard_url
-        ),
+        html,
+        text,
         reply_to: template.reply_to.clone(),
     }
 }
@@ -924,7 +911,7 @@ fn claim_notice(
         let cipher = notice_cipher(&tx, data_dir)?;
         let parsed = (|| -> anyhow::Result<NoticeEnvelope> {
             let Some(frozen) = frozen.as_deref() else {
-                return Ok(render_notice(sender, &email, &at, &source, None, template));
+                return Ok(render_notice(sender, &email, &at, &source, template));
             };
             if !frozen.starts_with(SEALED_PREFIX) {
                 // Existing generic notifications never contained a password.
@@ -936,7 +923,7 @@ fn claim_notice(
                 // Notices sealed before passwords stopped being emailed are
                 // rendered without the password.
                 StoredNotice::Password { .. } => {
-                    Ok(render_notice(sender, &email, &at, &source, None, template))
+                    Ok(render_notice(sender, &email, &at, &source, template))
                 }
             }
         })();
@@ -992,7 +979,10 @@ async fn deliver_one_notice(
         crate::notifications::FrozenEmailEnvelope {
             from: &envelope.from,
             recipient: &envelope.recipient,
-            subject: "Your TokenSwitch login password changed",
+            subject: envelope
+                .subject
+                .as_deref()
+                .unwrap_or("Your TokenSwitch login password changed"),
             html: &envelope.html,
             text: &envelope.text,
             reply_to: envelope.reply_to.as_deref(),

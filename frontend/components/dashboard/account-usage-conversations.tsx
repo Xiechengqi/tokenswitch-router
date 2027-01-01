@@ -8,7 +8,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMyUsageConversations } from "@/lib/api";
 import { useCachedResource } from "@/lib/cached-resource";
 import { shareDisplayName } from "@/lib/share-display-name";
-import type { AccountUsagePeriod, AccountUsageResponse, UsageConversation, UsageConversationList, UsageRequest, UsageValue } from "@/lib/types";
+import type { AccountUsagePeriod, AccountUsageResponse, ProviderUsagePerson, UsageConversation, UsageConversationList, UsageRequest, UsageValue } from "@/lib/types";
 import { parseUsdMicros } from "@/lib/usd-micros";
 import { compactTokens, formatNumber } from "@/lib/utils";
 import {
@@ -16,12 +16,12 @@ import {
 } from "./account-usage-shared";
 
 export type UsageSort = "cost" | "recent" | "slow";
-type Ranked = UsageConversation | UsageRequest;
+type Ranked = UsageConversation | UsageRequest | ProviderUsagePerson;
 
-export function rankUsage<T extends Ranked>(items: T[], sort: UsageSort) {
+export function rankUsage<T extends Ranked>(items: T[], sort: UsageSort | "failed") {
   const time = (r: Ranked) => "lastMs" in r ? r.lastMs : r.atMs;
   const key = (r: Ranked) => sort === "cost" ? parseUsdMicros(r.usdMicros) ?? -1n
-    : sort === "recent" ? time(r) : "wait" in r ? r.wait.totalMs : r.latencyMs;
+    : sort === "recent" ? time(r) : "failedRequests" in r ? r.failedRequests : "wait" in r ? r.wait.totalMs : r.latencyMs;
   return [...items].sort((a, b) => {
     const left = key(a);
     const right = key(b);
@@ -29,7 +29,7 @@ export function rankUsage<T extends Ranked>(items: T[], sort: UsageSort) {
   }).slice(0, 100);
 }
 
-export function remainingUsage(items: UsageConversation[], visible: UsageConversation[], rest: UsageValue & { count: number }) {
+export function remainingUsage<T extends UsageValue & { totalTokens: number }>(items: T[], visible: T[], rest: UsageValue & { count: number }) {
   const shown = new Set(visible);
   let sum = parseUsdMicros(rest.usdMicros);
   let unpriced = !!rest.unpriced;

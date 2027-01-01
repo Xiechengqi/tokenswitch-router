@@ -267,6 +267,7 @@ pub(super) fn prepare_tx(
         ready,
         time,
         &crate::config::ServiceNoticeLimits::default(),
+        |_| {},
     )
 }
 
@@ -280,11 +281,22 @@ pub(super) fn prepare_with_limits_tx(
     ready: bool,
     time: &str,
     limits: &crate::config::ServiceNoticeLimits,
+    render_mail: impl FnOnce(&mut Value),
 ) -> Result<Prepared, AppError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin channel notification claim"))?;
-    let prepared = prepare_in_tx(&tx, item, channel, purpose, envelope, ready, time, limits)?;
+    let prepared = prepare_in_tx(
+        &tx,
+        item,
+        channel,
+        purpose,
+        envelope,
+        ready,
+        time,
+        limits,
+        render_mail,
+    )?;
     tx.commit()
         .map_err(db_error("commit channel notification claim"))?;
     Ok(prepared)
@@ -314,10 +326,11 @@ fn prepare_in_tx(
     item: &Claimed,
     channel: &str,
     purpose: &str,
-    envelope: Value,
+    mut envelope: Value,
     ready: bool,
     time: &str,
     limits: &crate::config::ServiceNoticeLimits,
+    render_mail: impl FnOnce(&mut Value),
 ) -> Result<Prepared, AppError> {
     let mut semantic = semantic_key(item, purpose);
     if let Some(ids) = envelope
@@ -468,6 +481,11 @@ fn prepare_in_tx(
         return Ok(Prepared::Deferred(later.min(deadline)));
     }
     if first.is_none() {
+        // Only build a new email when freezing its first attempt. Retrying a
+        // stored envelope must not depend on the current template.
+        if channel == "email" {
+            render_mail(&mut envelope);
+        }
         conn.execute("UPDATE market_notification_deliveries SET envelope_json=?2,status='queued' WHERE id=?1 AND first_attempt_at IS NULL",params![id,envelope.to_string()]).map_err(db_error("freeze notification envelope"))?;
     }
     let token = Uuid::new_v4().to_string();
@@ -712,7 +730,9 @@ pub(super) async fn deliver(
             content.payload["pausedCount"] = json!(paused);
             content.payload["activeCount"] = json!(active);
             content.payload["statusAsOf"] = json!(time);
-        } else if super::safety::is_service(purpose) {
+        } else if (super::safety::is_service(purpose) && !item.payload["leaseId"].is_string())
+            || purpose == "service_dispute_decision"
+        {
             super::email::enrich_service_tx(&conn, &mut content)
                 .map_err(|e| failure(&e.to_string(), true, None))?;
         }
@@ -726,8 +746,16 @@ pub(super) async fn deliver(
                 return Ok("superseded".into());
             }
             content.payload["relatedCount"] = json!(count);
-            if let Some(p) = content.payload.as_object_mut() {
+            // A grouped reminder can cover unrelated rentals. Only a single
+            // current contract can be named or given a specific deadline.
+            if count > 1
+                && let Some(p) = content.payload.as_object_mut()
+            {
                 p.remove("contractId");
+                p.remove("rentalKind");
+                p.remove("rentalId");
+                p.remove("serviceName");
+                p.remove("runwaySeconds");
                 p.remove("amountMinor");
                 p.remove("renewsAt");
             }
@@ -955,44 +983,35 @@ pub(super) async fn deliver(
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .map_err(|e| failure(&e.to_string(), true, None))?;
+                    let mut chat_mail = None;
                     if let Some(reply) = chat {
                         // The preview belongs to the outgoing envelope only. Neither
                         // the bell payload nor the semantic key receives message text.
-                        let mut notice = market_copy::notice(&content, &dashboard)
+                        let compose = market_copy::chat_notice(&content, &dashboard)
                             .ok_or_else(|| failure("invalid chat reply notice", false, None))?;
-                        notice.intro = reply.preview;
                         if channel == "email" {
-                            let (subject, html, text) = super::email::chat_email(notice);
-                            envelope["subject"] = subject.into();
-                            envelope["html"] = html.into();
-                            envelope["text"] = text.into();
+                            chat_mail = Some((compose, reply.preview));
                         } else {
+                            let notice = compose(&reply.preview);
                             envelope["text"] = notice.text(false).into();
                             envelope["button"] = notice.cta.into();
                             envelope["url"] = json!(notice.url);
                         }
-                    } else if channel == "email" {
-                        let (subject, html, text) = super::render_email(&content, &dashboard);
-                        envelope["subject"] = subject.into();
-                        envelope["html"] = html.into();
-                        envelope["text"] = text.into();
-                    } else if matches!(
-                        purpose,
-                        "share_account_failed"
-                            | "client_console_down"
-                            | "share_access"
-                            | "account_quota"
-                    ) {
-                        let notice = if purpose != "share_account_failed" {
-                            market_copy::notice(&content, &dashboard)
-                        } else {
-                            market_copy::account_push(&content, &dashboard)
-                        }
-                        .ok_or_else(|| failure("invalid owner notice", false, None))?;
+                    } else if channel == "telegram"
+                        && matches!(
+                            purpose,
+                            "share_account_failed"
+                                | "client_console_down"
+                                | "share_access"
+                                | "account_quota"
+                        )
+                    {
+                        let notice = market_copy::notice(&content, &dashboard)
+                            .ok_or_else(|| failure("invalid owner notice", false, None))?;
                         envelope["text"] = notice.text(false).into();
                         envelope["button"] = notice.cta.into();
                         envelope["url"] = json!(notice.url);
-                    } else {
+                    } else if channel == "telegram" {
                         envelope["text"] = super::render(&content, &dashboard).1.into();
                         if let Some(action) = super::daily_action(&content)
                             && let Some(url) = super::email::destination(&content, &dashboard)
@@ -1010,6 +1029,17 @@ pub(super) async fn deliver(
                         ready,
                         &time,
                         &state.config.service_notice_limits,
+                        |envelope| {
+                            let (subject, html, text) = match chat_mail {
+                                Some((compose, preview)) => {
+                                    super::email::chat_email(compose(&preview))
+                                }
+                                None => super::render_email(&content, &dashboard),
+                            };
+                            envelope["subject"] = subject.into();
+                            envelope["html"] = html.into();
+                            envelope["text"] = text.into();
+                        },
                     )
                 }
             }

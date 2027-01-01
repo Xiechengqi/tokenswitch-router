@@ -2,7 +2,8 @@
 //! object of someone else answers like one that does not exist.
 use super::*;
 use crate::{
-    ServerState, models::AuthSession, store::share_value_quotas::owner_prices::EffectivePrices,
+    ServerState, market_providers::public_seller_profiles, models::AuthSession,
+    store::share_value_quotas::owner_prices::EffectivePrices,
 };
 use axum::{
     Json, Router,
@@ -148,6 +149,33 @@ async fn subscription(state: &ServerState, user: &str, id: &str) -> Answer {
     shown(state, &c, views::buyer_detail(&c, user, id, now())?)
 }
 
+impl views::SellerPage {
+    // Enrich GET responses only. Look up current names and visibility even
+    // when the anonymous shop reuses a cached page.
+    async fn with_profiles(mut self, state: &ServerState) -> Value {
+        let profiles =
+            public_seller_profiles(state, self.sellers.values().map(String::as_str)).await;
+        let attach = |item: &mut Value| {
+            if let Some(seller) = item["id"].as_str().and_then(|id| self.sellers.get(id))
+                && let Some(profile) = profiles.get(seller)
+            {
+                let target = if item["seller"].is_object() {
+                    &mut item["seller"]
+                } else {
+                    item
+                };
+                target["sellerProfile"] = json!(profile);
+            }
+        };
+        if let Some(items) = self.view.get_mut("items").and_then(Value::as_array_mut) {
+            items.iter_mut().for_each(attach);
+        } else {
+            attach(&mut self.view);
+        }
+        self.view
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogQuery {
@@ -171,16 +199,17 @@ async fn catalog(
     }
     let provider = query.provider.filter(|p| !p.is_empty());
     Ok(Json(
-        catalog_page(&state.store, session.as_ref().map(buyer), wanted, provider).await?,
+        catalog_page(&state, session.as_ref().map(buyer), wanted, provider).await?,
     ))
 }
 
 pub(super) async fn catalog_page(
-    store: &crate::store::AppStore,
+    state: &ServerState,
     who: Option<orders::Buyer>,
     wanted: i64,
     provider: Option<String>,
 ) -> Result<Value> {
+    let store = &state.store;
     let slot = if who.is_none() {
         let mut cache = store.share_daily_catalog.lock().await;
         cache.retain(|_, cell| match cell.get() {
@@ -191,13 +220,13 @@ pub(super) async fn catalog_page(
     } else {
         None
     };
-    let page = store.clone();
+    let cache = store.clone();
     let build = || {
         store.read(move |c| {
             let ts = now();
-            let hourly = guidance::cached(&page, ts);
+            let hourly = guidance::cached(&cache, ts);
             let mut models = guidance::Capabilities::new();
-            let mut view = views::catalog_with_models(
+            let mut page = views::catalog_with_models(
                 c,
                 who.as_ref(),
                 wanted,
@@ -205,13 +234,21 @@ pub(super) async fn catalog_page(
                 ts,
                 (!hourly.is_empty()).then_some(&mut models),
             )?;
-            source::attach(c, &page.market_email, &mut view, now())?;
-            guidance::attach(&mut view, hourly, models);
-            Ok(view)
+            for item in page.view["items"].as_array_mut().into_iter().flatten() {
+                if let Some(name) = item["shareName"].as_str().filter(|name| name.contains('@')) {
+                    item["shareName"] = json!(crate::market_providers::public_share_name(
+                        item["id"].as_str().unwrap_or_default(),
+                        name,
+                    ));
+                }
+            }
+            source::attach(c, &cache.market_email, &mut page.view, now())?;
+            guidance::attach(&mut page.view, hourly, models);
+            Ok(page)
         })
     };
     let Some(slot) = slot else {
-        return build().await;
+        return Ok(build().await?.with_profiles(state).await);
     };
     let (_, view) = slot
         .get_or_try_init(|| async {
@@ -219,7 +256,7 @@ pub(super) async fn catalog_page(
             Ok::<_, AppError>((std::time::Instant::now(), value))
         })
         .await?;
-    Ok(view.clone())
+    Ok(view.clone().with_profiles(state).await)
 }
 
 #[derive(Deserialize)]
@@ -309,11 +346,16 @@ async fn usual(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
 
 async fn mine(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = buyer(&session(&state, &headers).await?);
-    state
+    let market = state.store.market_email.clone();
+    let page = state
         .store
-        .clone()
-        .read(move |c| shown(&state, c, views::mine(c, &who, now())?))
-        .await
+        .read(move |c| {
+            let mut page = views::mine_page(c, &who, now())?;
+            source::attach(c, &market, &mut page.view, now())?;
+            Ok(page)
+        })
+        .await?;
+    Ok(Json(page.with_profiles(&state).await))
 }
 
 async fn detail(
@@ -322,7 +364,13 @@ async fn detail(
     Path(id): Path<String>,
 ) -> Answer {
     let who = session(&state, &headers).await?;
-    subscription(&state, &who.user_id, &id).await
+    let page = {
+        let c = state.store.conn.lock().await;
+        let mut page = views::buyer_page(&c, &who.user_id, &id, now())?;
+        source::attach(&c, &state.store.market_email, &mut page.view, now())?;
+        page
+    };
+    Ok(Json(page.with_profiles(&state).await))
 }
 
 #[derive(Deserialize)]
@@ -817,11 +865,19 @@ async fn market_sales(
 
 async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = session(&state, &headers).await?;
-    state
+    let seller = who.user_id.clone();
+    let reader = state.clone();
+    let mut response = state
         .store
-        .clone()
-        .read(move |c| shown(&state, c, views::selling(c, &who.user_id, now())?))
+        .read(move |c| shown(&reader, c, views::selling(c, &who.user_id, now())?))
+        .await?;
+    if let Some(profile) = public_seller_profiles(&state, [seller.as_str()])
         .await
+        .get(&seller)
+    {
+        response.0["sellerProfile"] = json!(profile);
+    }
+    Ok(response)
 }
 
 async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
@@ -936,16 +992,11 @@ async fn pool(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
 
 async fn pool_list(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let session = crate::api::resolve_router_session(&state, &headers).await?;
-    state
+    let page = state
         .store
-        .read(move |c| {
-            Ok(Json(pools::list(
-                c,
-                session.as_ref().map(buyer).as_ref(),
-                now(),
-            )?))
-        })
-        .await
+        .read(move |c| pools::list_page(c, session.as_ref().map(buyer).as_ref(), now()))
+        .await?;
+    Ok(Json(page.with_profiles(&state).await))
 }
 
 #[derive(Deserialize)]

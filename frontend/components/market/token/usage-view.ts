@@ -57,6 +57,13 @@ export function saveUse(store: () => Stored, user: string | undefined, use: Use)
   }
 }
 
+export const idOf = (m: Pick<Model, "supplier" | "model">) => m.supplier + "/" + m.model;
+
+export function offerFrom(params: URLSearchParams) {
+  const model = params.get("model");
+  return params.get("offer") ?? (model ? "_/" + model : "");
+}
+
 /** A shared link opens with the same usage. Personal usage stays with its owner. */
 export function offerHref(offer: string, use: Use) {
   const query = new URLSearchParams({ offer });
