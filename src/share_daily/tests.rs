@@ -25,6 +25,7 @@ mod plan_advice;
 mod provider_offers;
 mod quota_fit;
 mod quota_guidance;
+mod rechecks;
 mod records;
 mod renewals;
 mod seller_load;
