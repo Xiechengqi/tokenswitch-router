@@ -126,6 +126,15 @@ impl KeyError {
         }
         let mut response = (status, Json(body)).into_response();
         response.extensions_mut().insert(self);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let (reset, text) = match self {
+                Self::DailyLimit(ms) => (Some(ms), "Check your API key's daily limit"),
+                _ => (None, "Check your API key settings"),
+            };
+            response
+                .extensions_mut()
+                .insert(crate::proxy::limit_reply::Limit::new(reset, text, &url));
+        }
         let headers = response.headers_mut();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert("x-share-router-error", HeaderValue::from_static("true"));

@@ -85,6 +85,22 @@ Sellers may list a Share whose API address they entered themselves. Buyers see �
 
 限额用完后要等重置。每日额度按原有停服规则自动退款。整租用完官方限额不算中断，不退款。
 
+### 工具如何显示限额
+
+下表记录 Codex CLI 0.169、0.177 和 Claude Code 2.1.353 的实测表现。
+
+| 最终响应 | Codex CLI | Claude Code |
+| --- | --- | --- |
+| 普通 429，无 `Retry-After` | 重试后只说 `exceeded retry limit` | 显示错误说明 |
+| 429 或 503，`Retry-After: 7200` | 静默等待两小时，`x-should-retry: false` 也无效 | 显示错误说明 |
+| 429，`error.type = usage_limit_reached`，带 `error.resets_at` | 立即停止，显示恢复时间 | 显示错误说明 |
+| 同上，带 `x-codex-promo-message` | 还会显示纯 ASCII 的操作提示和链接，含中文的提示会被丢弃 | 显示错误说明 |
+| 403 或 503，无 `Retry-After` | 重连几次后显示错误说明 | 显示错误说明 |
+
+因此，OpenAI Responses 协议遇到超过 60 秒或重置时间未知的限额时，Router 在最终的 HTTP 响应或 WebSocket 错误事件中使用 `usage_limit_reached`，并用英文提示给出一个链接。已知的 `resets_at` 用 Unix 秒表示，未知时省略。网关因账号官方限额返回的长等待也转成这种 429。其他 Responses 503 的 `Retry-After` 最多 60 秒。短等待、并发繁忙和已经开始传输的回答沿用原处理。
+
+直连 Share 遇到上游限流时，错误说明会点名这份 Share，给出已知恢复时间，或说明上游没有提供时间。若你还有同协议且可用的 Share，链接指向统一网关，否则指向状态页。原话脱敏后最多保留 300 个字符，放在 `details.upstreamMessage`。
+
 ### 付款后服务有变化 / Changes after purchase
 
 报价保存供应商类别、能否确认是第三方中转、账号档位和固定模型。付款前再核对一次，内容变化时返回 `DAILY_QUOTE_STALE`，请买家重看报价。次日开通也以购买时为准。扩容不覆盖本期记录。续订成功后才按新内容开始下一期。迁移 0207 之前的付费订阅在第一次能核实内容时补记，不追溯、不通知。试用除外。
@@ -409,7 +425,7 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - 买家通过鉴权后，Share 返回 401，或返回 403 且 Client 当前报告绑定账号认证失败，仍须中断成立且买家已同意账号接续才能购买。身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度不触发账号接续。下单时复核账号授权、专用 Key 和每日上限。此后卖家恢复不取消这一次，下一次请求先用 Share。5xx、超时、模型不可用或仅有连续失败记录不接续。
 - 有效订阅买家遇到卖家账号暂时不可用且未接上时，按协议返回 503 `share_account_unavailable`，中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅提示停用期间按时长退款。车主和被授权人保留原响应。网关冷却期间没有请求 Share，也就没有原响应，此时他们收到网关的 503，限额用完时写明预计恢复时间。
 - 网关冷却中有路由的 Share 在其他 Share 都不可用后，官方限额仍须有明确且未到的重置时间才可接续。因 `unauthorized` 冷却时，须已有中断且最近一次失败是 401，无需重置时间。该标记只在内存中，重启后不能仅凭中断记录购买。冷却结束仍先探测 Share，恢复且买家有剩余额度时自动用回包月。等待按量继续的请求不触发熔断。
-- 账号限额用完且未接上时，有效订阅的请求返回 429 `share_account_limited`。有预计恢复时间就显示，超过 60 秒时返回剩余秒数和 `x-should-retry: false`。付费按日订阅显示退款说明及 `?view=mine&daily=<id>&adjust=overflow` 设置链接。网关冷却中的 Share 有明确且未到的重置时间时也返回这一提示，包括整租和中断成立前。设了上限的 Key 和不支持接续的接口不提示打开按量继续。试用和整租不接续，整租的账号限额用完不计为中断。
+- 账号限额用完且未接上时，有效订阅的请求返回 429 `share_account_limited`。有预计恢复时间就显示，超过 60 秒时返回 `x-should-retry: false`，Responses 用 `error.resets_at` 表示恢复时间，其他协议返回剩余秒数。付费按日订阅显示退款说明及 `?view=mine&daily=<id>&adjust=overflow` 设置链接。网关冷却中的 Share 有明确且未到的重置时间时也返回这一提示，包括整租和中断成立前。设了上限的 Key 和不支持接续的接口不提示打开按量继续。试用和整租不接续，整租的账号限额用完不计为中断。
 - 统一网关先试其余可用 Share。每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。图片、WebSocket 和 `count_tokens` 不接续。
 - 设了上限的 Key 只用订阅额度，不会按量继续。即使这把 Key 还没到上限，订阅额度耗尽、卖家离线或隧道在响应头前断开时也不能从钱包扣款，直连返回 403。卖家账号限额用完时仍返回 429。网关仍可尝试范围内的其他 Share。
 - 未设上限的 Key 在没有授权、模型未售、余额或限额不足时，额度用完仍返回 403 `value_quota_exhausted`，断线推理请求按协议返回 503 `share_offline` 和 `Retry-After: 5`。仅有效订阅者看到按分钟退款说明。单份订阅的断线或卖家账号用不了的通知可通过 `?view=mine&daily=<id>&adjust=overflow` 打开设置。

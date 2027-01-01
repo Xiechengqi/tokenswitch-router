@@ -592,6 +592,7 @@ pub(super) async fn run(
     let language = parts.headers.get(header::ACCEPT_LANGUAGE).cloned();
     let config = state.config.proxy_stream.clone();
     let proxy = state.proxy.clone();
+    let uri = parts.uri.clone();
     let req = Request::from_parts(parts, body);
     let forward = if unified {
         user_model_proxy_handler_inner(state, peer, req)
@@ -602,6 +603,7 @@ pub(super) async fn run(
         Some(app) => Box::pin(keep_open(forward, context, app, language, config, proxy)).await,
         None => forward.await,
     };
+    let response = limit_reply::finish(response, uri.path(), None).await;
     tool_refusal::http(response).await
 }
 

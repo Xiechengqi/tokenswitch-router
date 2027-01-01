@@ -194,7 +194,7 @@ async fn only_codex_handshake_auth_refusals_return_the_original_message_as_text(
         assert_eq!(handshake(codex()).await, original);
         detection(&f, DetectionMode::Route);
         let actual = handshake(codex()).await;
-        if matches!(status, 101 | 503) {
+        if matches!(status, 101 | 429 | 503) {
             assert_eq!(actual, original);
             continue;
         }
@@ -318,17 +318,19 @@ async fn only_codex_sees_400_history_traffic_metrics_and_breakers_keep_quota_403
 }
 
 #[tokio::test]
-async fn the_direct_market_continuation_finishes_before_codex_gets_text() {
+async fn the_direct_market_continuation_finishes_before_the_responses_limit() {
     let f = account::fixture().await;
     let r = call(&f, ID, codex(), true, false).await;
-    assert_eq!(r.status(), 400);
+    assert_eq!(r.status(), 429);
     assert_eq!(r.headers()["x-tokenswitch-error-code"], overflow::ACCOUNT);
+    limit_replies::promo(&r);
+    let body = limit_replies::payload(r).await;
+    assert_eq!(body["error"]["type"], "usage_limit_reached");
     assert_eq!(
-        r.headers()[header::CONTENT_TYPE],
-        "text/plain; charset=utf-8"
+        body["error"]["resets_at"],
+        body["details"]["resetsAt"].as_i64().unwrap() / 1000
     );
-    assert!(!r.headers().contains_key(header::RETRY_AFTER));
-    let text = String::from_utf8(bytes(r).await.to_vec()).unwrap();
+    let text = body["error"]["message"].as_str().unwrap();
     assert!(
         text.contains("按量续用没有接上") && text.contains("UTC 恢复"),
         "{text}"
