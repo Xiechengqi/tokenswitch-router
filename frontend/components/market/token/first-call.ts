@@ -1,4 +1,5 @@
 import type { KeyInfo, Model, Spend, Words } from "./common";
+import { offerStatus } from "./model-groups";
 import { hasTrial } from "./spend-copy";
 
 export type Step = "key" | "funds" | "connect";
@@ -15,6 +16,11 @@ export function trialOffer(offers: readonly Model[], user?: string, spend?: Spen
 export function openingOffer(lead: Model, trial?: Model, chosen?: Model) {
   if (!trial) return lead;
   return chosen ?? (offersTrial(lead) ? lead : trial);
+}
+
+export function firstKeyOffer(models: Model[], user?: string, spend?: Spend) {
+  const ready = models.filter(m => offerStatus(m, true) === "ready");
+  return ready.length ? openingOffer(ready[0], trialOffer(ready, user, spend)) : undefined;
 }
 
 export function keyHint(w: Words, guest: boolean, trial: boolean) {

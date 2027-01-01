@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KeyInfo, Model, Spend } from "./common";
 import { offersByApi } from "./endpoints";
-import { firstCall, keyHint, openingOffer, trialOffer } from "./first-call";
+import { firstCall, firstKeyOffer, keyHint, openingOffer, trialOffer } from "./first-call";
 
 const key = (over: Partial<KeyInfo> = {}) => ({ id: "k", state: "active", lastUsedMs: null, ...over }) as KeyInfo;
 
@@ -50,6 +50,18 @@ test("a trial on a secondary API of another supplier marks the model only for el
   for (const level of ["ok", "low", "busy"] as const) {
     assert.equal(trialOffer(offers, "funded", { ...eligible, level }), undefined);
   }
+});
+
+test("the create button prefers a ready trial supplier, otherwise the first ready model", () => {
+  const paid = { model: "m", supplier: "paid", price: {}, quote: "ok", available: 1 } as Model;
+  const trial = { ...paid, supplier: "trial", trialAvailable: true };
+  const full = { ...trial, model: "busy", available: 0, busy: 1 };
+  const rows = [full, paid, trial];
+  assert.equal(firstKeyOffer(rows), trial);
+  assert.equal(firstKeyOffer(rows, "buyer", eligible), trial);
+  assert.equal(firstKeyOffer(rows, "buyer", { ...eligible, trial: null }), paid);
+  assert.equal(firstKeyOffer([full, paid]), paid);
+  assert.equal(firstKeyOffer([full]), undefined);
 });
 
 test("a model opens on a trial supplier only when the default cannot offer a trial", () => {

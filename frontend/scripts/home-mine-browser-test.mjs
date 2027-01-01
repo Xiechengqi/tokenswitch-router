@@ -9,6 +9,32 @@ const origin = "https://router.test";
 const output = new URL("../out/", import.meta.url);
 const guideKey = "tokenswitch.market-guide.collapsed";
 const subscriptions = "/v1/share-daily/me/subscriptions";
+const keys = "/v1/token-market/me/keys";
+const spend = "/v1/token-market/me/spend";
+const seats = "/v1/share-market/me/subscriptions";
+const historyReads = [seats, keys, spend];
+const model = "gpt-6.1-fixture";
+const trial = { model, supplier: "openrouter" };
+const dailyTrial = { offerId: "sdo_first", dailyUsd: 35, usdMicros: 1_000_000, count: 1 };
+const dailyCatalog = {
+  policy: { salesEnabled: true, minDailyUsd: 15, maxBuyers: 10, maxParallel: 10, trialUsdMicros: dailyTrial.usdMicros, trialHours: 24 },
+  items: [{
+    id: dailyTrial.offerId, shareName: "first-quota", appType: "codex", providerType: "codex_oauth", models: [model],
+    trial: true, whole: false, own: false, steady: true, blockedReason: null, subscriptionId: null, fixedModel: null,
+    totalDailyUsd: 105, minDailyUsd: 35, availableDailyUsd: 105, soldParts: [], maxBuyers: 10, maxParallel: 10,
+    rateMilli: 40, uptimeMilli: 1000, uptimeDays: [], privateDays: 0, capacity: null, allowSevenDays: true,
+  }],
+};
+const tokenCatalog = {
+  enabled: true, open: true, minimumUnits: 864000, revision: 1, commissionBps: 1000, baseUrl: origin, email: "",
+  models: ["codex_oauth", "openrouter"].map((supplier, i) => ({
+    model, supplier, trialAvailable: i === 1, coefficientPpm: i ? 200000 : 100000, quote: "fixture", api: "responses",
+    available: 1, busy: 0, requests: 0, successes: 0, sampleMinutes: 0, availableMinutes: 0, busyMinutes: 0,
+    windows: Array(24).fill(null), price: { rates: { "standard/base": {
+      input: "2000000", output: "10000000", cacheRead: "100000", cacheWrite5m: null, cacheWrite1h: null,
+    } }, longContextThreshold: null, longContextInclusive: false },
+  })),
+};
 const units = cents => String(cents * 86_400);
 const now = Date.now();
 const day = 86_400_000;
@@ -38,6 +64,11 @@ async function scenario(browser, locale, width) {
   const errors = [];
   const personal = [];
   let hold;
+  const guideGate = Promise.withResolvers();
+  let connectionGate;
+  let trials = true;
+  let tokenKey;
+  const writes = [];
   let connected = false;
   let failRefresh = false;
   page.on("pageerror", e => errors.push(e.message));
@@ -60,16 +91,36 @@ async function scenario(browser, locale, width) {
     }
     const id = /^Bearer test-(\w+)$/.exec(request.headers().authorization ?? "")?.[1];
     if (path.includes("/me/")) personal.push([id, path]);
+    if (request.method() !== "GET" && [keys, "/v1/share-daily/trials"].includes(path)) writes.push(path);
     const send = json => route.fulfill({ json });
     if (path === "/v1/ui/context") return send({ mode: "router" });
     if (path === "/v1/auth/accounts") return send({ revision: "1", accounts: [] });
+    if (path === "/v1/auth/password/login") return send({
+      accessToken: "test-new", expiresAt: "2099-01-01T00:00:00Z", user: { id: "new", email: "new@example.test" },
+    });
     if (path === "/v1/auth/session/me") return send({ authenticated: !!id, isAdmin: false, user: id && { id, email: id + "@example.test" } });
     if (path === "/v1/dashboard") return send({
       generatedAt: new Date().toISOString(), clients: [], shares: id === "seller" ? [share, owned] : [share],
       stats: { clients: 0, activeShares: 1, totalActiveRequests: 0 }, map: { countries: [] },
       mapDisplay: { showFlows: false, showHeat: false, viewport: { visibleStartPx: 0 }, revision: "1" },
     });
-    if (path === "/v1/market-guide") return send({ families: [], share: { open: true, offers: 1, from30: 1500 } });
+    if (path === "/v1/market-guide") {
+      await guideGate.promise;
+      return send({ families: [], client: null,
+        token: { open: true, models: 1, lowestPpm: 100000, trial: trials ? trial : null },
+        share: { open: true, offers: 1, from30: 1500, trial: trials ? dailyTrial : null },
+      });
+    }
+    if (path === "/v1/share-daily/catalog") return send(dailyCatalog);
+    if (path === seats) return send(id === "anna"
+      ? { subscriptions: [{ id: "old", status: "released" }], historyTotal: 1 }
+      : { subscriptions: [], historyTotal: 0 });
+    if (path === "/v1/share-market/me/listings") return send({ listings: [] });
+    if (path === "/v1/share-daily/me/usual") return send({ dailyUsd: null, usedPicos: [] });
+    if (path === "/v1/token-market/models") return send(tokenCatalog);
+    if (path === keys) return send({ items: tokenKey ? [tokenKey] : [] });
+    if (path === spend) return send({ level: "out", availableUnits: "0", perDayUnits: "0", hoursLeft: null,
+      trial: { used: false, expiresMs: null, remainingUnits: "864000" } });
     if (path === subscriptions) {
       if (hold) await hold;
       if (id === "seller" || failRefresh) return route.fulfill({ status: 503, json: { code: "unavailable" } });
@@ -95,6 +146,10 @@ async function scenario(browser, locale, width) {
     if (path === "/v1/me/share-keys") return send([]);
     if (path.endsWith("/calls")) return send({ nowMs: Date.now(), call: null });
     if (path.endsWith("/test-connection")) {
+      if (connectionGate) {
+        await connectionGate.promise;
+        return send({ success: false });
+      }
       connected = true;
       return send({ success: true, durationMs: 125 });
     }
@@ -133,14 +188,168 @@ async function scenario(browser, locale, width) {
     const box = await node.boundingBox();
     assert.ok(box && box.y >= 0 && box.y + box.height <= 900);
   };
+  const loseFocus = async field => {
+    await field.evaluate(el => { el.focus(); el.disabled = true; });
+    await page.waitForFunction(() => document.activeElement === document.body);
+  };
+  const widths = async () => {
+    for (const narrow of [320, 768, width]) {
+      await page.setViewportSize({ width: narrow, height: 900 });
+      await settle();
+      await fits();
+    }
+  };
+  const strip = page.locator('section[aria-labelledby="home-first-call"]');
+  const tokenCard = guide.locator('a[href^="/token-market/"]').first();
+  const dailyCard = guide.locator('a[href="/share-market/"]').first();
+  const tokenBadge = tokenCard.getByText(zh ? "新用户免费试 $0.10" : "$0.10 free for new users");
+  const dailyBadge = dailyCard.getByText(zh ? "可免费试 $1" : "$1 free trial");
+  const shareAction = strip.getByRole("link", { name: zh ? "免费试 $1 每日额度" : "Try $1 of daily quota free" });
+  const tokenAction = strip.getByRole("link", { name: zh ? "免费试 $0.10" : "Try $0.10 free" });
+  const offer = trial.supplier + "/" + model;
 
-  await page.goto(origin);
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
   await hide.waitFor();
   await shareCard.waitFor();
   await settle();
+  const cardHeights = () => guide.locator("#market-guide-region > div:first-child > a").evaluateAll(cards => cards.map(c => c.offsetHeight));
+  const placeholder = await cardHeights();
+  guideGate.resolve();
+  await tokenBadge.waitFor();
+  await dailyBadge.waitFor();
+  await settle();
+  assert.deepEqual(await cardHeights(), placeholder);
+  for (const badge of [tokenBadge, dailyBadge]) await onScreen(badge);
+  assert.equal(new URL(await tokenCard.getAttribute("href"), origin).searchParams.get("offer"), offer);
   assert.equal(await mine.count(), 0);
+  assert.equal(await strip.count(), 0);
   assert.deepEqual(personal, []);
-  await fits();
+  await widths();
+
+  // No overlay: the page still gets exactly one ordinary, unhandled Escape.
+  await page.evaluate(() => {
+    document.activeElement.blur();
+    window.escapes = [];
+    window.addEventListener("keydown", e => { if (e.key === "Escape") window.escapes.push(e.defaultPrevented); });
+  });
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(() => window.escapes), [false]);
+  await tokenCard.click();
+  const modelDrawer = page.locator(".drawer__dialog").filter({ hasText: model });
+  const selected = modelDrawer.getByRole("group", { name: zh ? "选择供应商" : "Choose a supplier" })
+    .getByRole("button", { name: /OpenRouter/, pressed: true });
+  const getKey = modelDrawer.getByRole("button", { name: zh ? "获取 API Key" : "Get an API key" });
+  await selected.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("offer"), offer);
+  assert.deepEqual(personal, []);
+  await getKey.click();
+  const login = page.getByRole("dialog").filter({ has: page.locator('input[name="email"]') });
+  await loseFocus(login.locator('input[name="email"]'));
+  await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true })));
+  await settle();
+  assert.ok(await login.isVisible());
+  await page.keyboard.press("Escape");
+  await login.waitFor({ state: "detached" });
+  await selected.waitFor();
+
+  await getKey.click();
+  await login.getByRole("button", { name: zh ? "密码登录" : "Password", exact: true }).click();
+  await login.locator('input[name="email"]').fill("new@example.test");
+  await login.locator('input[name="current-password"]').fill("fixture-password");
+  await login.locator('button[type="submit"]').click();
+  await login.waitFor({ state: "detached" });
+  await selected.getByText(zh ? "可试用" : "Free trial", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("offer"), offer);
+
+  // An unsaved prompt disables keyboard dismissal on the real model drawer.
+  await modelDrawer.getByRole("button", { name: zh ? "体验" : "Try", exact: true }).click();
+  const prompt = modelDrawer.locator("textarea");
+  await prompt.fill("unsaved");
+  await loseFocus(prompt);
+  await page.keyboard.press("Escape");
+  await settle();
+  assert.equal(await prompt.inputValue(), "unsaved");
+  await prompt.evaluate(el => { el.disabled = false; });
+  await prompt.fill("");
+  await page.keyboard.press("Escape");
+  await modelDrawer.waitFor({ state: "detached" });
+
+  personal.length = 0;
+  await page.goto(origin);
+  await shareAction.waitFor();
+  await tokenAction.waitFor();
+  await hide.waitFor();
+  await settle();
+  assert.equal(await strip.locator("h2").textContent(), zh ? "先免费调用一次" : "Make your first call for free");
+  assert.match(await strip.innerText(), zh ? /不用充值/ : /No top-up needed/);
+  assert.ok(await location(strip) < await location(guide));
+  assert.equal(await strip.getByRole("link").first().innerText(), await shareAction.innerText());
+  for (const el of [strip, shareAction, tokenAction]) await onScreen(el);
+  await widths();
+  const summaries = page.waitForResponse(r => new URL(r.url()).pathname === subscriptions);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await summaries;
+  await settle();
+  assert.deepEqual(personal.map(([, path]) => path).filter(path => historyReads.includes(path)).sort(), historyReads);
+  const previous = JSON.parse(await saved("tokenswitch.home-mine"));
+  assert.ok(previous.firstCall && previous.height > 0);
+  const reloadGate = Promise.withResolvers();
+  hold = reloadGate.promise;
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await tokenCard.waitFor();
+  await shareCard.waitFor();
+  await settle();
+  const reserved = await location(guide);
+  assert.equal(await strip.count(), 0);
+  reloadGate.resolve();
+  hold = undefined;
+  await shareAction.waitFor();
+  await settle();
+  const movement = Math.abs(await location(guide) - reserved);
+  assert.ok(movement <= 8, `${locale} at ${width}px moved ${movement}px on first call`);
+  await shareAction.click();
+  const checkout = page.getByRole("dialog").filter({ hasText: "first-quota" });
+  await checkout.getByRole("button", { name: zh ? "开始试用" : "Start the trial" }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("offer"), dailyTrial.offerId);
+  await page.keyboard.press("Escape");
+  await checkout.waitFor({ state: "detached" });
+  await page.goto(origin);
+  await tokenAction.click();
+  await selected.waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("offer"), offer);
+  assert.deepEqual(writes, []);
+
+  tokenKey = { id: "first", state: "active", lastUsedMs: null };
+  await page.goto(origin);
+  await strip.getByRole("link", { name: zh ? "查看接入方法" : "Show the setup" }).waitFor();
+  tokenKey.lastUsedMs = Date.now();
+  await page.reload();
+  await page.waitForFunction(() => localStorage.getItem("tokenswitch.home-mine") === null);
+  await hide.waitFor();
+  assert.equal(await strip.count(), 0);
+  assert.equal(await tokenBadge.count(), 0);
+  assert.equal(await dailyBadge.count(), 0);
+  tokenKey = undefined;
+  await switchTo("dismiss");
+  await shareAction.waitFor();
+  await strip.getByRole("button", { name: zh ? "不再显示" : "Do not show again" }).click();
+  await strip.waitFor({ state: "detached" });
+  await page.reload();
+  await tokenBadge.waitFor();
+  assert.equal(await strip.count(), 0);
+  await switchTo("fresh");
+  await shareAction.waitFor();
+  trials = false;
+  await page.reload();
+  await tokenCard.getByText(zh ? /1 个模型可用/ : /1 model available/).waitFor();
+  await page.waitForFunction(() => localStorage.getItem("tokenswitch.home-mine") === null);
+  assert.equal(await strip.count(), 0);
+  assert.equal(await tokenCard.getAttribute("href"), "/token-market/?use=calls");
+  assert.equal(await tokenBadge.count(), 0);
+  assert.equal(await dailyBadge.count(), 0);
+  trials = true;
+  await page.reload();
+  await shareAction.waitFor();
 
   await switchTo("buyer");
   await mine.waitFor();
@@ -148,6 +357,8 @@ async function scenario(browser, locale, width) {
   await shareCard.waitFor();
   await settle();
   assert.equal(await saved(guideKey), null);
+  assert.equal(await strip.count(), 0);
+  assert.ok(!personal.some(([id, path]) => id === "buyer" && historyReads.includes(path)));
   assert.match(await mine.locator("h2").innerText(), zh ? /我的订阅\s*7/ : /my subscriptions\s*7/i);
   assert.equal(await mine.locator("article").count(), 3);
   assert.doesNotMatch(await mine.innerText(), /hidden-buyer@/);
@@ -169,10 +380,28 @@ async function scenario(browser, locale, width) {
   await trigger.click();
   const dialog = page.getByRole("dialog").filter({ hasText: "gemini-ultra" });
   await dialog.waitFor();
+  const testConnection = dialog.getByRole("button", { name: zh ? "测试连接" : "Test connection", exact: true });
+  connectionGate = Promise.withResolvers();
+  const testing = page.waitForRequest(request => request.url().endsWith("/test-connection"));
+  await testConnection.click();
+  await testing;
+  const busy = dialog.getByRole("button", { name: zh ? "正在测试…" : "Testing…", exact: true });
+  assert.ok(await busy.isDisabled());
+  await page.waitForFunction(() => document.activeElement === document.body);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await page.waitForFunction(el => document.activeElement === el, opener);
+  const stopped = page.waitForResponse(response => response.url().endsWith("/test-connection"));
+  connectionGate.resolve();
+  await stopped;
+  connectionGate = undefined;
+
+  await trigger.click();
   const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === subscriptions);
-  await dialog.getByRole("button", { name: zh ? "测试连接" : "Test connection", exact: true }).click();
+  await testConnection.click();
   await refreshed;
-  await dialog.locator(".modal__close-trigger").click();
+  await dialog.getByText(zh ? /Share 可以用/ : /Share is ready/).waitFor();
+  await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
   await page.waitForFunction(el => document.activeElement === el, opener);
   await page.keyboard.press("Tab");
@@ -218,12 +447,7 @@ async function scenario(browser, locale, width) {
   await mine.waitFor();
   await show.waitFor();
   assert.equal(await saved(guideKey), "1");
-  for (const narrow of [320, 768]) {
-    await page.setViewportSize({ width: narrow, height: 900 });
-    await settle();
-    await fits();
-  }
-  await page.setViewportSize({ width, height: 900 });
+  await widths();
   await page.evaluate(k => localStorage.removeItem(k), guideKey);
   await switchTo("anna");
   await settle();
@@ -231,6 +455,7 @@ async function scenario(browser, locale, width) {
   await page.waitForFunction(() => localStorage.getItem("tokenswitch.home-mine") === null);
   await hide.waitFor();
   assert.equal(await mine.count(), 0);
+  assert.equal(await strip.count(), 0);
 
   await switchTo("seller");
   await mine.getByText(zh ? "挂售中 1 个 · 1 个买家" : "1 listing · 1 buyer").waitFor();
@@ -249,12 +474,18 @@ async function scenario(browser, locale, width) {
   await page.waitForURL(u => u.searchParams.get("drawerId") === "owned");
   const drawer = page.getByRole("dialog");
   await drawer.waitFor();
-  await drawer.locator(".drawer__close-trigger").first().click();
+  await page.keyboard.press("Escape");
   await drawer.waitFor({ state: "detached" });
   await switchTo(null);
   await mine.waitFor({ state: "detached" });
   await hide.waitFor();
   assert.doesNotMatch(await page.locator("main").innerText(), /seller-share|gemini-ultra/);
+  trials = false;
+  await page.reload();
+  await tokenCard.getByText(zh ? /1 个模型可用/ : /1 model available/).waitFor();
+  assert.equal(await tokenCard.getAttribute("href"), "/token-market/?use=calls");
+  assert.equal(await tokenBadge.count() + await dailyBadge.count(), 0);
+  assert.ok(personal.every(([id]) => !!id));
   assert.deepEqual(errors, []);
   await page.close();
 }

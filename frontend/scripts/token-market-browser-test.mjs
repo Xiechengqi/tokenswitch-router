@@ -18,7 +18,10 @@ const stubs = new Map([
     'export const FinanceHoldNotice=()=>null;export const useMarketWalletBalance=()=>({wallet:{availableUnits:"864000"}})',
   ],
   ["@/components/i18n/locale-provider", 'export const useLocaleText=()=>({locale:"zh-CN",t:(s)=>s})'],
-  ["@/lib/auth", "export class AuthError extends Error{};export const readAuthState=()=>({});export const authFetch=(url,init)=>fetch(url,init)"],
+  ["@/lib/auth", `
+    export { AuthError, callerAbortError, readAuthState, waitForCaller } from "./lib/auth";
+    export const authFetch = (url, init) => fetch(url, init);
+  `],
   [
     "@/lib/api",
     "export class ApiError extends Error{};export const parseJson=async r=>r.json();export const getShareUserLimitStatus=async()=>({rows:[]})",
@@ -51,7 +54,7 @@ const bundle = await build({
       name: "fixture",
       setup(b) {
         b.onResolve({ filter: /.*/ }, ({ path }) => (stubs.has(path) ? { path, namespace: "fixture" } : undefined));
-        b.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({ contents: stubs.get(path) }));
+        b.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({ contents: stubs.get(path), resolveDir: root }));
       },
     },
   ],
@@ -195,7 +198,7 @@ try {
     if (pathname === "/token-market/")
       return route.fulfill({
         contentType: "text/html",
-        body: '<div id="app"></div><script src="/app.js"></script>',
+        body: '<!doctype html><div id="app"></div><script src="/app.js"></script>',
       });
     if (pathname === "/app.js")
       return route.fulfill({ contentType: "application/javascript", body: bundle.outputFiles[0].text });
@@ -216,7 +219,7 @@ try {
             busyMinutes: 0,
             windows: Array(24).fill(null),
           },
-          offer("codex_oauth", "gpt-6.1-other", 100_000),
+          { ...offer("codex_oauth", "gpt-6.1-other", 100_000), trialAvailable: true },
         ],
       });
     if (pathname === "/v1/token-market/me/usage-mix")
@@ -718,6 +721,11 @@ try {
     await openOffer(model, supplier);
     await button("获取 API Key").click();
   };
+  const guide = page.getByRole("region", { name: "首次调用" });
+  await guide.getByRole("button", { name: "创建 Key" }).click();
+  await connection.getByText("gpt-6.1-other", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("offer"), "codex_oauth/gpt-6.1-other");
+  await dismiss();
   await page.evaluate(() => {
     window.addEventListener(
       "router-open-login",
@@ -772,7 +780,6 @@ try {
   await dismiss();
   assert.equal(await page.getByRole("tab", { name: "模型广场" }).getAttribute("aria-selected"), "true");
   // The guide to a first call follows the new key, opens it, and leaves for good once it was used.
-  const guide = page.getByRole("region", { name: "首次调用" });
   assert.match(await guide.locator("[aria-current=step]").innerText(), /接入工具/);
   await guide.getByRole("button", { name: "查看接入方法" }).click();
   await page.getByRole("dialog").getByText("其他工具").waitFor();
@@ -1147,7 +1154,7 @@ try {
     operationId: configured.operationId,
     priceStamp: "test-tariff",
     enabled: true,
-    apiRules: { ...market.apiRules, devin_oauth: ["responses"], router_verified: ["responses", "chat"] },
+    apiRules: { ...market.apiRules, devin_oauth: ["responses", "messages", "chat"], router_verified: ["responses", "chat"] },
     suppliers: { codex_oauth: 200_000, openrouter: 300_000, devin_oauth: 100_000, router_verified: 100_000 },
     products: [{ ...market.products[0], apiRules:{}, sources: { codex_oauth: null, openrouter: 50_000, router_verified: 40_000 } }],
     rightsConfirmed: true,
@@ -1216,6 +1223,14 @@ try {
   const ready = mine.getByRole("region", { name: /^可挂售/ }).getByRole("listitem");
   assert.match(await ready.innerText(), /share-d--home[^]*7 次请求[^]*设置并挂售/);
   assert.match(await mine.getByRole("region", { name: /^暂不可挂售/ }).innerText(), /share-e--home[^]*出租中/);
+  await ready.getByRole("button", { name: "设置并挂售" }).click();
+  // Untouched defaults close with Esc. An edit does not.
+  await connection.getByText("share-d--home").waitFor();
+  await connection.getByText("允许新买家免费试用", { exact: true }).click();
+  await page.keyboard.press("Escape");
+  await connection.getByText("share-d--home").waitFor();
+  await connection.locator(".modal__close-trigger").click();
+  await connection.waitFor({ state: "hidden" });
   await ready.getByRole("button", { name: "设置并挂售" }).click();
   await connection.getByText("share-d--home").waitFor();
   await page.keyboard.press("Escape");
@@ -1394,7 +1409,7 @@ try {
   assert.equal(byModel.get("model"), "gpt-6.1-other");
   await bought.getByText("含其他模型").first().waitFor();
   await button("按请求").click();
-  await bought.getByText("成功", { exact: true }).first().waitFor();
+  await bought.getByRole("listitem").getByText("成功", { exact: true }).first().waitFor();
   assert.equal(await bought.getByRole("listitem").count(), 2);
   const [newest] = await bought.getByRole("listitem").allInnerTexts();
   assert.match(newest.replace(/\s+/g, " "), /GPT-6\.1 Other.*\$1\.2500.*CI.*1\.1万.*成功/);
@@ -1633,7 +1648,7 @@ try {
   // An unfinished request stands in for the form, so it is never paid twice.
   await openOffer("fixture", "OpenRouter");
   await button("体验").click();
-  await dialog.getByText("上次付费体验").waitFor();
+  await dialog.getByText("上次体验").waitFor();
   await dialog.getByText("正在核对用量与费用…").waitFor();
   assert.equal(await page.locator("textarea").count(), 0);
   assert.equal(await page.evaluate(() => sessionStorage.getItem("tm:pending:buyer")), "recovered");

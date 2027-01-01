@@ -64,7 +64,7 @@
     "test:map-ticker-browser": "node scripts/map-ticker-browser-test.mjs",
     "test:home-mine-browser": "node scripts/home-mine-browser-test.mjs",
     "test:pending-clients-browser": "node scripts/pending-clients-browser-test.mjs",
-    "test:client-share-home": "tsx --test components/dashboard/home-mine-state.test.ts lib/share-onboarding.test.ts components/dashboard/board-share-view.test.ts components/dashboard/home-map-state.test.ts lib/home-entry.test.ts lib/dashboard-cache.test.ts lib/client-share-market.test.ts lib/client-share-owner-transport.test.ts lib/share-checkout-recovery.test.ts lib/page-weight.test.ts",
+    "test:client-share-home": "tsx --test components/dashboard/home-mine-state.test.ts components/dashboard/home-first-call.test.ts lib/share-onboarding.test.ts components/dashboard/board-share-view.test.ts components/dashboard/home-map-state.test.ts lib/home-entry.test.ts lib/dashboard-cache.test.ts lib/client-share-market.test.ts lib/client-share-owner-transport.test.ts lib/share-checkout-recovery.test.ts lib/page-weight.test.ts",
     "test:auth-password": "tsx --test lib/password-auth.test.ts lib/password-auth-transport.test.ts",
     "test:market-notifications": "tsx --test lib/market-notification-diagnostics.test.ts lib/user-notifications.test.ts components/dashboard/market-notification-preferences.test.tsx",
     "test:market-notifications-browser": "node scripts/market-notification-browser-test.mjs",
