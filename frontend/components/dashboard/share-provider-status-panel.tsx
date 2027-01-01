@@ -66,12 +66,12 @@ export function ShareProviderStatusPanel({
       >
         {view.primaryLine}
       </span>
-      <span
+      {view.identityLine && <span
         className="min-w-0 truncate opacity-80"
         title={view.identityTitle || view.identityLine}
       >
         {view.identityLine}
-      </span>
+      </span>}
       <span
         className="min-w-0 truncate opacity-80"
         title={view.modelsTitle || view.modelsLine}

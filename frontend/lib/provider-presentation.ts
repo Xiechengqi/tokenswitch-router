@@ -4,6 +4,23 @@ import type { PublicProviderIdentity, ShareProviderCategory } from "./types";
 
 export const PROVIDER_CATEGORY_ORDER = Object.keys(catalog.categories) as ShareProviderCategory[];
 
+// HTTP profiles, Bedrock and OpenCode Zen in the provider and supplier catalogs.
+// Cursor's legacy API key has its own verified account and subscription view.
+const API_FAMILIES = new Set<string>([
+  "family.custom_http", "family.openai_api_key", "family.anthropic_api_key", "family.gemini_api_key",
+  "family.openrouter", "family.nvidia", "family.deepseek_api", "family.ollama_cloud",
+  "family.aws_bedrock_aksk", "family.aws_bedrock_api_key", "family.opencode_zen",
+  "family.kimi_coding_api_key", "family.zhipu_glm_cn", "family.zhipu_glm_global",
+  "family.bailian_coding_plan_cn", "family.bailian_coding_plan_global",
+  "family.minimax_cn", "family.minimax_global", "family.volcengine_coding_plan",
+  "family.xiaomi_mimo_token_plan", "family.xiaomi_mimo_token_plan_sgp",
+] satisfies (keyof typeof catalog.families)[]);
+
+export function apiProviderFamily(identity?: PublicProviderIdentity) {
+  const id = identity?.familyId;
+  return id && Object.hasOwn(catalog.families, id) ? API_FAMILIES.has(id) : undefined;
+}
+
 export function providerCategory(identity?: PublicProviderIdentity): ShareProviderCategory {
   return identity?.schemaVersion === 1 && Object.hasOwn(catalog.categories, identity.category)
     ? identity.category as ShareProviderCategory : "unknown";

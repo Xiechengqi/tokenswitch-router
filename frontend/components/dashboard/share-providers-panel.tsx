@@ -4,20 +4,16 @@ import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import * as React from "react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { AppLocale } from "@/lib/i18n";
-import type { ShareAppProvider, ShareAppRuntimes, ShareUpstreamProvider, ShareView } from "@/lib/types";
+import type { ShareAppProvider, ShareUpstreamProvider, ShareView } from "@/lib/types";
 import { shareEnabledApps, SHARE_APP_LABELS } from "@/lib/share-app";
 import { EmptyBlock } from "./empty-block";
+import { shareAccountPresentation } from "./share-account-presentation";
 import { ShareProviderStatusPanel } from "./share-provider-status-panel";
 import {
   boundProviderIdForApp,
-  isApiProviderRuntime,
   mergeStandaloneOAuthRuntime,
   modelHealthTone,
   providerActualModelNames,
-  providerApiEndpoint,
-  providerQuotaDetails,
-  providerQuotaStatusLine,
-  providerStatusIdentity,
   shareAppProviderRuntime,
   type CoreShareApp,
   type TFn,
@@ -59,7 +55,7 @@ function groupProviders(
   const groups = new Map<string, GroupedProvider>();
   entries.forEach(({ app, provider, source }) => {
     const revealAccount = source?.canViewAccountIdentity ?? source?.canManage === true;
-    const key = `${providerGroupKey(provider, app)}:${revealAccount ? "full" : "masked"}`;
+    const key = `${providerGroupKey(provider, app)}:${source?.canManage ? "owner" : revealAccount ? "full" : "masked"}`;
     const existing = groups.get(key);
     const supportedApps = normalizeProviderApps(provider, [app]);
     if (!existing) {
@@ -106,14 +102,12 @@ function shareProviderStatusView({
   share,
   providers,
   sources,
-  appRuntimes,
   t,
   locale,
 }: {
   share?: ShareView;
   providers: Partial<Record<CoreShareApp, ShareAppProvider>>;
   sources?: Partial<Record<CoreShareApp, ShareView>>;
-  appRuntimes: ShareAppRuntimes | undefined;
   t: TFn;
   locale: AppLocale;
 }) {
@@ -126,20 +120,16 @@ function shareProviderStatusView({
         app,
         source,
         tone: source && modelHealthTone(source, undefined, locale, provider),
-        runtime: mergeStandaloneOAuthRuntime(
-          providerRuntime(provider),
-          sources?.[app]?.appRuntimes || appRuntimes,
-          provider,
-        ),
+        runtime: mergeStandaloneOAuthRuntime(providerRuntime(provider), source?.appRuntimes),
       },
     ];
   });
   const primary = entries[0];
   if (!primary) return null;
   const { runtime, source } = primary;
-  const now = Date.now();
-  const quotaStatusLine = providerQuotaStatusLine(runtime, locale, now);
-  const accountLine = providerStatusIdentity(runtime, source?.canViewAccountIdentity ?? source?.canManage === true);
+  const account = shareAccountPresentation(runtime, locale, {
+    allowIdentityFallback: source?.canViewAccountIdentity ?? source?.canManage === true,
+  });
   const modelsLine =
     entries
       .map(
@@ -151,25 +141,19 @@ function shareProviderStatusView({
           )}`,
       )
       .join(" · ") || "-";
-  const isApiProvider = isApiProviderRuntime(runtime);
-  const apiEndpoint = providerApiEndpoint(runtime);
   const status = share?.liveModelHealthStatus || share?.modelHealthStatus;
   const observed = entries.find(entry => entry.source === share && entry.app === status?.appType);
   const healthTone = entries.find(({ tone }) => tone && "creditsUsedUp" in tone)?.tone
     ?? (observed || primary).tone
     ?? { className: "bg-slate-50 text-muted-foreground", label: "" };
   return {
-    primaryLine: isApiProvider ? apiEndpoint : quotaStatusLine,
-    showFullQuota: !isApiProvider && runtime?.providerType === "claude_oauth" && !!runtime.quota?.claudeLimitResets?.length,
-    identityLine: isApiProvider ? "-" : accountLine,
+    ...account,
     modelsLine,
-    primaryTitle: isApiProvider
-      ? `${t("dashboard.apiRequestUrl")}: ${apiEndpoint}`
-      : providerQuotaDetails(runtime, locale, now),
-    identityTitle: isApiProvider ? "-" : accountLine,
+    primaryTitle: account.primaryMonospace
+      ? `${t("dashboard.apiRequestUrl")}: ${account.primaryLine}`
+      : account.primaryTitle,
     modelsTitle: modelsLine,
     panelTitle: "title" in healthTone && typeof healthTone.title === "string" ? healthTone.title : undefined,
-    primaryMonospace: isApiProvider,
     toneClassName: healthTone.className,
     healthLabel: "detailLabel" in healthTone && typeof healthTone.detailLabel === "string" ? healthTone.detailLabel : undefined,
   };
@@ -184,16 +168,15 @@ function shareQuotas(share: ShareView) {
 
 export function ShareProvidersPanel({ share }: { share?: ShareView }) {
   const { locale, t } = useLocaleText();
-  const runtimes = share?.appRuntimes;
   useBuddyCreditClock(share ? shareQuotas(share) : []);
   const currentProviders = React.useMemo(() => {
     if (!share) return [];
     const entries = shareEnabledApps(share).flatMap((app) => {
       const providers = share.appProviders?.[app] || [];
       const boundProviderId = boundProviderIdForApp(share, app);
-      const provider =
-        providers.find((item) => item.id === boundProviderId) ||
-        providers.find((item) => item.isCurrent);
+      const provider = boundProviderId
+        ? providers.find((item) => item.id === boundProviderId)
+        : providers.find((item) => item.isCurrent);
       return provider ? [{ app, provider, source: share }] : [];
     });
     return groupProviders(entries);
@@ -210,7 +193,6 @@ export function ShareProvidersPanel({ share }: { share?: ShareView }) {
               share,
               providers: item.providers,
               sources: item.sources,
-              appRuntimes: runtimes,
               t,
               locale,
             });
@@ -258,7 +240,6 @@ export function ClientProvidersPanel({ shares }: { shares: ShareView[] }) {
               share,
               providers: item.providers,
               sources: item.sources,
-              appRuntimes: undefined,
               t,
               locale,
             });

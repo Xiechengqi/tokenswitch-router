@@ -1,11 +1,12 @@
-//! Browser-facing account identity only. Never apply this projection to stored
+//! Browser-facing account and upstream details. Never apply this projection to stored
 //! descriptors, signed payloads, routing decisions or immutable service snapshots.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use crate::models::{
-    ShareAppProvider, ShareAppProviders, ShareAppRuntimes, ShareUpstreamProvider,
-    ShareUpstreamQuota, ShareUserGrant, ShareView, UserModelRoutingShareCapability,
+    ShareAppProvider, ShareAppProviders, ShareAppRuntimes, ShareRequestLogEntry,
+    ShareUpstreamProvider, ShareUpstreamQuota, ShareUserGrant, ShareView,
+    UserModelRoutingShareCapability,
 };
 
 pub(crate) fn is_share_owner(owner: Option<&str>, viewer: Option<&str>) -> bool {
@@ -88,6 +89,119 @@ pub(crate) fn mask_account_identity(value: &str) -> String {
     format!("{}****{}", chars[0], chars[chars.len() - 1])
 }
 
+fn all_runtimes<'a>(
+    upstream: Option<&'a ShareUpstreamProvider>,
+    apps: &'a ShareAppRuntimes,
+) -> impl Iterator<Item = &'a ShareUpstreamProvider> {
+    [
+        upstream,
+        apps.claude.as_ref(),
+        apps.codex.as_ref(),
+        apps.gemini.as_ref(),
+        apps.kiro.as_ref(),
+        apps.cursor.as_ref(),
+        apps.antigravity.as_ref(),
+        apps.copilot.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Match only addresses reported by this Share, including in reqwest errors.
+#[derive(Default)]
+pub(crate) struct UpstreamHosts(Vec<String>);
+
+impl UpstreamHosts {
+    pub(crate) fn for_share(share: &crate::models::ShareDescriptor) -> Self {
+        Self::from_metadata(
+            share.upstream_provider.as_ref(),
+            &share.app_runtimes,
+            &share.app_providers,
+        )
+    }
+
+    pub(crate) fn from_metadata(
+        upstream: Option<&ShareUpstreamProvider>,
+        runtimes: &ShareAppRuntimes,
+        providers: &ShareAppProviders,
+    ) -> Self {
+        let providers = providers
+            .claude
+            .iter()
+            .chain(&providers.codex)
+            .chain(&providers.gemini);
+        let mut hosts = Vec::new();
+        for address in all_runtimes(upstream, runtimes)
+            .filter_map(|r| r.api_url.as_deref())
+            .chain(providers.filter_map(|p| p.api_url.as_deref()))
+        {
+            if let Ok(url) = url::Url::parse(address.trim())
+                && let Some(host) = url.host_str().map(|h| h.trim_end_matches('.'))
+                && !host.is_empty()
+                && !hosts.iter().any(|h| h == host)
+            {
+                hosts.push(host.to_owned());
+            }
+        }
+        Self(hosts)
+    }
+
+    pub(crate) fn mask(&self, text: Option<&mut String>) {
+        let Some(text) = text.filter(|_| !self.0.is_empty()) else {
+            return;
+        };
+        let lower = text.to_ascii_lowercase();
+        if !self.0.iter().any(|host| lower.contains(host)) {
+            return;
+        }
+        // Match a complete host, not a substring of a different domain. Remove
+        // the whole URL so its credentials, path and query stay private too.
+        static ADDRESS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)https?://[^\s<>"'(),，]+|\[[0-9a-f:]+\]|[a-z0-9_.-]+"#)
+                .unwrap()
+        });
+        let tokens: Vec<_> = ADDRESS.find_iter(&lower).collect();
+        for token in tokens.into_iter().rev() {
+            let raw = token.as_str();
+            let url = url::Url::parse(raw).ok();
+            let host = url.as_ref().and_then(url::Url::host_str).unwrap_or(raw);
+            if self.0.iter().any(|h| h == host.trim_end_matches('.')) {
+                text.replace_range(token.range(), "***");
+            }
+        }
+    }
+
+    pub(crate) fn mask_log(&self, log: &mut ShareRequestLogEntry) {
+        self.mask(Some(&mut log.provider_name));
+        self.mask(log.error_message.as_mut());
+        self.mask(log.image_summary.as_mut().and_then(|s| s.reason.as_mut()));
+    }
+
+    fn mask_labels(
+        &self,
+        label: &mut Option<String>,
+        level: &mut Option<String>,
+        quota: &mut Option<ShareUpstreamQuota>,
+    ) {
+        self.mask(label.as_mut());
+        self.mask(level.as_mut());
+        if let Some(quota) = quota {
+            self.mask(quota.plan.as_mut());
+            self.mask(quota.blocked_reason.as_mut());
+        }
+    }
+
+    fn mask_runtime(&self, runtime: &mut ShareUpstreamProvider) {
+        runtime.api_url = None;
+        self.mask(runtime.provider_name.as_mut());
+        self.mask_labels(
+            &mut runtime.account_label,
+            &mut runtime.subscription_level,
+            &mut runtime.quota,
+        );
+    }
+}
+
 /// Account aliases can also be copied into a Provider's display name or a
 /// credential/plan message. Scrub these display-only fallbacks together.
 #[derive(Default)]
@@ -100,19 +214,7 @@ impl AccountAliases {
         providers: &ShareAppProviders,
     ) -> Self {
         let mut aliases = Self::default();
-        for runtime in [
-            upstream,
-            runtimes.claude.as_ref(),
-            runtimes.codex.as_ref(),
-            runtimes.gemini.as_ref(),
-            runtimes.kiro.as_ref(),
-            runtimes.cursor.as_ref(),
-            runtimes.antigravity.as_ref(),
-            runtimes.copilot.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for runtime in all_runtimes(upstream, runtimes) {
             aliases.add(runtime.account_label.as_deref());
             aliases.add(runtime.account_email.as_deref());
         }
@@ -221,6 +323,30 @@ pub(crate) fn project_share(view: &mut ShareView) {
     if view.can_manage {
         return;
     }
+    let hosts = UpstreamHosts::from_metadata(
+        view.upstream_provider.as_ref(),
+        &view.app_runtimes,
+        &view.app_providers,
+    );
+    if !hosts.0.is_empty() {
+        hosts.mask(Some(&mut view.provider_identity.display_name));
+        for usage in &mut view.subscription_usage {
+            hosts.mask(usage.plan_label.as_mut());
+        }
+        crate::api::visit_dashboard_health_errors(view, |text| hosts.mask(text));
+        let health = &mut view.model_health;
+        for check in health
+            .claude
+            .iter_mut()
+            .chain(&mut health.codex)
+            .chain(&mut health.gemini)
+        {
+            hosts.mask(check.provider_name.as_mut());
+        }
+        for log in &mut view.recent_requests {
+            hosts.mask_log(log);
+        }
+    }
     let aliases = AccountAliases::from_metadata(
         view.upstream_provider.as_ref(),
         &view.app_runtimes,
@@ -280,6 +406,16 @@ pub(crate) fn project_share(view: &mut ShareView) {
         ("gemini", &mut view.app_providers.gemini),
     ] {
         for provider in providers {
+            provider.api_url = None;
+            hosts.mask(Some(&mut provider.name));
+            if let Some(identity) = &mut provider.provider_identity {
+                hosts.mask(Some(&mut identity.display_name));
+            }
+            hosts.mask_labels(
+                &mut provider.account_label,
+                &mut provider.subscription_level,
+                &mut provider.quota,
+            );
             if !reveal || view.bindings.get(app) != Some(&provider.id) {
                 aliases.provider(provider);
             }
@@ -291,10 +427,11 @@ pub(crate) fn project_share(view: &mut ShareView) {
         ("codex", &mut runtimes.codex),
         ("gemini", &mut runtimes.gemini),
     ] {
-        if !bound_apps.contains(&app)
-            && let Some(runtime) = runtime
-        {
-            aliases.runtime(runtime);
+        if let Some(runtime) = runtime {
+            hosts.mask_runtime(runtime);
+            if !bound_apps.contains(&app) {
+                aliases.runtime(runtime);
+            }
         }
     }
     for runtime in [
@@ -321,6 +458,7 @@ pub(crate) fn project_share(view: &mut ShareView) {
             && accounts
                 .iter()
                 .all(|account| bound_accounts.contains(account));
+        hosts.mask_runtime(runtime);
         if !reveal || !bound {
             aliases.runtime(runtime);
         }
@@ -333,8 +471,18 @@ pub(crate) fn project_share(view: &mut ShareView) {
 
 pub(crate) fn project_routing_capability(
     capability: &mut UserModelRoutingShareCapability,
-    aliases: &AccountAliases,
+    hosts: &UpstreamHosts,
+    aliases: Option<&AccountAliases>,
 ) {
+    capability.api_url = None;
+    hosts.mask(capability.provider_name.as_mut());
+    hosts.mask_labels(
+        &mut capability.account_label,
+        &mut capability.subscription_level,
+        &mut capability.quota,
+    );
+    let Some(aliases) = aliases else { return };
+    capability.provider_id = None;
     mask_option(&mut capability.account_label);
     mask_option(&mut capability.account_email);
     aliases.display_option(&mut capability.provider_name);
@@ -345,6 +493,17 @@ pub(crate) fn project_routing_capability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_shares_hosts_and_their_request_urls_are_hidden() {
+        let hosts = UpstreamHosts(vec!["relay.test".into(), "localhost".into()]);
+        let mut error = "Relay.TEST: error sending request for url (https://relay.test:8443/private/v1) via localhost, see https://other-relay.test/help".to_string();
+        hosts.mask(Some(&mut error));
+        assert_eq!(
+            error,
+            "***: error sending request for url (***) via ***, see https://other-relay.test/help"
+        );
+    }
 
     #[test]
     fn account_masks_preserve_non_email_edges_and_are_idempotent() {

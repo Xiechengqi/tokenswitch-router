@@ -15,13 +15,8 @@ import { AGENT_DISPLAY_NAMES, AGENT_KEYS, isAgentKey } from "@/lib/agent-detecti
 import { shellQuote } from "@/lib/share-model-probe";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import type { Announcements } from "@dnd-kit/core";
-import {
-  isApiProviderRuntime,
-  providerActualModelNames,
-  providerApiEndpoint,
-  providerQuotaStatusLine,
-  providerStatusIdentity,
-} from "@/components/dashboard/share-dashboard-utils";
+import { shareAccountPresentation } from "@/components/dashboard/share-account-presentation";
+import { providerActualModelNames } from "@/components/dashboard/share-dashboard-utils";
 import { CORE_SHARE_APPS, SHARE_APP_LABELS } from "@/lib/share-app";
 import { modelHealthPresentation, shareAccountHealthPresentation } from "@/lib/share-health";
 import type { ShareProviderStatusPanelView } from "@/components/dashboard/share-provider-status-panel";
@@ -226,12 +221,15 @@ export type ModelRoutingShareAccountLines = {
   primaryLine: string;
   identityLine: string;
   modelsLine: string;
+  primaryMonospace?: boolean;
 };
 
 function routingCapabilityRuntime(
   capability: UserModelRoutingShareCapability,
+  providerIdentity: UserModelRoutingShare["providerIdentity"],
 ): ShareUpstreamProvider {
   return {
+    providerIdentity,
     app: capability.app,
     kind: capability.kind || capability.providerType,
     providerType: capability.providerType || capability.kind,
@@ -259,19 +257,21 @@ export function modelRoutingShareAccountLines(
   const apps = CORE_SHARE_APPS.filter((app) => share.apps.includes(app) && (!appType || app === appType));
   const capabilities = apps.flatMap((app) => {
     const capability = share.appCapabilities?.find((item) => item.app === app);
-    return capability ? [{ app, runtime: routingCapabilityRuntime(capability) }] : [];
+    return capability ? [{ app, runtime: routingCapabilityRuntime(capability, share.providerIdentity) }] : [];
   });
   const primary = capabilities[0]?.runtime;
   if (!primary) {
     return { primaryLine: "-", identityLine: unavailableLabel, modelsLine: "-" };
   }
-  const apiProvider = isApiProviderRuntime(primary);
+  const account = shareAccountPresentation(primary, locale, {
+    allowIdentityFallback: share.canViewAccountIdentity ?? share.access === "owner",
+    now,
+  });
   const models = capabilities
     .map(({ app, runtime }) => `${SHARE_APP_LABELS[app]}: ${providerActualModelNames(runtime, passthroughLabel, t)}`)
     .join(" · ");
   return {
-    primaryLine: apiProvider ? providerApiEndpoint(primary) : providerQuotaStatusLine(primary, locale, now),
-    identityLine: apiProvider ? "-" : providerStatusIdentity(primary, share.canViewAccountIdentity ?? share.access === "owner"),
+    ...account,
     modelsLine: models || providerActualModelNames(primary, passthroughLabel, t),
   };
 }
@@ -300,7 +300,6 @@ export function modelRoutingShareAccountView(
   const lines = modelRoutingShareAccountLines(share, locale, labels.passthrough, labels.unavailable, app, labels.t, now);
   return {
     ...lines,
-    primaryMonospace: !!capability && isApiProviderRuntime(routingCapabilityRuntime(capability)),
     toneClassName: health.className,
     healthState: health.state,
     panelTitle: health.title,
@@ -318,7 +317,7 @@ export function modelRoutingShareCompactLine(
   const capability = share.apps.includes(app)
     ? share.appCapabilities?.find(item => item.app === app) : undefined;
   const provider = capability?.providerName || share.providerIdentity?.displayName || "";
-  const models = capability ? providerActualModelNames(routingCapabilityRuntime(capability), passthroughLabel, t) : "";
+  const models = capability ? providerActualModelNames(routingCapabilityRuntime(capability, share.providerIdentity), passthroughLabel, t) : "";
   return [provider, models].filter(value => value && value !== "-").join(" · ");
 }
 
