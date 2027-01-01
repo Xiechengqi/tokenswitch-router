@@ -7,9 +7,10 @@ import Link from "next/link";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES } from "@/lib/model-routing";
 import { is2xx, tokenCountNoteKey, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
-import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestTool, shareDisplayName, type RequestRuleTarget } from "@/lib/model-routing-view";
+import { attemptReason, attemptSeconds, gatewayRefusalKey, httpFailureKey, requestFailed, requestTool, shareDisplayName, type RequestRuleTarget } from "@/lib/model-routing-view";
 import type { ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { AttemptModel } from "./model-hub-destination";
 import { ModelHubLayerLogo } from "./model-hub-tool-list";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -67,12 +68,24 @@ function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, 
   return t("gateway.why.interrupted");
 }
 
-function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleAction, t }: RequestContext & { event: ModelRouteTrafficEvent }) {
+function requestPath({ attempts, targetShareId }: ModelRouteTrafficEvent) {
+  // A busy Share can supply the final 429 even when later candidates were skipped.
+  const tried = attempts.filter(wasForwarded);
+  const target = attempts.find(a => a.targetShareId === targetShareId);
+  const forwarded = target && wasForwarded(target) ? target : tried.at(-1);
+  const final = target ?? forwarded ?? attempts.at(-1);
+  const hops = tried.length ? attempts.filter(a => wasForwarded(a) || a === final) : attempts;
+  return { final, hops, answerModel: forwarded?.answerModel };
+}
+
+type PathProps = { event: ModelRouteTrafficEvent; path: ReturnType<typeof requestPath> };
+
+function RequestReason({ event, path, byId, protocolLabel, onOpenRule, ruleAction, t }: RequestContext & PathProps) {
   const info = trafficAgentInfo(event);
   const agent = info.agentKey ? AGENT_DISPLAY_NAMES[info.agentKey] : "";
   const layer = info.matchedLayer === "agent" && trafficAgentRouted(info) ? agent : t("gateway.tools.default");
   const countNote = tokenCountNoteKey(event);
-  const fixed = event.targetShareId && is2xx(event.statusCode) ? fixedAnswerModel(byId.get(event.targetShareId), event.appType, event.requestedModel) : null;
+  const failed = requestFailed(event);
   const term = "pt-px text-xs text-slate-500";
   const action = ruleAction(event);
   const actionClass = cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing);
@@ -100,16 +113,20 @@ function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleAction, t }
         <dt className={term}>{t("gateway.why.tried")}</dt>
         <dd className="min-w-0"><ol className="grid gap-1.5">
           {event.attempts.map((attempt, index) => {
-            const last = index === event.attempts.length - 1;
+            const last = attempt === path.final;
             const share = byId.get(attempt.targetShareId);
             return <li key={`${attempt.targetShareId}:${index}`} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <Hop name={requestName(event, byId, attempt.targetShareId)} state={hopState(event, attempt, last)} status={attempt.statusCode} />
               <span className={cn("min-w-0 text-xs [overflow-wrap:anywhere]", attempt.reason === "quota" ? "text-amber-800"
                 : last && event.answerEnd && event.answerEnd !== "client_left" ? "text-rose-700" : "text-slate-500")}>{attemptNote(event, attempt, last, share, t)}</span>
+              <AttemptModel attempt={attempt} failed={last && failed} t={t} />
             </li>;
           })}
         </ol>
-        {fixed ? <p className="mt-1.5 text-xs text-amber-700">{t("gateway.why.fixedModel", { model: fixed })}</p> : null}</dd>
+        {path.answerModel ? <p className="mt-1.5 text-xs text-slate-500 [overflow-wrap:anywhere]">
+          {t("gateway.why.fixedModel", { requested: event.requestedModel, model: path.answerModel })}
+          {failed ? ` ${t("gateway.why.fixedModelFailure")}` : null}
+        </p> : null}</dd>
       </> : null}
       {trafficEnded(event) && event.headersMs !== undefined ? <>
         <dt className={term}>{t("gateway.why.timing")}</dt>
@@ -140,20 +157,16 @@ function RequestTime({ event, now, t }: { event: ModelRouteTrafficEvent; now: nu
   return <span className="whitespace-nowrap text-xs tabular-nums text-slate-500">{event.durationMs === undefined ? "" : t("gateway.requests.seconds", { seconds: seconds(event.durationMs) })}</span>;
 }
 
-function RequestPath({ event, open, byId, t }: {
-  event: ModelRouteTrafficEvent; open: boolean; byId: RequestContext["byId"]; t: T;
+function RequestPath({ event, path, open, byId, t }: PathProps & {
+  open: boolean; byId: RequestContext["byId"]; t: T;
 }) {
   if (!event.routeId) return <span className={cn("min-h-[1.375rem] min-w-0 rounded-md border px-1.5 py-0.5 text-[11px] [overflow-wrap:anywhere]", HOP_TONES.bad)}>
     {t(gatewayRefusalKey(event.errorCode))}{event.statusCode ? ` ${event.statusCode}` : ""}
   </span>;
 
-  // A busy Share can supply the final 429 even when later candidates were skipped.
   const { attempts, statusCode } = event;
-  const tried = attempts.filter(wasForwarded);
-  const final = attempts.find(a => a.targetShareId === event.targetShareId) ?? tried.at(-1) ?? attempts.at(-1);
-  const hops = tried.length ? attempts.filter(a => wasForwarded(a) || a === final) : attempts;
-  const failed = trafficEnded(event) && (event.phase === "interrupted" || !is2xx(statusCode));
-  const showNote = (!open || !attempts.length) && (event.answerEnd || failed);
+  const { final, hops } = path;
+  const showNote = (!open || !attempts.length) && (event.answerEnd || requestFailed(event));
   return <>
     {hops.map((attempt, index) => <React.Fragment key={attempt.targetShareId}>
       {index ? <><ArrowRight className="size-3 shrink-0 text-slate-400" aria-hidden /><span className="sr-only">{t("modelHub.traffic.then")}</span></> : null}
@@ -173,6 +186,7 @@ export function ModelHubRequestRow({ event, now, open, onToggle, locale, date, c
   locale: AppLocale; date?: Intl.DateTimeFormat; context: RequestContext;
 }) {
   const { byId, t } = context;
+  const path = requestPath(event);
   return <motion.li initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.3 }} className="min-w-0 border-t border-slate-200">
     <button type="button" aria-expanded={open} onClick={onToggle}
       className={cn("grid min-h-12 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto_1rem] items-center gap-x-3 gap-y-1.5 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-slate-50 sm:py-1.5",
@@ -182,13 +196,18 @@ export function ModelHubRequestRow({ event, now, open, onToggle, locale, date, c
         {date ? date.format(new Date(event.startedAt)) : new Date(event.startedAt).toLocaleTimeString(locale, { hour12: false })}
       </time>
       <ToolCell event={event} t={t} />
-      <span className="truncate font-mono text-xs text-slate-900 max-sm:order-4 max-sm:col-span-3" title={event.requestedModel}>{event.requestedModel}</span>
+      <span className="grid min-w-0 max-sm:order-4 max-sm:col-span-3">
+        <span className="truncate font-mono text-xs text-slate-900" title={event.requestedModel}>{event.requestedModel}</span>
+        {path.answerModel ? <span className="truncate text-[11px] text-slate-500" title={path.answerModel}>
+          {t("gateway.requests.used")} <span className="font-mono">{path.answerModel}</span>
+        </span> : null}
+      </span>
       <span className="flex min-w-0 flex-wrap items-center gap-1 max-sm:order-5 max-sm:col-span-3">
-        <RequestPath event={event} open={open} byId={byId} t={t} />
+        <RequestPath event={event} path={path} open={open} byId={byId} t={t} />
       </span>
       <span className="flex items-center justify-self-end"><RequestTime event={event} now={now} t={t} /></span>
       <ChevronDown aria-hidden className={cn("size-4 text-slate-400 transition-transform duration-200", open && "rotate-180")} />
     </button>
-    {open ? <div className="bg-slate-50"><RequestReason event={event} {...context} /></div> : null}
+    {open ? <div className="bg-slate-50"><RequestReason event={event} path={path} {...context} /></div> : null}
   </motion.li>;
 }

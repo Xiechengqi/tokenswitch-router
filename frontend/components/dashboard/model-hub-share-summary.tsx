@@ -10,6 +10,8 @@ export type RoutingShareSummaryProps = {
   share?: UserModelRoutingShare;
   shareId: string;
   app: ModelRoutingApp;
+  /** Recorded attempts carry their own model, independent of today's policy. */
+  showModels?: boolean;
   locale: AppLocale;
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
 };
@@ -42,8 +44,8 @@ export function RoutingShareLine({ account, details, fixed, warn, className }: {
 
 /** The second line shows the account, provider and models. The native tooltip
  * includes the full identity, quota and health details. */
-export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingShareSummaryProps) {
-  const { capability, view, account } = routingShareDetails(share, app, locale, t);
+export function RoutingShareSummary({ share, shareId, app, showModels = true, locale, t }: RoutingShareSummaryProps) {
+  const { capability, view, account, provider } = routingShareDetails(share, app, locale, t);
   useBuddyCreditClock([capability?.quota]);
   const label = share?.subdomain || share?.shareName || shareId;
   if (!share || !view) {
@@ -54,10 +56,10 @@ export function RoutingShareSummary({ share, shareId, app, locale, t }: RoutingS
       </span>
     );
   }
-  const compact = modelRoutingShareCompactLine(share, app, t("dashboard.modelPolicyPassthrough"), t);
+  const compact = showModels ? modelRoutingShareCompactLine(share, app, t("dashboard.modelPolicyPassthrough"), t) : provider;
   const status = t(share.isOnline ? "common.online" : "common.offline");
   // panelTitle keeps the observed protocol: Share health may come from another App.
-  const tooltip = [label, view.primaryLine, view.identityLine, view.modelsLine,
+  const tooltip = [label, view.primaryLine, view.identityLine, showModels && view.modelsLine,
     [view.healthLabel, view.panelTitle].filter(Boolean).join(" — ")]
     .filter(line => line && line !== "-").join("\n");
   const tone = share.isOnline ? DOT_TONES[view.healthState || "unknown"] : "bg-slate-300";

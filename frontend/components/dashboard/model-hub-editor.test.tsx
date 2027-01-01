@@ -9,7 +9,7 @@ import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-r
 import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
 import { gatewayToolList, protocolOutlet, routeTargetViews, routingEdits, suggestedRouteTargets, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
 import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
-import { OutletSentence, ResolveResult } from "./model-hub-destination";
+import { OutletSentence, ResolveResult, TestAttempts } from "./model-hub-destination";
 import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
 import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
@@ -115,6 +115,45 @@ for (const locale of ["en", "zh-CN"] as const) {
   const editor = (route: DraftModelRoute, props: Partial<Parameters<typeof ModelHubRuleEditor>[0]> = {}) => renderToStaticMarkup(
     <ModelHubRuleEditor route={route} fallback={route.requestedModel === "*"} appLabel="OpenAI" targets={routeTargetViews(profile, route)} open onToggle={never}
       onAction={never} onStrategy={never} onModel={never} onRemove={never} locale={locale} t={t} {...props} />);
+
+  test(`${locale}: a mixed queue summarizes the editable draft above the individual Shares`, () => {
+    const fixed = (id: string) => share(id, { appCapabilities: [{ app: "codex", modelPolicy: { mode: "single", upstreamModel: id } }] });
+    const draft = { ...rule, candidates: [...(rule.candidates ?? []), "next", "last"] };
+    const targets = routeTargetViews({ ...profile, eligibleShares: [...shares, fixed("next"), fixed("last")] }, draft);
+    const text = locale === "en"
+      ? "These Shares use the requested model (2 Shares), fixed-model (1 Share), next (1 Share) and others (4 models in total). Switching Shares can change which model answers."
+      : "这几份 Share 用的模型不同：请求的模型（2 份）、fixed-model（1 份）、next（1 份）等 4 种。换 Share 时，回答的模型也会变。";
+    const html = editor(draft, { targets });
+    assert.ok(html.includes(text) && html.indexOf(text) < html.indexOf("<ol"));
+    const ending = locale === "en" ? "Switching Shares can change which model answers." : "换 Share 时，回答的模型也会变。";
+    assert.ok(editor(rule).includes(ending));
+    assert.ok(!editor({ ...rule, candidates: [] }).includes(ending));
+    assert.ok(!editor({ ...rule, requestedModel: "fixed-model" }).includes(ending));
+  });
+
+  test(`${locale}: preview uses the receiving Share's policy and a real test uses the recorded attempts`, () => {
+    const shareById = (id: string) => shares.find(s => s.shareId === id);
+    const result: ModelRoutingResolveResponse = {
+      appType: "codex", agentKey: null, model: "asked", revision: 1, strict: false, matched: true,
+      matchedLayer: "default", inherited: false, routeId: "r", ruleModel: "*", matchedWildcard: true, error: null,
+      candidates: [{ position: 0, targetShareId: "b", status: "offline" }, { position: 1, targetShareId: "a", status: "eligible" }],
+    };
+    const preview = (patch: Partial<ModelRoutingResolveResponse>) => renderToStaticMarkup(
+      <ResolveResult result={{ ...result, ...patch }} protocol="OpenAI" shareById={shareById} locale={locale} t={t} />);
+    const forecast = locale === "en" ? "For asked, this Share answers with fixed-model." : "由 fixed-model 回答，不是 asked";
+    assert.ok(preview({}).includes(forecast));
+    assert.ok(!preview({ model: "fixed-model" }).includes(t("gateway.test.fixedModel", { requested: "fixed-model", model: "fixed-model" })));
+    assert.ok(!preview({ candidates: [{ position: 0, targetShareId: "a", status: "last_resort" },
+      { position: 1, targetShareId: "b", status: "eligible" }] }).includes(forecast));
+    const html = renderToStaticMarkup(<TestAttempts app="codex" shareById={shareById} locale={locale} t={t} attempts={[
+      { position: 0, targetShareId: "a", outcome: "response", statusCode: 502, durationMs: 10, answerModel: "first" },
+      { position: 1, targetShareId: "off", outcome: "offline", durationMs: 0, answerModel: "skipped-model" },
+      { position: 2, targetShareId: "b", outcome: "response", statusCode: 200, durationMs: 10, answerModel: "second" },
+    ]} />);
+    const used = (model: string) => t("gateway.why.usedModel", { model });
+    assert.ok(html.includes(used("first")) && html.includes(used("second")));
+    assert.ok(!html.includes("skipped-model") && !html.includes("fixed-model"));
+  });
 
   test(`${locale}: the queue says which Share is used and why others are passed over`, () => {
     const html = editor(rule);
