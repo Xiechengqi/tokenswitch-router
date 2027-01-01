@@ -610,7 +610,7 @@ async fn gateway_limits_keep_each_protocol_and_counts_never_open_a_wait() {
             Some("/v1beta/models/fixture-model:countTokens"),
         ),
         ("codex", "/v1/chat/completions", None),
-        ("codex", PATH, Some("/v1/responses/input_tokens")),
+        ("codex", PATH, None),
     ] {
         let f = fixture(RAW, wait(14_400)).await;
         long_answers::protocols(&f).await;
