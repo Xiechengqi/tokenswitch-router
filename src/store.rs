@@ -1071,6 +1071,7 @@ type DailyCatalog = HashMap<(i64, Option<String>), DailyCatalogEntry>;
 #[derive(Clone)]
 pub struct AppStore {
     pub(crate) share_daily_catalog: Arc<Mutex<DailyCatalog>>,
+    pub(crate) market_provider_offers: Arc<Mutex<DailyCatalogEntry>>,
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     pub(crate) client_clock: Arc<crate::client_clock::ClientClock>,
@@ -2020,6 +2021,7 @@ impl AppStore {
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
+            market_provider_offers: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),
@@ -2315,6 +2317,7 @@ impl AppStore {
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
+            market_provider_offers: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),

@@ -3509,6 +3509,10 @@ export type MarketProviderDailySupply = {
   shareName: string;
   providerIdentity: PublicProviderIdentity | null;
   source?: CustomSource | null;
+  models: string[];
+  fixedModel: string | null;
+  subscriptionLevel: string | null;
+  monthlyUnits: string;
   availableDailyUsd: number;
   totalDailyUsd: number;
   minDailyUsd: number;
@@ -3519,6 +3523,11 @@ export type MarketProviderDailySupply = {
   available: boolean;
   uptimeMilli: number | null;
   steady: boolean;
+};
+
+export type MarketProviderOffers = {
+  offers: Record<string, MarketProviderDailySupply[]>;
+  modelFamilies: Record<string, string>;
 };
 
 export type MarketProviderDetail = MarketProvider & {

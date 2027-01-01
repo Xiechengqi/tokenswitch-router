@@ -4,16 +4,19 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "@/lib/api";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
-import type { MarketProvider, MarketProviderDailySupply } from "@/lib/types";
-import { forcedRefundCount, forcedRefundText, percent, type Words } from "@/components/market/daily/model";
+import type { MarketProvider, MarketProviderDailySupply, MarketProviderOffers } from "@/lib/types";
+import { choices, cost, forcedRefundCount, forcedRefundText, money, percent, type Words } from "@/components/market/daily/model";
 import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import {
   actorBoundValue,
   availableShares,
   basisPointsScore,
+  canReuseProviderOffers,
   dailySupplyHref,
   dailySupplySoldOut,
+  dailySupplySummary,
+  dailySupplyTitle,
   downtimeHours,
   filterMarketProviders,
   formatBasisPointScore,
@@ -21,6 +24,8 @@ import {
   isFormallyRanked,
   providerLoadError,
   providerMarketFilter,
+  providerResults,
+  providerSort,
   rankProgress,
   rowQuality,
   shareSupplyGroups,
@@ -28,6 +33,7 @@ import {
   standingDowntime,
   tokenSupplyDetail,
   tokenSupplySummary,
+  writeProviderSort,
 } from "./providers-page-utils";
 
 test("private snapshots are hidden synchronously when the authenticated actor changes", () => {
@@ -329,6 +335,10 @@ const offer: MarketProviderDailySupply = {
   id: "offer-1",
   shareName: "Studio",
   providerIdentity: null,
+  models: [],
+  fixedModel: null,
+  subscriptionLevel: null,
+  monthlyUnits: "388800000",
   totalDailyUsd: 100,
   availableDailyUsd: 30,
   minDailyUsd: 15,
@@ -407,4 +417,267 @@ test("Share supply collapses into one logo group per provider family in catalog 
     ],
   );
   assert.deepEqual(shareSupplyGroups([]), []);
+});
+
+const words: Words = (zh) => zh;
+const astra = "gpt-6.3-astra";
+const opus = "claude-opus-5-6";
+const modelFamilies = { [astra]: "openai", [opus]: "anthropic", "gemini-3.1-pro": "google", "grok-4": "xai", "vendor/o3": "openai" };
+function fixed(id: string, model: string, extra: Partial<MarketProviderDailySupply> = {}): MarketProviderDailySupply {
+  return { ...offer, id, models: [model], fixedModel: model, source: { custom: true, name: "OpenAI", verification: null }, ...extra };
+}
+
+test("offer refreshes and returning to a tab use the last success for at most ten minutes", () => {
+  const minute = 60_000;
+  const receivedAt = 1234;
+  assert.equal(canReuseProviderOffers(undefined, receivedAt), false);
+  assert.equal(canReuseProviderOffers(receivedAt, receivedAt + minute), true);
+  assert.equal(canReuseProviderOffers(receivedAt, receivedAt + 10 * minute), true);
+  assert.equal(canReuseProviderOffers(receivedAt, receivedAt + 10 * minute + 1), false);
+  const resumedAt = receivedAt + 30 * minute;
+  assert.equal(canReuseProviderOffers(receivedAt, resumedAt), false);
+  assert.equal(canReuseProviderOffers(resumedAt, resumedAt + minute), true);
+  assert.equal(zh("providers.offers.stale", { time: "09:30" }), "挂售没更新成功，显示的是 09:30 的");
+  assert.match(en("providers.offers.stale", { time: "9:30 AM" }), /9:30 AM/);
+});
+
+test("search uses model IDs, shop display names and family aliases, never a custom source's claims", () => {
+  const relay = { ...fixed("c", opus), providerType: "openai", subscriptionLevel: "ChatGPT Pro" };
+  const offers = { offers: { north: [relay, fixed("a", astra), fixed("g", "gemini-3.1-pro"), fixed("x", "grok-4")] }, modelFamilies };
+  const hits = (query: string) => providerResults([provider("north")], { offers, query })[0]?.matches.map((item) => item.id) ?? [];
+  for (const query of ["gpt", "ChatGPT", "CODEX", "openai", astra, "GPT-6.3 ASTRA"]) {
+    assert.deepEqual(hits(query), ["a"]);
+  }
+  for (const query of ["anthropic", "claude", "OPUS 5.6", "claude-opus-5-6", "  north   Opus "]) {
+    assert.deepEqual(hits(query), ["c"]);
+  }
+  for (const query of ["google", "Gemini"]) assert.deepEqual(hits(query), ["g"]);
+  for (const query of ["xai", "GROK"]) assert.deepEqual(hits(query), ["x"]);
+  assert.deepEqual(hits("openai opus"), []);
+  assert.deepEqual(hits("opus astra"), []);
+  assert.equal(dailySupplyTitle(relay, words), "自定义来源 · Claude Opus 5.6");
+  const custom = [fixed("o", "vendor/o3"), { ...relay, models: [], fixedModel: null }];
+  const selected = providerResults([provider("north")], { query: "codex", offers: { offers: { north: custom }, modelFamilies } });
+  assert.deepEqual(selected[0].matches, [custom[0]]);
+});
+
+test("custom Share names match only the full name or the exact part before the client suffix", () => {
+  const share = fixed("custom", astra, { shareName: "Grok-Heavy--Laptop" });
+  const search = (query: string, item = share) => providerResults([provider("north")], {
+    query, offers: { offers: { north: [item] }, modelFamilies },
+  })[0]?.matches ?? [];
+  for (const query of ["grok-heavy", " GROK-Heavy--laptop ", "GPT"]) assert.deepEqual(search(query), [share]);
+  for (const query of ["grok", "heavy", "grok-he", "Laptop", "north grok-heavy"]) assert.deepEqual(search(query), []);
+  const plain = { ...share, shareName: "Night-Pro" };
+  assert.deepEqual(search("night-pro", plain), [plain]);
+  assert.deepEqual(search("night", plain), []);
+  for (const alias of ["gpt", "chatgpt", "openai", "codex", "claude", "anthropic", "gemini", "google", "grok", "xai"]) {
+    const unnamed = { ...share, fixedModel: null, models: [], shareName: alias.toUpperCase() };
+    assert.deepEqual(search(alias, unnamed), []);
+    assert.deepEqual(search(alias, { ...unnamed, shareName: `${alias}--Laptop` }), []);
+  }
+});
+
+test("model families and offer groups only read own properties, even for built-in names", () => {
+  const rows = [fixed("c", "constructor"), fixed("p", "__proto__")];
+  const sellers = [provider("north"), provider("constructor", { displayName: "east" }), provider("__proto__", { displayName: "west" })];
+  const offers = { offers: { north: rows }, modelFamilies: {} };
+  for (const row of rows) {
+    assert.deepEqual(providerResults(sellers, { offers, query: row.models[0] })[0].matches, [row]);
+  }
+  for (const query of ["native", "object"]) assert.deepEqual(providerResults(sellers, { offers, query }), []);
+  const own = { offers: { ["__proto__"]: rows }, modelFamilies: { constructor: "openai" } };
+  assert.deepEqual(providerResults(sellers, { offers: own, query: "codex" })[0].matches, [rows[0]]);
+});
+
+test("official offers with no model list match by product, plan and Share, a supplier name alone stays collapsed", () => {
+  const official = {
+    ...offer, shareName: "Daylight", subscriptionLevel: "max_20x",
+    providerIdentity: { schemaVersion: 1, category: "anthropic", displayName: "Anthropic", catalogVersion: "1" },
+  };
+  const offers = { offers: { north: [official] }, modelFamilies };
+  const search = (query: string) => providerResults([provider("north", { displayName: "North Lake" })], { offers, query });
+  for (const query of ["CLAUDE", "anthropic", "Max 20x", "max_20x", "DayLight", "dayl", "LAKE daylight max"]) {
+    assert.deepEqual(search(query)[0].matches, [official]);
+  }
+  assert.equal(search("lake north").length, 1);
+  assert.deepEqual(search("lake north")[0].matches, []);
+  assert.deepEqual(search("")[0].matches, []);
+  assert.deepEqual(search("north missing"), []);
+  assert.equal(zh("providers.offers.upstream"), "跟随上游，买后可查");
+});
+
+test("Token and Client ignore offers and their sort, and a missing offers page leaves name search in rank order", () => {
+  const inventory = { ...provider("base").inventory, hasShareMarket: true, hasTokenMarket: true, hasClientMarket: true };
+  const sellers = ["first", "second"].map((id) => provider(id, { inventory }));
+  const offers = { offers: { second: [fixed("a", astra)] }, modelFamilies };
+  for (const market of ["client", "token"] as const) {
+    assert.deepEqual(filterMarketProviders(sellers, { offers, market, query: "gpt" }), []);
+    assert.deepEqual(filterMarketProviders(sellers, { offers, market, sort: "price" }), sellers);
+  }
+  assert.deepEqual(filterMarketProviders(sellers, { offers, market: "share", query: "gpt" }), [sellers[1]]);
+  assert.deepEqual(filterMarketProviders(sellers, { offers: null, sort: "uptime" }), sellers);
+  assert.deepEqual(filterMarketProviders(sellers, { offers: null, query: "SEC" }), [sellers[1]]);
+});
+
+test("summaries group by the displayed model or plan, keep shop prices, skip unavailable offers and stop at four", () => {
+  const cheap = fixed("cheap", astra, { rateMilli: 75 });
+  const priced = [fixed("down", astra, { rateMilli: 10, steady: false }), fixed("burn", astra, { rateMilli: 25, burnMilli: 1200 }),
+    fixed("normal", astra), cheap];
+  const summary = dailySupplySummary([
+    fixed("sold", opus, { available: false }), ...priced,
+    { ...offer, subscriptionLevel: "Claude Max" }, fixed("x", "grok-4"), fixed("g", "gemini-3.1-pro"), fixed("o", "vendor/o3"),
+  ], words);
+  assert.deepEqual(summary.entries.map(({ name }) => name), ["GPT-6.3 Astra", "Claude Max", "grok-4", "Gemini 3.1 Pro"]);
+  assert.equal(summary.entries[0].item, cheap);
+  assert.equal(summary.more, 1);
+  const high = fixed("high", astra, { rateMilli: 20, burnMilli: 2000 });
+  assert.equal(dailySupplySummary([high, priced[1]], words).entries[0].item.id, "burn");
+  assert.deepEqual(dailySupplySummary([{ ...cheap, available: false }], words), { entries: [], more: 0 });
+});
+
+test("unfixed offers show the first model and the total, with the custom prefix only in titles", () => {
+  const english: Words = (_, en) => en;
+  const single = { ...offer, subscriptionLevel: "Pro", models: [astra] };
+  const many = { ...single, models: [astra, opus] };
+  const custom = { ...many, source: fixed("c", astra).source };
+  const unknown = { ...custom, id: "unknown", models: [], rateMilli: 1, uptimeMilli: 1000 };
+  const label = (item: MarketProviderDailySupply, w = words) => dailySupplySummary([item], w).entries[0].name;
+  assert.equal(dailySupplyTitle(single, words), "GPT-6.3 Astra");
+  assert.equal(label(single), "GPT-6.3 Astra");
+  assert.equal(dailySupplyTitle(many, words), "GPT-6.3 Astra 等 2 个模型");
+  assert.equal(label(many), "GPT-6.3 Astra 等 2 个模型");
+  assert.equal(dailySupplyTitle(custom, words), "自定义来源 · GPT-6.3 Astra 等 2 个模型");
+  assert.equal(label(custom), "GPT-6.3 Astra 等 2 个模型");
+  assert.equal(dailySupplyTitle(custom, english), "Custom source · 2 models including GPT-6.3 Astra");
+  assert.equal(label(custom, english), "2 models including GPT-6.3 Astra");
+  assert.equal(dailySupplyTitle(unknown, words), "自定义来源");
+  assert.equal(label(unknown, english), "Custom source");
+  for (const sort of ["rank", "price", "uptime"] as const) {
+    const summary = dailySupplySummary([unknown, single], words, sort);
+    assert.deepEqual(summary.entries.map(({ name }) => name), ["GPT-6.3 Astra", "自定义来源"]);
+  }
+});
+
+test("summary prices separate whole and daily offers, then put risky offers after reliable prices", () => {
+  const daily = fixed("daily", astra, { rateMilli: 80 });
+  const whole = fixed("whole", astra, { whole: true, rateMilli: 50 });
+  const items = [
+    fixed("burn", opus, { rateMilli: 10, burnMilli: 2000 }),
+    fixed("down", "grok-4", { rateMilli: 15, steady: false }),
+    daily, fixed("expensive", astra, { whole: true }), whole,
+  ];
+  for (const sort of ["rank", "price"] as const) {
+    const summary = dailySupplySummary(items, words, sort);
+    assert.deepEqual(summary.entries.map(({ item }) => item.id), ["whole", "daily", "down", "burn"]);
+    assert.deepEqual(summary.entries.slice(0, 2).map(({ name }) => name), ["GPT-6.3 Astra", "GPT-6.3 Astra"]);
+  }
+});
+
+test("the offer that sets the sort value stays in the four visible groups, even without a model", () => {
+  const named = [astra, opus, "grok-4", "gemini-3.1-pro"].map((id) => fixed(id, id, { uptimeMilli: 990 }));
+  const unknown = { ...named[0], id: "unknown", fixedModel: null, models: [], rateMilli: 10, uptimeMilli: 999 };
+  for (const sort of ["price", "uptime"] as const) {
+    const summary = dailySupplySummary([unknown, ...named], words, sort);
+    assert.deepEqual(summary.entries.map(({ item }) => item.id), [astra, opus, "grok-4", "unknown"]);
+    assert.equal(summary.more, 1);
+  }
+});
+
+test("price uses the shop's lowest eligible discount including whole Shares, uptime uses the best known value, ties retain rank", () => {
+  const sellers = ["a", "b", "c", "d", "e"].map((id, i) => provider(id, { rankPosition: i + 1 }));
+  const offers: MarketProviderOffers = {
+    offers: {
+      a: [fixed("sold", astra, { rateMilli: 1, uptimeMilli: 1000, available: false }), fixed("other", opus, { rateMilli: 2, uptimeMilli: 999 })],
+      b: [fixed("whole", astra, { whole: true, monthlyUnits: "1", uptimeMilli: 800 })],
+      c: [fixed("burn", astra, { rateMilli: 60, burnMilli: 2000, uptimeMilli: 960 }), fixed("offline", astra, { available: false, uptimeMilli: 999 })],
+      d: [fixed("no-sample", astra, { rateMilli: 80 }), fixed("burn-low", astra, { rateMilli: 10, burnMilli: 1500 })],
+      e: [fixed("one", astra, { rateMilli: 200, uptimeMilli: 900 }), fixed("two", astra, { uptimeMilli: 960 }),
+        fixed("down-low", astra, { rateMilli: 20, steady: false, uptimeMilli: 700 })],
+    },
+    modelFamilies,
+  };
+  const sorted = (sort: "price" | "rank" | "uptime", query = "GPT") =>
+    filterMarketProviders(sellers, { query, offers, sort }).map((p) => p.rankPosition);
+  assert.deepEqual(sorted("rank"), [1, 2, 3, 4, 5]);
+  assert.deepEqual(sorted("price"), [4, 2, 5, 3, 1]);
+  assert.deepEqual(providerResults(sellers, { offers, query: "GPT", sort: "price" }).map(({ value }) => value),
+    [80_000, 100_000, 100_000, 120_000, Infinity]);
+  assert.deepEqual(sorted("uptime"), [3, 5, 2, 1, 4]);
+  assert.deepEqual(sorted("price", ""), [1, 4, 2, 5, 3]);
+  const matches = providerResults([sellers[2]], { query: "gpt", offers })[0].matches;
+  assert.deepEqual(matches.map((item) => item.id), ["burn", "offline"]);
+  assert.equal(dailySupplyHref(matches[1]), null);
+});
+
+test("a low interrupted price cannot outrank the summary price, and previews keep three buyable offers", () => {
+  const fourth = fixed("fourth", astra, { steady: false, rateMilli: 20, burnMilli: 1500 });
+  const offers = {
+    offers: {
+      first: [fixed("regular", astra)],
+      second: [
+        fixed("sold", astra, { available: false }),
+        fixed("unrelated", opus, { rateMilli: 1 }),
+        ...[1, 2, 3].map((n) => fixed(String(n), astra, { rateMilli: 110 + n })),
+        fourth,
+      ],
+    },
+    modelFamilies,
+  };
+  const [first, second] = providerResults([provider("first"), provider("second")], { offers, query: "astra", sort: "price" });
+  assert.equal(first.provider.id, "first");
+  assert.equal(second.value, 111_000);
+  assert.equal(dailySupplySummary(second.summaryItems, words, "price").entries[0].item.id, "1");
+  assert.deepEqual(second.matches.map((item) => item.id), ["1", "2", "3"]);
+  assert.equal(second.more, 2);
+  const only = { offers: { second: [fourth] }, modelFamilies };
+  assert.equal(providerResults([provider("second")], { offers: only, sort: "price" })[0].value, 30_000);
+});
+
+test("uptime orders buyable previews and summaries by the best sample in each group", () => {
+  const rows = [
+    fixed("no-sample", astra),
+    fixed("sold", astra, { uptimeMilli: 1000, available: false }),
+    fixed("cheap", astra, { rateMilli: 50, uptimeMilli: 970 }),
+    fixed("other", "vendor/o3", { uptimeMilli: 980 }),
+    fixed("best", astra, { rateMilli: 200, uptimeMilli: 991 }),
+    fixed("unrelated", opus, { uptimeMilli: 999 }),
+  ];
+  const offers = { offers: { north: rows }, modelFamilies };
+  const [result] = providerResults([provider("north")], { offers, query: "gpt", sort: "uptime" });
+  assert.equal(result.value, -991);
+  assert.deepEqual(result.matches.map((item) => item.id), ["best", "other", "cheap"]);
+  assert.equal(result.more, 2);
+  const summary = dailySupplySummary(result.summaryItems, words, "uptime");
+  assert.deepEqual(summary.entries.map(({ item }) => item.id), ["best", "other"]);
+  assert.equal(dailySupplySummary(result.summaryItems, words, "price").entries[0].item.id, "cheap");
+  const value = percent(summary.entries[0].item.uptimeMilli!);
+  assert.equal(zh("providers.offers.uptime", { value }), "近 7 天 99.1%");
+  assert.equal(en("providers.offers.uptime", { value }), "7-day uptime 99.1%");
+});
+
+test("sort links round-trip independently from the market and open supplier, rank is implicit", () => {
+  const params = new URLSearchParams("provider=mp_public&market=share");
+  for (const sort of ["price", "uptime", "rank"] as const) {
+    writeProviderSort(params, sort);
+    assert.equal(providerSort(new URLSearchParams(params.toString()).get("sort")), sort);
+    assert.equal(params.get("provider"), "mp_public");
+    assert.equal(params.get("market"), "share");
+  }
+  assert.equal(params.has("sort"), false);
+  assert.equal(providerSort("unexpected"), "rank");
+});
+
+test("30-day prices agree with the first shop choice, including a remainder and a whole Share", () => {
+  for (const [left, min, whole, monthlyUnits] of [
+    [30, 15, false, "388800000"], [25, 15, false, "648000000"], [10, 10, true, "259200000"],
+  ] as const) {
+    const item = { ...offer, whole, totalDailyUsd: left, availableDailyUsd: left, minDailyUsd: min, monthlyUnits };
+    const target = marketTarget(new URL(dailySupplyHref(item)!, "https://example.com").searchParams);
+    assert.equal(target.whole, whole);
+    assert.equal(target.dailyUsd, choices(item)[0]);
+    assert.equal(cost(target.dailyUsd!, item.rateMilli).toString(), monthlyUnits);
+    const label = zh(whole ? "providers.offers.wholePrice" : "providers.offers.startPrice", { price: money(monthlyUnits) });
+    assert.equal(label, whole ? "整租 · 30 天 $30.00" : left === 25 ? "30 天 $75.00 起" : "30 天 $45.00 起");
+  }
 });

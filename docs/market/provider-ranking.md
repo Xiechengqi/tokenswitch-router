@@ -97,6 +97,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 | 接口 | 内容 |
 |---|---|
 | `GET /v1/market-providers` | 最新已发布代次、供应商排名、各项分数和库存快照 |
+| `GET /v1/market-providers/offers` | 最新已发布榜单中公开供应商的实时每日挂售，按供应商公开编号分组 |
 | `GET /v1/market-providers/:id` | 单个供应商详情、实时库存和 Share 卖家记录 |
 | `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次、门槛和中断明细 |
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
@@ -105,14 +106,25 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 - `inventory.tokenReadyCount` 是在售 Token Share 中能接单的个数。Router 每分钟采样，同一 Share 只要有一个报价为 `ready` 或 `busy` 就计一次。其他状态和未采到的挂售都不计。市场未开放或暂停接新单时，采样结果为空，能接单数为 0。只公开数量，不公开 Share 标识或停单原因。
 - 采样结果只保存在内存中，采样失败保留上一次结果。发布时将数量写入 `metrics_json` 供列表使用，详情按请求时的在售挂售和最近采样统计。读取采样时还没有结果或结果已超过 5 分钟，就省略该字段。旧代次也省略。字段缺省时页面沿用挂售数，已知为 0 时列表显示灰点。Token 筛选始终按是否有挂售判断。
 - 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和卖家断线秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v5 只和 v5 比较名次升降。
-- `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`burnMilli`、`whole` 和 `available`，按实际价格排序。自定义来源另带 [`source`](../share-market/daily-quota.md#自定义来源--custom-sources)。新增的 `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，平台断线视为可用，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。这两个字段仅用于详情展示和排序。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
+- `/offers` 只查该代次中状态为 `active` 或 `paused` 的供应商。`offers` 对象的键为公开编号，值与该供应商详情的 `dailySupply` 相同。没有每日挂售的供应商可省略，关闭每日销售时返回空分组。尚未发布排名时，两个接口均返回 `provider_rank_not_ready`。`modelFamilies` 按公开模型编号返回市场指南能识别的系列，供别名搜索使用。
+- `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`burnMilli`、`whole` 和 `available`，按实际价格排序。自定义来源另带 [`source`](../share-market/daily-quota.md#自定义来源--custom-sources)，保留公开核验信息。
+- `models`、`fixedModel` 和 `subscriptionLevel` 取自商店同一份模型清单、固定模型和套餐信息。`monthlyUnits` 是商店首次打开时的 30 天总价，以账本单位的十进制字符串表示。按天额度默认取最低额度，若买完会留下不足下一份最低额度的零头，就取全部剩余。整租按整份计算。
+- `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，平台断线视为可用，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。排名生成只用库存，不计算挂售的周可用率、模型清单和 30 天价格。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
 - 个人接口的 `downtime` 仅含登录卖家近 90 天扣除平台断线后仍有断线的 Share，按卖家断线秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。
 - 公开 Share 名取不含邮箱的子域名，缺失或含 `@` 时由挂售编号派生匿名标签。公开响应不含邮箱、用户 ID、买家明细、中断原因、余额、合同金额或收入。
-- 公开接口使用强 ETag 和 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
+- 公开接口使用强 ETag。挂售接口使用 `public, max-age=5`，在同一个只读快照里批量读取，并发请求共用 5 秒内的成功结果。列表和详情沿用 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
 - 公开名仍为 2–32 个字符，折叠空白，忽略大小写判重。不能包含邮箱、链接、控制字符或冒用官方及系统名称。改名写入身份事件。
 
 ## 前端导航
 
-`/providers/?market=share|token|client` 记录市场筛选，搜索词只在页面内使用。`/providers/?provider=<公开编号>` 打开详情。每日额度可买的排在前面，其中稳定的优先，再按价格升序。每行通过 [offerParams](../../frontend/components/market/daily/route.ts) 定位挂售，默认购买最低额度。若剩余不足再买一单，取全部剩余。整租使用 `whole=1`。已卖完的行没有链接。
+`/providers/?market=share|token|client` 记录市场筛选，`provider=<公开编号>` 打开详情。`sort=price` 和摘要都用商店的 `cheapest` 从匹配且可买的挂售中选最低实际折扣，优先无用量偏差、稳定的挂售，整租也用折扣。`sort=uptime` 按其中最高的近 7 天可用率排序。没有可比数据的排最后，同分保留榜单顺序。名次仍显示原排名。默认或无效的排序按排名显示。搜索词只在页面内使用，搜索框的 × 只清空搜索词，空状态的「清除筛选」同时重置市场和排序。
+
+列表和挂售分开读取。重新加载会刷新两者，回到页面和页面可见期间每分钟刷新挂售。刷新失败时沿用上次成功读取的挂售并提示时间。超过 10 分钟未更新或从未读到挂售时，列表按排名显示，仍可搜供应商名。
+
+选全部或 Share 时，每家摘要最多展示 4 组可买挂售。同名的按天折扣与整租 30 天总价分开，稳定且无用量偏差的组优先，再按实际折扣升序。选「可用率高」时展示各组最高的近 7 天可用率并降序排列。没有固定模型时显示首个模型名和模型总数，只有一个时省略数量。自定义来源也没有模型清单时显示「自定义来源」，排在最后。
+
+搜索忽略大小写，多个词须在同一家供应商的名称和同一份挂售内全部命中。可搜 Share 名、模型编号和显示名、套餐及类型别名。自定义来源按模型匹配，也可精确搜索 Share 全名或去掉 `--客户端名` 的名字，类型别名只能匹配模型。官方来源清单为空时按类型匹配，并提示买后可查。只匹配供应商名时不展开。选 Token 或 Client 时只按名称搜索，保持排名顺序。搜不到时可从空状态跳到 Token 市场。
+
+搜索匹配的挂售先展示 3 份，其余可打开详情查看。两处共用挂售行，能买的在前，其中稳定的优先，再按实际价格升序。选「可用率高」时，展开行中能买的按可用率降序排列。每行通过 [offerParams](../../frontend/components/market/daily/route.ts) 定位挂售，打开的额度与 30 天价格对应。整租使用 `whole=1`。暂不可买的行置灰且没有链接。
 
 仅旧车位保留 `/share-market/?provider=…`。Client 沿用 `/client-market/?provider=…`。Token 入口打开市场，由系统分配卖家。

@@ -40,6 +40,19 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
         .filter(|_| cap.model_mode == "fixed")
 }
 
+pub(super) fn offer_models(
+    capability: Option<&crate::share_market::ShareMarketAppCapability>,
+) -> (Vec<String>, Option<String>) {
+    let mut models: Vec<String> = capability
+        .iter()
+        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
+        .cloned()
+        .collect();
+    models.dedup();
+    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    (models, fixed_model)
+}
+
 fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
     shown_from(c, share, daily::share_tx(c, share)?.as_ref(), ts)
 }
@@ -62,13 +75,7 @@ fn shown_from(
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
         (json!(share.identity()), share.capability.as_ref())
     });
-    let mut models: Vec<String> = capability
-        .iter()
-        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
-        .cloned()
-        .collect();
-    models.dedup();
-    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    let (models, fixed_model) = offer_models(capability);
     Ok(Shown {
         limits,
         search,

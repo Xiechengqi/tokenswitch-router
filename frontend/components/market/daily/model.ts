@@ -720,13 +720,13 @@ export function sorted(items: Item[], by: Sort) {
 export const actualRate = (item: Pick<Item, "rateMilli" | "burnMilli">) => actual(item.rateMilli, item.burnMilli);
 /** Whose price may count as the lowest, as `views::comparable` on the Router:
  * without a usage finding and not often down, unless that leaves nobody. */
-export function comparable(items: Item[]) {
+export function comparable<T extends Pick<Item, "burnMilli" | "steady">>(items: T[]) {
   const kept = honest(items);
   const steady = kept.filter((item) => item.steady);
   return steady.length ? steady : kept;
 }
 /** The cheapest offers of those, or none when there is nothing to compare. */
-export function cheapest(items: Item[]) {
+export function cheapest<T extends Pick<Item, "burnMilli" | "steady" | "rateMilli">>(items: T[]) {
   const pool = comparable(items);
   const low = Math.min(...pool.map(actualRate));
   return pool.filter((item) => actualRate(item) === low);
