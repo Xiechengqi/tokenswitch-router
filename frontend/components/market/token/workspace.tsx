@@ -110,7 +110,8 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       if (!authed) setParams(query);
     });
   };
-  const changeView = (next: View, target: Usage = { mode: "usage" }) => {
+  const changeView = (destination: View | "suggest", target: Usage = { mode: "usage" }) => {
+    const next = destination === "suggest" ? "manage" : destination;
     connect(undefined);
     setOffer("");
     setUsage(target);
@@ -122,7 +123,11 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       query.delete("share");
       query.delete("offer");
       query.delete("order");
-      if (target.mode === "earnings") query.set("tab", "earnings");
+      query.delete("suggest");
+      if (destination === "suggest") {
+        query.set("tab", "settings");
+        query.set("suggest", "1");
+      } else if (target.mode === "earnings") query.set("tab", "earnings");
       else query.delete("tab");
       if (!authed) setParams(query);
     });
@@ -226,6 +231,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       {view === "catalog" ? (
         <Models
           data={catalog.data}
+          addModels={owner ? () => changeView("suggest") : undefined}
           selection={{ id: offer, select }}
           busy={catalog.loading}
           refresh={bump}

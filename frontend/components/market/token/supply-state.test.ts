@@ -13,6 +13,21 @@ const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
 
+test("only a missing offer points to the site owner, using the seller’s own model or no example", () => {
+  const s = row("market_waiting", { unlistedModels: { first: "claude-opus-5-6", count: 3 } });
+  assert.equal(supplyState(zh, s.reason, s).fix, "Token 市场还没卖这份 Share 的模型（Claude Opus 5.6 等 3 个），需要站长上架。");
+  assert.equal(supplyState(en, s.reason, s).fix,
+    "The Token Market doesn’t offer this Share’s 3 models, including Claude Opus 5.6. The site owner needs to list them.");
+  const pending = row(s.reason, { unlistedModels: { first: null, count: 0 }, model: "other", customModels: ["custom"] });
+  assert.equal(supplyState(zh, s.reason, pending).fix, "Token 市场还没卖这份 Share 的模型，需要站长上架。");
+  const one = row(s.reason, { unlistedModels: { first: "gpt-6.3-astra", count: 1 } });
+  assert.equal(supplyState(zh, s.reason, one).fix, "Token 市场还没卖这份 Share 的模型（GPT-6.3 Astra），需要站长上架。");
+  for (const reason of ["model_mismatch", "binding_missing", "no_selected_offer", "verification_required"]) {
+    assert.deepEqual(supplyState(zh, reason, s), supplyState(zh, reason));
+    assert.deepEqual(supplyState(en, reason, s), supplyState(en, reason));
+  }
+});
+
 test("a listing shows either direction of the recorded list price even with the same discount", () => {
   const atMs = Date.UTC(2026, 11, 1, 14, 50);
   for (const [from, to] of [["$5 / $30", "$4 / $20"], ["$4 / $20", "$5 / $30"]]) {
