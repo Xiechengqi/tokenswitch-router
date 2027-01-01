@@ -26,6 +26,7 @@ struct Observation {
 pub struct ModelRouteRuntime {
     pub(crate) answers: Arc<crate::route_answers::RouteAnswers>,
     pub(crate) quotas: quota::RouteQuotas,
+    pub(crate) limit_hints: crate::proxy::LimitCache,
     sequence: AtomicU64,
     recent: Mutex<HashMap<String, Observation>>,
     last_error_warning: Mutex<Option<Instant>>,
@@ -106,6 +107,7 @@ impl ModelRouteRuntime {
     pub fn sweep(&self) {
         self.answers.sweep();
         self.quotas.sweep(chrono::Utc::now().timestamp_millis());
+        self.limit_hints.sweep();
         Self::sweep_entries(
             &mut self.recent.lock().unwrap_or_else(|e| e.into_inner()),
             Instant::now(),

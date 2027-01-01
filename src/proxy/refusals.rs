@@ -6,7 +6,9 @@ use axum::http::{Method, request::Parts};
 use serde_json::json;
 
 mod lookup;
+mod upstream;
 use lookup::Facts;
+pub(crate) use upstream::LimitCache;
 
 pub(super) const RETRY_SOON: Duration = Duration::from_secs(60);
 
@@ -267,12 +269,15 @@ impl Refusal {
                         format!("The seller's account for {en} is temporarily unavailable. Your key and settings are fine."),
                         format!("{zh} 的卖家账号暂时不可用，你的 Key 和设置没问题"),
                     ),
-                    AccountReason::Limit => ("The seller's account hit its official limit.".to_owned(), "卖家账号的官方限额用完".to_owned()),
+                    AccountReason::Limit => (format!("The seller's account for {en} hit its official limit."), format!("{zh} 的卖家账号官方限额用完")),
                 };
                 if let Some(at) = limit.reset.and_then(DateTime::from_timestamp_millis) {
                     let time = at.format("%Y-%m-%d %H:%M UTC");
                     en.push_str(&format!(" Service should resume at {time}."));
                     zh.push_str(&format!("，预计 {time} 恢复"));
+                } else if limit.reason == AccountReason::Limit {
+                    en.push_str(" The upstream gave no reset time.");
+                    zh.push_str("。上游没说什么时候恢复");
                 }
                 if facts.daily.is_some() {
                     en.push_str(" You'll be refunded for downtime.");
@@ -380,6 +385,9 @@ pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&Header
 #[derive(Clone, Copy)]
 pub(super) struct RouterRefusal;
 
+#[derive(Clone)]
+struct OriginalError(Value);
+
 pub(super) fn response(
     mut r: Response,
     app: &str,
@@ -387,26 +395,21 @@ pub(super) fn response(
     message: String,
     details: Value,
 ) -> Response {
-    let body = crate::key_errors::protocol_body(
+    let mut body = crate::key_errors::protocol_body(
         protocol_path(app),
         r.status(),
         json!({"code":code,"message":message,"details":details}),
     );
-    *r.body_mut() = Body::from(body.to_string());
+    if let Some(OriginalError(mut error)) = r.extensions_mut().remove() {
+        error["message"] = body["message"].clone();
+        if error["code"].is_null() {
+            error["code"] = body["error"]["code"].take();
+        }
+        body["error"] = error;
+    }
+    limit_reply::replace(&mut r, body);
     r.extensions_mut().insert(RouterRefusal);
     let headers = r.headers_mut();
-    for key in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_ENCODING,
-        header::ETAG,
-    ] {
-        headers.remove(key);
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-share-router-error", HeaderValue::from_static("true"));
     headers.insert("x-tokenswitch-error-code", HeaderValue::from_static(code));
     headers.insert(
@@ -477,6 +480,7 @@ struct Hint {
     buyer: String,
     email: String,
     app: String,
+    responses: bool,
     lang: Language,
     cause: Cause,
     late_stream: bool,
@@ -508,6 +512,8 @@ pub(super) fn tag(
             buyer: buyer.into(),
             email: email.into(),
             app: app(parts),
+            responses: ProxyStreamProtocol::from_path(parts.uri.path())
+                == Some(ProxyStreamProtocol::OpenAiResponses),
             lang: Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
             cause,
             late_stream: long_answer::wait(parts).is_some_and(long_answer::Wait::stream_open),
@@ -696,6 +702,12 @@ pub(super) fn client(
         Cause::Quota
     } else if tools(r.status(), r.headers()) {
         Cause::Tools
+    } else if r.status() == StatusCode::TOO_MANY_REQUESTS
+        && is_text_metric_request(&parts.method, parts.uri.path())
+        && !long_answer::committed(parts)
+        && upstream::candidate(&r)
+    {
+        Cause::Http(429)
     } else {
         return r;
     };
@@ -729,7 +741,9 @@ pub(super) fn unknown(config: &Config, parts: &Parts, r: Response) -> Response {
 }
 
 pub(super) fn note(reasons: &mut HashMap<String, Cause>, share: &str, r: &Response) {
-    if let Some(hint) = r.extensions().get::<Hint>() {
+    if let Some(hint) = r.extensions().get::<Hint>()
+        && !matches!(hint.cause, Cause::Http(429))
+    {
         reasons.insert(share.into(), hint.cause);
     }
 }
@@ -889,7 +903,7 @@ async fn quota_reset(r: &mut Response) -> Option<Value> {
     Some(json!(format!("{at}Z")))
 }
 
-fn reset_ms(value: &Value) -> Option<i64> {
+pub(super) fn reset_ms(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| {
         DateTime::parse_from_rfc3339(value.as_str()?)
             .ok()
@@ -952,6 +966,7 @@ fn history_message(r: Response, app: &str, lang: Language) -> Response {
 
 pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Response) -> Response {
     let hint = r.extensions_mut().remove::<Hint>();
+    let original = r.extensions_mut().remove::<limit_reply::Original>();
     let mut r = Box::pin(overflow::finish(state, peer, r)).await;
     let stopped = r.extensions_mut().remove::<overflow::Stopped>();
     let Some(mut hint) = hint else { return r };
@@ -970,6 +985,9 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
             .is_some()
     {
         return r;
+    }
+    if matches!(hint.cause, Cause::Http(429)) {
+        return Box::pin(upstream::explain(state, hint, r)).await;
     }
     let (override_code, mut details) = match hint.original.take() {
         Some((code, v)) => (Some(code), v),
@@ -994,6 +1012,29 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         None
     };
     let now = Utc::now().timestamp_millis();
+    if let Cause::Account(ref mut account) = hint.cause
+        && account.reason == AccountReason::Limit
+    {
+        let body = original.and_then(|v| serde_json::from_slice::<Value>(&v.0).ok());
+        account.reset = body
+            .as_ref()
+            .and_then(|v| limit_reply::reset_ms(v, now))
+            .or_else(|| {
+                limit_reply::after_ms(r.headers(), now)
+                    .filter(|t| !limit_reply::short(Some(*t), now))
+            })
+            .or(account.reset);
+        if let Some(mut v) = body
+            && v["error"].is_object()
+        {
+            if let Some(raw) = v["error"]["message"].as_str()
+                && let Some(clean) = upstream::redacted(state, &hint, raw).await
+            {
+                details["upstreamMessage"] = json!(clean);
+            }
+            r.extensions_mut().insert(OriginalError(v["error"].take()));
+        }
+    }
     let c = state.store.conn.lock().await;
     let facts = lookup::facts(&c, &hint, &hint.share, hint.cause, now).unwrap_or_default();
     if matches!(hint.cause, Cause::Access) && facts.name.is_none() {
@@ -1085,6 +1126,17 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         None => (en, zh),
     };
     let url = format!("{}{link}", state.config.web_origin());
+    if hint.responses {
+        let limit = match refusal {
+            Refusal::Account(a) if a.reason == AccountReason::Limit => Some(a.reset),
+            Refusal::Limited(at) => Some(*at),
+            _ => None,
+        };
+        if let Some(at) = limit {
+            r.extensions_mut()
+                .insert(limit_reply::Limit::new(at, &en, &url));
+        }
+    }
     details["url"] = json!(url);
     let message = if link.starts_with(LIMITS) {
         format!("{}\n{url}", hint.lang.text(en, format!("{zh}：")))

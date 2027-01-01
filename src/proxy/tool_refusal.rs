@@ -14,7 +14,7 @@ enum Endpoint {
 }
 
 #[derive(Clone, Copy)]
-struct Client(AgentKey, Endpoint);
+pub(super) struct Client(AgentKey, Endpoint);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Rewrite {
