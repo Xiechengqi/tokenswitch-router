@@ -1092,6 +1092,114 @@ fn client_presence_copy(copy: &mut AlertCopy, facts: &serde_json::Value) {
     append_share_impact(copy, &facts["impact"]);
 }
 
+pub(crate) fn share_presence_copy(
+    phase: &str,
+    labels: &[&str],
+    total: usize,
+    count: u64,
+    seconds: i64,
+) -> serde_json::Value {
+    let n = labels.len();
+    let mut names: Vec<_> = labels
+        .iter()
+        .map(|name| crate::namespace::parse_share_label(name).map(|parsed| parsed.label))
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    names.sort_unstable();
+    names.truncate(3);
+    let (zh_name, en_name, zh_list, en_list) = match names.as_slice() {
+        [name] if phase != "joined" => (
+            format!("Share {name}"),
+            format!("Share {name}"),
+            String::new(),
+            String::new(),
+        ),
+        _ => {
+            let noun = if n == 1 { "Share" } else { "Shares" };
+            let mut zh = format!("{n} 份 Share");
+            let en = if phase == "joined" {
+                format!("{n} more {noun}")
+            } else {
+                format!("{n} {noun}")
+            };
+            let (zh_list, en_list) = if names.is_empty() {
+                (String::new(), String::new())
+            } else if n > names.len() {
+                zh = format!("{} 等 {zh}", names.join("、"));
+                (String::new(), format!(", including {}", names.join(", ")))
+            } else {
+                (
+                    format!("：{}", names.join("、")),
+                    format!(": {}", names.join(", ")),
+                )
+            };
+            (zh, en, zh_list, en_list)
+        }
+    };
+    let is = if n == 1 { "is" } else { "are" };
+    let (zh, en) = match phase {
+        "offline" => (
+            format!("{zh_name} 已离线{zh_list}。"),
+            format!("{en_name} {is} offline{en_list}."),
+        ),
+        "again" => (
+            format!(
+                "{zh_name} 又离线了{zh_list}。恢复后不到 1 小时，这是第 2 次。之后不再逐次说明，全部稳定在线 1 小时后再说。"
+            ),
+            format!(
+                "{en_name} {is} offline again{en_list}. This is the second outage, less than an hour after the last recovery. We won't post each one, and will post once all Shares have been online for 1 hour."
+            ),
+        ),
+        "joined" => {
+            let now = if total == 1 { "is" } else { "are" };
+            (
+                format!("又有 {zh_name} 离线{zh_list}。现在共 {total} 份离线。"),
+                format!("{en_name} {is} offline{en_list}. {total} {now} offline now."),
+            )
+        }
+        "long" => {
+            let have = if n == 1 { "has" } else { "have" };
+            (
+                format!("{zh_name} 已连续离线 30 分钟{zh_list}。"),
+                format!("{en_name} {have} been offline for 30 minutes{en_list}."),
+            )
+        }
+        "recovered" => {
+            let (zh, en) = alert_duration(seconds as u64);
+            let (approx, about) = if seconds < 60 {
+                ("", "")
+            } else {
+                ("约 ", "about ")
+            };
+            if n == 1 {
+                (
+                    format!("{zh_name} 已恢复，离线了{approx}{zh}。"),
+                    format!("{en_name} is back online after {about}{en}."),
+                )
+            } else {
+                (
+                    format!("{n} 份 Share 已全部恢复，前后{approx}{zh}。"),
+                    format!("All {n} Shares are back online. The outage lasted {about}{en}."),
+                )
+            }
+        }
+        "stable" => {
+            let (zh, en) = alert_duration(seconds as u64);
+            let noun = if total == 1 { "Share" } else { "Shares" };
+            (
+                format!(
+                    "Share 已全部稳定在线 1 小时。这段时间离线 {count} 次，涉及 {total} 份 Share，共 {zh}。"
+                ),
+                format!(
+                    "All Shares have been online for 1 hour. There were {count} outages affecting {total} {noun}, {en} in total."
+                ),
+            )
+        }
+        _ => unreachable!(),
+    };
+    serde_json::json!({"summary":en, "summaryZh":zh})
+}
+
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     // Resume and silence-expiry notifications can also carry the current evaluation.

@@ -65,6 +65,7 @@ async function scenario(browser, locale, width) {
   const personal = [];
   let hold;
   const guideGate = Promise.withResolvers();
+  let shop;
   let connectionGate;
   let trials = true;
   let tokenKey;
@@ -100,11 +101,17 @@ async function scenario(browser, locale, width) {
     });
     if (path === "/v1/auth/session/me") return send({ authenticated: !!id, isAdmin: false, user: id && { id, email: id + "@example.test" } });
     if (path === "/v1/dashboard") return send({
-      generatedAt: new Date().toISOString(), clients: [], shares: id === "seller" ? [share, owned] : [share],
-      stats: { clients: 0, activeShares: 1, totalActiveRequests: 0 }, map: { countries: [] },
+      generatedAt: new Date().toISOString(), clients: [], shares: shop?.shares ?? (id === "seller" ? [share, owned] : [share]),
+      stats: { clients: 0, activeShares: shop?.shares.length ?? 1, totalActiveRequests: 0 }, map: { countries: [] },
       mapDisplay: { showFlows: false, showHeat: false, viewport: { visibleStartPx: 0 }, revision: "1" },
     });
     if (path === "/v1/market-guide") {
+      if (shop) {
+        const current = shop;
+        current.reads++;
+        await current.gate.promise;
+        return current.guide ? send(current.guide) : route.fulfill({ status: 503, json: {} });
+      }
       await guideGate.promise;
       return send({ families: [], client: null,
         token: { open: true, models: 1, lowestPpm: 100000, trial: trials ? trial : null },
@@ -171,6 +178,7 @@ async function scenario(browser, locale, width) {
   const show = guide.getByRole("button", { name: zh ? "展开" : "Show", exact: true });
   const hide = guide.getByRole("button", { name: zh ? "收起" : "Hide", exact: true });
   const shareCard = page.locator('[data-share-id="public"]').first();
+  const buying = page.locator("[data-share-buying-hint]");
   const location = node => node.evaluate(el => el.getBoundingClientRect().top + scrollY);
   const settle = () => page.evaluate(async () => {
     await document.fonts.ready;
@@ -214,6 +222,8 @@ async function scenario(browser, locale, width) {
   await settle();
   const cardHeights = () => guide.locator("#market-guide-region > div:first-child > a").evaluateAll(cards => cards.map(c => c.offsetHeight));
   const placeholder = await cardHeights();
+  const shareCount = page.locator(zh ? '[title="已开启的 Share 数，包括不对外卖的。"]' : '[title="Shares that are turned on, including those not for sale."]');
+  assert.equal(await shareCount.textContent(), zh ? "1 个 Share" : "1 Share");
   guideGate.resolve();
   await tokenBadge.waitFor();
   await dailyBadge.waitFor();
@@ -353,6 +363,7 @@ async function scenario(browser, locale, width) {
 
   await switchTo("buyer");
   await mine.waitFor();
+  assert.equal(await buying.count(), 0);
   await show.waitFor();
   await shareCard.waitFor();
   await settle();
@@ -459,6 +470,7 @@ async function scenario(browser, locale, width) {
 
   await switchTo("seller");
   await mine.getByText(zh ? "挂售中 1 个 · 1 个买家" : "1 listing · 1 buyer").waitFor();
+  assert.equal(await buying.count(), 0);
   const rental = mine.getByRole("link", { name: zh ? "租用中的 Client 1 台" : "Renting 1 Client" });
   assert.equal(await rental.getAttribute("href"), "/client-market/?view=catalog&scope=mine");
   const issue = mine.getByRole("link", { name: /seller-share/ });
@@ -486,6 +498,123 @@ async function scenario(browser, locale, width) {
   assert.equal(await tokenCard.getAttribute("href"), "/token-market/?use=calls");
   assert.equal(await tokenBadge.count() + await dailyBadge.count(), 0);
   assert.ok(personal.every(([id]) => !!id));
+
+  const shares = Array.from({ length: 15 }, (_, i) => {
+    const name = ["a-sale", "b-listed", "c-private"][i] ?? "other-" + i;
+    return { ...share, shareId: name, subdomain: name, shareName: name, canConnect: false, freeAccess: false,
+      serviceReadiness: { ready: i !== 14, additionalBlockerCount: 0 } };
+  });
+  const card = name => page.locator(`[data-share-id="${name}"]`);
+  const buy = zh ? "去购买" : "Buy";
+  const buyLinks = page.locator("[data-share-id]").getByRole("link", { name: buy, exact: true });
+  const sale = { shareId: "a-sale", offerId: "sdo_first", dailyUsd: 35, monthlyCents: 1500, trial: false, whole: false, more: true };
+  const countCopy = zh ? "其中 1 份能买，排在前面。其余现在不能直接买。" : "1 of these can be bought and comes first. The rest can't be bought directly right now.";
+  const none = zh ? "这些 Share 现在都不能直接买。" : "None of these Shares can be bought directly right now.";
+  const tokenCopy = none + (zh ? "想马上用，可以去 Token 市场按用量付费。" : " To start now, pay as you go in the Token Market.");
+  const openDetail = async name => {
+    await card(name).locator("strong").first().click();
+    await drawer.waitFor();
+  };
+  const closeDetail = async () => {
+    await fits();
+    await page.keyboard.press("Escape");
+    await drawer.waitFor({ state: "detached" });
+  };
+  // Keep the independent price comparison collapsed while measuring the board.
+  await page.evaluate(key => localStorage.setItem(key, "1"), guideKey);
+  for (const size of width === 390 ? [390, 320] : [width]) {
+    await page.setViewportSize({ width: size, height: 900 });
+    for (const [kind, copy, link] of [
+      ["sale", countCopy],
+      ["token", tokenCopy, zh ? "去 Token 市场" : "Go to Token Market"],
+      ["trial", tokenCopy, zh ? "免费试 $0.10" : "Try $0.10 free"],
+      ["empty", none, zh ? "有货时通知我" : "Notify me when available"],
+      ["failed", zh ? "没写价格的 Share，现在不能直接买。" : "Shares without a price can't be bought directly right now."],
+    ]) {
+      const available = kind === "sale";
+      const tokens = kind === "token" || kind === "trial";
+      shop = { shares, reads: 0, gate: Promise.withResolvers(), guide: kind === "failed" ? null : {
+        families: [], client: null,
+        share: { open: true, offers: 0, from30: null, apps: available ? ["codex"] : [],
+          listed: ["b-listed"], items: available ? [sale] : [] },
+        token: { open: true, models: tokens ? 2 : 0, lowestPpm: null, apps: tokens ? ["codex"] : [], trial: kind === "trial" ? trial : null },
+      } };
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await show.waitFor();
+      await card("a-sale").waitFor();
+      await settle();
+      assert.equal(await buying.count(), 0);
+      const before = await location(page.locator("[data-share-id]").first());
+      shop.gate.resolve();
+      await buying.waitFor();
+      await settle();
+      assert.equal(shop.reads, 1);
+      assert.equal(await location(page.locator("[data-share-id]").first()), before, `${locale} ${size}px ${kind}`);
+      assert.equal(await buying.textContent(), copy + (link ? " " + link : ""));
+      assert.equal(await buyLinks.count(), available ? 1 : 0);
+      const next = buying.getByRole("link");
+      if (link) {
+        const url = new URL(await next.getAttribute("href"), origin);
+        assert.equal(url.pathname, tokens ? "/token-market/" : "/share-market/");
+        if (kind === "trial") {
+          assert.equal(url.searchParams.get("offer"), offer);
+          assert.equal(url.searchParams.get("use"), "calls");
+        } else assert.equal(url.search, "");
+      } else assert.equal(await next.count(), 0);
+      const main = await page.locator("main").innerText();
+      assert.doesNotMatch(main, /个可用 Share|active shares/i);
+      assert.match(main, zh ? /15 个 Share/ : /15 Shares/);
+      assert.match(main, zh ? /14\/15 正常/ : /14\/15 working/);
+      assert.match(main, zh ? /1 异常/ : /1 not working/);
+      await fits();
+      if (kind === "trial" && size === width) {
+        await switchTo("fresh");
+        await tokenAction.waitFor();
+        assert.equal(await next.getAttribute("href"), await tokenAction.getAttribute("href"));
+        await switchTo("anna");
+        await strip.waitFor({ state: "detached" });
+        await buying.getByRole("link", { name: zh ? "去 Token 市场" : "Go to Token Market" }).waitFor();
+        assert.equal(await next.getAttribute("href"), "/token-market/");
+        await switchTo(null);
+        await buying.getByRole("link", { name: link }).waitFor();
+      }
+      if (!available) continue;
+      const search = page.getByRole("textbox", { name: zh ? "搜索 Share、子域、供应商" : "Search share, subdomain, provider" });
+      await search.fill("c-private");
+      await card("a-sale").waitFor({ state: "detached" });
+      assert.equal(await buying.textContent(), copy);
+      await search.fill("");
+      const buyHref = await buyLinks.getAttribute("href");
+      await openDetail("a-sale");
+      assert.equal(await drawer.getByRole("link", { name: buy, exact: true }).getAttribute("href"), buyHref);
+      await closeDetail();
+      await openDetail("b-listed");
+      assert.ok((await drawer.innerText()).includes(zh ? "有挂售，但现在不能直接买。" : "Listed, but can't be bought directly right now."));
+      assert.equal(await drawer.getByRole("link", { name: zh ? "去看看" : "View", exact: true }).getAttribute("href"), "/share-market/");
+      await closeDetail();
+      await openDetail("c-private");
+      await drawer.getByText(zh ? "不对外卖，只有主人允许的人能用。" : "Not for sale. Only people its owner allows can use it.").waitFor();
+      await closeDetail();
+      const views = page.getByRole("group", { name: zh ? "视图" : "View", exact: true });
+      await views.getByRole("button", { name: "Client" }).click();
+      assert.equal(await buying.count(), 0);
+      await views.getByRole("button", { name: "Share" }).click();
+      await buying.waitFor();
+      if (size === width) {
+        await switchTo("fresh");
+        const scopes = page.getByRole("group", { name: zh ? "资源范围" : "Resource scope" });
+        await scopes.waitFor();
+        assert.equal(await buying.textContent(), countCopy);
+        assert.equal(await buyLinks.count(), 1);
+        await scopes.getByRole("button", { name: zh ? /我的/ : /Mine/ }).click();
+        await buying.waitFor({ state: "detached" });
+        await scopes.getByRole("button", { name: zh ? /全部/ : /All/ }).click();
+        await buying.waitFor();
+        await switchTo(null);
+        await scopes.waitFor({ state: "detached" });
+      }
+    }
+  }
   assert.deepEqual(errors, []);
   await page.close();
 }

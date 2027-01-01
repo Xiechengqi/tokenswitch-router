@@ -70,6 +70,14 @@ export function providerSelectionFrom(value: unknown): string[] {
   return typeof value === "string" && value && value !== ALL_PROVIDERS ? [value] : [];
 }
 
+export function showShareBuyingHint(shares: ShareView[], authed: boolean) {
+  return !authed || !shares.some(share => share.canManage || canConnectShare(share));
+}
+
+export function canShowShareOffer(share: ShareView) {
+  return !share.canManage && !share.userBlocked && !canConnectShare(share);
+}
+
 /** Use the same viewer-specific offers for the card, drawer and sort. */
 export function boardShareOffers(
   shares: ReadonlyMap<string, ShareView>, guide: MarketGuideResponse["share"] | undefined,
@@ -78,7 +86,7 @@ export function boardShareOffers(
   const offers = new Map<string, GuideShareOffer>();
   for (const item of guide?.items ?? []) {
     const share = shares.get(item.shareId);
-    if (share && !share.canManage && !share.userBlocked && !canConnectShare(share)) {
+    if (share && canShowShareOffer(share)) {
       offers.set(share.shareId, item);
     }
   }

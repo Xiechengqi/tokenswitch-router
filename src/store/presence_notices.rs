@@ -3,6 +3,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod share;
+
 pub(super) fn best_effort<T>(result: Result<T, AppError>) -> Option<T> {
     result
         .map_err(|error| tracing::warn!(%error, "Client presence notification failed"))
@@ -201,7 +203,7 @@ pub(super) fn dispatch(
             }
             _ => false,
         };
-        let events = decide(&s, change, history, now);
+        let events = decide(s.offline_episode, s.last_recovered_at, change, history, now);
         if events.is_empty() || (matches!(change, Change::Long) && !*long_ready) {
             continue;
         }
@@ -267,19 +269,23 @@ struct Event {
     seconds: i64,
 }
 
+pub(super) fn long_offline(since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - since >= Duration::seconds(crate::notification_kinds::CLIENT_LONG_OFFLINE_SECS)
+}
+
 // The only grouping decision. Once reopened, an incident stays open through
 // both kinds of silent updates until a full hour of confirmed recovery.
 fn decide(
-    s: &ClientPresenceScanRow,
+    episode: i64,
+    last_recovered_at: Option<DateTime<Utc>>,
     change: Change,
     prior: History,
     now: DateTime<Utc>,
 ) -> Vec<Event> {
-    let episode = s.offline_episode;
     let mut count = prior.outage_count;
     let mut seconds = prior.offline_secs;
     let mut events = Vec::new();
-    let elapsed = s.last_recovered_at.is_some_and(|at| {
+    let elapsed = last_recovered_at.is_some_and(|at| {
         now - at >= Duration::seconds(crate::notification_kinds::CLIENT_STABLE_SECS)
     });
     if matches!(change, Change::Stable | Change::Down(_)) && elapsed {
@@ -298,7 +304,7 @@ fn decide(
     match change {
         Change::Stable | Change::Interrupted => {}
         Change::Down(reason) => {
-            if prior.notified || s.last_recovered_at.is_none() {
+            if prior.notified || last_recovered_at.is_none() {
                 count = 0;
                 seconds = 0;
             }
@@ -330,10 +336,7 @@ fn decide(
         }
         Change::Long => {
             let since = prior.continuous_since.or(prior.last_heartbeat_at);
-            if count >= 2
-                && !prior.notified
-                && since.is_some_and(|at| now - at >= Duration::minutes(30))
-            {
+            if count >= 2 && !prior.notified && since.is_some_and(|at| long_offline(at, now)) {
                 events.push(Event {
                     phase: "long",
                     reason: "heartbeat_timeout",

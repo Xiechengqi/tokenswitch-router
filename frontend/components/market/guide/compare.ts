@@ -23,15 +23,25 @@ export type GuideShareOffer = {
   trial: boolean;
 };
 
+type GuideApp = "claude" | "codex" | "gemini";
+
 export type MarketGuideResponse = {
-  token: { open: boolean; models: number; lowestPpm: number | null; trial?: { model: string; supplier: string } | null } | null;
+  token: { open: boolean; models: number; lowestPpm: number | null; apps?: GuideApp[]; trial?: { model: string; supplier: string } | null } | null;
   share: {
     open: boolean; offers: number; from30: number | null; steady30?: boolean | null; items?: GuideShareOffer[];
+    apps?: GuideApp[] | null; listed?: string[] | null;
     trial?: { offerId: string; dailyUsd: number; usdMicros: number; count: number } | null;
   } | null;
   client: { available: number; fromCents: number | null; approval: boolean } | null;
   families: MarketGuideFamily[];
 };
+
+export function marketStock(guide?: MarketGuideResponse) {
+  const share = guide?.share;
+  const token = guide?.token;
+  if (!Array.isArray(share?.apps) || !Array.isArray(share.listed) || !Array.isArray(token?.apps)) return;
+  return { share: !!share.apps.length, listed: share.listed, token: !!token.apps.length, trial: !!token.trial };
+}
 
 export type MarketComparison = {
   tokenCents: number;
