@@ -210,7 +210,7 @@ async fn ten_minutes_only_for_unhandled_unread_incidents_and_no_extra_bell_event
             .iter()
             .any(|p| p.event_kind == "owner_alert")
     );
-    crate::user_notifications::assert_owner_bell(&conn, OWNER, 5, 4);
+    crate::user_notifications::assert_owner_bell(&conn, OWNER, 5, 3);
 }
 
 #[tokio::test]

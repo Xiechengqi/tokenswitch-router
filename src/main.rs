@@ -722,8 +722,15 @@ async fn run() -> Result<()> {
             Ok(())
         },
     );
-    // Keep both writers alive through the last HTTP request.
+    // Keep the writers alive through the last HTTP request.
     let writers_stopped = background_shutdown_tx.subscribe();
+    let gateway_writer = background_task_health.spawn_loop(
+        "gateway request writer",
+        state
+            .metrics
+            .clone()
+            .run_gateway_writer(state.store.clone(), writers_stopped.clone()),
+    );
     let session_writer = background_task_health.spawn_loop(
         "gateway session writer",
         state
@@ -1263,6 +1270,7 @@ async fn run() -> Result<()> {
     let service_result = combine_service_results(result, drain.stop_http(http).await);
 
     let mut background_tasks = vec![
+        ("gateway request writer", gateway_writer),
         ("gateway session writer", session_writer),
         ("moderation event writer", moderation_writer),
         ("Router federation", federation_task),

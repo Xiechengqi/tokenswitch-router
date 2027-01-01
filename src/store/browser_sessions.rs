@@ -1,7 +1,7 @@
 //! Host-only browser credentials. Access and refresh tokens are never cookies.
 use super::*;
 
-fn resolve_tx(conn: &Connection, cookie: &str) -> Result<Option<AuthSession>, AppError> {
+pub(crate) fn resolve_tx(conn: &Connection, cookie: &str) -> Result<Option<AuthSession>, AppError> {
     if !cookie.starts_with("browser_") || cookie.len() > 256 {
         return Ok(None);
     }

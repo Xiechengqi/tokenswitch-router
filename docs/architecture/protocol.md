@@ -362,6 +362,7 @@ Router 不接受长效 SSH 凭据。每次建链前 Server 申请一次性 lease
 - v10 的普通用户 `policy.valueQuota={limitUsdMicros:"10000000",tariffPolicyId:"api-equivalent-v1"}` 与 `tokenLimit` 互斥，共用原 `tokenPeriod` 和 anchor。它是模型 API 标价等值使用限额，不是钱包余额或 Provider 账单。缺省仍为不限额；零额度非法。grant 可带 Server-owned `valueMetering={quotaPolicyEpoch,valueMeteredFromMs,effectiveFromMs,pricingRevision}` 和 `pendingValueQuota={policy,effectiveFromMs,retainAccess}`；`valueMetering` 只出现在金额模式或已排期金额策略的授权上，Token 授权不带（见 §13.2）。切换到未完整覆盖的自然窗口时保留原 policy，到边界后持久化启用；新授权等待期间不提供无限制访问。首次累计模式从确认的计量起点开始，之后删加授权、改策略、切换单位均不能重设该起点或清空同窗口消费。v7–v9 不接受这些字段。市场托管授权可携带 `valueQuota`（见 §7.1 美元等值车位），但不得带 `pendingValueQuota`：车位额度按合同计量，Server 在该合同首次下发金额策略时以当时为计量起点立即生效，同一 entitlement 的后续 upsert（试用转正式、欠费暂停后恢复、App 范围升级）沿用该起点，新合同重新开始；金额校准对托管授权仍然禁止。
 - `cacheCreationTtlV1` 是独立的请求日志能力，不能从 reader v10 或 `usdEquivalentQuotaV1` 推断。协商后可同时附 `cacheCreation5mTokens`、`cacheCreation1hTokens`，两者非负且和等于原 `cacheCreationTokens`；两者必须同时缺省或同时出现。历史合并值保持 unknown TTL，不能虚构拆分；原四桶 Token 总数不变。
 - 这两个槽位随协议保留原名。Anthropic 使用 5 分钟和 1 小时，公开 OpenAI 的分档写入依次传递 30 分钟和 12 小时。按分项计价时不得再叠加总量。OpenAI 仅在两个时长可以与权威总量对账时发送分项，时长未知的部分在适用的模型上按两个费率中较高者估算。
+- `shareRequestReportedModelV1` 允许 Client 在签名日志中附可选的 `reportedModel`，位于 `actualModelSource` 之后。只有原始上游回应中的模型名与发出模型不同且无冲突时才发，去除控制字符，最多 128 个字符。未协商时省略，以免旧 Router 重新序列化后验签失败。判定与展示见[付款后服务有变化](../share-market/daily-quota.md#付款后服务有变化--changes-after-purchase)。
 - `shareRequestClientIdentityV1` 是独立的请求日志能力。协商后 Server 可附 `clientFamily`（如 `workbuddy`）和 `clientVersion`（规范化版本号），表示 Server 按请求头识别的 Agent 客户端。这是调用方自报的观测值，只用于展示与排查，不参与计费、容量和路由。Router 入库前校验格式：`clientFamily` 为小写字母开头、最长 32 字符的 `[a-z0-9-]`，`clientVersion` 以数字开头、最长 32 字符、只含 `[0-9A-Za-z.+-]`；不合格的值丢弃，没有 `clientFamily` 时同时丢弃版本。后续修订缺少客户端信息时保留已入库的值。与 Router 自己识别的 `agentKey` 互不覆盖。
 - Agent 客户端兼容性独立于请求日志。Web 启动时读取随前端发布的 `frontend/lib/generated/agent-client-compatibility.json`。Share 按 `bindings[app]` 精确匹配 `appProviders` 中的供应商，使用已校验的 `providerIdentity.familyId` 和接口确定审核范围。旧版缺少身份时，只允许在目录中唯一的 App 与 `providerType` 组合回退。接口支持、请求头和使用成功率都不能直接证明 Agent 兼容。
 - 市场列表的 `appCapabilities[].agentCompatibility` 为可选展示对象，只含当前接口的公开 `familyId` 和明确上报的 `providerType`。空对象表示绑定缺失、冲突或缺少可用身份，不再回退到显示用的 `kind`。旧版完全缺少该字段时，Web 可按唯一类型回退。关停接口不参与支持计数，站点和最低 Client 版本未确认的证据只作条件说明。此对象不进入租用报价、权限、计量或路由。发布时从 Client 工作目录执行 `node scripts/generate-agent-client-compatibility.mjs --export-router <Router工作目录>`，追加 `--check` 校验两端目录。
@@ -1550,17 +1551,24 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 `routeRecentResults` 是当前实例每条规则最近一次观测，最多 4096 条、保留一小时。普通请求仅记录响应头事实，诊断另记录正文读取状态。请求开始序号、账号及配置 revision 的内存代次隔离迟到结果，配置保存清理旧结果。进行中的请求不清空上一条已完成观测；新请求取消也不允许更早请求覆盖它。过期由服务端判断，客户端时钟不参与。继续寻找候选（continuedSearch）与返回备选响应头（usedBackup）均不代表完整调用成功；重启清空，多实例记录不完整。没有记录显示未知，不推断备选已接管。
 
-### 9.5 实时路径（只读）
+### 9.5 网关请求记录（只读）
 
 `GET /v1/me/model-routing/traffic?after=<cursor>&instance=<instanceId>`，Session 鉴权，`Cache-Control: no-store`，实现在 `src/model_route_traffic.rs`。
 
-**记录范围：** 返回当前用户经统一入口发出、且已解析出请求模型的推理请求。每次执行记一条事件。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。站点内容审核或规则解析阶段被拒的请求记为已结束的事件，带 `statusCode` 和 `errorCode`，没有 `routeId`。请求页按错误码区分审核未通过、没有匹配的规则、权限撤销、接口不支持和 Share 不可用。
+**记录范围** 包括本人经统一入口发出、且已解析出请求模型的推理请求和仅计算 Token 数的请求。每次执行记一条事件，同一请求的重试和切换都在这条记录里。不记录直连 Share URL、模型列表、`/test` 诊断，也不记录认证、路径、请求体或缺少模型等更早的拒绝。站点内容审核或规则解析阶段被拒的请求记为已结束的事件，带 `statusCode` 和 `errorCode`，没有 `routeId`。请求页按错误码区分审核未通过、没有匹配的规则、权限撤销、接口不支持和 Share 不可用。
 
-**存储与容量：** 只在进程内存中保存，按结束时间保留 15 分钟，仍在进行中的事件一直保留。每个用户最多 200 条；全局最多 20,000 条，满时淘汰事件最多那个用户的最早事件；最多 4,096 个用户，满时不再记录新用户，也不驱逐已有用户。重启后清空，多实例之间互不可见。
+**实时记录** 在进程内按结束时间保留 15 分钟，进行中的请求可以跨过窗口。每人最多 200 条，满时先移除最早的已结束请求，全部进行中才移除最早的进行中请求。全站最多 20,000 条，满时移除事件最多的用户的最早一条。最多记录 4,096 个用户，满时不再接纳新的实时列表。重启会清空实时记录，各实例互不可见。
+
+**历史记录** 在指标开启时写入独立指标库的 `gateway_requests` 表，实现在 `src/metrics/gateway_requests.rs`。每次拒绝或请求真正结束时入队一次。队列最多 4,096 条，满时丢最旧的。后台每秒取一批，最多 500 条，失败后退避 1 至 60 秒重试。正常停止在原有写入完成后最多再用 1 秒写完队列，强制退出可能丢失未写入的记录。升级前的请求不补录。
+
+每分钟按结束时间清除超过 7 天的记录，再按开始时间保留每人最新的 10,000 条，最后按结束时间保留全站最新的 200,000 条。每批最多删除 1,000 条，每轮最多 20 批，超出部分留到下一轮。管理员清空指标也会清空这张表和待写入的历史记录。
+
+表中保存自增序号 `seq`、用户编号 `user_id`、毫秒时间 `started_ms` 和 `ended_ms`、工具键 `tool`、是否有失败 `trouble`、是否换过 Share `switched`、结果 `outcome` 和事件 JSON `event`。`outcome` 为 0 时不计入成功率，1 为成功，2 为失败。写入时用实例标识和请求序号去重。历史记录不含请求或回答内容、密钥、IP、邮箱、国家、Token 数或费用。
 
 **事件字段：**
 
-- `sequence`：与 `routeRecentResults` 共用同一个请求序号。
+- 实时 `sequence` 与 `routeRecentResults` 共用同一个请求序号。历史 `sequence` 是 `h` 加指标表的自增序号。
+- 历史事件可带 `shareNames`，按 Share 编号映射到写入时取得的子域名或名称。受名称缓存影响，正常情况下新记录最多晚 5 分钟显示改名后的名称。跳过的 `unauthorized`、`missing` 不查名，查不到时省略。查名失败时沿用缓存的旧名称，没有旧名称则省略。页面依次使用当前名单、记录里的名字、编号。
 - 规则：`appType`、`requestedModel`、`routeId`、`revision`、`matchedWildcard`。
 - 仅计算 Token 数的请求返回 `tokenCount: true`。字段缺省时，请求页不显示这条说明。
 - Agent：`agentKey`（识别出的 Agent，仅观察时也填写）、`variant`、`conflict`、`matchedLayer`（`agent` / `default`，未命中规则时为 null）、`inherited`、`ruleset`、`observed`（指纹识别出 Agent 但 Owner 模式不是 `route`，未参与选层）。旧 Router 不返回这些字段，客户端按缺省值（null / false / `none`）解析。
@@ -1589,12 +1597,20 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 
 阶段只前进不回退。`complete` 只说明字节流正常结束，不保证模型输出完整。Router 在发出终帧前记录回答结果。工具收到失败事件后立即断开时，`phase` 可为 `interrupted`，`answerEnd` 仍保留失败原因。为跟踪正文结束，Router 用一个仅透传数据帧的包装体替换最终响应体，状态码、响应头和数据都不变。
 
-**增量读取：** 响应为 `{ instanceId, cursor, reset, windowSeconds, perUserCapacity, events }`。每次写入（创建、收到响应头、正文结束）都会推进全局版本号。
+**实时增量读取** 返回 `{ instanceId, cursor, reset, windowSeconds, perUserCapacity, history, events }`。`history` 为 `on`（已开启）、`failing`（最近一次写入失败，尚未恢复）或 `off`（指标关闭）。旧 Router 缺少这个字段时只显示实时记录。每次写入（创建、收到响应头、正文结束）都会推进全局版本号。
 
 - 返回 `reset: true` 和该用户的全部事件：首次读取、`instance` 与当前进程不一致、`after` 无法解析或大于当前版本（进程已重启），或 `after` 早于该用户的淘汰标记。已结束的事件被容量淘汰时，标记为它最后一次变化的版本：已读到它的客户端可以继续保留这条事实，到本地窗口过期自然移除。未结束的事件被容量淘汰或因超时（3 小时）清理时，之后不会再更新，标记会推进到新版本，所有可能还显示它“进行中”的客户端都会重置。用户的记录整体清空后，这个标记仍然保留。
 - 其余情况只返回版本号大于 `after` 的事件（包括阶段推进），客户端按 `sequence` 合并。
 
 客户端应先用 JSON 结构判断是否为该接口：旧 Router 对未知路径返回前端页面，不是 404。
+
+**历史查询** 使用 `GET /v1/me/model-routing/requests?range=24h&tool=codex&trouble=1&limit=50`。同样要求 Session 并返回 `Cache-Control: no-store`。只按 Session 的用户编号查询，管理员也只能看本人。未登录返回 401，未知或不合法的参数返回 400。
+
+- `range` 必填，`24h` 和 `7d` 按开始时间计算。可选 `tool` 为工具键或 `unknown`，未识别或指纹冲突都归入 `unknown`。可选 `trouble=1` 只看有失败的请求。筛选覆盖整个时段。
+- `limit` 默认 50，允许 1 至 100。按开始时间、序号依次倒序。下一页把上页的 `next` 作为 `before` 传入，格式为 `开始毫秒:序号`，不包含游标所在的记录。
+- 每页返回 `available`、`events`、`next`（没有下一页时为 null）和 `oldestAt`（本人仍保留的最早开始时间，UTC，无记录为 null）。事件字段与实时记录一致，只有已结束的请求。
+- 首页另有 `summary` 和 `tools`。`summary` 按筛选结果给出 `total`、计入成功率的 `ended`、成功的 `succeeded` 和转发超过一次的 `switched`。跳过的 Share 不算转发。`tools` 按工具键给出所选时段内的条数，不受工具或失败筛选影响。
+- 读取超出 2 秒会中断。读取失败或指标关闭返回 HTTP 200 和 `available: false`。历史页读取失败时显示实时列表和重试按钮。能读取但 `history` 为 `failing` 时保留已有记录并提示写入延迟。两个历史时段都只手动刷新，工具清单和规则编辑器继续使用 15 分钟的实时记录。
 
 ### 9.6 Agent 识别模式与识别审计（Owner）
 

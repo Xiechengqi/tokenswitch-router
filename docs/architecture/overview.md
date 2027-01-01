@@ -389,7 +389,20 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 - **我提供的**走 `GET /v1/me/usage/provider`。按 `shares.owner_email` 找安装实例和 Share。按请求 ID 和 Share 匹配 Gateway 观测，观测没用量时用日志补齐，其他日志各计一次。调用方的 `kind` 可为 `tokenMarket` 或 `owner`。Gateway 没有用户邮箱，不虚构调用方。
 - **估值**沿用[订阅用量](../share/subscription-usage.md#用量怎么算)的小时价格，按请求实际模型、供应商、档位和单次上下文折算。金额用微美元字符串。总额和趋势分别列输入、输出、缓存读和缓存写。部分缺价时 `usdMicros` 为下限，`unpriced` 为真，`unpricedModels` 列出缺价模型。全无价格时金额为 null，仍显示 Token。估值仅供参考，账单以平台余额记录为准。
 - **次数**中，`requests` 只数有用量的请求。`emptyRequests` 只数没有用量且 HTTP 状态码至少为 400 的请求。成功但没报用量的请求不算失败。
-- **查询**用时间和行号翻页，每页最多 512 行。页间释放主库锁，锁外定价和汇总。每个视角按邮箱、周期缓存 60 秒，最多 64 项，同一键只算一次。
+- **查询**用时间和行号翻页，每页最多 512 行。消费总览用单独的只读连接，在一个读事务里按安装取价目、按 Share 取绑定，同时汇总对话和等待。打开失败只影响用量页。供应和公开卡片仍在页间释放主库锁。
+
+#### 我使用的 · 对话和等待
+
+消费总览、对话列表和明细只认登录邮箱，响应标记为 `private, no-store`。周期 `period` 支持 `24h`、`7d` 和 `30d`，默认 `7d`。供应视角、公开卡片和全站统计都没有对话、缓存没命中和等待数据。
+
+- `GET /v1/me/usage/conversations?period=7d` 和总览共用一份 60 秒缓存。同一邮箱、同一周期只算一次。按金额、最近请求时间、总等待各取前 100，去重后放进 `items`。`total` 包括未列出的对话。`rest` 汇总其余对话数、请求数、Token 和估值。把列表、`rest` 和 `tokenMarket` 相加，就得到总览的请求数、Token 和估值。Token 市场的对话在市场用量页看。
+- `GET /v1/me/usage/conversation?period=7d&id=...` 按邮箱和首末请求的开始秒走同一索引，再按编号过滤。明细也缓存 60 秒。`summary` 覆盖整个所选周期，`items` 是三种排序各前 100 条请求的并集。页面一次只看一种排序。失败请求也列出，`total` 含零用量失败，可能多于 `summary.requests`。别人的编号和周期内不存在的编号都返回 404。
+- 去掉编号两端的空白后，按 `session_id` 分组。普通编号用 `s:` 加原编号。疑似密钥、自由文本等异常值只用摘要分组，不展示原文。缺编号的合成一行「未归入对话」，标识为 `none`。不保存对话标题或内容。工具沿用日志里的 `agent_key`，缺失时只用匹配已知工具的 `client_family`，冲突或不确定时留空。
+- 上文等于输入、缓存读和缓存写之和。平均只算有用量的请求。同一对话、同一实际模型，比较相邻两次有用量的请求。上次上文至少 5 万，这次至少保留 80%，缓存读却不到上次上文的一半，且上次已在这次开始前结束，才估算没命中。按 `started_at_ms` 加 `latency_ms` 判断结束，缺开始毫秒时按 `created_at` 秒的先后判断。
+- 取两次上文的较小值，减去本次缓存读。把这部分先从本次缓存写、再从输入移到缓存读，按相同价格、服务档和长上文档重算。原价减去重算价，最低为零。没价格只计次数。没有对话编号不判。这个周期内，本人同一 Share 和实际模型从没报过缓存读时，排除这一组，全无依据时不返回 `cacheMiss`。页面只在有没命中时显示估算。
+- `wait` 只累计有用量的 Share 请求。总等待取 `latency_ms`，首字取 `first_token_ms`，最多算到总等待，剩下算输出。缺首字时间时整段记作「没记录」。用时 30 秒以上的请求计入慢请求统计，详情也按这个门槛显示耗时原因。首字至少占一半算等首字久，否则算输出长，缺记录的单列。等待按请求相加，含并行重叠的时间，不含用户本地网络用时。
+
+#### 公开用量
 
 个人卡片的公开开关由 `GET/PATCH /v1/me/usage-card` 管理，默认开启。`GET /v1/public/embed/usage/:user_id` 每次先检查开关，使用稳定的用户 UUID，显示账号邮箱。全站 `GET /v1/public/embed/global.svg` 和 `GET /v1/public/usage/global` 共用 `usage_global`，按日志统计，已有市场尝试，不再加订单。公开接口默认 `24h`，SVG 默认浅色。公开数据使用独立结构，模型和时间桶只含原有 Token 统计，不含金额、实付、来源、请求数或缺价明细。没有个人 JSON 出口。
 
@@ -679,7 +692,7 @@ Next.js 静态导出(`output: "export"`),`build.rs` 遍历 `frontend/out/` 生�
 - **Settings 控制面**(`/settings/`):受管环境变量按 9 个分类组织，分类下的标签页、字段分组和非 `.env` 面板由后端 `SETTINGS_SECTIONS` 声明，每个字段分组恰好属于一个标签页，字段分类由此推导。后端 schema 是字段类型、约束、依赖、风险、重启边界和展示层级（essential/advanced/bootstrap/managed）的唯一来源，前端 i18n catalog 只覆盖文案。bootstrap 字段（监听地址、文件路径）只读，validate/PATCH 拒绝修改。快照附带 `unrecognizedKeys`：`.env` 中既非 Settings 字段、也不在 `UNLISTED_ENV_KEYS` 的 `TOKENSWITCH_ROUTER_*` 键；`audit-settings-contract.mjs` 保证代码读取的每个键都已登记，避免清理误删仍在使用的配置。`GET /v1/admin/settings` 在一个快照中返回 schema、持久化值、进程有效值、来源和 SHA-256 revision；validate/PATCH 都要求 `expectedRevision`。进程启动前已有的环境变量被标记为只读 override，Secret 只暴露 `hasValue`。静态字段以启动快照计算 durable pending-restart，动态字段保存后直接更新 `DynamicSettings`；快照从当前 `DynamicSettings` 反向生成热更新字段的运行值，因此手工修改 `.env` 也不会被误报为已经生效。Client 分发设置额外通过 `POST /v1/admin/client-server-release/validate` 检查 GitHub Release 的 tag、目标 Commit 和 AMD64/ARM64 binary/checksum；相同 selector single-flight，并使用短期正/负缓存，404 与限流/超时不会混淆
 - **持久化边界**:`PATCH /v1/admin/settings` 先在锁外完成 schema 与必要的外部 Release 验证，再获取 `DynamicSettings` 写锁并重新确认 revision，随后完成 `.env.new` 写入与 fsync、旧文件备份、原子 rename、目录 fsync，再发布动态快照。通知 lifecycle 同步失败会回写旧 `.env`。地图和公告使用独立 revision，前端在 409 时加载最新版本并保留用户草稿供复核
 - **Operations 控制面**(`/operations/`):版本/服务操作、Router 日志、统一通知中心和 admin audit 从 Settings 中独立出来。通知中心按时间合并 metrics SQLite 的运维告警投递与业务 SQLite 的用户通知投递，支持来源、渠道、状态和文本筛选，并保持目标脱敏
-- **网关**(`/gateway/`，顶部导航「网关」，仅登录可见；Share 卡片「添加路由」跳到 `/gateway/?action=add-route&shareId=`，旧的 `/?tab=mine&action=add-route` 链接由首页转发):独立页面，展示区域统一入口、账户安全链接和 revision 化模型映射。默认出口与指定模型都用「可选 Share／路由队列」双栏维护首选 + 最多 5 个备选：每行自带指向另一栏的箭头，单击即移动，队列内可拖拽或上下移排序；Share 行只显示名称、在线状态和“供应商 · 模型”，额度与账号明细在 tooltip 中，健康色只取当前协议和执行指纹匹配的共享健康证据。每个协议标签下有只读的「实时路径」，按真实执行记录列出本人最近 15 分钟经统一入口的请求：命中的规则、依次尝试的 Share 及各自结果、最终状态和是否仍在流式输出；路由队列的每行也显示该 Share 在这条规则下的转发次数、非 2xx 次数和前序失败后转入次数（数据来自进程内有界记录，见 `docs/architecture/protocol.md` 9.5）。草稿显式保存，后台元数据刷新不覆盖草稿，版本冲突与账号切换独立隔离。失败切换最多 4 次实际转发，跳过离线/熔断目标不占次数；Clients「我的」中的 Share 卡片只读展示首选及备选映射摘要。草稿只存在于网关页：站内链接或头像菜单离开前会确认，关闭标签页由 beforeunload 提示。
+- **网关**(`/gateway/`，顶部导航「网关」，仅登录可见；Share 卡片「添加路由」跳到 `/gateway/?action=add-route&shareId=`，旧的 `/?tab=mine&action=add-route` 链接由首页转发):独立页面，展示区域统一入口、账户安全链接和 revision 化模型映射。默认出口与指定模型都用「可选 Share／路由队列」双栏维护首选 + 最多 5 个备选：每行自带指向另一栏的箭头，单击即移动，队列内可拖拽或上下移排序；Share 行只显示名称、在线状态和“供应商 · 模型”，额度与账号明细在 tooltip 中，健康色只取当前协议和执行指纹匹配的共享健康证据。「请求」默认实时列出本人最近 15 分钟经统一入口的请求，显示命中的规则、依次尝试的 Share 及各自结果、最终状态和流式进度。指标开启时还可按工具和失败情况查看最近 24 小时或 7 天已结束的请求，每人最多 10,000 条。工具清单和路由队列的转发、失败与切换统计仍只使用 15 分钟的实时记录（见 `docs/architecture/protocol.md` 9.5）。草稿显式保存，后台元数据刷新不覆盖草稿，版本冲突与账号切换独立隔离。失败切换最多 4 次实际转发，跳过离线/熔断目标不占次数；Clients「我的」中的 Share 卡片只读展示首选及备选映射摘要。草稿只存在于网关页：站内链接或头像菜单离开前会确认，关闭标签页由 beforeunload 提示。
 - **配置契约审计**:`cargo test admin::settings` 覆盖后端 schema、来源、关系和文件权限；`npm run audit:settings-i18n` 保证所有字段与分组都有中英文文案；`npm run audit:settings-contract` 保证 Rust schema、默认 `.env` 和前端字段 catalog 精确一致，且旧 Settings API 不会回流
 - **账户 → 通知设置**(`/account/notifications`)：邮件、Telegram、Bark 三选一，邮件始终可选；第三方渠道未绑定或 Provider 未就绪时不可选，已选渠道临时不可用时明确显示 Email 回落。Telegram 绑定按钮在 `await` 前先 `window.open("about:blank")` 保留用户手势，失败则回落为可复制深链与 `/start <token>`；页面以 3 秒间隔轮询 `GET /v1/me/notifications`，并以 `verifiedAt` 变化识别重新绑定，5 分钟后停止。Bark 表单使用密码输入接收完整 Push URL，验证成功后只显示 Server 与设备掩码，解绑与重新绑定均受后端 revision fence 保护
 - 设计 token 以 `--router-*` CSS 自定义属性承载(`frontend/app/globals.css`);当前 UI 只有浅色主题,没有可切换的暗色模式

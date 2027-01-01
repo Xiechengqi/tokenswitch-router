@@ -465,6 +465,7 @@ impl MetricsStore {
                 "llm_request_metrics",
                 "metric_events",
                 "token_route_decisions",
+                "gateway_requests",
             ] {
                 let deleted = conn
                     .execute(&format!("DELETE FROM {table}"), [])
@@ -529,6 +530,8 @@ pub fn default_step_label(range_secs: i64) -> String {
 }
 
 fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(super::gateway_requests::SCHEMA)
+        .map_err(metrics_error)?;
     conn.execute_batch(super::market_routes::SCHEMA)
         .map_err(metrics_error)?;
     super::market_routes::upgrade(conn).map_err(metrics_error)?;

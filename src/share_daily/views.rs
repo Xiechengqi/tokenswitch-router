@@ -40,6 +40,19 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
         .filter(|_| cap.model_mode == "fixed")
 }
 
+pub(super) fn offer_models(
+    capability: Option<&crate::share_market::ShareMarketAppCapability>,
+) -> (Vec<String>, Option<String>) {
+    let mut models: Vec<String> = capability
+        .iter()
+        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
+        .cloned()
+        .collect();
+    models.dedup();
+    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    (models, fixed_model)
+}
+
 fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
     shown_from(c, share, daily::share_tx(c, share)?.as_ref(), ts)
 }
@@ -62,13 +75,7 @@ fn shown_from(
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
         (json!(share.identity()), share.capability.as_ref())
     });
-    let mut models: Vec<String> = capability
-        .iter()
-        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
-        .cloned()
-        .collect();
-    models.dedup();
-    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    let (models, fixed_model) = offer_models(capability);
     Ok(Shown {
         limits,
         search,
@@ -111,15 +118,16 @@ pub(super) fn refusal(
 
 /// Whether this buyer can start a subscription of this size right now.
 pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
-    let subscribed = exists(
-        c,
+    let subscribed = c.batch_scalar::<bool>(
+        By::Offer,
         "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o USING(share_id)
          WHERE o.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.status!='ended')",
         params![id, buyer],
     )?;
     let (o, policy) = (offer(c, id)?, policy(c)?);
-    let left = o.total - sold(c, &o.share)?;
-    let full = buyers(c, &o.share)? >= policy.max_buyers;
+    let parts = sold_parts(c, &o.share)?;
+    let left = o.total - parts.iter().sum::<i64>();
+    let full = parts.len() as i64 >= policy.max_buyers;
     Ok(!subscribed
         && policy.sales_enabled
         && o.status == "active"
@@ -493,6 +501,9 @@ pub(super) fn catalog_with_models(
             "own": own,
             "subscriptionId": subscription,
         });
+        if !answered::changes(c, &o.share, ts)?.is_empty() {
+            item["answered"] = json!(true);
+        }
         if shown.limits.credits_used_up && blocked.as_deref() == Some("quota_blocked") {
             item["creditsUsedUp"] = json!(true);
         }

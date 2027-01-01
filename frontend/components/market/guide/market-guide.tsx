@@ -5,13 +5,12 @@ import Link from "next/link";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Button } from "@heroui/react";
 import { ArrowRight, ChevronDown, Minus, Plus } from "lucide-react";
-import { useAuth } from "@/components/auth/auth-provider";
-import { choice, chosen, other, Tag, useDaily } from "@/components/market/daily/common";
+import { guideCollapsed } from "@/components/dashboard/home-mine-preview";
+import { choice, chosen, other, Tag } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
 import { tokenStat, useMarketGuide } from "./use-market-guide";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
-import { useLoginContextKey } from "@/lib/use-login-context";
 import { cn } from "@/lib/utils";
 import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily, type MarketGuideResponse } from "./compare";
 
@@ -30,9 +29,9 @@ const useIsomorphicLayoutEffect = typeof window === "undefined" ? React.useEffec
 
 function readCollapsed() {
   try {
-    return window.localStorage.getItem(STORAGE_KEY) === "1";
+    return window.localStorage.getItem(STORAGE_KEY);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -117,12 +116,9 @@ function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: n
   );
 }
 
-/** An owner with unused accounts sees how much; everyone else the general line.
- * `ready` is false until it is known that the guide is not collapsed. */
-function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell: string }[]; ready: boolean }) {
+function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell: string }[]; spare?: SpareSum }) {
   const w = useWords();
-  const { session } = useAuth();
-  const idle = idleAccounts(useDaily<SpareSum>(ready && session?.authenticated ? "me/spare" : null, 0, 300_000).data, w);
+  const idle = idleAccounts(spare, w);
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
       <span className="min-w-0 tabular-nums">{idle?.text ?? w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
@@ -136,12 +132,11 @@ function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarketGuide>) {
+export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType<typeof useMarketGuide> & { hasMine: boolean; spare?: SpareSum }) {
   const { t } = useLocaleText();
   const w = useWords();
-  const actor = useLoginContextKey();
-  const [collapsed, setCollapsed] = React.useState(false);
-  const [hydrated, setHydrated] = React.useState(false);
+  const [saved, setSaved] = React.useState<string | null>();
+  const collapsed = saved !== undefined && guideCollapsed(saved, hasMine);
   const [daily, setDaily] = React.useState<GuideDailyAmount>(30);
   const [days, setDays] = React.useState(22);
   const [picked, setPicked] = React.useState("");
@@ -150,18 +145,17 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
   const focusPending = React.useRef(false);
 
   useIsomorphicLayoutEffect(() => {
-    setCollapsed(readCollapsed());
-    setHydrated(true);
+    setSaved(readCollapsed());
   }, []);
   React.useEffect(() => {
-    if (!hydrated || !focusPending.current) return;
+    if (!focusPending.current) return;
     focusPending.current = false;
     (collapsed ? showRef : hideRef).current?.focus();
-  }, [collapsed, hydrated]);
+  }, [collapsed]);
 
   const toggle = (next: boolean) => {
     focusPending.current = true;
-    setCollapsed(next);
+    setSaved(next ? "1" : "0");
     writeCollapsed(next);
   };
 
@@ -291,7 +285,7 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
           ))}
         </div>
 
-        <SellLinks key={actor} cards={cards} ready={hydrated} />
+        <SellLinks cards={cards} spare={hasMine ? undefined : spare} />
 
         {compareOpen && selected && comparison ? (
           <section aria-label={compareTitle} className="grid min-w-0 gap-3 rounded-xl border border-border bg-white p-4 shadow-sm">

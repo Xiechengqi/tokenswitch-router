@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) mod answered;
 pub(crate) mod breakdown;
 pub(crate) mod claims;
 use crate::market_claims::{self, Market::Share};

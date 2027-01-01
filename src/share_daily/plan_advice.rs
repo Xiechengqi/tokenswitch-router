@@ -190,6 +190,26 @@ pub(crate) fn review(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<V
     Ok(best(uses, days, &candidates(c, buyer, ts)?))
 }
 
+/// Register all referenced offers before the first buyability check. The
+/// page connection loads one batch for the offer IDs, then one per dependency.
+pub(crate) fn prepare_rechecks<'a>(
+    c: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<BTreeSet<String>> {
+    let ids = ids.collect::<BTreeSet<_>>();
+    c.page_keys(By::Offer, ids.iter().copied());
+    let mut offers = Vec::new();
+    for id in ids {
+        match offer(c, id) {
+            Ok(o) => offers.push(o),
+            Err(AppError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    views::prepare_offers(c, &offers);
+    Ok(offers.into_iter().map(|o| o.id).collect())
+}
+
 /// A notice may be read much later: drop advice the buyer can no longer take.
 pub(crate) fn recheck(c: &Connection, buyer: &str, payload: &mut Value, ts: i64) -> Result<()> {
     let Some(id) = payload["planAdvice"]["offerId"].as_str() else {

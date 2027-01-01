@@ -339,7 +339,7 @@ async fn share_impact_is_counted_once_and_shared_even_when_the_client_is_offline
     let c = f.store.conn.lock().await;
     let summary:String=c.query_row("SELECT json_extract(payload_json,'$.summaryZh') FROM user_notification_events WHERE scope='owner'",[],|row|row.get(0)).unwrap();
     assert_eq!(summary, zh);
-    crate::user_notifications::assert_owner_bell(&c, "owner@example.com", 3, 3);
+    crate::user_notifications::assert_owner_bell(&c, "owner@example.com", 3, 2);
     drop(c);
     assert_eq!(
         f.store.process_client_chat_system_outbox(10).await.unwrap(),

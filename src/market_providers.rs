@@ -19,6 +19,7 @@ use crate::share_daily::supply::{self, DailySupply};
 use crate::token_market::listing_notices::ReadyShares;
 
 const PUBLIC_CACHE_CONTROL: &str = "public, max-age=60, stale-while-revalidate=300";
+const OFFERS_CACHE_CONTROL: &str = "public, max-age=5";
 const GENERATION_STALE_AFTER_SECS: i64 =
     2 * crate::market_provider_rank::REFRESH_INTERVAL_SECS as i64;
 
@@ -210,6 +211,7 @@ struct InternalProviderView {
 pub fn router() -> Router<ServerState> {
     Router::new()
         .route("/v1/market-providers", get(list_market_providers))
+        .route("/v1/market-providers/offers", get(market_provider_offers))
         .route("/v1/market-providers/:id", get(get_market_provider))
         .route("/v1/account/market-provider", get(get_my_market_provider))
         .route(
@@ -596,6 +598,56 @@ async fn list_market_providers(
             providers: &providers,
         },
     )
+}
+
+async fn market_provider_offers(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let store = &state.store;
+    let slot = {
+        let mut cache = store.market_provider_offers.lock().await;
+        if let Some((at, _)) = cache.get()
+            && at.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            *cache = Default::default();
+        }
+        cache.clone()
+    };
+    let (_, value) = slot
+        .get_or_try_init(|| async {
+            let market = store.market_email.clone();
+            let value = store
+                .read(move |c| {
+                    let now = Utc::now();
+                    let generation = latest_generation_view(c, now)?;
+                    let ts = now.timestamp_millis();
+                    let offers = supply::for_providers(c, &generation.id, ts)?;
+                    // Classify the public model IDs once using the market guide's rules.
+                    // In particular, a relay's declared provider says nothing about its models.
+                    let families: std::collections::BTreeMap<_, _> = offers
+                        .values()
+                        .flatten()
+                        .flat_map(|item| &item.models)
+                        .filter_map(|id| {
+                            crate::market_guide::model_family(&id.to_ascii_lowercase())
+                                .map(|family| (id, family))
+                        })
+                        .collect();
+                    let mut view = json!({"offers": offers, "modelFamilies": families});
+                    crate::share_daily::source::attach(c, &market, &mut view, ts)?;
+                    Ok(view)
+                })
+                .await?;
+            Ok::<_, AppError>((std::time::Instant::now(), value))
+        })
+        .await?;
+    let mut response = public_json(&headers, value)?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(OFFERS_CACHE_CONTROL),
+    );
+    Ok(response)
 }
 
 fn share_supply(

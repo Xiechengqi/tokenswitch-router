@@ -822,6 +822,17 @@ pub(crate) fn notice_balance_current_tx(
         && (expected != BalanceLevel::Out || !trial::running(c, buyer, now_ms)?))
 }
 
+/// The bell compares UTC period boundaries without loading spend for each key.
+pub(crate) fn notice_period_start(period: &str, now_ms: i64) -> Option<i64> {
+    let period = match period {
+        "day" => keys::Period::Day,
+        "month" => keys::Period::Month,
+        "total" => keys::Period::Total,
+        _ => return None,
+    };
+    Some(period.window(now_ms).0)
+}
+
 pub(crate) fn notice_key_current_tx(
     c: &Connection,
     item_kind: &str,

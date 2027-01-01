@@ -3,13 +3,14 @@ import { UsageLine } from "../usage-comparison";
 
 import * as React from "react";
 import { Button } from "@heroui/react";
+import { InfoHint } from "@/components/common/info-hint";
 import { cn, compactTokens } from "@/lib/utils";
 import { toolNames } from "../token/setup";
 import { modelName } from "../token/model-groups";
 import { choice, chosen, other, sub, useClock, useDaily, useWords } from "./common";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { money, type Subscription } from "./model";
-import { askedFor, dollars, largestRequest, modelRows, switchedText, usageNotes, type DayUsage } from "./usage";
+import { askedFor, dollars, largestRequest, modelRows, reportedText, switchedText, usageNotes, type DayUsage } from "./usage";
 
 /** Mounted only while open. Each subscription refresh also refreshes the selected day. */
 export function Usage({ subscription, day }: { subscription: Subscription; day: number }) {
@@ -74,6 +75,7 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
           <ul key={day + sort} tabIndex={0} aria-label={w("请求记录", "Requests")} className="max-h-72 min-w-0 divide-y divide-slate-200 overflow-y-auto rounded-md border border-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             {detail.requests[sort].map((r, i) => {
               const ok = r.status >= 200 && r.status < 300;
+              const reported = reportedText(r, w);
               return (
                 <li key={i} className="grid min-w-0 gap-0.5 px-2.5 py-2">
                   <div className="flex items-baseline gap-2 text-slate-900">
@@ -91,6 +93,9 @@ export function Usage({ subscription, day }: { subscription: Subscription; day: 
                       {ok ? w("成功", "OK") : w("失败", "Failed")} {r.status}
                     </span>
                   </div>
+                  {reported && <p className="min-w-0 text-xs leading-5 text-amber-800 [overflow-wrap:anywhere]">
+                    {reported} <InfoHint>{t("shareMarket.change.reportNote")}</InfoHint>
+                  </p>}
                   <UsageLine estimate={r.routerEstimate} input={r.input + r.cached} output={r.output} />
                 </li>
               );

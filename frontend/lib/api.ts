@@ -40,6 +40,7 @@ import type {
   ShareKey,
   ShareKeyRules,
   UserModelRoutingResponse,
+  GatewayRequestPage,
   UserModelRoutingTestRequest,
   UserModelRoutingTestResponse,
   ReplaceUserModelRoutingRequest,
@@ -50,6 +51,8 @@ import type {
   TelegramBindLink,
   AccountUsagePeriod,
   AccountUsageResponse,
+  UsageConversationList,
+  UsageConversationDetail,
   ProviderUsageResponse,
   UsageCardSettingsResponse,
   UpdateUsageCardSettingsRequest,
@@ -100,6 +103,7 @@ import type {
   ClientTunnelSubdomainAvailability,
   ProviderContact,
   MarketProviderList,
+  MarketProviderOffers,
   MarketProviderDetail,
   MyMarketProvider,
   ShareMarketCatalog,
@@ -743,6 +747,15 @@ export async function getUserModelRoutingTraffic(cursor: { after?: string; insta
   );
 }
 
+export async function getGatewayRequestHistory(search: URLSearchParams, signal: AbortSignal) {
+  const started = readAuthState();
+  const result = await parseJson<GatewayRequestPage>(
+    await authFetch(`/v1/me/model-routing/requests?${search}`, { cache: "no-store", signal }, started),
+  );
+  assertCurrentLoginContext(started, signal);
+  return result;
+}
+
 /** `agentLayers` replaces every Agent layer, so the caller includes it only
  * when the Router's GET returned `agentLayers`; without it, only the default
  * layer is replaced and the request body is byte-identical to the legacy one. */
@@ -857,6 +870,20 @@ export async function getMyUsageConsumer(period: AccountUsagePeriod | string) {
   const params = new URLSearchParams({ period });
   return parseJson<AccountUsageResponse>(
     await authFetch(`/v1/me/usage/consumer?${params}`, { cache: "no-store" }),
+  );
+}
+
+export async function getMyUsageConversations(period: AccountUsagePeriod) {
+  const params = new URLSearchParams({ period });
+  return parseJson<UsageConversationList>(
+    await authFetch(`/v1/me/usage/conversations?${params}`, { cache: "no-store" }),
+  );
+}
+
+export async function getMyUsageConversation(period: AccountUsagePeriod, id: string) {
+  const params = new URLSearchParams({ period, id });
+  return parseJson<UsageConversationDetail>(
+    await authFetch(`/v1/me/usage/conversation?${params}`, { cache: "no-store" }),
   );
 }
 
@@ -1924,6 +1951,12 @@ export async function cancelMarketAccessRequest(id: string, expectedRevision: nu
 export async function getMarketProviders(signal?: AbortSignal) {
   return parseJson<MarketProviderList>(
     await fetch("/v1/market-providers", { cache: "no-cache", signal }),
+  );
+}
+
+export async function getMarketProviderOffers(signal?: AbortSignal) {
+  return parseJson<MarketProviderOffers>(
+    await fetch("/v1/market-providers/offers", { cache: "no-cache", signal }),
   );
 }
 

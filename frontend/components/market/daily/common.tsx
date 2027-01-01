@@ -39,13 +39,17 @@ export async function daily<T>(path: string, method = "GET", data?: unknown, sig
   );
 }
 
-/** Keeps the last answer while a newer one is on its way, and after a failed
- * refresh. Access that was taken away clears it. */
-export function useDaily<T>(path: string | null, version: number | object = 0, pollMs = 0) {
+/** Access errors normally clear the last answer. Account-keyed summaries
+ * can keep it until the login context changes. */
+export function useDaily<T>(
+  path: string | ((signal: AbortSignal) => Promise<T>) | null,
+  version: number | object = 0, polling: number | { pollMs: number; keepLastOnError: boolean } = 0,
+) {
+  const { pollMs, keepLastOnError } = typeof polling === "number" ? { pollMs: polling, keepLastOnError: false } : polling;
   const w = useWords();
   const words = React.useRef(w);
   words.current = w;
-  const [record, set] = React.useState<{ path: string; data?: T; error?: string; loading: boolean }>();
+  const [record, set] = React.useState<{ path: typeof path; data?: T; error?: string; loading: boolean }>();
   React.useEffect(() => {
     if (!path) return;
     const controller = new AbortController();
@@ -55,14 +59,14 @@ export function useDaily<T>(path: string | null, version: number | object = 0, p
       running = true;
       set((old) => ({ path, data: old?.path === path ? old.data : undefined, loading: true }));
       try {
-        const data = await daily<T>(path, "GET", undefined, controller.signal);
+        const data = await (typeof path === "string" ? daily<T>(path, "GET", undefined, controller.signal) : path(controller.signal));
         if (!controller.signal.aborted) set({ path, data, loading: false });
       } catch (reason) {
         const denied = reason instanceof ApiError && [401, 403, 404].includes(reason.status);
         if (!controller.signal.aborted)
           set((old) => ({
             path,
-            data: !denied && old?.path === path ? old.data : undefined,
+            data: (keepLastOnError || !denied) && old?.path === path ? old.data : undefined,
             error: explain(reason, words.current),
             loading: false,
           }));
@@ -81,7 +85,7 @@ export function useDaily<T>(path: string | null, version: number | object = 0, p
       document.removeEventListener("visibilitychange", refresh);
       controller.abort();
     };
-  }, [path, version, pollMs]);
+  }, [path, version, pollMs, keepLastOnError]);
   return record?.path === path ? record : { data: undefined, error: undefined, loading: !!path };
 }
 
@@ -174,16 +178,37 @@ export function Discount({ rate, burn }: { rate: number; burn?: Burn }) {
   );
 }
 
-export function Who({ offered, tag, compact, children }: { offered: Offered; compact?: boolean; tag?: React.ReactNode; children?: React.ReactNode }) {
+export function QuotaBar({ spent, quota, continuing, thin }: { spent: number; quota: number; continuing?: boolean; thin?: boolean }) {
   const w = useWords();
+  const part = quota ? Math.min(100, (spent / quota) * 100) : 0;
+  return (
+    <div role="progressbar" aria-label={w("已用", "Used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part)} className={cn("overflow-hidden rounded-full bg-slate-200", thin ? "h-1" : "h-2.5")}>
+      <span className={cn("block h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none", continuing ? "bg-sky-600" : part >= 100 ? "bg-rose-500" : part >= 80 ? "bg-amber-500" : "bg-accent")} style={{ width: `${part}%` }} />
+    </div>
+  );
+}
+
+export function Who({ offered, tag, compact, inline, children }: { offered: Offered; compact?: boolean; inline?: boolean; tag?: React.ReactNode; children?: React.ReactNode }) {
+  const w = useWords();
+  const logo = <ShareProviderLogo provider={{ providerIdentity: offered.providerIdentity ?? undefined, providerName: offered.providerType }} size={20} />;
+  const plan = planName(offered, w);
+  if (inline) return (
+    <span className="flex min-w-0 items-center gap-1.5 text-sm" title={[plan, offered.shareName].filter(Boolean).join(" · ")}>
+      <span aria-hidden className="flex shrink-0">{logo}</span>
+      <span className="grid min-w-0">
+        <strong className="truncate font-semibold text-slate-900">{plan}</strong>
+        {offered.shareName && <span className="truncate text-xs text-slate-600">{offered.shareName}</span>}
+      </span>
+    </span>
+  );
   return (
     <div className={cn("flex min-w-0 items-center gap-3", compact && "gap-2")}>
       <span aria-hidden className={cn("grid size-9 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white", compact && "max-md:size-7")}>
-        <ShareProviderLogo provider={{ providerIdentity: offered.providerIdentity ?? undefined, providerName: offered.providerType }} size={20} />
+        {logo}
       </span>
       <div className="min-w-0">
         <p className="flex min-w-0 flex-wrap items-center gap-x-2">
-          <strong className={cn("min-w-0 break-words text-sm font-semibold text-slate-900", compact && "wrap-anywhere max-md:text-xs")}>{planName(offered, w)}</strong>
+          <strong className={cn("min-w-0 break-words text-sm font-semibold text-slate-900", compact && "wrap-anywhere max-md:text-xs")}>{plan}</strong>
           {!compact && <VerificationBadge value={offered.source?.verification} />}
           {tag}
         </p>

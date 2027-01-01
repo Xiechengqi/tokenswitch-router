@@ -337,6 +337,15 @@ async fn direct_share_query_plans_through_signed_accounting() {
         .await
         .unwrap();
     let mut c = store.conn.lock().await;
+    assert!(
+        !c.query_log
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sql| sql.contains("share_daily_answers"))
+    );
     c.assert_request_plans(&[
         "user_api_tokens",
         "share_bindings",

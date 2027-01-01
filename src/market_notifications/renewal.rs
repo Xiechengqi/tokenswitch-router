@@ -41,6 +41,7 @@ fn suggestion(fit: &Value, weekly: bool) -> Option<(String, String)> {
 pub(super) fn changed(p: &Value) -> LocalizedCopy {
     let seller = p["role"] == "provider";
     let share = daily_share(p);
+    let mut answered = false;
     let mut zh = String::new();
     let mut en = String::new();
     for d in p["changes"].as_array().into_iter().flatten() {
@@ -67,6 +68,25 @@ pub(super) fn changed(p: &Value) -> LocalizedCopy {
                 format!("模型从 {a} 换成了 {b}。"),
                 format!("The model changed from {a} to {b}."),
             ),
+            Some("answered") => {
+                answered = true;
+                let n = d["count"].as_i64().unwrap_or_default();
+                if seller {
+                    (
+                        format!("上游报告实际回答的是 {b}，你卖的是 {a}，近 7 天 {n} 次。"),
+                        format!(
+                            "The upstream reported {b} for {n} requests in the last 7 days. You listed {a}."
+                        ),
+                    )
+                } else {
+                    (
+                        format!("上游报告：近 7 天有 {n} 次请求由 {b} 回答，不是你买的 {a}。"),
+                        format!(
+                            "The upstream says {b} answered {n} of your requests in the last 7 days. You bought {a}."
+                        ),
+                    )
+                }
+            }
             Some("removed") => (
                 format!("本期用过的 {a} 已不能选用。"),
                 format!("Previously used models are now blocked ({a})."),
@@ -77,9 +97,16 @@ pub(super) fn changed(p: &Value) -> LocalizedCopy {
         en += &english;
         en.push(' ');
     }
+    if answered {
+        zh += "没有这条提示不代表本站验证过模型。";
+        en += "Absence of a notice does not mean the site verified the model. ";
+    }
     if seller {
         let left = p["exitAtMs"].as_i64().unwrap_or(0) - p["atMs"].as_i64().unwrap_or(0);
-        if left > 0 {
+        if answered {
+            zh += "变化累计满 30 分钟，买家可退掉剩余天数。请求统计按最近 7 天滚动更新。";
+            en += "Buyers can leave after 30 minutes of changes. Request counts use a rolling 7-day window.";
+        } else if left > 0 {
             let minutes = (left + 59_999) / 60_000;
             zh += &format!("{minutes} 分钟内改回，买家不会收到通知，也不能因此退出。");
             en += &format!(

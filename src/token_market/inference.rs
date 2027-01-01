@@ -216,6 +216,8 @@ pub(crate) fn handle(
 pub(crate) async fn handle_unboxed(state: ServerState, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let response = buyer_response(&state, &parts, body).await;
+    let response =
+        crate::proxy::limit_reply::finish(response, parts.uri.path(), Some(&state.config)).await;
     crate::proxy::tool_refusal::market(response, &state, &parts).await
 }
 
@@ -4150,6 +4152,59 @@ pub(crate) mod tests {
                     assert!(!v.to_string().contains("secret"));
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_market_spending_window_is_a_limit_but_running_orders_are_retryable() {
+        use crate::proxy::limit_reply;
+        let state = market_state();
+        let (key, _) = issue(&state).await;
+        let path = "/v1/responses";
+        let day = 86_400_000;
+        let today = now() / day;
+        let rules =
+            serde_json::from_value(json!({"label":"test","limitUnits":1,"limitPeriod":"day"}))
+                .unwrap();
+        let error = keys::admit_tx(
+            &*state.store.conn.lock().await,
+            "buyer",
+            &key,
+            &rules,
+            2,
+            (today + 1) * day,
+            None,
+        )
+        .unwrap_err();
+        let r = inference_error(&state.config, path, error);
+        assert_eq!(r.status(), 402);
+        let r = limit_reply::finish(r, path, Some(&state.config)).await;
+        assert_eq!(r.status(), 429);
+        let text = r.headers()["x-codex-promo-message"].to_str().unwrap();
+        assert!(text.is_ascii() && text.contains("://") && text.ends_with("/token-market/"));
+        let body = payload(r).await;
+        assert_eq!(body["error"]["code"], "token_market_key_limit");
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
+        assert_eq!(body["error"]["resets_at"], (today + 2) * day / 1000);
+        for err in [
+            limits::too_fast(600, 5, false),
+            limits::too_many(64, true),
+            trial::busy(false),
+            billing::balance_busy(0, 1),
+        ] {
+            let mut r = inference_error(&state.config, path, err);
+            let headers = r.headers().clone();
+            let bytes = axum::body::to_bytes(std::mem::take(r.body_mut()), 8192)
+                .await
+                .unwrap();
+            *r.body_mut() = Body::from(bytes.clone());
+            let r = limit_reply::finish(r, path, Some(&state.config)).await;
+            assert_eq!(r.status(), 429);
+            assert_eq!(r.headers(), &headers);
+            assert_eq!(
+                axum::body::to_bytes(r.into_body(), 8192).await.unwrap(),
+                bytes
+            );
         }
     }
 

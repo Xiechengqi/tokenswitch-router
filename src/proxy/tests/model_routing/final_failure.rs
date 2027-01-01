@@ -158,7 +158,11 @@ async fn a_long_wait_keeps_the_original_answer_and_a_bad_request_still_stops() {
         HeaderValue::from_static(overflow::CODE),
     );
     let f = pair((403, quota), (429, wait("3600"), "")).await;
-    assert_eq!(told(&f).await, (429, true, Some(3600)));
+    let r = f.request().await;
+    assert_eq!(r.status(), 429);
+    limit_replies::promo(&r);
+    let body = limit_replies::payload(r).await;
+    assert!(body["error"]["resets_at"].as_i64().unwrap() > Utc::now().timestamp() + 3500);
     // Now the backup is cooling down, so the original answer is the quota refusal.
     assert_eq!(told(&f).await, (403, false, None));
     let f = pair(

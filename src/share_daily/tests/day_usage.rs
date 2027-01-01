@@ -124,12 +124,9 @@ fn only_the_buyer_sees_calls_between_activation_and_stop_even_within_one_second(
     }
 }
 
-#[test]
-fn excludes_probes_other_accounts_and_market_orders_and_keeps_unpriced_failures() {
-    let (c, offer) = market();
-    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+pub(super) fn token_order(c: &Connection) {
     let hold = wallet::reserve_wallet_tx(
-        &c,
+        c,
         "ann",
         "token_order",
         "order",
@@ -144,6 +141,13 @@ fn excludes_probes_other_accounts_and_market_orders_and_keeps_unpriced_failures(
         VALUES('order','ann','key','order','req','a','{}',?1,1,10,'active',0,1,1,?2)",params![hold,USD]).unwrap();
     c.execute("INSERT INTO token_market_attempts(id,order_id,position,seller,share_id,model,pool,binding,generation,account_generation,started_ms)
         VALUES('attempt','order',1,'seller',?1,'a','pool','{}',1,1,1)",params![SHARE]).unwrap();
+}
+
+#[test]
+fn excludes_probes_other_accounts_and_market_orders_and_keeps_unpriced_failures() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    token_order(&c);
     for key in ["order", "attempt", "probe", "bob", "elsewhere"] {
         log(&c, key, T, "a", 1_000_000);
     }

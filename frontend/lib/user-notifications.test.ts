@@ -4,13 +4,13 @@ import { messages } from "./i18n-all";
 import { notificationCenterMessagesEn, notificationCenterMessagesZh } from "./notification-center-messages";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { groupNotifications, pastNotificationSummary, appendNotificationPage, hasQuotaFit, isNotificationUnread, canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, shouldLoadMoreForUnread, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
 
 const item: UserNotification = { id: "market:1", category: "wallet", eventKind: "topup_credited",
-  objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null };
+  objectKind: "topup", objectId: "one", payload: {}, createdAt: "2026-10-28T00:00:00Z", readAt: null, ended: false };
 
 test("the bell uses voucher rate copy only for paused CNY sales and opens Selling", () => {
   const seller = { ...item, eventKind: "voucher_seller_changed", objectKind: "voucher_seller" };
@@ -1326,6 +1326,119 @@ test("Client presence notices show the supplied impact or stability summary in b
     assert.deepEqual(localizedNotice(notice, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
     assert.deepEqual(localizedNotice(notice, "en"), { title: payload.title, summary: payload.summaryEn });
     assert.equal(localizedNotice({ ...notice, payload: { clientLabel: "legacy" } }, "en"), null);
+  }
+});
+
+test("the bell only trusts a boolean ended flag and never counts or individually marks past rows", () => {
+  const { ended: _unused, ...legacy } = item;
+  const page = notificationFeed({ unread: 3, items: [legacy,
+    { ...item, id: "invalid", ended: "true" }, { ...item, id: "current" }, { ...item, id: "past", ended: true }] });
+  assert.deepEqual(page.items.map(row => row.ended), [false, false, false, true]);
+  assert.equal(page.items.filter(isNotificationUnread).length, page.unread);
+  assert.equal(canMarkNotificationRead(page.items[3], new Set()), false);
+  assert.equal(canMarkNotificationRead(page.items[0], new Set()), true);
+  const ack = updateNotificationRead(page, "past", item.createdAt);
+  assert.equal(ack.unread, 3);
+  assert.equal(updateNotificationRead(ack, "past", null).unread, 3);
+});
+
+test("the bell pages past ended and read rows until the first effective unread notification", () => {
+  const past = ["a", "b"].map(id => ({ ...item, id, ended: true }));
+  assert.equal(shouldLoadMoreForUnread(past, "older", 1), true);
+  assert.equal(shouldLoadMoreForUnread([...past, item], "older", 2), false);
+  assert.equal(shouldLoadMoreForUnread(past, "older", 0), false);
+  assert.equal(shouldLoadMoreForUnread(past, null, 1), false);
+  assert.equal(shouldLoadMoreForUnread([{ ...item, readAt: item.createdAt }], "older", 1), true);
+});
+
+test("both forward pagination and overlapping receipts refresh ended without losing the older tail", () => {
+  const old = { ...item, id: "old" };
+  const current = notificationFeed({ unread: 2, items: [item, old], nextCursor: "older", readThrough: "first" });
+  const fresh = { ...item, ended: true };
+  const reply = notificationFeed({ unread: 1, items: [fresh], nextCursor: "join", readThrough: "new" });
+  const joined = reconcileNotificationPage(current, reply);
+  assert.deepEqual(joined.items, [fresh, old]);
+  assert.equal(joined.unread, 1);
+  assert.equal(joined.readThrough, "new");
+  const last = { ...old, id: "last", ended: true };
+  const more = appendNotificationPage(joined, notificationFeed({ items: [item, last], nextCursor: null, unread: 2 }));
+  assert.deepEqual(more.items, [item, old, last]);
+  assert.equal(more.readThrough, "new");
+  assert.equal(more.nextCursor, null);
+  assert.equal(more.unread, more.items.filter(isNotificationUnread).length);
+});
+
+test("a changed business state cannot keep an older tail with an impossible unread count", () => {
+  const head = { ...item, ended: true };
+  const old = { ...item, id: "old" };
+  const current = notificationFeed({ items: [head, old], unread: 1 });
+  const fresh = notificationFeed({ items: [head], nextCursor: head.id, unread: 0 });
+  assert.deepEqual(reconcileNotificationPage(current, fresh), fresh);
+  const revived = notificationFeed({ items: [head], nextCursor: head.id, unread: 2 });
+  assert.deepEqual(reconcileNotificationPage(current, revived), revived);
+});
+
+test("past rows keep the order or rental destination without payment, editing or lease actions", () => {
+  const past = { ...item, objectId: "a/1", ended: true };
+  for (const eventKind of ["client_lease_expiring", "client_price_increase", "client_lease_exit_free",
+    "client_lease_changed", "client_workspace_ready", "client_lease_reclaim_scheduled", "client_ai_unreachable"]) {
+    const entry = { ...past, eventKind, objectKind: "client_lease",
+      payload: eventKind.startsWith("client_lease_") ? { leaseId: "a/1", term: "trial" } : {} };
+    assert.equal(clientNotificationActions(entry), null);
+    assert.equal(clientLeaseActions(entry), null);
+    assert.equal(notificationHref(entry), "/client-market/?view=catalog&scope=mine&recordId=lease%3Aa%2F1");
+  }
+  for (const eventKind of ["share_daily_down", "share_daily_quota_low", "share_daily_quota_used", "share_daily_renewal", "share_daily_renewal_short"]) {
+    const entry = { ...past, eventKind, objectKind: "share_daily",
+      payload: { role: "buyer", fit: { dailyUsd: 5 }, overflowLimitUsd: 0, shortfallUnits: "10000000" } };
+    assert.equal(hasQuotaFit(entry), false);
+    assert.equal(notificationHref(entry), "/share-market/?view=mine&daily=a%2F1");
+  }
+  for (const objectKind of ["token_price", "token_balance", "token_key"]) {
+    for (const payload of [{ subscriptionId: "sub" }, { perDayUnits: "12345678", availableUnits: "0" }]) {
+      assert.doesNotMatch(notificationHref({ ...past, objectKind, payload }), /[?&](?:amount|adjust|leaseAction|focus=price|edit)\b/);
+    }
+  }
+  for (const stage of ["opened", "reminder"]) {
+    const payload = { stage, role: "provider", claimId: "c/1", shareId: "share 1" };
+    assert.equal(notificationHref({ ...past, eventKind: "token_claim", objectKind: "token_order", payload }),
+      "/token-market/?view=selling&order=a%2F1");
+    assert.equal(notificationHref({ ...past, eventKind: "share_daily_claim", objectKind: "share_daily", payload }),
+      "/share-market/?view=selling&focus=share+1&buyer=a%2F1");
+    assert.equal(notificationHref({ ...past, eventKind: "share_daily_claim", objectKind: "share_daily",
+      payload: { stage, role: "provider", claimId: "c" } }), "/share-market/?view=selling&buyer=a%2F1");
+  }
+});
+
+test("past notifications form adjacent runs only, preserving order and expansion across a page seam", () => {
+  const row = (id: string, ended = true) => ({ ...item, id, ended });
+  const rows = [row("a"), row("b"), row("live", false), row("c"), row("d"), row("e", false), row("f")];
+  const groups = groupNotifications(rows, new Set());
+  assert.deepEqual(groups.map(group => group.items.map(n => n.id)), [["a", "b"], ["live"], ["c", "d"], ["e"], ["f"]]);
+  assert.deepEqual(groups.map(group => group.expanded), [false, false, false, false, false]);
+  assert.deepEqual(groups.flatMap(group => group.items), rows);
+  const seen = new Set([groups[0].id]);
+  const extended = groupNotifications([rows[0], rows[1], row("older")], seen);
+  assert.equal(extended.length, 1);
+  assert.equal(extended[0].expanded, true);
+  assert.equal(extended[0].id, groups[0].id);
+  assert.deepEqual(extended[0].items.map(n => n.id), ["a", "b", "older"]);
+  assert.equal(groupNotifications(rows, seen)[2].expanded, false);
+  assert.deepEqual(groupNotifications([], seen), []);
+  assert.equal(pastNotificationSummary(["主机 CPU 负载过高", "SSH 路由生命周期不一致", "主机 CPU 负载过高"], "zh-CN"),
+    "主机 CPU 负载过高 ×2、SSH 路由生命周期不一致 ×1");
+  assert.equal(pastNotificationSummary(["CPU", "SSH", "CPU"], "en"), "CPU ×2, SSH ×1");
+});
+
+test("the two account catalogs and the notification center bundle use the same past labels", () => {
+  const keys = ["notificationCenter.past", "notificationCenter.pastCount", "notificationCenter.showPast", "notificationCenter.hidePast"] as const;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const zh = locale === "zh-CN";
+    const bundle = zh ? notificationCenterMessagesZh : notificationCenterMessagesEn;
+    assert.deepEqual(keys.map(key => messages[locale][key]), zh
+      ? ["已过去", "{n} 条已过去", "展开 {n} 条已过去的通知", "收起"]
+      : ["Past", "{n} past", "Show {n} past notifications", "Hide"]);
+    for (const key of keys) assert.equal(messages[locale][key], bundle[key]);
   }
 });
 

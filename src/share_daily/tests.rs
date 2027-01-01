@@ -20,6 +20,7 @@ mod order_failures;
 mod performance;
 mod periods;
 mod plan_advice;
+mod provider_offers;
 mod quota_fit;
 mod quota_guidance;
 mod records;

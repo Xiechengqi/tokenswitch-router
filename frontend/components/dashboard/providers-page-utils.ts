@@ -1,13 +1,15 @@
 import { ApiError } from "@/lib/api";
 import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH } from "@/lib/dashboard-nav";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
-import { actualRate, percent } from "@/components/market/daily/model";
+import { actualRate, cheapest, choices, family, familyKeyName, MAJOR_FAMILIES, percent, planName, type Words } from "@/components/market/daily/model";
+import { modelName } from "@/components/market/token/model-groups";
 import { offerParams } from "@/components/market/daily/route";
 import { PROVIDER_CATEGORY_ORDER, providerCategory } from "@/lib/provider-presentation";
 import type {
   MarketProvider,
   MarketProviderDailySupply,
   MarketProviderDetail,
+  MarketProviderOffers,
   MarketProviderRankGeneration,
   MyMarketProvider,
   ShareProviderCategory,
@@ -19,6 +21,27 @@ export type ProviderMarketFilter = (typeof PROVIDER_MARKET_FILTERS)[number];
 /** The market filter from `?market=`; anything else shows every market. */
 export function providerMarketFilter(value: string | null | undefined): ProviderMarketFilter {
   return PROVIDER_MARKET_FILTERS.includes(value as ProviderMarketFilter) ? value as ProviderMarketFilter : "all";
+}
+
+export type ProviderSort = "rank" | "price" | "uptime";
+
+export function providerSort(value: string | null): ProviderSort {
+  return value === "price" || value === "uptime" ? value : "rank";
+}
+
+export function writeProviderSort(params: URLSearchParams, sort: ProviderSort) {
+  if (sort === "rank") params.delete("sort");
+  else params.set("sort", sort);
+}
+
+export function showsDailyOffers(market: ProviderMarketFilter) {
+  return market === "all" || market === "share";
+}
+
+export const PROVIDER_OFFERS_MAX_AGE_MS = 10 * 60_000;
+
+export function canReuseProviderOffers(receivedAt: number | undefined, now: number) {
+  return receivedAt != null && now - receivedAt <= PROVIDER_OFFERS_MAX_AGE_MS;
 }
 
 export function actorBoundValue<T>(
@@ -55,9 +78,19 @@ export function hasAvailableSupply({ inventory }: MarketProvider, market: Provid
   return { share, token, client, all: share || token || client }[market];
 }
 
-export function sortedDailySupply(items: MarketProviderDailySupply[]) {
+function byUptime(a: MarketProviderDailySupply, b: MarketProviderDailySupply) {
+  return (b.uptimeMilli ?? -1) - (a.uptimeMilli ?? -1);
+}
+
+function bestOffer(available: MarketProviderDailySupply[], sort: ProviderSort) {
+  if (sort !== "uptime") return cheapest(available)[0];
+  return available.reduce((best, item) => byUptime(item, best) < 0 ? item : best);
+}
+
+export function sortedDailySupply(items: MarketProviderDailySupply[], sort: ProviderSort = "rank") {
   return [...items].sort((a, b) =>
     Number(b.available) - Number(a.available)
+    || (a.available && sort === "uptime" ? byUptime(a, b) : 0)
     || (a.available ? Number(a.steady === false) - Number(b.steady === false) : 0)
     || actualRate(a) - actualRate(b));
 }
@@ -69,34 +102,144 @@ export function dailySupplySoldOut(item: MarketProviderDailySupply) {
 
 export function dailySupplyHref(item: MarketProviderDailySupply) {
   if (!item.available) return null;
-  const { availableDailyUsd: left, minDailyUsd: min } = item;
-  const amount = left > min && left - min < min ? left : min;
-  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, offerParams(item, amount));
+  return buildDashboardHref(DASHBOARD_SHARE_MARKET_PATH, offerParams(item, choices(item)[0] ?? item.minDailyUsd));
 }
 
-export function filterMarketProviders(
-  providers: MarketProvider[],
-  filters: {
-    query?: string;
-    market?: ProviderMarketFilter;
-    availableOnly?: boolean;
-    /** The name the page shows, when it differs from `displayName`. */
-    nameOf?: (provider: MarketProvider) => string;
-  },
-) {
-  const query = (filters.query || "").trim().toLocaleLowerCase();
-  const market = filters.market || "all";
-  return providers.filter((provider) => {
-    if (query) {
-      const names = [provider.displayName, filters.nameOf?.(provider) ?? ""];
-      if (!names.some((name) => name.toLocaleLowerCase().includes(query))) return false;
-    }
-    if (market === "share" && !provider.inventory.hasShareMarket) return false;
-    if (market === "token" && !provider.inventory.hasTokenMarket) return false;
-    if (market === "client" && !provider.inventory.hasClientMarket) return false;
-    if (filters.availableOnly && !hasAvailableSupply(provider, market)) return false;
-    return true;
+function branded(item: MarketProviderDailySupply) {
+  return { ...item, providerType: item.providerIdentity?.displayName || "Share" };
+}
+
+function supplyModelName(item: MarketProviderDailySupply, w: Words) {
+  if (item.fixedModel) return modelName(item.fixedModel);
+  if (!item.models?.length) return null;
+  const first = modelName(item.models[0]);
+  const count = item.models.length;
+  return count === 1 ? first : w(`${first} 等 ${count} 个模型`, `${count} models including ${first}`);
+}
+
+export function dailySupplyTitle(item: MarketProviderDailySupply, w: Words) {
+  const plan = planName(branded(item), w);
+  const name = supplyModelName(item, w);
+  if (!name) return plan;
+  if (item.fixedModel) return item.source?.custom ? plan : `${name} · ${plan}`;
+  return item.source?.custom ? `${plan} · ${name}` : name;
+}
+
+export function dailySupplySummary(items: MarketProviderDailySupply[], w: Words, sort: ProviderSort = "rank") {
+  const groups = new Map<string, { name: string; rows: MarketProviderDailySupply[] }>();
+  for (const item of items) {
+    if (!item.available) continue;
+    const name = supplyModelName(item, w) ?? planName(branded(item), w);
+    const key = `${item.whole}:${name}`;
+    const group = groups.get(key);
+    if (group) group.rows.push(item);
+    else groups.set(key, { name, rows: [item] });
+  }
+  const entries = Array.from(groups.values(), ({ name, rows }) => ({
+    name,
+    item: bestOffer(rows, sort),
+  }));
+  const unnamed = (item: MarketProviderDailySupply) => item.source?.custom === true && !item.fixedModel && !item.models?.length;
+  const reliable = (item: MarketProviderDailySupply) => item.steady && item.burnMilli == null;
+  entries.sort(({ item: a }, { item: b }) =>
+    Number(unnamed(a)) - Number(unnamed(b))
+    || (sort === "uptime" ? byUptime(a, b) : 0)
+    || Number(reliable(b)) - Number(reliable(a))
+    || actualRate(a) - actualRate(b));
+
+  const visible = entries.slice(0, 4);
+  // Even an unnamed group or a fallback price can determine the supplier's position.
+  if (sort !== "rank" && entries.length > visible.length) {
+    const candidates = entries.map(({ item }) => item);
+    const index = candidates.indexOf(bestOffer(candidates, sort));
+    if (index >= visible.length) visible[visible.length - 1] = entries[index];
+  }
+  return { entries: visible, more: entries.length - visible.length };
+}
+
+function aliases(key: string) {
+  return [key, familyKeyName(key), ...(key === "openai" ? ["gpt", "codex"] : [])];
+}
+
+const typeAliases = new Set(MAJOR_FAMILIES.flatMap(aliases).map((name) => name.toLowerCase()));
+
+function matchesCustomShareName(item: MarketProviderDailySupply, query: string) {
+  if (!item.source?.custom || typeAliases.has(query)) return false;
+  const name = item.shareName.trim().toLowerCase();
+  return query === name || query === name.split("--", 1)[0];
+}
+
+function offerText(item: MarketProviderDailySupply, families: MarketProviderOffers["modelFamilies"]) {
+  const fields = item.models.flatMap((id) => {
+    const key = Object.hasOwn(families, id) ? families[id] : undefined;
+    return [id, modelName(id), ...(key ? aliases(key) : [])];
   });
+  if (!item.source?.custom) {
+    const plan = branded(item);
+    fields.push(
+      item.shareName, item.subscriptionLevel ?? "", planName(plan, (zh) => zh),
+      item.providerIdentity?.displayName ?? "", ...aliases(family(plan)),
+    );
+  }
+  return fields.join(" ").toLowerCase();
+}
+
+type ProviderFilters = {
+  query?: string;
+  market?: ProviderMarketFilter;
+  availableOnly?: boolean;
+  /** The name the page shows, when it differs from `displayName`. */
+  nameOf?: (provider: MarketProvider) => string;
+  offers?: MarketProviderOffers | null;
+  sort?: ProviderSort;
+};
+
+function sortValue(items: MarketProviderDailySupply[], sort: ProviderSort) {
+  if (sort === "rank") return 0;
+  const available = items.filter((item) => item.available);
+  if (!available.length) return Infinity;
+  const best = bestOffer(available, sort);
+  if (sort === "uptime") return best.uptimeMilli == null ? Infinity : -best.uptimeMilli;
+  return actualRate(best);
+}
+
+/** Each term must match the supplier or the same offer. A name alone opens no rows. */
+export function providerResults(providers: MarketProvider[], filters: ProviderFilters) {
+  const { market = "all", query = "", nameOf, availableOnly } = filters;
+  const search = query.trim().toLowerCase();
+  const terms = search.split(/\s+/).filter(Boolean);
+  const page = showsDailyOffers(market) ? filters.offers : null;
+  const sort = page ? filters.sort ?? "rank" : "rank";
+  const results = providers.flatMap((provider) => {
+    const items = page && Object.hasOwn(page.offers, provider.id) ? page.offers[provider.id] : [];
+    if (market === "share" && !provider.inventory.hasShareMarket && !items.length) return [];
+    if (market === "token" && !provider.inventory.hasTokenMarket) return [];
+    if (market === "client" && !provider.inventory.hasClientMarket) return [];
+    if (availableOnly && !hasAvailableSupply(provider, market)) return [];
+
+    const name = [provider.displayName, nameOf?.(provider)].join(" ").toLowerCase();
+    const remaining = terms.filter((term) => !name.includes(term));
+    const required = remaining.length ? remaining : terms;
+    const matches = page && terms.length ? items.filter((item) => {
+      if (matchesCustomShareName(item, search)) return true;
+      const text = offerText(item, page.modelFamilies);
+      return required.every((term) => text.includes(term));
+    }) : [];
+    if (remaining.length && !matches.length) return [];
+    const compared = terms.length ? matches : items;
+    return [{
+      provider, items, value: sortValue(compared, sort),
+      summaryItems: sort === "rank" ? items : compared,
+      matches: sortedDailySupply(matches, sort).slice(0, 3),
+      more: Math.max(0, matches.length - 3),
+    }];
+  });
+  // The input is the published display order, including exploration slots.
+  return sort === "rank" ? results : results.sort((a, b) => a.value - b.value);
+}
+
+export function filterMarketProviders(providers: MarketProvider[], filters: ProviderFilters) {
+  return providerResults(providers, filters).map(({ provider }) => provider);
 }
 
 export type RankProgress = {

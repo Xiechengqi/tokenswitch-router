@@ -259,6 +259,91 @@ try {
     await inbox.unroute(readRoute);
     actor = "buyer";
   }
+  {
+    // An all-past first page can be shorter than the scroll container.
+    const past = (id, kind, payload) => ({ ...notice(id, "service", kind, payload), ended: true,
+      objectKind: kind.startsWith("client") ? "client_lease" : "share_daily", objectId: id });
+    const oldLease = past("lease", "client_lease_expiring", { leaseId: "lease", term: "trial", title: "Rental".repeat(60) });
+    const oldQuota = past("sub", "share_daily_quota_used", { overflowLimitUsd: 0, title: "Quota" });
+    const oldRenewal = past("renewal", "share_daily_renewal_short", { shortfallUnits: "10000000", title: "Renewal" });
+    const feedRoute = "**/v1/notifications*";
+    await inbox.route(feedRoute, route => {
+      const more = new URL(route.request().url()).searchParams.has("cursor");
+      return json(route, { items: more ? [oldRenewal] : [oldLease, oldQuota], unread: 0,
+        readThrough: "v1.past", nextCursor: more ? null : "tail" });
+    });
+    await inbox.goto(`${base}/settings/`);
+    const trigger = inbox.getByRole("button", { name: "Notifications, 0 to do, 0 unread", exact: true });
+    await trigger.click();
+    const panel = inbox.getByRole("region", { name: "Notification center" });
+    await panel.getByRole("button", { name: "Reload", disabled: false }).waitFor();
+    const fold = panel.getByRole("button", { name: "Show 2 past notifications" });
+    await fold.waitFor();
+    assert.equal(await trigger.locator("span.bg-sky-600").count(), 0);
+    assert.equal(await panel.getByRole("button", { name: "Mark all read" }).isDisabled(), true);
+    assert.equal(await panel.getByRole("link", { name: "View details" }).count(), 0);
+    assert.equal(await fold.getAttribute("aria-expanded"), "false");
+    await fold.press("Enter");
+    const hide = panel.getByRole("button", { name: "Hide", exact: true });
+    await hide.waitFor();
+    assert.equal(await hide.evaluate(el => el === document.activeElement), true);
+    assert.equal(await hide.getAttribute("aria-expanded"), "true");
+    await inbox.keyboard.press("Tab");
+    assert.equal(await panel.getByRole("link", { name: "View details" }).first().evaluate(el => el === document.activeElement), true);
+    await panel.getByRole("link", { name: "View details" }).first().evaluate(link => {
+      link.addEventListener("click", e => e.preventDefault(), { once: true });
+      link.click();
+    });
+    await panel.getByRole("button", { name: "Load more", exact: true }).click();
+    await panel.getByText("3 past", { exact: true }).waitFor();
+    assert.equal(await hide.count(), 1);
+    assert.equal(await panel.getByRole("button", { name: "Mark as read", exact: true }).count(), 0);
+    const links = await panel.locator("li a").evaluateAll(nodes => nodes.map(n => [n.textContent, n.getAttribute("href")]));
+    assert.equal(links.length, 3);
+    for (const [label, href] of links) {
+      assert.equal(label, "View details");
+      assert.doesNotMatch(href, /[?&](adjust|amount|leaseAction|claim)=/);
+    }
+    for (const width of [360, 390, 1360]) {
+      await inbox.setViewportSize({ width, height: 900 });
+      assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth && el.firstElementChild.scrollWidth <= el.firstElementChild.clientWidth), true);
+    }
+    await hide.press("Space");
+    await panel.getByRole("button", { name: "Show 3 past notifications" }).waitFor();
+    assert.equal(await panel.getByRole("link", { name: "View details" }).count(), 0);
+    assert.equal(await panel.getByRole("button", { name: "Show 3 past notifications" }).evaluate(el => el === document.activeElement), true);
+    assert.deepEqual(centerWrites, []);
+    await inbox.unroute(feedRoute);
+    await inbox.setViewportSize({ width: 375, height: 900 });
+
+    const oneUnread = inbox.getByRole("button", { name: "Notifications, 0 to do, 1 unread", exact: true });
+    for (const failSecondPage of [false, true]) {
+      const cursors = [];
+      await inbox.route(feedRoute, route => {
+        const cursor = new URL(route.request().url()).searchParams.get("cursor");
+        if (!cursor) return json(route, { items: [oldLease, oldQuota], unread: 1, readThrough: "v1.past", nextCursor: "tail" });
+        cursors.push(cursor);
+        if (failSecondPage) return json(route, { message: "Page failed" }, 500);
+        return json(route, { items: [older], unread: 1, readThrough: "v1.past", nextCursor: null });
+      });
+      await inbox.goto(`${base}/settings/`);
+      await oneUnread.waitFor();
+      assert.deepEqual(cursors, [], "a closed bell must not fetch the next page");
+      await oneUnread.click();
+      await fold.waitFor();
+      if (failSecondPage) {
+        await panel.getByRole("alert").filter({ hasText: "Notifications are temporarily unavailable" }).waitFor();
+        await inbox.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await panel.getByRole("button", { name: "Load more", exact: true }).isEnabled(), true);
+      } else {
+        await panel.getByText("older-client", { exact: true }).waitFor();
+        assert.equal(await panel.getByRole("button", { name: "Mark as read", exact: true }).count(), 1);
+      }
+      assert.deepEqual(cursors, ["tail"]);
+      await inbox.unroute(feedRoute);
+    }
+    console.log("PASS the open bell finds unread notifications past a collapsed page and stops on a failed request");
+  }
   await inbox.goto(`${base}/settings/`);
   const bell = () => inbox.getByRole("button", { name: /^Notifications, \d+ to do, \d+ unread$/ });
   await bell().click();

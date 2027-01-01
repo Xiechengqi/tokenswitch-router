@@ -396,7 +396,7 @@ async fn account(
     let status = r.status().as_u16();
     let result = account_lookup(state, ids, AccountCheck::Refusal(status)).await;
     let Some(mut limit) = result.account else {
-        return r;
+        return refusals::client(r, parts, Some(share), Some(buyer), Some(email));
     };
     if status == 403 && !refusals::account_forbidden(&mut r).await {
         return r;
@@ -410,12 +410,19 @@ async fn account(
     limit.offer &= eligible || (allow_overflow && limit.reason == AccountReason::Limit);
     // Drain the refusal through the Share observers before any purchase.
     // A broken stream is never replayed.
-    let complete = axum::body::to_bytes(
+    let original = axum::body::to_bytes(
         std::mem::take(r.body_mut()),
         MAX_PROXY_ERROR_RESPONSE_BODY_BYTES,
     )
-    .await
-    .is_ok();
+    .await;
+    let complete = original.is_ok();
+    if status == 429
+        && let Ok(bytes) = original
+        && bytes.len() <= tool_refusal::BODY_LIMIT
+        && !r.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        r.extensions_mut().insert(limit_reply::Original(bytes));
+    }
     let r = refusals::tag(r, parts, ids, refusals::Cause::Account(limit));
     let Some(grant) = result.grant.filter(|_| complete && eligible) else {
         return r;

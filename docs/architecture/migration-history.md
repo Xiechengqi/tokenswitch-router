@@ -369,3 +369,4 @@ separate and is not versioned here.
 | 0237 | `0237_claude_supplier_key.sql` | Unify Claude subscription usage, model listings and pricing under `claude_oauth`. If both keys have price history for a model, keep the `claude_oauth` setting. / Claude 订阅用量、模型列表和定价统一使用 `claude_oauth`。同一模型两边都有定价历史时保留 `claude_oauth` 的设置。 |
 | 0238 | `0238_token_market_conversations.sql` | Group past Token Market orders by buyer, UTC day and Key. Index conversation totals and their orders. / 旧订单按买家、UTC 日和 Key 归组，生成对话汇总，给对话列表和订单明细加索引。 |
 | 0239 | `0239_token_market_hot_queries.sql` | Verify each Token order by journal and index recent attempts, daily totals and Share metadata. / Token 订单按凭证自查，为近期尝试、日汇总和 Share 元数据加索引。 |
+| 0240 | `0240_share_daily_answers.sql` | Keep distinct upstream model reports for 30 days with per-Share, buyer and time indexes. / 保存付费 Share 请求中判定不同的上游自报模型，按请求去重，保留 30 天，按 Share、买家和时间索引。 |

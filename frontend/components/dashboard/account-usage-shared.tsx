@@ -4,15 +4,15 @@ import * as React from "react";
 import type { useLocaleText } from "@/components/i18n/locale-provider";
 import { shareDisplayName } from "@/lib/share-display-name";
 import type {
-  AccountUsagePeriod, AccountUsageResponse, ProviderUsageResponse, UsageDailyBucket,
-  UsageModelRow, UsageSummary, UsageValue,
+  AccountUsagePeriod, AccountUsageResponse, ProviderUsageResponse,
+  UsageBreakdown, UsageCacheMiss, UsageModelRow, UsageSummary, UsageValue, UsageWait,
 } from "@/lib/types";
 import { formatUsdMicros, parseUsdMicros } from "@/lib/usd-micros";
 import { compactTokens, cn, formatNumber } from "@/lib/utils";
 
 export const USAGE_PERIODS: readonly AccountUsagePeriod[] = ["24h", "7d", "30d"];
 export const usageHeading = "text-xs font-semibold uppercase tracking-wide text-slate-500";
-type Translate = ReturnType<typeof useLocaleText>["t"];
+export type Translate = ReturnType<typeof useLocaleText>["t"];
 
 export function UsageChips<T extends string>({ options, value, onChange, label, text }: {
   options: readonly T[];
@@ -51,7 +51,7 @@ export function formatUsageValue(raw?: string | null, lowerBound = false) {
   return value && lowerBound ? `≥ ${value}` : value;
 }
 
-function modelName(model: string, t: Translate) {
+export function modelName(model: string, t: Translate) {
   return !model || model === "unknown" ? t("account.usage.unknown") : model;
 }
 
@@ -98,16 +98,16 @@ const SERIES = [
   { tokens: "cacheCreationTokens", amount: "cacheWriteUsdMicros", color: "#f59e0b", label: "account.usage.cacheWrite" },
 ] as const;
 
-function seriesValues(row: UsageSummary | UsageDailyBucket, money: boolean) {
+function seriesValues(row: UsageBreakdown, money: boolean) {
   return SERIES.map(({ amount, tokens }) => money ? parseUsdMicros(row[amount]) ?? 0n : BigInt(row[tokens]));
 }
 
 // Only pixel proportions leave fixed-point arithmetic.
-function percent(part: bigint, total: bigint) {
+export function percent(part: bigint, total: bigint) {
   return total > 0n ? Number(part * 10000n / total) / 100 : 0;
 }
 
-export function UsageTokenMixBar({ totals, t }: { totals: UsageSummary; t: Translate }) {
+export function UsageTokenMixBar({ totals, t }: { totals: UsageBreakdown & { cacheMiss?: UsageCacheMiss }; t: Translate }) {
   if (!totals.totalTokens) return null;
   const money = (parseUsdMicros(totals.usdMicros) ?? 0n) > 0n;
   const values = seriesValues(totals, money);
@@ -132,6 +132,73 @@ export function UsageTokenMixBar({ totals, t }: { totals: UsageSummary; t: Trans
           </div>
         ))}
       </div>
+      <CacheMissText miss={totals.cacheMiss} explain t={t} />
+    </section>
+  );
+}
+
+export function CacheMissText({ miss, explain, t }: { miss?: UsageCacheMiss; explain?: boolean; t: Translate }) {
+  if (!miss?.count) return null;
+  const n = formatNumber(miss.count);
+  const extra = formatUsageValue(miss.extraUsdMicros, miss.unpriced);
+  return (
+    <span className="flex min-w-0 flex-wrap gap-x-2 text-xs leading-5 text-amber-800">
+      <span>{t(miss.count === 1 ? "account.usage.miss" : "account.usage.misses", { n })}
+        {extra && <span className="whitespace-nowrap">{t("account.usage.extra", { value: extra })}</span>}
+      </span>
+      {explain && <span className="text-slate-600">{t("account.usage.estimate")}</span>}
+    </span>
+  );
+}
+
+export function usageDuration(ms: number, locale: string, secondsOnly = false) {
+  const [unit, scale] = ms < 1000 && ms > 0 ? ["millisecond", 1] as const
+    : !secondsOnly && ms >= 3600000 ? ["hour", 3600000] as const
+    : !secondsOnly && ms >= 60000 ? ["minute", 60000] as const : ["second", 1000] as const;
+  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "short", maximumFractionDigits: 1 }).format(ms / scale).replaceAll(" ", "\u00a0");
+}
+
+export function UsageWaitBar({ wait, market, t, locale }: {
+  wait?: UsageWait; market?: boolean; t: Translate; locale: string;
+}) {
+  const heading = React.useId();
+  if (!wait?.totalMs) return null;
+  const parts = [
+    { label: t("account.usage.first"), ms: wait.firstMs, color: "#0052FF" },
+    { label: t("account.usage.output"), ms: wait.outputMs, color: "#0d9488" },
+    ...(wait.unknownMs ? [{ label: t("account.usage.unknownWait"), ms: wait.unknownMs, color: "#94a3b8" }] : []),
+  ].map((part) => ({ ...part, share: percent(BigInt(part.ms), BigInt(wait.totalMs)) }));
+  const slow = wait.slowFirst + wait.slowOutput + wait.slowUnknown;
+  return (
+    <section className="grid min-w-0 gap-3 border-t border-slate-200 pt-5" aria-labelledby={heading}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 id={heading} className={usageHeading}>{t("account.usage.waitTitle")}</h3>
+        <span className="whitespace-nowrap text-sm font-semibold tabular-nums">{usageDuration(wait.totalMs, locale)}</span>
+        <span className="text-xs text-slate-600">{t("account.usage.routerTime")}{market && t("account.usage.excludeMarket")}</span>
+      </div>
+      <div className="flex h-3 overflow-hidden rounded-full bg-slate-100" aria-hidden>
+        {parts.map(({ label, share, color, ms }) => ms > 0 && (
+          <span key={label} className="min-w-px" style={{ background: color, width: share + "%" }} />
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs tabular-nums">
+        {parts.map(({ label, share, color, ms }) => (
+          <div className="grid gap-1" key={label}>
+            <span className="flex items-center gap-1.5 text-slate-600">
+              <span className="size-2 shrink-0 rounded-sm" style={{ background: color }} />{label}
+            </span>
+            <strong className="whitespace-nowrap font-semibold">{usageDuration(ms, locale)} · {Math.round(share)}%</strong>
+          </div>
+        ))}
+      </div>
+      {slow > 0 && <p className="text-xs leading-5 text-slate-600">
+        {[
+          t("account.usage.slowTotal", { n: formatNumber(slow, locale) }),
+          wait.slowOutput > 0 && t("account.usage.slowOutput", { n: formatNumber(wait.slowOutput, locale) }),
+          wait.slowFirst > 0 && t("account.usage.slowFirst", { n: formatNumber(wait.slowFirst, locale) }),
+          wait.slowUnknown > 0 && t("account.usage.slowUnknown", { n: formatNumber(wait.slowUnknown, locale) }),
+        ].filter(Boolean).join(t("account.usage.slowSeparator"))}
+      </p>}
     </section>
   );
 }

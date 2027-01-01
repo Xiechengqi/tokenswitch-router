@@ -12,6 +12,7 @@ export type ModelRoutingTrafficStatus = "idle" | "ready" | "error" | "unsupporte
 /** Polls only while `enabled` and the page is visible. Data belongs to one
  * viewer: switching accounts drops it and fences any in-flight response. */
 export function useModelRoutingTraffic(enabled: boolean, viewerKey: string) {
+  const [viewer, setViewer] = React.useState(viewerKey);
   const [traffic, setTraffic] = React.useState<ModelRouteTrafficState>(EMPTY_TRAFFIC);
   const [status, setStatus] = React.useState<ModelRoutingTrafficStatus>("idle");
   const trafficRef = React.useRef(traffic);
@@ -21,6 +22,7 @@ export function useModelRoutingTraffic(enabled: boolean, viewerKey: string) {
     // Runs before the polling effect below, so its first read for the new
     // viewer cannot reuse the previous viewer's cursor.
     trafficRef.current = EMPTY_TRAFFIC;
+    setViewer(viewerKey);
     setTraffic(EMPTY_TRAFFIC);
     setStatus("idle");
   }, [viewerKey]);
@@ -76,5 +78,5 @@ export function useModelRoutingTraffic(enabled: boolean, viewerKey: string) {
     return () => window.clearInterval(timer);
   }, [enabled]);
 
-  return { traffic, status };
+  return viewer === viewerKey ? { traffic, status } : { traffic: EMPTY_TRAFFIC, status: "idle" as const };
 }

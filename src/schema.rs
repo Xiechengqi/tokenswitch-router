@@ -720,6 +720,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         239,
         include_str!("../schema/0239_token_market_hot_queries.sql"),
     ),
+    (240, include_str!("../schema/0240_share_daily_answers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -2256,7 +2257,8 @@ mod tests {
     // Migration 234 adds what a seller owes for taking a Client back early.
     // Migration 235 adds trial columns and replaces two views without adding tables.
     const TABLES_AT_TRIALS: i64 = 446;
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 1; // Buyer conversations.
+    // Migration 238 adds buyer conversations, 240 the upstream's own model reports.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 2;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
