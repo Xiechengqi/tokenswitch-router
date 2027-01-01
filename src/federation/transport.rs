@@ -110,16 +110,22 @@ pub async fn client(base: &str) -> Result<Client> {
 }
 
 pub async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
-    const LIMIT: usize = 32 * 1024;
+    json_limited(response, 32 * 1024).await
+}
+
+pub(super) async fn json_limited<T: DeserializeOwned>(
+    response: Response,
+    limit: usize,
+) -> Result<T> {
     ensure!(
-        response.status().is_success() && response.content_length().unwrap_or(0) <= LIMIT as u64,
+        response.status().is_success() && response.content_length().unwrap_or(0) <= limit as u64,
         "unexpected response"
     );
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        ensure!(bytes.len() + chunk.len() <= LIMIT, "response too large");
+        ensure!(bytes.len() + chunk.len() <= limit, "response too large");
         bytes.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&bytes)?)

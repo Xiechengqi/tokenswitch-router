@@ -31,6 +31,7 @@ type Peer = {
   error: string | null;
   pinnedId: string | null;
   conflictingId: string | null;
+  autoRecoverAt: number | null;
 };
 type Status = {
   revision: number;
@@ -55,7 +56,7 @@ const lines = (text: string) =>
 const date = (s: number) => (s ? new Date(s * 1000).toLocaleString() : "—");
 
 export function FederationPanel({ canEdit }: { canEdit: boolean }) {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const [state, setState] = React.useState<Status | null>(null);
   const [draft, setDraft] = React.useState<Settings | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -259,7 +260,15 @@ export function FederationPanel({ canEdit }: { canEdit: boolean }) {
                   >
                     <div className="flex flex-wrap gap-2">
                       <strong className="break-all text-sm text-slate-900">{p.origin}</strong>
-                      <span>{t(`federation.status.${p.status}`)}</span>
+                      {p.status === "conflict" ? (
+                        <span className="text-amber-700">
+                          {p.autoRecoverAt
+                            ? t("federation.conflictAuto", {
+                                date: new Date(p.autoRecoverAt * 1000).toLocaleDateString(locale, { month: "long", day: "numeric" }),
+                              })
+                            : t("federation.conflictManual")}
+                        </span>
+                      ) : <span>{t(`federation.status.${p.status}`)}</span>}
                     </div>
                     <span className="break-all">
                       {t("federation.source")} ·{" "}
@@ -281,7 +290,7 @@ export function FederationPanel({ canEdit }: { canEdit: boolean }) {
                         <span>
                           {t("federation.observedId")} · <code className="break-all">{p.conflictingId}</code>
                         </span>
-                        {canEdit && (
+                        {canEdit && p.status === "conflict" && (
                           <Button
                             size="sm"
                             variant="outline"

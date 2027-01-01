@@ -143,6 +143,7 @@ pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
 pub(crate) mod model_filters;
 pub(crate) mod model_health;
+pub(crate) mod model_routing_history;
 #[path = "online_client_market/move_targets.rs"]
 pub(crate) mod move_targets;
 pub(crate) mod password_auth;

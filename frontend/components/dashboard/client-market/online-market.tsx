@@ -18,6 +18,7 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useClientTerminationWorkspace } from "@/components/market/use-client-termination-workspace";
 import { MarketHeader } from "@/components/market/market-header";
+import { MarketNetwork } from "@/components/market/guide/market-network";
 import type { AccountNotice as AccountNoticeComponent } from "@/components/market/account-notice";
 import { signInTarget } from "@/components/market/personal-link";
 import { useWords } from "@/components/market/token/common";
@@ -430,6 +431,7 @@ function OnlineMarketView({
               </div>
             ) : null}
           />
+          {!mine && !viewError && catalog?.length === 0 && <MarketNetwork market="client" />}
         </DashboardDataProvider>
       ) : null}
       {view !== "manage" && terminationWork.error ? (

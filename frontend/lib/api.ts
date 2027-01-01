@@ -40,6 +40,7 @@ import type {
   ShareKey,
   ShareKeyRules,
   UserModelRoutingResponse,
+  ModelRoutingHistoryPage,
   GatewayRequestPage,
   UserModelRoutingTestRequest,
   UserModelRoutingTestResponse,
@@ -756,6 +757,16 @@ export async function getGatewayRequestHistory(search: URLSearchParams, signal: 
   );
   assertCurrentLoginContext(started, signal);
   return result;
+}
+
+export async function getModelRoutingHistory(before: number | null, signal: AbortSignal) {
+  const started = readAuthState();
+  const query = before == null ? "" : `?before=${before}`;
+  const page = await parseJson<ModelRoutingHistoryPage>(
+    await authFetch(`/v1/me/model-routing/history${query}`, { cache: "no-store", signal }, started),
+  );
+  assertCurrentLoginContext(started, signal);
+  return page;
 }
 
 /** `agentLayers` replaces every Agent layer, so the caller includes it only

@@ -239,7 +239,7 @@ export default {
  "walletError.FINANCIAL_DEVICE_MISMATCH": "Sign in again on this device, then retry.",
  "walletError.FINANCIAL_DEVICE_PROOF_REQUIRED": "Sign in again on this device, then retry.",
  "walletError.FINANCIAL_PASSWORD_INVALID": "The password is incorrect. Try again.",
- "walletError.FINANCIAL_PASSWORD_REQUIRED": "Set a login password first. You will use it to confirm transfers.",
+ "walletError.FINANCIAL_PASSWORD_REQUIRED": "This needs your login password. Set one first.",
  "walletError.FINANCIAL_REQUEST_REPLAY": "The request expired. Try again.",
  "walletError.FINANCIAL_SIGNATURE_EXPIRED": "The request expired. Try again.",
  "walletError.FINANCIAL_SIGNATURE_INVALID": "The request expired. Try again.",

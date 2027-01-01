@@ -62,6 +62,15 @@ async fn probe(base: &str, unpinned: bool) -> Observation {
 }
 
 pub(super) fn apply(disk: &mut Disk, origin: &str, observation: Observation, time: i64) {
+    if disk
+        .owner
+        .settings
+        .blocked_origins
+        .iter()
+        .any(|o| o == origin)
+    {
+        return;
+    }
     let duplicate = match &observation {
         Observation::Signed(p) => disk.key_bound_elsewhere(origin, &p.public_key),
         _ => false,
@@ -78,18 +87,30 @@ pub(super) fn apply(disk: &mut Disk, origin: &str, observation: Observation, tim
                     .as_deref()
                     .is_some_and(|key| !proof.continues(key, p.revision))
             {
+                if p.conflict_since == 0 || p.conflicting_key.as_ref() != Some(&proof.public_key) {
+                    p.conflict_since = time;
+                } else if !duplicate && p.auto_recover_at(origin).is_some_and(|at| time >= at) {
+                    let id = protocol::peer_id(&proof.public_key);
+                    if disk.accept_conflict(origin, &id, time).is_ok() {
+                        tracing::info!(%origin, peer_id = %id, "automatically accepted new official site identity after 72 hours");
+                    }
+                    return;
+                }
+                p.ready = false;
                 p.conflicting_key = Some(proof.public_key);
                 Some("identity_conflict")
             } else if proof.revision < p.revision
                 || (p.withdrawal.is_some() && proof.revision <= p.revision)
             {
+                // Even a stale revision proves the pinned identity is still present.
+                p.clear_conflict();
                 Some("old_revision")
             } else {
                 p.name = proof.name;
                 p.public_key = Some(proof.public_key);
                 p.revision = proof.revision;
                 p.withdrawal = None;
-                p.conflicting_key = None;
+                p.clear_conflict();
                 p.ready = proof.ready;
                 None
             }

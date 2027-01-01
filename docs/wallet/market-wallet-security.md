@@ -54,6 +54,8 @@ nonce
 
 需要确认的操作（见上表）由服务端以 428 返回 `{code:"FINANCIAL_STEPUP_REQUIRED", details:{challengeId, method:"password", risk:"confirm"|"immediate"}}`。前端弹出密码框，经设备签名的 `POST /v1/market-wallet/security/confirm {challengeId, password}` 校验后，以 `X-Router-Stepup`、原始正文、原业务幂等键和全新 nonce 重发。
 
+密码框按原请求的方法、路径和正文选择操作说明，认不出的操作使用中性提示。新增需要密码确认的操作时，在 [financial-actions.ts](../../frontend/lib/financial-actions.ts) 的映射表中补一行，并同步中英文文案和测试。
+
 - 确认记录在 `market_password_confirmations`，绑定用户、Session、请求签名摘要（路径、正文、幂等键）与风险等级，5 分钟有效、一次执行消费；业务事务失败时消费随之回滚。
 - 密码校验与登录共用 `auth_password_attempts` 持久化预算（邮箱+来源 10 次/15 分钟、单邮箱 100 次、来源 60 次、设备 20 次），Argon2 在数据库锁外执行，前后各检查一次 Session。
 - 改密会撤销所有旧 Session，因此改密前的确认随 Session 一起失效。
