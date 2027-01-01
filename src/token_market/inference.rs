@@ -3671,7 +3671,16 @@ pub(crate) mod tests {
         let (_, key) = issue(&state).await;
         {
             let c = state.store.conn.lock().await;
-            // Without any sellers, only the buyer pause lookup needs the block list.
+            // Skip the trial's buyer check so the first lookup during admission is in explain_pause.
+            crate::market_wallet::credit_verified_topup_tx(
+                &c,
+                "buyer",
+                "topup",
+                100,
+                "proof",
+                &time(now()).unwrap(),
+            )
+            .unwrap();
             c.execute_batch(
                 r#"UPDATE token_market_settings SET enabled=1;
                    INSERT INTO token_market_products VALUES('m','gpt-6.3-astra',1,'{"codex":100000}',1);
