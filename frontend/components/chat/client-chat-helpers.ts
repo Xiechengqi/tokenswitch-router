@@ -85,10 +85,15 @@ export function initialsForLabel(label: string) {
 }
 
 export function sortRooms(rooms: ClientChatRoom[]) {
+  const time = (room: ClientChatRoom) => {
+    if (!room.lastMessageAt) return Number.MIN_SAFE_INTEGER;
+    const timestamp = Date.parse(room.lastMessageAt);
+    return Number.isFinite(timestamp) ? timestamp : Number.MIN_SAFE_INTEGER;
+  };
   return [...rooms].sort((left, right) => {
     const unreadDelta = right.unreadCount - left.unreadCount;
     if (unreadDelta !== 0) return unreadDelta;
-    return Date.parse(right.lastMessageAt || "") - Date.parse(left.lastMessageAt || "");
+    return time(right) - time(left);
   });
 }
 
@@ -123,6 +128,17 @@ export function renderMessageBody(body: string) {
   }
   if (cursor < body.length) nodes.push(body.slice(cursor));
   return nodes;
+}
+
+export function nextChatCursor(
+  current: number,
+  page: { messages: { seq: number }[]; hasMore: boolean; latestSeq: number },
+  direction: "latest" | "after",
+) {
+  // On the initial page hasMore points backwards. Only an unfinished forward
+  // page can have unread visible messages between its last row and latestSeq.
+  const last = Array.isArray(page.messages) ? page.messages.at(-1)?.seq : undefined;
+  return Math.max(current, last ?? 0, direction === "after" && page.hasMore ? 0 : page.latestSeq);
 }
 
 export function mergeMessages(current: LocalChatMessage[], incoming: ClientChatMessage[]) {

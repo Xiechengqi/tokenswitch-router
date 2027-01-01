@@ -4,6 +4,7 @@ import {
   formatUsdCnyMoney,
   usdMinorToCnyMinor,
 } from "@/lib/market-money";
+import { CORE_SHARE_APPS, SHARE_APP_LABELS } from "@/lib/share-app";
 import { formatUsdLimit } from "@/lib/share-value-quota";
 import type { ClientChatMessage, ClientChatMessagePreview } from "@/lib/types";
 
@@ -523,6 +524,32 @@ function payloadPercent(payload: Record<string, unknown>, key: string, locale: s
   )}%`;
 }
 
+function providerChangeText(payload: Record<string, unknown>, t: TFn, locale: string) {
+  const subdomain = payloadString(payload, "subdomain", "");
+  const share = /^[a-z0-9-]+$/i.test(subdomain) ? subdomain : "Share";
+  const sentences: string[] = [];
+  const typeName = (value: unknown) =>
+    typeof value === "string" && !/[@:.\n]/.test(value) && !containsCredentialFragment(value)
+      ? value.trim() : "";
+  for (const item of Array.isArray(payload.changes) ? payload.changes : []) {
+    const key = CORE_SHARE_APPS.find((app) => app === item?.app);
+    if (!key) continue;
+    const app = SHARE_APP_LABELS[key];
+    if (item.change === "added") {
+      sentences.push(t("chat.event.shareAppAdded", { share, app }));
+    } else if (item.change === "removed") {
+      sentences.push(t("chat.event.shareAppRemoved", { share, app }));
+    } else if (item.change === "switched") {
+      const from = typeName(item.from);
+      const to = typeName(item.to);
+      if (!from || !to) sentences.push(t("chat.event.shareProviderSwitched", { share, app }));
+      else if (from === to) sentences.push(t("chat.event.shareProviderSameType", { share, app, to }));
+      else sentences.push(t("chat.event.shareProviderNewType", { share, app, from, to }));
+    }
+  }
+  return sentences.join(locale.startsWith("zh") ? "" : " ") || t("chat.event.shareProviderChanged");
+}
+
 export function chatSystemEventText(message: StructuredChatMessage, t: TFn, locale: string) {
   if (message.messageKind !== "market_event") return message.body;
   const payload = message.eventPayload || {};
@@ -682,7 +709,7 @@ export function chatSystemEventText(message: StructuredChatMessage, t: TFn, loca
         time: payloadTime(payload, "expiresAt", locale),
       });
     case "share_provider_changed":
-      return t("chat.event.shareProviderChanged");
+      return providerChangeText(payload, t, locale);
     case "service_offline":
       return t("chat.event.serviceOffline");
     case "service_recovered":

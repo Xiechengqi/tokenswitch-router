@@ -149,6 +149,7 @@ mod presence;
 mod presence_notices;
 use presence_notices::Change;
 pub(crate) mod process_operations;
+mod provider_change;
 pub(crate) mod request_health;
 pub(crate) mod share_availability;
 pub(crate) mod share_error_history;
@@ -19827,6 +19828,7 @@ fn upsert_share_tx(
     mut share: ShareDescriptor,
 ) -> Result<(), AppError> {
     normalize_share_descriptor_fields(&mut share)?;
+    let reported_gemini = share.bindings.contains_key("gemini");
     crate::gemini_ingress::normalize_descriptor(&mut share);
     validate_share_descriptor_bindings(&share)?;
     model_filters::protect_descriptor(conn, &share)?;
@@ -19873,17 +19875,21 @@ fn upsert_share_tx(
     let next_model_probe_epoch = descriptor_model_probe_epoch_input(&share);
     let previous_event_snapshot = conn
         .query_row(
-            "SELECT share_status, expires_at, upstream_provider_json, bindings_json,
-                    config_revision
+            "SELECT share_status, expires_at, config_revision, bindings_json,
+                    app_type, provider_id, market_source_json
              FROM shares WHERE share_id = ?1",
             params![chat_share_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(2)?,
+                    provider_change::Previous {
+                        bindings: row.get(3)?,
+                        app_type: row.get(4)?,
+                        provider_id: row.get(5)?,
+                        source: row.get(6)?,
+                    },
                 ))
             },
         )
@@ -19941,13 +19947,7 @@ fn upsert_share_tx(
     let app_providers_json = serde_json::to_string(&share.app_providers)
         .map_err(|e| AppError::Internal(format!("serialize app providers failed: {e}")))?;
     let official_price_percent_by_app_json = "{}";
-    let next_chat_snapshot = (
-        share.share_status.clone(),
-        share.expires_at.clone(),
-        upstream_provider_json.clone(),
-        bindings_json.clone(),
-        i64::try_from(share.config_revision).unwrap_or(i64::MAX),
-    );
+    let next_revision = i64::try_from(share.config_revision).unwrap_or(i64::MAX);
     let share_changed = conn.execute(
         "INSERT INTO shares (
             share_id, installation_id, share_name, owner_email, shared_with_emails_json, market_access_mode, access_by_app_json, app_settings_json, description, for_sale, subdomain, app_type, provider_id,
@@ -20038,7 +20038,7 @@ fn upsert_share_tx(
             app_runtimes_json,
             app_providers_json,
             bindings_json,
-            i64::try_from(share.config_revision).unwrap_or(i64::MAX),
+            next_revision,
             user_grants_json,
             supported_user_token_periods_json,
             Utc::now().to_rfc3339(),
@@ -20162,16 +20162,11 @@ fn upsert_share_tx(
             Utc::now(),
         )?;
     }
-    if let Some((
-        previous_status,
-        previous_expires,
-        previous_upstream,
-        previous_bindings,
-        previous_revision,
-    )) = previous_event_snapshot
+    if let Some((previous_status, previous_expires, previous_revision, previous)) =
+        previous_event_snapshot
     {
-        let (next_status, next_expires, next_upstream, next_bindings, next_revision) =
-            next_chat_snapshot;
+        let next_status = share.share_status.as_str();
+        let next_expires = share.expires_at.as_str();
         if next_revision >= previous_revision && previous_status != next_status {
             let event_type = if next_status == "active" {
                 "share_enabled"
@@ -20203,14 +20198,17 @@ fn upsert_share_tx(
                 Utc::now(),
             )?;
         }
-        if next_revision >= previous_revision
-            && (previous_upstream != next_upstream || previous_bindings != next_bindings)
+        if share_changed > 0
+            && next_revision >= previous_revision
+            && let changes =
+                provider_change::changes(previous, &stored_apps, &share, reported_gemini)
+            && !changes.is_empty()
         {
             crate::share_market::enqueue_share_lifecycle_event_tx(
                 conn,
                 &chat_share_id,
                 "share_provider_changed",
-                serde_json::json!({ "configRevision": next_revision }),
+                serde_json::json!({ "configRevision": next_revision, "changes": changes }),
                 &format!("share-sync:{chat_share_id}:{next_revision}:provider"),
                 Utc::now(),
             )?;
@@ -34697,6 +34695,7 @@ pub(crate) mod tests {
     mod listing_usage_rollup;
     mod model_health_status;
     mod offline_unlisting;
+    mod provider_change;
     mod request_recovery;
     mod share_account_identity;
     mod share_edit_cycles;

@@ -878,6 +878,8 @@ Share Market、Client Market 和统一账务不创建商品级聊天室。Router
 
 关键业务事件与原业务写入处于同一 libSQL 事务,先进入 `client_chat_system_outbox`,再由后台幂等物化为系统消息。Share 服务启停、到期、供应商变更、离线/恢复；挂牌、拼车位、租用、授权、回收；Client 开通、清理开始/成功/失败、强制释放均属于该事件流；资金和私有争议信息使用独立通知，不进入公共聊天室。系统消息自动关注 Owner、Provider、租客和 actor,产生未读,但不触发真人聊天提醒邮件。
 
+`share_provider_changed` 只在应用新增、移除或绑定的供应商编号改变时发送，每个 Share 每个配置版本最多一条，按应用排序的 `changes` 仅含 `app`、`change`（`added`、`removed` 或 `switched`）和可确认的公开类型名 `from`、`to`。缺少非空 `changes` 数组的旧消息保留在库中，列表、翻页、预览和房间时间跳过它们，最新序号和已读位置仍按全部消息计算。
+
 事件 payload 的公开字段限于商品、卖家公开邮箱与脱敏服务状态。新事件和历史消息都不公开业务联系方式、买家身份、钱包余额、付款 reference、凭证、私有争议或原始诊断。商家支付方式及收款图片资产 API 已移除。历史消息保留审计记录，读取时继续执行公开投影及凭据过滤。API Key、OAuth/Session token、Cookie、Authorization、密码、secret、私钥和 SSH/lease 凭据不得进入事件 DB、API、日志或 UI。后端入 outbox 前拒绝敏感字段和带凭据 query/userinfo/fragment 的 URL，错误文本命中凭据片段时整体替换为固定占位；Web UI 继续独立执行字段、文本和 URL 二次过滤。
 
 ### 7.5 Client 自升级状态与 rollout circuit

@@ -40,6 +40,7 @@ pub struct PublicProviderIdentity {
 #[serde(rename_all = "camelCase")]
 struct Catalog {
     catalog_version: String,
+    categories: BTreeMap<String, BTreeMap<String, String>>,
     families: BTreeMap<String, Family>,
 }
 #[derive(Deserialize)]
@@ -54,6 +55,37 @@ fn catalog() -> &'static Catalog {
         serde_json::from_str(include_str!("../assets/provider-presentation.json"))
             .expect("validated provider presentation catalog")
     })
+}
+
+/// A valid identity can still have a seller-edited display name. Only repeat
+/// labels present in the frozen catalog or its audited family examples.
+pub(crate) fn known_type_name(name: &str, family: Option<&str>) -> bool {
+    let catalog = catalog();
+    let category = family
+        .and_then(|id| catalog.families.get(id))
+        .map(|f| &f.category);
+    if catalog.categories.iter().any(|(key, labels)| {
+        !matches!(key.as_str(), CUSTOM_SOURCE | "unknown" | "legacy_mixed")
+            && category.is_none_or(|c| c == key)
+            && labels.values().any(|label| label == name)
+    }) {
+        return true;
+    }
+    static EXAMPLES: OnceLock<Vec<serde_json::Value>> = OnceLock::new();
+    EXAMPLES
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../assets/provider-identity-fixtures.json"))
+                .expect("audited provider identities")
+        })
+        .iter()
+        .any(|example| {
+            example["expectedCategory"] != CUSTOM_SOURCE
+                && family.is_none_or(|id| example["name"] == id)
+                && example["appProviders"].as_object().is_some_and(|apps| {
+                    apps.values()
+                        .any(|rows| rows[0]["providerIdentity"]["displayName"] == name)
+                })
+        })
 }
 
 fn neutral(category: &str) -> PublicProviderIdentity {
