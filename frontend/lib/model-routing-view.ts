@@ -522,6 +522,7 @@ export function attemptReason(
 ) {
   const { reason, outcome, statusCode, retries } = attempt;
   if (outcome === "waiting") return t("gateway.why.waiting");
+  if (outcome === "breaker_open" && reason === "rate_limited") return t("gateway.why.skip.rate_limited");
   if (retries && is2xx(statusCode)) return t(retries === 1 ? "gateway.why.overloadedRecoveredOnce" : "gateway.why.overloadedRecovered", { n: retries });
   let note: string;
   if (reason === "quota") note = t(share?.myQuota ? "gateway.quota.used" : "gateway.why.quota");

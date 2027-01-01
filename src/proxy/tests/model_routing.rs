@@ -2031,13 +2031,8 @@ async fn model_route_preview_keeps_the_cooldown_but_responses_bounds_retry_after
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["candidates"][0]["status"], "circuit_open");
     let response = f.request().await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let wait = response.headers()[header::RETRY_AFTER]
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert_eq!(wait, 60);
+    // The caller's own limit has a known end, so Responses tools stop at once.
+    limit_replies::promo(&response);
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
         .unwrap();
@@ -2046,6 +2041,16 @@ async fn model_route_preview_keeps_the_cooldown_but_responses_bounds_retry_after
     assert_eq!(json["details"]["cause"], "rate_limited");
     assert_eq!(json["details"]["scope"], "account");
     assert_eq!(f.counts(), vec![0; 6]);
+    // Any other long pause is still shortened for Responses tools.
+    let paused = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "600")],
+        "{}",
+    )
+        .into_response();
+    let r = limit_reply::finish(paused, "/v1/responses", None).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "60");
 }
 
 #[test]

@@ -281,15 +281,15 @@ mod tests {
     fn only_orders_with_output_started_in_the_window_count_and_the_cache_expires() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE token_market_orders(buyer,started_ms,attempt_id,status,reason,paid_units);
+            "CREATE TABLE token_market_orders(buyer,started_ms,attempt_id,status,reason,paid_units,requested_model TEXT);
              CREATE TABLE token_market_attempts(id PRIMARY KEY,output_ms);
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<240)
              INSERT INTO token_market_attempts SELECT i, CASE WHEN i<=40 THEN 1 END FROM n;
              INSERT INTO token_market_orders
              SELECT 'drop-ratio',60001,id,'interrupted',
                     CASE WHEN id<=10 THEN 'downstream_closed' WHEN id<=40 THEN 'explicit_stop'
-                         ELSE 'downstream_stalled' END,0 FROM token_market_attempts;
-             INSERT INTO token_market_orders VALUES ('drop-ratio',0,2,'interrupted','downstream_closed',0);"
+                         ELSE 'downstream_stalled' END,0,NULL FROM token_market_attempts;
+             INSERT INTO token_market_orders VALUES ('drop-ratio',0,2,'interrupted','downstream_closed',0,NULL);"
         ).unwrap();
         let read = |ms| restriction_tx(&c, "drop-ratio", demand::DAY_MS + ms).unwrap();
         assert_eq!(read(0), Some(10)); // 10 / 40, excluding the boundary and rows without output

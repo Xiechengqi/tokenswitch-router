@@ -167,13 +167,13 @@ for (const locale of ["en", "zh-CN"] as const) {
       [{ statusCode: 408 }, "超时", "Timed out"],
       [{ statusCode: 504 }, "超时", "Timed out"],
       [{ statusCode: 413 }, "请求太大", "Request too large"],
-      [{ statusCode: 429 }, "频率受限", "Rate limited"],
+      [{ statusCode: 429 }, "达到上游限额", "Upstream limit reached"],
       [{ statusCode: 503 }, "暂时不可用", "Temporarily unavailable"],
       [{ statusCode: 529 }, "暂时不可用", "Temporarily unavailable"],
       [{ statusCode: 502 }, "出错", "Error"],
       [{ statusCode: 418 }, "失败", "Failed"],
       [{ reason: "future" as never, statusCode: 413 }, "请求太大", "Request too large"],
-      [{ outcome: "future" as never, statusCode: 429 }, "频率受限", "Rate limited"],
+      [{ outcome: "future" as never, statusCode: 429 }, "达到上游限额", "Upstream limit reached"],
       [{ outcome: "future" as never, statusCode: 409 }, "失败", "Failed"],
     ];
     for (const [patch, zh, en] of cases) {
@@ -202,6 +202,11 @@ for (const locale of ["en", "zh-CN"] as const) {
     const row = events[1];
     const busy = { ...row.attempts[0], outcome: "busy", statusCode: 429 } as const;
     const skipped = { ...row.attempts[1], outcome: "offline", statusCode: undefined } as const;
+    const limited = { ...row, statusCode: 503, targetShareId: undefined,
+      attempts: [{ ...skipped, outcome: "breaker_open", reason: "rate_limited" } as const] };
+    const reason = t("gateway.why.skip.rate_limited");
+    assert.ok(render({ events: [limited] }).includes(`>503 ${reason}<`));
+    assert.ok(render({ events: [limited], initialOpen: row.sequence }).includes(`>${reason}<`));
     for (const outcome of ["offline", "missing", "unauthorized", "model_blocked", "app_unavailable", "breaker_open", "budget_exhausted", "ingress_rejected"] as const) {
       const text = t(`gateway.why.skip.${outcome}`);
       const event = { ...row, statusCode: 503, targetShareId: undefined, attempts: [{ ...skipped, outcome }] };

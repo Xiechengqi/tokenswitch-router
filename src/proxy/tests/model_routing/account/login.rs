@@ -498,7 +498,7 @@ async fn gateway_summary_names_the_seller_failure_without_a_401() {
             retries: None,
             duration_ms: 0,
         });
-    refusals::summarize(&mut r, &trace, &reasons);
+    refusals::summarize(&mut r, &trace, &reasons, None);
     let r = refusals::finish(&f.state, PEER, r).await;
     let raw = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
     let msg = std::str::from_utf8(&raw).unwrap();

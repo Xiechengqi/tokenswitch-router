@@ -33916,6 +33916,7 @@ fn model_route_cooldowns(
                 scope: info.scope,
                 reason: info.reason,
                 opened_at_ms: info.opened_at_ms,
+                resets_at_ms: info.resets_at_ms,
                 window: info.window,
             });
         }

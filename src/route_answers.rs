@@ -165,6 +165,7 @@ impl RouteAnswers {
                     Cooldown {
                         remaining_secs: remaining.as_secs_f64().ceil() as u64,
                         opened_at_ms: s.opened_at_ms,
+                        resets_at_ms: None,
                         reason: s.reason,
                         scope: "route",
                         window: None,

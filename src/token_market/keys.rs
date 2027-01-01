@@ -89,22 +89,28 @@ pub(super) struct Rules {
     pub scope: Option<Scope>,
     // An old editor can omit this field. Only an explicit null clears
     // an existing cap. A missing cap on a new key remains unrestricted.
-    #[serde(default, deserialize_with = "present_cap")]
+    #[serde(default, deserialize_with = "present")]
     pub max_coefficient_ppm: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub fallback_model: Option<Option<String>>,
     pub limit_units: Option<i64>,
     pub limit_period: Period,
     pub expires_ms: Option<i64>,
 }
 
-fn present_cap<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> std::result::Result<Option<Option<i64>>, D::Error> {
-    Option::<i64>::deserialize(d).map(Some)
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 impl Rules {
     pub fn cap(&self) -> Option<i64> {
         self.max_coefficient_ppm.flatten()
+    }
+
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback_model.as_ref()?.as_deref()
     }
 
     /// `old` keeps values that were valid when saved: a retired model or a
@@ -114,8 +120,29 @@ impl Rules {
         if self.label.is_empty() || self.label.chars().count() > 80 {
             return Err(invalid("a name of at most 80 characters is required"));
         }
+        if self.fallback_model.is_none() {
+            self.fallback_model = old.and_then(|r| r.fallback_model.clone());
+        }
+        let products = if self.scope.is_some() || self.fallback().is_some() {
+            supply::products(c)?
+        } else {
+            Vec::new()
+        };
+        if let Some(model) = self.fallback() {
+            match products.iter().find(|p| p.model == model && p.enabled) {
+                Some(p)
+                    if p.sources
+                        .keys()
+                        .any(|id| self.scope.as_ref().is_none_or(|s| s.allows(id, model))) => {}
+                None if old.and_then(Rules::fallback) == Some(model) => {}
+                _ => {
+                    return Err(invalid(
+                        "choose an enabled fallback model within this key's scope",
+                    ));
+                }
+            }
+        }
         if let Some(Scope(scope)) = &self.scope {
-            let products = supply::products(c)?;
             let suppliers = supply::suppliers(c)?;
             let old = old.and_then(|o| o.scope.as_ref());
             let known = |id: &String, list: &Option<BTreeSet<String>>| match list {
@@ -173,7 +200,7 @@ struct Key {
 fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
     let row = c
         .batch_row(crate::db::By::Key,
-            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm,allow_web_search,id FROM token_market_keys
+            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm,allow_web_search,fallback_model,id FROM token_market_keys
             WHERE id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR buyer=?2) AND revoked_ms IS NULL",
             params![id, buyer],
             |r| {
@@ -185,7 +212,7 @@ fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
                     r.get::<_, Option<i64>>(4)?,
                     r.get::<_, bool>(5)?,
                     r.get::<_, i64>(6)?,
-                    r.get::<_,Option<i64>>(7)?,r.get::<_,bool>(8)?,
+                    r.get::<_,Option<i64>>(7)?,r.get::<_,bool>(8)?,r.get::<_,Option<String>>(9)?,
                 ))
             },
         )
@@ -201,12 +228,14 @@ fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
         revision,
         max_coefficient_ppm,
         allow_web_search,
+        fallback_model,
     ) = row;
     Ok(Key {
         rules: Rules {
             label,
             max_coefficient_ppm: Some(max_coefficient_ppm),
             allow_web_search: Some(allow_web_search),
+            fallback_model: Some(fallback_model),
             scope: scope.as_deref().map(decode).transpose()?,
             limit_units,
             limit_period: match period.as_str() {
@@ -512,7 +541,7 @@ pub(super) fn rows(
                 "active"
             };
             let mut row = json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
-                "subscriptionId":subscription,"allowWebSearch":r.allow_web_search,"label":r.label,"maxCoefficientPpm":r.cap(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
+                "subscriptionId":subscription,"allowWebSearch":r.allow_web_search,"label":r.label,"maxCoefficientPpm":r.cap(),"fallbackModel":r.fallback(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
                 "limitPeriod":r.limit_period,"expiresMs":r.expires_ms,"paused":key.paused,"revision":key.revision,
                 "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.to_string(),
                 "monthUnits":spent_tx(c,&id,month(now,0))?.to_string(),
@@ -571,8 +600,8 @@ pub(super) fn create_tx(
     let key = secret();
     let changed = c.execute(
         "INSERT INTO token_market_keys(id,buyer,key_hash,label,suffix,auth_version,created_ms,
-            scope_json,limit_units,limit_period,expires_ms,max_coefficient_ppm,allow_web_search)
-        SELECT ?1,id,?3,?4,?5,auth_version,?6,?7,?8,?9,?10,?12,?13 FROM users u
+            scope_json,limit_units,limit_period,expires_ms,max_coefficient_ppm,allow_web_search,fallback_model)
+        SELECT ?1,id,?3,?4,?5,auth_version,?6,?7,?8,?9,?10,?12,?13,?14 FROM users u
         WHERE id=?2 AND status='active' AND email_verified_at IS NOT NULL
         AND (SELECT count(*) FROM token_market_keys k WHERE k.buyer=u.id AND k.revoked_ms IS NULL)<?11",
         params![
@@ -586,7 +615,7 @@ pub(super) fn create_tx(
             rules.limit_units,
             rules.limit_period.name(),
             rules.expires_ms,
-            MAX_KEYS, rules.cap(),rules.allow_web_search.unwrap_or(true)
+            MAX_KEYS, rules.cap(),rules.allow_web_search.unwrap_or(true),rules.fallback()
         ],
     )?;
     if changed != 1 {
@@ -600,7 +629,7 @@ pub(super) fn create_tx(
         buyer,
         "create_paid_key",
         &id,
-        json!({"consent":true,"maxCoefficientPpm":rules.cap()}),
+        json!({"consent":true,"maxCoefficientPpm":rules.cap(),"fallbackModel":rules.fallback()}),
         now,
     )?;
     Ok((id, key))
@@ -646,9 +675,12 @@ pub(super) fn update_tx(
     }
     edit.rules.check(c, Some(&old.rules), now)?;
     let r = &edit.rules;
+    if r.fallback().is_some() {
+        overflow::require_personal(c, id)?;
+    }
     c.execute(
         "UPDATE token_market_keys SET label=?2,scope_json=?3,limit_units=?4,limit_period=?5,
-            expires_ms=?6,paused=?7,max_coefficient_ppm=?8,allow_web_search=coalesce(?9,allow_web_search),revision=revision+1 WHERE id=?1",
+            expires_ms=?6,paused=?7,max_coefficient_ppm=?8,allow_web_search=coalesce(?9,allow_web_search),fallback_model=?10,revision=revision+1 WHERE id=?1",
         params![
             id,
             r.label,
@@ -657,7 +689,7 @@ pub(super) fn update_tx(
             r.limit_period.name(),
             r.expires_ms,
             edit.paused,
-            r.cap(),r.allow_web_search
+            r.cap(),r.allow_web_search,r.fallback()
         ],
     )?;
     audit(
@@ -666,7 +698,7 @@ pub(super) fn update_tx(
         "update_paid_key",
         id,
         json!({"scope":r.scope,"limitUnits":r.limit_units,"limitPeriod":r.limit_period,
-            "maxCoefficientPpm":r.cap(),"expiresMs":r.expires_ms,"paused":edit.paused}),
+            "maxCoefficientPpm":r.cap(),"fallbackModel":r.fallback(),"expiresMs":r.expires_ms,"paused":edit.paused}),
         now,
     )?;
     Ok(())
