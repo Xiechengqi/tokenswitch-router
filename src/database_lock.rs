@@ -63,9 +63,11 @@ impl DatabaseGuard<'_> {
                 "cannot change synchronous in a transaction".into(),
             ));
         }
-        let _restore = RestoreFull(self);
-        self.pragma_update(None, "synchronous", "NORMAL")?;
-        write(self)
+        crate::db::blocking(|| {
+            let _restore = RestoreFull(self);
+            self.pragma_update(None, "synchronous", "NORMAL")?;
+            write(self)
+        })
     }
 }
 

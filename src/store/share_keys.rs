@@ -163,12 +163,11 @@ impl AppStore {
     ) -> Result<T, AppError> {
         self.check_non_market_email(&session.email)?;
         let conn = self.conn.lock().await;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now();
-        auth::require_live_session_tx(&tx, session, &now.to_rfc3339())?;
-        let value = f(&tx, &session.user_id, now)?;
-        tx.commit()?;
-        Ok(value)
+        crate::market_common::atomic(&conn, |tx| {
+            let now = Utc::now();
+            auth::require_live_session_tx(tx, session, &now.to_rfc3339())?;
+            f(tx, &session.user_id, now)
+        })
     }
 }
 
