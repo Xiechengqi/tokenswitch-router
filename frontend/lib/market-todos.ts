@@ -56,12 +56,12 @@ export function parseMarketTodos(result: MarketTodos): MarketTodos {
   return { items, total: Math.max(items.length, result.total - (result.items.length - items.length)) };
 }
 
-type BadgeItem = { createdAt: string; readAt: string | null };
+type BadgeItem = { createdAt: string; readAt: string | null; ended?: boolean };
 
 export function notificationBadge(total: number, unread: number, items: BadgeItem[] = [], seenAt = 0) {
   if (total > 0) return total > 99 ? "99+" : String(total);
   if (!unread) return null;
-  return !seenAt || items.some(item => !item.readAt && Date.parse(item.createdAt) > seenAt) ? "dot" : null;
+  return !seenAt || items.some(item => !item.readAt && !item.ended && Date.parse(item.createdAt) > seenAt) ? "dot" : null;
 }
 
 export function latestNotificationTime(previous: number, items: BadgeItem[]) {

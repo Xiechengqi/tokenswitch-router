@@ -14,6 +14,8 @@ use crate::ServerState;
 use crate::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::AppError;
 
+mod ended;
+
 const PAGE_SIZE: usize = 50;
 const NO_STORE: [(axum::http::header::HeaderName, &str); 1] =
     [(CACHE_CONTROL, "private, no-store")];
@@ -41,19 +43,20 @@ fn visible_sql(query: &str) -> String {
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
-        'market' AS source, rowid AS source_rowid
+        'market' AS source, rowid AS source_rowid, 'market' AS audience_scope, dedupe_key AS event_key,
+        created_at AS source_time
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
         AND ((object_kind NOT IN ('share_access','account_quota') AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
-        AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
+        AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR NOT json_valid(payload_json) OR json_extract(payload_json,'$.rate') IS NULL)
+        AND (event_kind!='voucher_order_updated' OR NOT json_valid(payload_json) OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND o.buyer=?1 AND o.state='awaiting_payment' AND julianday(o.deadline)>julianday('now')))
-        AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'overdue'
+        AND (event_kind!='voucher_order_updated' OR NOT json_valid(payload_json) OR json_extract(payload_json,'$.action') IS NOT 'overdue'
             OR EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                 AND ?1 IN (o.buyer,o.seller) AND o.state='paid'))
-        AND (event_kind!='voucher_order_updated' OR CASE
+        AND (event_kind!='voucher_order_updated' OR NOT json_valid(payload_json) OR CASE
             WHEN json_extract(payload_json,'$.action')='appealed' THEN
                 EXISTS(SELECT 1 FROM market_voucher_orders o WHERE o.id=market_notification_outbox.object_id
                     AND {} IS NOT NULL AND o.version=json_extract(payload_json,'$.version'))
@@ -68,18 +71,19 @@ fn visible_sql(query: &str) -> String {
     SELECT e.id,
         CASE WHEN e.event_kind = 'share_termination_updated' THEN 'service' ELSE e.category END AS category,
         e.event_kind, e.object_kind, e.object_id,
-        e.payload_json, r.read_at, e.created_at_ms AS sort_at, 'event' AS source, e.rowid AS source_rowid
+        e.payload_json, r.read_at, e.created_at_ms AS sort_at, 'event' AS source, e.rowid AS source_rowid,
+        e.scope, '', e.created_at_ms
     FROM user_notification_events e
     LEFT JOIN user_notification_reads r ON r.notification_id = e.id AND r.user_id = ?1
     WHERE (e.scope = 'user' AND e.recipient_email = ?2)
        OR (e.scope = 'owner' AND ?3 = 1 AND NOT EXISTS (
            SELECT 1 FROM user_notification_events personal
-           WHERE personal.id = json_extract(e.payload_json, '$.clientEventId')
+           WHERE personal.id = CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.clientEventId') END
              AND personal.scope = 'user' AND personal.recipient_email = ?2
        ))
 ), visible AS (
     SELECT * FROM scoped s
-    WHERE (s.event_kind!='chat_reply' OR (json_extract(s.payload_json,'$.merged') IS NULL
+    WHERE (s.event_kind!='chat_reply' OR NOT json_valid(s.payload_json) OR (json_extract(s.payload_json,'$.merged') IS NULL
            AND coalesce(json_extract(s.payload_json,'$.count'),1)>0))
       AND (s.source != 'event' OR s.event_kind != 'client_termination_started'
        OR s.object_kind != 'client_termination' OR NOT EXISTS (
@@ -111,6 +115,7 @@ struct NotificationView {
     object_id: String,
     payload: Value,
     read_at: Option<String>,
+    ended: bool,
     created_at: String,
     #[serde(skip)]
     occurred_at: i64,
@@ -167,15 +172,31 @@ fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, 
 }
 
 fn unread_tx(conn: &Connection, viewer: &Viewer<'_>) -> Result<i64, AppError> {
-    conn.query_row(
-        &visible_sql("SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
-        params![viewer.user_id, viewer.email, viewer.owner],
-        |row| row.get(0),
-    )
-    .map_err(db_error("count notification center unread"))
+    let unread: i64 = conn
+        .query_row(
+            &visible_sql("SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
+            params![viewer.user_id, viewer.email, viewer.owner],
+            |row| row.get(0),
+        )
+        .map_err(db_error("count notification center unread"))?;
+    Ok(unread - ended::past_unread(conn, viewer, &mut []))
 }
 
 fn feed_tx(
+    conn: &Connection,
+    viewer: &Viewer<'_>,
+    cursor: Option<&str>,
+) -> Result<FeedPage, AppError> {
+    let snapshot = (!conn.is_page()).then(|| conn.page());
+    let conn = snapshot.as_ref().unwrap_or(conn);
+    let mut page = visible_page_tx(conn, viewer, cursor)?;
+    page.unread -= ended::past_unread(conn, viewer, &mut page.items);
+    Ok(page)
+}
+
+// Count all visible rows without a read receipt in the boundary query.
+// Only candidates for the history rules need a second look at the payload.
+fn visible_page_tx(
     conn: &Connection,
     viewer: &Viewer<'_>,
     cursor: Option<&str>,
@@ -204,8 +225,10 @@ fn feed_tx(
             ],
             |row| {
                 let payload: String = row.get(5)?;
-                let mut payload: Value =
-                    serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                let mut payload = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
                 // Only enrich the bell response. Delivery always reads the original outbox.
                 if let Some(share) = row.get::<_, Option<String>>(8)?
                     && payload.is_object()
@@ -229,6 +252,7 @@ fn feed_tx(
                     object_id: row.get(4)?,
                     payload,
                     read_at: row.get(6)?,
+                    ended: false,
                     created_at: DateTime::from_timestamp_millis(millis)
                         .unwrap_or_default()
                         .to_rfc3339(),
@@ -241,6 +265,21 @@ fn feed_tx(
         .map_err(db_error("read notification center"))?;
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
+    conn.page_keys(
+        crate::db::By::Subscription,
+        items
+            .iter()
+            .filter(|n| n.event_kind == "share_daily_renewal" && n.payload["fit"].is_object())
+            .filter_map(|n| n.payload["subscriptionId"].as_str()),
+    );
+    let mut offers = crate::share_daily::plan_advice::prepare_rechecks(
+        conn,
+        items
+            .iter()
+            .filter_map(|n| n.payload["planAdvice"]["offerId"].as_str()),
+    )
+    .ok();
+    let mut fit_available = true;
     for item in &mut items {
         if item.category == "system" {
             crate::notification_compose::repair_legacy_client_alert(
@@ -256,19 +295,33 @@ fn feed_tx(
         {
             item.payload["minutes"] = json!(left.max(1));
         }
-        if item.event_kind == "share_daily_renewal" {
-            crate::share_daily::renewal_plan::filter_fit_tx(
+        if item.event_kind == "share_daily_renewal" && item.payload["fit"].is_object() {
+            fit_available = fit_available
+                && crate::share_daily::renewal_plan::filter_fit_tx(
+                    conn,
+                    viewer.user_id,
+                    &mut item.payload,
+                )
+                .is_ok();
+            if !fit_available {
+                item.payload["fit"].take();
+            }
+        }
+        if let Some(id) = item.payload["planAdvice"]["offerId"].as_str() {
+            if !offers.as_ref().is_some_and(|ids| ids.contains(id)) {
+                item.payload["planAdvice"].take();
+            } else if crate::share_daily::plan_advice::recheck(
                 conn,
                 viewer.user_id,
                 &mut item.payload,
-            )?;
+                conn.page_time().timestamp_millis(),
+            )
+            .is_err()
+            {
+                offers = None;
+                item.payload["planAdvice"].take();
+            }
         }
-        crate::share_daily::plan_advice::recheck(
-            conn,
-            viewer.user_id,
-            &mut item.payload,
-            chrono::Utc::now().timestamp_millis(),
-        )?;
         if matches!(
             item.event_kind.as_str(),
             "topup_review_required" | "topup_payment_not_found"
@@ -336,17 +389,21 @@ fn feed_tx(
             item.payload["summaryEn"] = json!(copy.en);
         }
     }
+    if !fit_available || offers.is_none() {
+        tracing::warn!("notification advice unavailable; omitting unverified suggestions");
+    }
     let next_cursor = more
         .then(|| items.last().map(|item| item.id.clone()))
         .flatten();
-    let (market, event): (i64, i64) = conn
+    let (market, event, unread): (i64, i64, i64) = conn
         .query_row(
             &visible_sql(
                 "SELECT COALESCE(MAX(CASE WHEN source = 'market' THEN source_rowid END), 0),
-                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0) FROM visible",
+                COALESCE(MAX(CASE WHEN source = 'event' THEN source_rowid END), 0),
+                COUNT(*) FILTER (WHERE read_at IS NULL) FROM visible",
             ),
             params![viewer.user_id, viewer.email, viewer.owner],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(db_error("read notification center boundary"))?;
     let read_through = if market == 0 && event == 0 {
@@ -365,17 +422,17 @@ fn feed_tx(
     Ok(FeedPage {
         items,
         next_cursor,
-        unread: unread_tx(conn, viewer)?,
+        unread,
         read_through,
     })
 }
 
-fn mark_read_tx(
+fn read_boundary_tx(
     conn: &Connection,
     viewer: &Viewer<'_>,
     id: &str,
     input: &ReadRequest,
-) -> Result<ReadResult, AppError> {
+) -> Result<ReadBoundary, AppError> {
     let boundary = if id == "all" {
         let invalid = || AppError::BadRequest("invalid notification boundary".into());
         let encoded = input
@@ -398,6 +455,15 @@ fn mark_read_tx(
             event: 0,
         }
     };
+    Ok(boundary)
+}
+
+fn mark_read_tx(
+    conn: &Connection,
+    viewer: &Viewer<'_>,
+    id: &str,
+    boundary: &ReadBoundary,
+) -> Result<String, AppError> {
     let read_at = Utc::now().to_rfc3339();
     // Source high-water marks, not event timestamps: a delayed/backdated event
     // or two inserts in the same millisecond must not be silently marked read.
@@ -436,6 +502,18 @@ fn mark_read_tx(
         ],
     )
     .map_err(db_error("mark notification center events read"))?;
+    Ok(read_at)
+}
+
+#[cfg(test)]
+fn read_for_test(
+    conn: &Connection,
+    viewer: &Viewer<'_>,
+    id: &str,
+    input: &ReadRequest,
+) -> Result<ReadResult, AppError> {
+    let boundary = read_boundary_tx(conn, viewer, id, input)?;
+    let read_at = mark_read_tx(conn, viewer, id, &boundary)?;
     Ok(ReadResult {
         unread: unread_tx(conn, viewer)?,
         read_at,
@@ -477,22 +555,20 @@ async fn list_feed(
     headers: HeaderMap,
     Query(query): Query<FeedQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
-    let session = session(&state, &headers).await?;
-    let viewer = Viewer {
-        user_id: &session.user_id,
-        email: &session.email,
-        owner: crate::api::is_finance_owner(&state.config, &session.email),
-    };
-    let mut page = {
-        let conn = state.store.conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(db_error("begin notification feed snapshot"))?;
-        let page = feed_tx(&tx, &viewer, query.cursor.as_deref())?;
-        tx.commit()
-            .map_err(db_error("complete notification feed snapshot"))?;
-        page
-    };
+    let reader = state.clone();
+    let mut page = state
+        .store
+        .read(move |c| {
+            let session = crate::api::notification_session_tx(&reader, c, &headers)?
+                .ok_or_else(|| AppError::Unauthorized("login required".into()))?;
+            let viewer = Viewer {
+                user_id: &session.user_id,
+                email: &session.email,
+                owner: crate::api::is_finance_owner(&reader.config, &session.email),
+            };
+            feed_tx(c, &viewer, query.cursor.as_deref())
+        })
+        .await?;
     let legacy = |item: &NotificationView| {
         item.category == "system"
             && item.payload["ruleVersion"] != 2
@@ -554,18 +630,36 @@ async fn mark_read(
     Json(input): Json<ReadRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = session(&state, &headers).await?;
-    let viewer = Viewer {
-        user_id: &session.user_id,
-        email: &session.email,
-        owner: crate::api::is_finance_owner(&state.config, &session.email),
+    let owner = crate::api::is_finance_owner(&state.config, &session.email);
+    let read_at = {
+        let viewer = Viewer {
+            user_id: &session.user_id,
+            email: &session.email,
+            owner,
+        };
+        let conn = state.store.conn.lock().await;
+        let boundary = read_boundary_tx(&conn, &viewer, &id, &input)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error("begin notification read"))?;
+        let at = mark_read_tx(&tx, &viewer, &id, &boundary)?;
+        tx.commit().map_err(db_error("commit notification read"))?;
+        at
     };
-    let conn = state.store.conn.lock().await;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_error("begin notification read"))?;
-    let result = mark_read_tx(&tx, &viewer, &id, &input)?;
-    tx.commit().map_err(db_error("commit notification read"))?;
-    Ok((NO_STORE, Json(result)))
+    let unread = state
+        .store
+        .read(move |c| {
+            unread_tx(
+                c,
+                &Viewer {
+                    user_id: &session.user_id,
+                    email: &session.email,
+                    owner,
+                },
+            )
+        })
+        .await?;
+    Ok((NO_STORE, Json(ReadResult { unread, read_at })))
 }
 
 pub fn router() -> Router<ServerState> {
@@ -821,7 +915,11 @@ pub(crate) fn assert_owner_bell(conn: &Connection, email: &str, count: usize, un
 }
 
 #[cfg(test)]
+mod feed_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::read_for_test as mark_read_tx;
     use super::*;
 
     fn memory() -> Connection {
@@ -1691,7 +1789,8 @@ mod tests {
         let conn = store.conn.lock().await;
         let feed = feed_tx(&conn, &owner(), None).unwrap();
         assert_eq!(feed.items.len(), 1, "firing + resolved fold into one entry");
-        assert_eq!(feed.unread, 1);
+        assert_eq!(feed.unread, 0);
+        assert!(feed.items[0].ended && feed.items[0].read_at.is_none());
         assert_eq!(feed.items[0].event_kind, "operator_alert_resolved");
         assert_eq!(feed.items[0].payload["level"], "attention");
         assert!(
@@ -2239,7 +2338,9 @@ mod tests {
         client_event_tx(&c, "client", "client_recovered", 1, Utc::now()).unwrap();
         client_event_tx(&c, "client", "client_offline", 2, Utc::now()).unwrap();
         let feed = feed_tx(&c, &buyer(), None).unwrap();
-        assert_eq!(feed.unread, 3);
+        assert_eq!(feed.unread, 2);
+        assert_eq!(feed.items.iter().filter(|n| n.ended).count(), 1);
+        assert!(feed.items.iter().all(|n| n.read_at.is_none()));
         assert!(
             feed.items
                 .iter()

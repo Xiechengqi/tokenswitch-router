@@ -1,0 +1,425 @@
+use super::*;
+use axum::{body::Body, http::Request};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+fn viewer(owner: bool) -> Viewer<'static> {
+    Viewer {
+        user_id: "reader",
+        email: "reader@example.test",
+        owner,
+    }
+}
+
+fn mixed(c: &Connection, count: usize) {
+    c.execute_batch("INSERT INTO market_maintenance(id,installation_id,seller,request_key,start_ms,end_ms,reason,status,created_ms,updated_ms)
+        VALUES('plan','client','seller','req',10,20,'move','finished',1,1);").unwrap();
+    for i in 0..count {
+        let id = format!("mixed-{i:03}");
+        let (kind, object, oid, payload) = match i % 10 {
+            0 => {
+                c.execute("INSERT INTO user_notification_events(id,scope,category,event_kind,object_kind,object_id,created_at_ms)
+                    VALUES(?1,'owner','system','operator_alert_resolved','incident',?1,100)",params![id]).unwrap();
+                continue;
+            }
+            1 | 2 => {
+                c.execute("INSERT INTO user_notification_events(id,scope,category,recipient_email,event_kind,object_kind,object_id,created_at_ms)
+                    VALUES(?1,'user','client','reader@example.test',?2,'client',?3,100)",
+                    params![id,if i%10==1 {"client_offline"} else {"client_recovered"},format!("host-{}",i/10)]).unwrap();
+                continue;
+            }
+            3 => (
+                "market_maintenance",
+                "market_maintenance",
+                "plan",
+                json!({"action":"scheduled","revision":1}),
+            ),
+            4 => ("topup_credited", "topup", &id[..], json!({})),
+            5 => (
+                "client_lease_down",
+                "client_lease",
+                &id[..],
+                json!({"leaseId":id}),
+            ),
+            6 => (
+                "share_daily_renewal",
+                "share_daily",
+                &id[..],
+                json!({"fit":{"dailyUsd":5},"dailyUsd":5,"subscriptionId":id,"atMs":100,"periodSeq":1}),
+            ),
+            7 => (
+                "token_key_limit_low",
+                "token_key",
+                &id[..],
+                json!({"keyId":id,"periodStart":"1","limitUnits":"100"}),
+            ),
+            8 => (
+                "market_access_requested",
+                "market_access_request",
+                &id[..],
+                json!({"requestId":id}),
+            ),
+            _ => (
+                "voucher_order_updated",
+                "voucher_order",
+                &id[..],
+                json!({"role":"buyer","status":"paid"}),
+            ),
+        };
+        crate::market_notifications::enqueue_user_notification_tx(
+            c,
+            "buyer",
+            "reader",
+            kind,
+            object,
+            oid,
+            &id,
+            payload,
+            "2026-12-01T12:00:00Z",
+        )
+        .unwrap();
+    }
+    // Keep the same mix of kinds on the first page in both query-count cases.
+    c.execute_batch(
+        "UPDATE market_notification_outbox SET id=dedupe_key WHERE dedupe_key LIKE 'mixed-%'",
+    )
+    .unwrap();
+}
+
+fn snapshot(c: &Connection) -> Vec<String> {
+    [
+        "market_notification_outbox",
+        "user_notification_events",
+        "user_notification_reads",
+    ]
+    .into_iter()
+    .map(|table| {
+        let cols = c
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap();
+        let query = format!(
+            "SELECT json_group_array(json_array({})) FROM (SELECT * FROM {table} ORDER BY rowid)",
+            cols.join(",")
+        );
+        c.query_row(&query, [], |r| r.get(0)).unwrap()
+    })
+    .collect()
+}
+
+fn pages(c: &Connection, v: &Viewer<'_>, expected: i64) -> Vec<NotificationView> {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = feed_tx(&c.page(), v, cursor.as_deref()).unwrap();
+        assert_eq!(p.unread, expected);
+        assert!(p.items.iter().all(|n| json!(n)["ended"] == n.ended));
+        all.extend(p.items);
+        cursor = p.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        all.iter()
+            .filter(|n| !n.ended && n.read_at.is_none())
+            .count() as i64,
+        expected
+    );
+    assert_eq!(unread_tx(c, v).unwrap(), expected);
+    all
+}
+
+#[test]
+fn all_pages_and_receipts_use_one_definition_of_unread_without_writing_on_get() {
+    let c = crate::test_support::database().unwrap();
+    mixed(&c, 120);
+    let v = viewer(true);
+    let before = snapshot(&c);
+    let all = pages(&c, &v, 84);
+    assert_eq!(all.len(), 120);
+    assert!(all.iter().all(|n| n.read_at.is_none()));
+    assert_eq!(pages(&c, &viewer(false), 84).len(), 108);
+    assert_eq!(before, snapshot(&c));
+    let one = all.iter().find(|n| !n.ended).unwrap();
+    let receipt = read_for_test(&c, &v, &one.id, &ReadRequest::default()).unwrap();
+    assert_eq!(receipt.unread, 83);
+    assert_eq!(pages(&c, &v, 83).len(), 120);
+    let through = feed_tx(&c, &v, None).unwrap().read_through;
+    assert_eq!(
+        read_for_test(&c, &v, "all", &ReadRequest { through })
+            .unwrap()
+            .unread,
+        0
+    );
+    let after = pages(&c, &v, 0);
+    assert_eq!(after.iter().filter(|n| n.ended).count(), 36);
+    assert!(after.iter().all(|n| n.read_at.is_some()));
+}
+
+#[test]
+fn a_later_rowid_only_breaks_ties_in_the_original_outbox_timestamp() {
+    let c = crate::test_support::database().unwrap();
+    for (id, at, kind) in [
+        (
+            "newer",
+            "2026-12-01T12:00:00.000200Z",
+            "token_listing_resumed",
+        ),
+        (
+            "older",
+            "2026-12-01T12:00:00.000100Z",
+            "token_listing_stopped",
+        ),
+    ] {
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "provider",
+            "reader",
+            kind,
+            "token_listing",
+            "listing",
+            id,
+            json!({}),
+            at,
+        )
+        .unwrap();
+    }
+    let rows = pages(&c, &viewer(false), 1);
+    assert!(
+        rows.iter()
+            .any(|n| n.event_kind == "token_listing_stopped" && n.ended)
+    );
+    assert!(
+        rows.iter()
+            .any(|n| n.event_kind == "token_listing_resumed" && !n.ended)
+    );
+}
+
+#[test]
+fn past_only_is_zero_before_marking_and_a_new_outage_stays_unread() {
+    let c = crate::test_support::database().unwrap();
+    mixed(&c, 4);
+    let v = viewer(true);
+    let one = read_for_test(&c, &v, "mixed-002", &ReadRequest::default()).unwrap();
+    assert_eq!(one.unread, 0);
+    assert_eq!(
+        pages(&c, &v, 0)
+            .iter()
+            .filter(|n| n.read_at.is_none())
+            .count(),
+        3
+    );
+    c.execute_batch("INSERT INTO user_notification_events(id,scope,category,recipient_email,event_kind,object_kind,object_id,created_at_ms)
+        VALUES('again','user','client','reader@example.test','client_offline','client','host-0',100),
+              ('other','user','client','another@example.test','client_removed','client','host-0',101)").unwrap();
+    for owner in [false, true] {
+        let rows = pages(&c, &viewer(owner), 1);
+        assert!(rows.iter().any(|n| n.id == "again" && !n.ended));
+        assert!(rows.iter().all(|n| n.id != "other"));
+    }
+}
+
+#[test]
+fn feed_query_count_depends_on_kinds_not_number_of_notifications() {
+    let mut counts = Vec::new();
+    for count in [10, 200] {
+        let mut c = crate::test_support::database().unwrap();
+        mixed(&c, count);
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        c.query_log = Some(log.clone());
+        let p = feed_tx(&c.page(), &viewer(true), None).unwrap();
+        assert_eq!(p.unread, count as i64 * 7 / 10);
+        let sql = log.lock().unwrap();
+        assert!(!sql.is_empty());
+        counts.push(sql.len());
+    }
+    assert_eq!(counts[0], counts[1]);
+}
+
+#[tokio::test]
+async fn list_authenticates_and_finishes_while_the_writer_is_locked() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    let state = proxy_test_state(&proxy_test_config("notification-read"), Default::default());
+    let db = &state.store.conn;
+    let actor = {
+        let c = db.lock().await;
+        let actor = crate::market_finance_auth::test_session(&c, "reader");
+        c.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+            params![crate::store::hash_token("reader"), actor.session_id],
+        )
+        .unwrap();
+        c.execute("INSERT INTO router_browser_sessions VALUES(?1,?2,'2100-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            params![crate::store::hash_token("browser_reader"),actor.session_id]).unwrap();
+        mixed(&c, 10);
+        actor
+    };
+    let app = router().with_state(state.clone());
+    let writer = db.try_lock().unwrap();
+    let before = snapshot(&writer);
+    for (header, value, expected) in [
+        ("authorization", "Bearer reader", 200),
+        ("authorization", "Bearer invalid", 401),
+        (
+            "cookie",
+            "tokenswitch_router_session=browser_reader; __Host-tokenswitch_router_session=browser_reader",
+            200,
+        ),
+        (
+            "cookie",
+            "tokenswitch_router_session=browser_invalid; __Host-tokenswitch_router_session=browser_invalid",
+            401,
+        ),
+    ] {
+        let request = Request::builder()
+            .uri("/v1/notifications")
+            .header(header, value)
+            .body(Body::empty())
+            .unwrap();
+        // Queue the request with the writer and every read permit held.
+        // The very first poll must reach read(), including for invalid credentials.
+        let gate = db.readers.clone().acquire_many_owned(4).await.unwrap();
+        let mut response = Box::pin(app.clone().oneshot(request));
+        assert!(futures_util::poll!(&mut response).is_pending());
+        assert!(futures_util::poll!(Box::pin(db.reader_wait.notified())).is_ready());
+        drop(gate);
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == 200 {
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["unread"], 7);
+        }
+    }
+    assert_eq!(before, snapshot(&writer));
+    let used: String = writer
+        .query_row(
+            "SELECT last_used_at FROM user_sessions WHERE id=?1",
+            params![actor.session_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(used, actor.last_used_at.to_rfc3339());
+}
+
+#[test]
+#[ignore = "manual timing on the .88 test machine"]
+fn time_two_hundred_mixed_unread() {
+    let mut c = crate::test_support::database().unwrap();
+    mixed(&c, 200);
+    let v = viewer(true);
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    c.query_log = Some(log.clone());
+    for old in [true, false] {
+        let mut samples = Vec::new();
+        let mut queries = Vec::new();
+        for _ in 0..30 {
+            log.lock().unwrap().clear();
+            let start = std::time::Instant::now();
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::ReadOnly)
+                .unwrap();
+            let db = tx.page();
+            let page = if old {
+                visible_page_tx(&db, &v, None)
+            } else {
+                feed_tx(&db, &v, None)
+            }
+            .unwrap();
+            tx.commit().unwrap();
+            samples.push(start.elapsed());
+            queries.push(log.lock().unwrap().len());
+            assert_eq!(page.unread, if old { 200 } else { 140 });
+        }
+        samples.sort();
+        println!(
+            "{} 30 samples median={:?} p95={:?} query counts={queries:?}",
+            if old {
+                "read_at only"
+            } else {
+                "read_at and ended"
+            },
+            (samples[14] + samples[15]) / 2,
+            samples[28]
+        );
+    }
+}
+
+#[test]
+fn invalid_payloads_stay_visible_and_do_not_poison_unread_counts() {
+    let c = crate::test_support::database().unwrap();
+    mixed(&c, 10);
+    c.execute_batch("UPDATE market_notification_outbox SET payload_json='not json' WHERE event_kind IN ('market_maintenance','voucher_order_updated');
+        UPDATE market_notification_outbox SET payload_json='[]',event_kind='topup_review_required' WHERE event_kind='topup_credited';").unwrap();
+    let items = pages(&c, &viewer(true), 8);
+    assert_eq!(items.len(), 10);
+    assert!(items.iter().all(|n| n.payload.is_object()));
+    assert!(
+        items
+            .iter()
+            .filter(|n| n.id.starts_with("market:"))
+            .all(|n| !n.ended)
+    );
+}
+
+#[test]
+fn a_deleted_advice_offer_cannot_break_a_page_or_trigger_per_item_queries() {
+    let mut c = crate::test_support::database().unwrap();
+    mixed(&c, 30);
+    c.execute_batch(
+        "UPDATE market_notification_outbox SET payload_json=json_object(
+        'planAdvice',json_object('offerId',id,'dailyUsd',5))
+        WHERE event_kind='topup_credited'",
+    )
+    .unwrap();
+    let before = snapshot(&c);
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    c.query_log = Some(log.clone());
+    let page = feed_tx(&c, &viewer(true), None).unwrap();
+    assert_eq!(page.unread, 21);
+    let receipts: Vec<_> = page
+        .items
+        .iter()
+        .filter(|n| n.event_kind == "topup_credited")
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    assert!(
+        receipts
+            .iter()
+            .all(|n| n.payload["planAdvice"].is_null() && !n.ended)
+    );
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.contains("FROM share_daily_offers WHERE id IN"))
+            .count(),
+        1
+    );
+    assert_eq!(before, snapshot(&c));
+}
+
+#[test]
+fn failed_batched_lookup_does_not_hide_the_feed_or_cancel_independent_facts() {
+    let c = crate::test_support::database().unwrap();
+    mixed(&c, 10);
+    c.execute_batch("ALTER TABLE market_maintenance RENAME TO missing_maintenance")
+        .unwrap();
+    let items = pages(&c, &viewer(true), 8);
+    assert_eq!(items.len(), 10);
+    assert!(
+        items
+            .iter()
+            .any(|n| n.event_kind == "market_maintenance" && !n.ended)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|n| n.event_kind == "client_offline" && n.ended)
+    );
+}

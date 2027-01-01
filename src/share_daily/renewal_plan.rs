@@ -440,13 +440,26 @@ pub(super) fn remind(c: &Connection, buyer: &str, ts: i64) -> Result<()> {
 /// Feeds keep historical receipts. Drop only the advice when the buyer has
 /// changed the plan. Delivery also rejects obsolete charges in current_tx.
 pub(crate) fn filter_fit_tx(c: &Connection, buyer: &str, p: &mut Value) -> Result<()> {
-    if p["fit"].is_object() && !exists(
-        c,
-        "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
-         WHERE s.id=?1 AND s.buyer_user_id=?2 AND s.period_seq=?3 AND s.status='active'
-         AND s.seller_declined=0 AND o.status!='closed' AND coalesce(s.next_daily_usd,s.current_daily_usd)=?4)",
-        params![p["subscriptionId"].as_str(), buyer, p["periodSeq"].as_i64(), p["dailyUsd"].as_i64()],
-    )? {
+    if !p["fit"].is_object() {
+        return Ok(());
+    }
+    let current = match p["subscriptionId"].as_str() {
+        Some(id) => c
+            .batch_row(
+                By::Subscription,
+                "SELECT s.period_seq,coalesce(s.next_daily_usd,s.current_daily_usd),s.id
+             FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
+             WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.buyer_user_id=?2
+             AND s.status='active' AND s.seller_declined=0 AND o.status!='closed'",
+                params![id, buyer],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?,
+        None => None,
+    };
+    if !current.is_some_and(|(seq, daily)| {
+        p["periodSeq"].as_i64() == Some(seq) && p["dailyUsd"].as_i64() == Some(daily)
+    }) {
         p["fit"].take();
     }
     Ok(())

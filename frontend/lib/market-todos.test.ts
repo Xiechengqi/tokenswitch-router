@@ -139,3 +139,15 @@ test("pending supplier prices show the count and survive an unknown task", async
   assert.match(messages.en[effect], /Buyers.*purchase/);
   assert.throws(() => parseMarketTodos({ total: 1, items: [{ ...task, amountUnits: "x" }] }));
 });
+
+test("past notifications newer than the last open do not trigger the dot", () => {
+  const seenAt = Date.parse("2027-01-01T00:00:00Z");
+  const past = { ended: true, readAt: null, createdAt: "2027-01-01T00:00:02Z" };
+  const old = { ended: false, readAt: null, createdAt: "2026-12-31T23:59:59Z" };
+  const recent = { ended: false, readAt: null, createdAt: "2027-01-01T00:00:01Z" };
+  assert.equal(notificationBadge(0, 0, [past], seenAt), null);
+  assert.equal(notificationBadge(0, 1, [past, old], seenAt), null);
+  assert.equal(notificationBadge(0, 1, [past, recent], seenAt), "dot");
+  assert.equal(notificationBadge(0, 1, [past], 0), "dot");
+  assert.equal(notificationBadge(1, 1, [past, recent], seenAt), "1");
+});

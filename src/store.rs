@@ -132,6 +132,7 @@ mod board_history;
 pub use board_history::BoardHistoryCache;
 pub(crate) mod browser_accounts;
 mod browser_sessions;
+pub(crate) use browser_sessions::resolve_tx as resolve_browser_session_tx;
 mod client_identities;
 pub use client_identities::ClientIdentityRecoveryRequest;
 pub(crate) mod catalog;
@@ -33155,7 +33156,7 @@ fn map_auth_session_row(row: &crate::db::Row<'_>) -> crate::db::Result<AuthSessi
     })
 }
 
-fn get_session_by_access_hash(
+pub(crate) fn get_session_by_access_hash(
     conn: &Connection,
     access_hash: &str,
 ) -> Result<Option<AuthSession>, AppError> {
