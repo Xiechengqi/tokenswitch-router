@@ -5,18 +5,21 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
+import { regionForMessageKey, routeMessageRegions } from "@/lib/i18n";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { SellerRentalRecord } from "@/lib/online-client-market";
-import type { MarketProvider, MarketProviderDailySupply, MarketProviderOffers } from "@/lib/types";
+import type { MarketProvider, MarketProviderClientOffer, MarketProviderDailySupply, MarketProviderOffers } from "@/lib/types";
 import { choices, cost, forcedRefundCount, forcedRefundText, money, percent, type Words } from "@/components/market/daily/model";
 import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import { ClientSellerRecord } from "./client-market/seller-record-block";
+import { ProviderClientSupply } from "./providers-page";
 import {
   actorBoundValue,
   availableShares,
   basisPointsScore,
   canReuseProviderOffers,
+  clientOfferText,
   clientReclaimText,
   dailySupplyHref,
   dailySupplySoldOut,
@@ -602,7 +605,7 @@ test("official offers with no model list match by product, plan and Share, a sup
   assert.equal(zh("providers.offers.upstream"), "跟随上游，买后可查");
 });
 
-test("Token and Client ignore offers and their sort, and a missing offers page leaves name search in rank order", () => {
+test("Token and Client ignore daily offers, and a missing offers page leaves name search in rank order", () => {
   const inventory = { ...provider("base").inventory, hasShareMarket: true, hasTokenMarket: true, hasClientMarket: true };
   const sellers = ["first", "second"].map((id) => provider(id, { inventory }));
   const offers = { offers: { second: [fixed("a", astra)] }, modelFamilies };
@@ -613,6 +616,135 @@ test("Token and Client ignore offers and their sort, and a missing offers page l
   assert.deepEqual(filterMarketProviders(sellers, { offers, market: "share", query: "gpt" }), [sellers[1]]);
   assert.deepEqual(filterMarketProviders(sellers, { offers: null, sort: "uptime" }), sellers);
   assert.deepEqual(filterMarketProviders(sellers, { offers: null, query: "SEC" }), [sellers[1]]);
+});
+
+const client: MarketProviderClientOffer = {
+  countryCode: "DE", cyclePriceMinor: 900, freeDays: null, trialHours: 1, needsApproval: true, idleHosts: 1, totalHosts: 1,
+};
+
+test("Client summaries and offer rows need no client-market messages, even for unknown countries", () => {
+  assert.ok(!routeMessageRegions("/providers").includes("client-market"));
+  const t = (key: MessageKey, values?: MessageValues) => {
+    assert.notEqual(regionForMessageKey(key), "client-market", key);
+    return zh(key, values);
+  };
+  const inventory = { ...provider("p").inventory, hasClientMarket: true };
+  const free = { ...client, countryCode: "—", cyclePriceMinor: 0, trialHours: 0 };
+  for (const offers of [[free], [client], [client, { ...client, cyclePriceMinor: 2000 }]]) {
+    providerSupplySummary(inventory, undefined, t, words, offers);
+  }
+  for (const offer of [client, free, { ...free, freeDays: 7 }]) {
+    clientOfferText(offer, "zh-CN", t);
+  }
+});
+
+test("Client summaries price only idle machines and only flag approval at the best price", () => {
+  const inventory = { ...provider("p").inventory, hasClientMarket: true, idleHostTotal: 8 };
+  const open = { ...client, countryCode: "JP", needsApproval: false };
+  const dear = { ...open, cyclePriceMinor: 2000 };
+  const free = { ...open, cyclePriceMinor: 0, freeDays: 7, trialHours: 0 };
+  const busy = { ...free, idleHosts: 0 };
+  const check = (clients: MarketProviderClientOffer[], cn: string, us: string) => {
+    assert.equal(providerSupplySummary(inventory, undefined, zh, words, clients)[0].label, cn);
+    assert.equal(providerSupplySummary(inventory, undefined, en, (_, text) => text, clients)[0].label, us);
+  };
+  check([busy], "Client · 0 台可用", "Client · 0 available");
+  check([free, dear], "Client · 2 台可用 · 免费", "Client · 2 available · Free");
+  check([{ ...free, needsApproval: true }], "Client · 1 台可用 · 免费 · 新租客需批准", "Client · 1 available · Free · New tenants need approval");
+  check([busy, client, { ...dear, idleHosts: 0 }], "Client · 1 台可用 · $9.00/月 · 新租客需批准", "Client · 1 available · $9.00/month · New tenants need approval");
+  check([client, open], "Client · 2 台可用 · $9.00/月", "Client · 2 available · $9.00/month");
+  check([dear, client], "Client · 2 台可用 · $9.00/月起 · 新租客需批准", "Client · 2 available · from $9.00/month · New tenants need approval");
+  check([open, dear, client], "Client · 3 台可用 · $9.00/月起", "Client · 3 available · from $9.00/month");
+});
+
+test("only an absent clients field falls back to snapshot counts for summaries and availableOnly", () => {
+  const inventory = { ...provider("p").inventory, hasClientMarket: true, idleHostTotal: 4 };
+  const seller = provider("north", { inventory });
+  for (const market of ["all", "client"] as const) {
+    for (const [clients, count] of [
+      [undefined, 4], [{}, 0], [{ south: [client] }, 0], [{ north: [] }, 0],
+      [{ north: [{ ...client, idleHosts: 0 }] }, 0], [{ north: [{ ...client, idleHosts: 2, totalHosts: 3 }] }, 2],
+    ] as [MarketProviderOffers["clients"], number][]) {
+      const filters = { market, offers: { offers: {}, modelFamilies: {}, clients } };
+      const [result] = providerResults([seller], filters);
+      const summary = providerSupplySummary(inventory, undefined, zh, words, result.clients);
+      assert.equal(summary[0].available, count);
+      if (!clients) assert.equal(summary[0].label, "Client · 4 台可用");
+      assert.deepEqual(filterMarketProviders([seller], { ...filters, availableOnly: true }), count ? [seller] : []);
+    }
+    const fresh = provider("new");
+    const offers = { offers: {}, modelFamilies: {}, clients: { new: [client] } };
+    assert.deepEqual(filterMarketProviders([fresh], { market, offers, availableOnly: true }), [fresh]);
+  }
+});
+
+test("Client price sort keeps tied suppliers in rank order, with no Share previews or model search", () => {
+  const inventory = { ...provider("p").inventory, hasClientMarket: true, hasShareMarket: true };
+  const sellers = ["busy", "paid", "missing", "free", "tied"].map((id) => provider(id, { inventory }));
+  const free = { ...client, cyclePriceMinor: 0, trialHours: 0 };
+  const busy = { ...free, idleHosts: 0 };
+  const offers = {
+    offers: { busy: [fixed("a", astra, { rateMilli: 50, uptimeMilli: 700 })], paid: [fixed("b", astra, { uptimeMilli: 950 })] },
+    modelFamilies,
+    clients: { busy: [busy], paid: [{ ...client, cyclePriceMinor: 2000 }, busy, client], free: [free], tied: [client] },
+  };
+  const rows = providerResults(sellers, { offers, market: "client", sort: "price" });
+  assert.deepEqual(rows.map((row) => row.provider.id), ["free", "paid", "tied", "busy", "missing"]);
+  assert.deepEqual(rows.map((row) => row.value), [0, 900, 900, Infinity, Infinity]);
+  assert.ok(rows.every((row) => !row.items.length && !row.matches.length && !row.summaryItems.length));
+  assert.deepEqual(filterMarketProviders(sellers, { offers, market: "client", query: "gpt" }), []);
+  assert.deepEqual(filterMarketProviders(sellers, { offers, market: "client", query: "PAID" }), [sellers[1]]);
+  const params = new URLSearchParams("market=client&sort=uptime");
+  const sort = providerSort(params.get("sort"));
+  assert.equal(providerSort(sort, "client"), "rank");
+  assert.deepEqual(filterMarketProviders(sellers, { offers, market: "client", sort }), sellers);
+  assert.equal(providerSort(params.get("sort"), "share"), "uptime");
+  assert.equal(filterMarketProviders(sellers, { offers, market: "share", sort })[0].id, "paid");
+  assert.deepEqual(filterMarketProviders(sellers, { offers, market: "all", sort: "price" }), sellers);
+  assert.equal(providerResults(sellers, { offers, market: "share" })[0].clients, undefined);
+  assert.deepEqual([zh("providers.sort.rank"), zh("providers.sort.price")], ["排名", "价格低"]);
+  assert.deepEqual([en("providers.sort.rank"), en("providers.sort.price")], ["Rank", "Lowest price"]);
+});
+
+test("Client detail terms use the shop's dollars, days and trial hours in both languages", () => {
+  assert.deepEqual(clientOfferText(client, "zh-CN", zh), {
+    country: "DE", name: "德国", price: "$9.00/月", trial: "免费试用 1 小时", approval: "新租客需批准", hosts: "1/1 台可用",
+  });
+  assert.deepEqual(clientOfferText(client, "en", en), {
+    country: "DE", name: "Germany", price: "$9.00/month", trial: "Free trial · 1 hour", approval: "New tenants need approval", hosts: "1/1 available",
+  });
+  const free = { ...client, countryCode: "—", cyclePriceMinor: 0, trialHours: 0, needsApproval: false };
+  assert.equal(clientOfferText(free, "zh-CN", zh).price, "免费");
+  assert.equal(clientOfferText(free, "en", en).price, "Free");
+  assert.deepEqual(clientOfferText({ ...free, freeDays: 7 }, "zh-CN", zh), {
+    country: undefined, name: "国家未知", price: "免费 7 天", trial: null, approval: null, hosts: "1/1 台可用",
+  });
+  assert.deepEqual(clientOfferText({ ...free, freeDays: 7 }, "en", en), {
+    country: undefined, name: "Unknown country", price: "Free for 7 days", trial: null, approval: null, hosts: "1/1 available",
+  });
+  assert.equal(clientOfferText({ ...free, freeDays: 1 }, "en", en).price, "Free for 1 day");
+  assert.equal(clientOfferText({ ...client, trialHours: 2 }, "en", en).trial, "Free trial · 2 hours");
+  assert.equal(zh("providers.client.unavailable"), "暂不可租");
+  assert.equal(en("providers.client.unavailable"), "Not available");
+});
+
+test("Client detail links only idle groups and keeps the old country chips without clientOffers", () => {
+  const render = (clientOffers?: MarketProviderClientOffer[]) => renderToStaticMarkup(createElement(LocaleProvider, {
+    children: createElement(ProviderClientSupply, {
+      detail: { id: "mp_north", clientOffers, clientSupply: [{ countryCode: "US", idleHosts: 1, totalHosts: 2 }] },
+    }),
+  }));
+  const legacy = render();
+  assert.match(legacy, /country-flag/);
+  assert.match(legacy, /United States · 1 \/ 2 idle/);
+  assert.doesNotMatch(legacy, /<a |New tenants|month/);
+  const html = render([client, { ...client, countryCode: "—" }, { ...client, countryCode: "JP", idleHosts: 0 }]);
+  assert.equal(html.match(/<a /g)?.length, 2);
+  assert.match(html, /href="\/client-market\/?\?provider=mp_north&amp;country=DE"/);
+  assert.match(html, /href="\/client-market\/?\?provider=mp_north"/);
+  assert.match(html, /Germany.*\$9\.00\/month.*Free trial · 1 hour.*New tenants need approval.*1\/1 available/);
+  assert.match(html, /Unknown country.*grayscale.*Japan.*0\/1 available.*Not available/);
+  assert.doesNotMatch(html, /—|United States|country=JP/);
 });
 
 test("summaries group by the displayed model or plan, keep shop prices, skip unavailable offers and stop at four", () => {

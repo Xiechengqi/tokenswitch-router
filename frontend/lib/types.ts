@@ -3680,14 +3680,26 @@ export type MarketProviderDailySupply = {
   steady: boolean;
 };
 
+export type MarketProviderClientOffer = {
+  countryCode: string;
+  cyclePriceMinor: number;
+  freeDays: number | null;
+  trialHours: number;
+  needsApproval: boolean;
+  idleHosts: number;
+  totalHosts: number;
+};
+
 export type MarketProviderOffers = {
   offers: Record<string, MarketProviderDailySupply[]>;
   modelFamilies: Record<string, string>;
+  clients?: Record<string, MarketProviderClientOffer[]>;
 };
 
 export type MarketProviderDetail = MarketProvider & {
   sellerRecord?: SellerRecord;
   clientRecord?: SellerRentalRecord;
+  clientOffers?: MarketProviderClientOffer[];
   dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;
