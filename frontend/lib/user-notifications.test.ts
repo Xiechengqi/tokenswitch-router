@@ -1468,9 +1468,11 @@ test("quota actions require a verified expansion and the bell uses both Router s
 test("a paused or unknown rental switch only removes shopping actions for renters", () => {
   for (const eventKind of ["client_lease_expiring", "client_price_increase", "client_lease_changed",
     "client_lease_exit_free", "client_termination_settled"]) {
-    const base = { ...item, eventKind, objectKind: "client_lease" };
+    const base = { ...item, eventKind, objectKind: "client_lease",
+      payload: { role: "buyer", leaseId: "lease", term: "monthly" } };
     const actions = (rentalsPaused: boolean | null) => clientLeaseActions({ ...base,
-      payload: { role: "buyer", leaseId: "lease", term: "monthly", rentalsPaused } })!;
+      payload: { ...base.payload, rentalsPaused } })!;
+    assert.equal(clientLeaseActions({ ...base, ended: true, payload: { ...base.payload, rentalsPaused: null } }), null);
     const all = actions(false);
     assert.equal(all.at(-1)?.href, "/client-market/?view=catalog&scope=all");
     for (const pause of [true, null]) {

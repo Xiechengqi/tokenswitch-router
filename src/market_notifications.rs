@@ -1924,6 +1924,17 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
     })
 }
 
+pub(crate) fn is_tenant_lease_advice(event: &str, p: &Value) -> bool {
+    matches!(
+        event,
+        "client_lease_expiring"
+            | "client_lease_exit_free"
+            | "client_lease_changed"
+            | "client_price_increase"
+            | "client_termination_settled"
+    ) && p["role"] != "provider"
+}
+
 /// Refresh suggestions on the response or channel copy only. Each lookup is
 /// optional: a failed read must never turn the notice into a failed delivery.
 pub(crate) fn recheck_advice(c: &Connection, user: &str, event: &str, p: &mut Value, ts: i64) {
@@ -1951,13 +1962,7 @@ pub(crate) fn recheck_advice(c: &Connection, user: &str, event: &str, p: &mut Va
             p["rentalsPaused"] = json!(crate::market_payments::rentals_paused_tx(c).ok());
             crate::share_daily::orders::trial_advice(c, user, p, ts);
         }
-        "client_lease_expiring"
-        | "client_lease_exit_free"
-        | "client_lease_changed"
-        | "client_price_increase"
-        | "client_termination_settled"
-            if p["role"] != "provider" =>
-        {
+        _ if is_tenant_lease_advice(event, p) => {
             p["rentalsPaused"] = json!(crate::market_payments::rentals_paused_tx(c).ok());
         }
         "market_access_approved" => {

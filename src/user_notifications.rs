@@ -300,7 +300,10 @@ fn enrich_page(conn: &Connection, viewer: &Viewer<'_>, items: &mut [Notification
                 &mut item.payload,
                 ts,
             );
-        } else if item.event_kind.starts_with("client_") {
+        } else if crate::market_notifications::is_tenant_lease_advice(
+            &item.event_kind,
+            &item.payload,
+        ) {
             item.payload["rentalsPaused"] = Value::Null;
         }
         if matches!(
@@ -2341,6 +2344,11 @@ mod tests {
             assert!(!old.payload["summaryZh"].as_str().unwrap().contains(bad));
             assert!(!old.payload["summaryEn"].as_str().unwrap().contains(bad));
         }
+
+        let mut past = buyer_feed.items;
+        past[0].ended = true;
+        enrich_page(&c.page(), &buyer(), &mut past);
+        assert_eq!(past[0].payload.get("rentalsPaused"), Some(&Value::Null));
     }
 
     #[test]
@@ -2404,6 +2412,12 @@ mod tests {
         let feed = feed_tx(&c, &buyer(), None).unwrap();
         assert_eq!(feed.unread, 2);
         assert_eq!(feed.items.iter().filter(|n| n.ended).count(), 1);
+        let offline = feed
+            .items
+            .iter()
+            .find(|n| n.ended && n.event_kind == "client_offline")
+            .unwrap();
+        assert_eq!(offline.payload, json!({"clientLabel":"client"}));
         assert!(feed.items.iter().all(|n| n.read_at.is_none()));
         assert!(
             feed.items
