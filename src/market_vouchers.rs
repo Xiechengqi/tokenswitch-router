@@ -23,7 +23,7 @@ mod sales;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trust;
-pub(crate) use audit::{audit_tx, evidence_broken_tx};
+pub(crate) use audit::evidence_broken_tx;
 pub use http::router;
 pub(crate) use orders::ESCALATION_MINUTES;
 pub(crate) use read::appeal_pending_sql;

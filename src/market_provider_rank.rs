@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::db::{Connection, Transaction, TransactionBehavior, params};
+use crate::db::{Connection, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::share_daily::outage::PLATFORM_JSON;
 use crate::store::AppStore;
@@ -200,7 +200,7 @@ fn breadth_score(apps: i64, countries: i64, supply_units: i64) -> f64 {
     0.5 * apps + 0.25 * countries + 0.25 * supply
 }
 
-fn validate_share_windows_tx(tx: &Transaction<'_>) -> Result<(), AppError> {
+fn validate_share_windows_tx(tx: &Connection) -> Result<(), AppError> {
     let invalid_timestamp: bool = tx
         .query_row(
             "SELECT EXISTS(
@@ -277,7 +277,7 @@ fn validate_share_windows_tx(tx: &Transaction<'_>) -> Result<(), AppError> {
 macro_rules! with_paid_daily {
     // Only quality and the seller's breakdown deduct platform downtime.
     // Intervals never overlap, so at most one earlier start can reach this day.
-    (scored, $query:literal) => {
+    (scored, $query:expr) => {
         with_paid_daily!(concat!(",
         service AS (
             SELECT d.*,max(d.day*86400000,coalesce(l.applied_ms,0)) AS start_ms
@@ -346,18 +346,11 @@ pub(crate) fn seller_downtime(
         .map_err(map_db("read seller downtime"))
 }
 
-fn refresh_effective_selections_tx(
-    tx: &Transaction<'_>,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
-    let cutoff = now - Duration::days(SELECTION_WINDOW_DAYS);
-    let (first, today) = paid_days(now);
-    tx.execute("DELETE FROM market_provider_effective_selections", [])
-        .map_err(map_db("clear Market Provider effective choices"))?;
-    // source_mask is constrained to 1..3. All three ways to buy a Share
-    // share bit 1. Client is bit 2. A buyer gets only their highest weight.
-    tx.execute(
-        with_paid_daily!(", choices(profile, buyer, first_at, last_at, source, weight) AS (
+// Share purchases share bit 1, Client is bit 2. Both projections use the
+// highest weight per buyer from this snapshot, even on a first publication.
+macro_rules! with_selections {
+    ($query:literal) => {
+        with_paid_daily!(scored, concat!(", selections(profile, buyer, first_at, last_at, source, weight) AS (
             SELECT w.market_provider_id, s.renter_user_id, s.activated_at, s.activated_at, 1,
                    CASE WHEN s.daily_rate_minor IS NULL AND s.cycle_price_minor IS NULL
                         THEN 250 ELSE 1000 END
@@ -366,7 +359,7 @@ fn refresh_effective_selections_tx(
              AND julianday(s.activated_at)>=julianday(w.starts_at)
              AND (w.ends_at IS NULL OR julianday(s.activated_at)<julianday(w.ends_at))
             JOIN market_provider_profiles p ON p.id=w.market_provider_id
-            WHERE s.activated_at>=?1
+            WHERE s.activated_at>=?9
               AND (p.user_id IS NULL OR s.renter_user_id!=p.user_id)
               AND lower(trim(s.renter_email))!=p.canonical_email
               AND (s.status!='released' OR
@@ -380,7 +373,7 @@ fn refresh_effective_selections_tx(
             LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
             JOIN market_provider_profiles p ON p.user_id=r.seller_id
             JOIN client_market_rental_identities a ON a.installation_id=r.id
-            WHERE r.activated_at>=unixepoch(?1) AND r.buyer_id!=r.seller_id
+            WHERE r.activated_at>=unixepoch(?9) AND r.buyer_id!=r.seller_id
               AND lower(trim(r.tenant_email)) NOT IN (p.canonical_email,lower(trim(a.provider_email)))
               AND (r.cutoff_at IS NULL OR r.cutoff_at-r.activated_at>=86400)
             UNION ALL
@@ -396,26 +389,42 @@ fn refresh_effective_selections_tx(
                    strftime('%Y-%m-%dT%H:%M:%SZ',MAX(o.started_ms)/1000,'unixepoch'), 1, 1000
             FROM token_market_orders o INDEXED BY token_market_orders_history
             JOIN market_provider_profiles p ON p.user_id=o.seller
-            WHERE o.started_ms BETWEEN ?4 AND ?5 AND o.status='success' AND o.paid_units>0
+            WHERE o.started_ms BETWEEN ?10 AND ?11 AND o.status='success' AND o.paid_units>0
               AND o.buyer!=o.seller
             GROUP BY p.id,o.buyer
             HAVING MIN(o.started_ms)/86400000 != MAX(o.started_ms)/86400000
-        )
-        INSERT INTO market_provider_effective_selections (
+        ), effective(profile,buyer,first_at,last_at,mask,weight) AS (
+            SELECT profile,buyer,MIN(first_at),MAX(last_at),MIN(source) | MAX(source),MAX(weight)
+            FROM selections GROUP BY profile,buyer
+        ) ", $query))
+    };
+}
+
+// Pack the rows on the reader so replacing the projection takes one bulk
+// insert. A merge can remove a profile while we wait for the writer.
+fn selections(conn: &Connection, now: DateTime<Utc>) -> Result<String, AppError> {
+    conn.query_row(with_selections!(
+        "SELECT json_group_array(json_array(profile,buyer,first_at,last_at,mask,weight)) FROM effective"
+    ), history_params(now), |r| r.get(0)).map_err(map_db("read Market Provider effective choices"))
+}
+
+fn replace_selections_tx(tx: &Connection, rows: &str, timestamp: &str) -> Result<(), AppError> {
+    tx.execute("DELETE FROM market_provider_effective_selections", [])?;
+    tx.execute(
+        "INSERT INTO market_provider_effective_selections (
             market_provider_id,buyer_user_id,first_selected_at,last_selected_at,
             source_mask,weight_millis,refreshed_at
-        )
-        SELECT profile,buyer,MIN(first_at),MAX(last_at),MIN(source) | MAX(source),MAX(weight),?6
-        FROM choices GROUP BY profile,buyer"),
-        params![cutoff.to_rfc3339(),first,today,
-            cutoff.timestamp_millis(),now.timestamp_millis(),now.to_rfc3339()],
-    ).map_err(map_db("refresh Market Provider effective choices"))?;
+         )
+         SELECT p.id, r.value->>1, r.value->>2, r.value->>3, r.value->>4, r.value->>5, ?2
+         FROM json_each(?1) r CROSS JOIN market_provider_profiles p ON p.id=r.value->>0",
+        params![rows, timestamp],
+    )?;
     Ok(())
 }
 
 // Resolve ownership once per generation. CROSS JOIN keeps each indexed range
 // lookup on the inside, even before SQLite has statistics for a new database.
-const HISTORY_SQL: &str = with_paid_daily!(scored, ",
+const HISTORY_SQL: &str = with_selections!( ",
 windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
     SELECT w.market_provider_id,l.share_id,l.installation_id,unixepoch(w.starts_at),unixepoch(w.ends_at)
     FROM market_provider_share_windows w JOIN share_market_listings l ON l.id=w.listing_id
@@ -488,8 +497,7 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
 ), fulfillment AS (
     SELECT profile,SUM(success) AS fulfilled,COUNT(*) AS total FROM outcomes GROUP BY profile
 ), choices AS (
-    SELECT market_provider_id AS profile,COUNT(*) AS buyers,SUM(weight_millis) AS weight
-    FROM market_provider_effective_selections GROUP BY market_provider_id
+    SELECT profile,COUNT(*) AS buyers,SUM(weight) AS weight FROM effective GROUP BY profile
 )
 SELECT p.id,COALESCE(q.successes,0),COALESCE(q.probes,0),COALESCE(q.online,0),
        COALESCE(q.observed,0),COALESCE(q.days,0),COALESCE(c.buyers,0),COALESCE(c.weight,0),
@@ -503,6 +511,7 @@ WHERE p.status IN ('active','paused')");
 
 fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
     let fulfillment = now - Duration::days(FULFILLMENT_WINDOW_DAYS);
+    let selection = now - Duration::days(SELECTION_WINDOW_DAYS);
     let (first, today) = paid_days(now);
     params![
         (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).timestamp(),
@@ -515,11 +524,14 @@ fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
             .format("%Y-%m-%d")
             .to_string(),
         (now - Duration::days(PERFORMANCE_WINDOW_DAYS)).timestamp(),
+        selection.to_rfc3339(),
+        selection.timestamp_millis(),
+        now.timestamp_millis(),
     ]
 }
 
 fn candidates_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     now: DateTime<Utc>,
     only: Option<&str>,
     ready: Option<&ReadyShares>,
@@ -610,24 +622,18 @@ fn candidates_tx(
     Ok(candidates)
 }
 
-fn generate_tx(
-    tx: &Transaction<'_>,
+struct RankSnapshot {
+    selections: String,
+    candidates: Vec<Candidate>,
+}
+
+fn rank_snapshot(
+    tx: &Connection,
     now: DateTime<Utc>,
-    generation_id: &str,
     ready: Option<&ReadyShares>,
-) -> Result<usize, AppError> {
-    let observed_from = (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).to_rfc3339();
-    let observed_to = now.to_rfc3339();
-    tx.execute(
-        "INSERT INTO market_provider_rank_generations (
-            id, algorithm_version, state, observed_from, observed_to,
-            provider_count, created_at
-         ) VALUES (?1, ?2, 'building', ?3, ?4, 0, ?4)",
-        params![generation_id, ALGORITHM_VERSION, observed_from, observed_to],
-    )
-    .map_err(map_db("start Market Provider rank generation"))?;
+) -> Result<RankSnapshot, AppError> {
     validate_share_windows_tx(tx)?;
-    refresh_effective_selections_tx(tx, now)?;
+    let selections = selections(tx, now)?;
     let mut candidates = candidates_tx(tx, now, None, ready)?;
     candidates.sort_by(|left, right| {
         right
@@ -643,41 +649,71 @@ fn generate_tx(
             })
             .then_with(|| left.profile_id.cmp(&right.profile_id))
     });
+    Ok(RankSnapshot {
+        selections,
+        candidates,
+    })
+}
+
+// Number only surviving profiles. The projection and generation become
+// visible together, or the entire publication rolls back.
+fn publish(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    generation_id: &str,
+    snapshot: RankSnapshot,
+) -> Result<usize, AppError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let observed_from = (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).to_rfc3339();
+    let observed_to = now.to_rfc3339();
+    replace_selections_tx(&tx, &snapshot.selections, &observed_to)?;
+    tx.execute(
+        "INSERT INTO market_provider_rank_generations (
+            id, algorithm_version, state, observed_from, observed_to,
+            provider_count, created_at
+         ) VALUES (?1, ?2, 'building', ?3, ?4, 0, ?4)",
+        params![generation_id, ALGORITHM_VERSION, observed_from, observed_to],
+    )
+    .map_err(map_db("start Market Provider rank generation"))?;
     let mut rank_position = 0i64;
-    for candidate in &candidates {
+    let mut count = 0;
+    for candidate in &snapshot.candidates {
         let eligible = candidate.signals.eligible();
-        if eligible {
-            rank_position += 1;
-        }
-        tx.execute(
-            "INSERT INTO market_provider_rank_entries (
+        let inserted = tx
+            .execute(
+                "INSERT INTO market_provider_rank_entries (
                 generation_id, market_provider_id, rank_position, rank_state,
                 score_bps, service_quality_bps, effective_choice_bps,
                 fulfillment_bps, supply_breadth_bps, independent_buyer_count,
                 observation_days, share_probe_count, ttft_ms, tps,
                 metrics_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                       ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                generation_id,
-                candidate.profile_id,
-                eligible.then_some(rank_position),
-                if eligible { "ranked" } else { "collecting" },
-                eligible.then(|| bps(candidate.signals.score())),
-                candidate.service_quality_bps,
-                candidate.effective_choice_bps,
-                candidate.fulfillment_bps,
-                candidate.supply_breadth_bps,
-                candidate.signals.independent_buyers,
-                candidate.signals.observation_days,
-                candidate.share_probe_count,
-                candidate.ttft_ms,
-                candidate.tps,
-                candidate.metrics_json,
-                observed_to,
-            ],
-        )
-        .map_err(map_db("write Market Provider rank entry"))?;
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                       ?10, ?11, ?12, ?13, ?14, ?15, ?16
+             WHERE EXISTS(SELECT 1 FROM market_provider_profiles WHERE id=?2)",
+                params![
+                    generation_id,
+                    candidate.profile_id,
+                    eligible.then_some(rank_position + 1),
+                    if eligible { "ranked" } else { "collecting" },
+                    eligible.then(|| bps(candidate.signals.score())),
+                    candidate.service_quality_bps,
+                    candidate.effective_choice_bps,
+                    candidate.fulfillment_bps,
+                    candidate.supply_breadth_bps,
+                    candidate.signals.independent_buyers,
+                    candidate.signals.observation_days,
+                    candidate.share_probe_count,
+                    candidate.ttft_ms,
+                    candidate.tps,
+                    candidate.metrics_json,
+                    observed_to,
+                ],
+            )
+            .map_err(map_db("write Market Provider rank entry"))?;
+        count += inserted;
+        if inserted != 0 && eligible {
+            rank_position += 1;
+        }
     }
     tx.execute(
         "UPDATE market_provider_rank_generations
@@ -685,7 +721,7 @@ fn generate_tx(
          WHERE id = ?1 AND state = 'building'",
         params![
             generation_id,
-            i64::try_from(candidates.len()).unwrap_or(i64::MAX),
+            i64::try_from(count).unwrap_or(i64::MAX),
             observed_to,
         ],
     )
@@ -699,57 +735,55 @@ fn generate_tx(
         ],
     )
     .map_err(map_db("prune old Market Provider rank generations"))?;
-    Ok(candidates.len())
+    tx.commit()?;
+    Ok(count)
 }
 
-/// Build the complete generation inside one IMMEDIATE transaction. Readers see
-/// either the previous published generation or the new one, never a partial set.
-pub(crate) fn generate_conn(
+fn finish_generation(
     conn: &Connection,
     now: DateTime<Utc>,
-    ready: Option<&ReadyShares>,
+    snapshot: Result<RankSnapshot, AppError>,
 ) -> Result<usize, AppError> {
     let generation_id = Uuid::new_v4().to_string();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_db("begin Market Provider rank generation"))?;
-    match generate_tx(&tx, now, &generation_id, ready) {
-        Ok(count) => {
-            tx.commit()
-                .map_err(map_db("commit Market Provider rank generation"))?;
-            Ok(count)
-        }
-        Err(error) => {
-            drop(tx);
-            // Best-effort diagnostic only. A failure never replaces the last
-            // published generation, and diagnostic text contains no raw rows.
-            let timestamp = now.to_rfc3339();
-            let _ = conn.execute(
-                "INSERT INTO market_provider_rank_generations (
+    let result = snapshot.and_then(|rows| publish(conn, now, &generation_id, rows));
+    if result.is_err() {
+        // Best-effort diagnostic only. A failure never replaces the last
+        // published generation, and diagnostic text contains no raw rows.
+        let timestamp = now.to_rfc3339();
+        let _ = conn.execute(
+            "INSERT INTO market_provider_rank_generations (
                     id, algorithm_version, state, observed_from, observed_to,
                     provider_count, failure_summary, created_at
                  ) VALUES (?1, ?2, 'failed', ?3, ?4, 0, ?5, ?4)",
-                params![
-                    generation_id,
-                    ALGORITHM_VERSION,
-                    (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).to_rfc3339(),
-                    timestamp,
-                    "generation_failed",
-                ],
-            );
-            let _ = conn.execute(
-                "DELETE FROM market_provider_rank_generations
+            params![
+                generation_id,
+                ALGORITHM_VERSION,
+                (now - Duration::days(SHARE_QUALITY_WINDOW_DAYS)).to_rfc3339(),
+                timestamp,
+                "generation_failed",
+            ],
+        );
+        let _ = conn.execute(
+            "DELETE FROM market_provider_rank_generations
                  WHERE created_at < ?1
                    AND id NOT IN (
                        SELECT id FROM market_provider_rank_generations
                        WHERE state = 'published'
                        ORDER BY published_at DESC, created_at DESC LIMIT 1
                    )",
-                params![(now - Duration::days(GENERATION_RETENTION_DAYS)).to_rfc3339()],
-            );
-            Err(error)
-        }
+            params![(now - Duration::days(GENERATION_RETENTION_DAYS)).to_rfc3339()],
+        );
     }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn generate_conn(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    ready: Option<&ReadyShares>,
+) -> Result<usize, AppError> {
+    finish_generation(conn, now, rank_snapshot(conn, now, ready))
 }
 
 // Keep a compatible generation visible while Clients reconnect. A new
@@ -781,7 +815,12 @@ fn schedule_conn(conn: &Connection, started: DateTime<Utc>) -> (bool, DateTime<U
             Ok(startup_schedule(Some((at, &version)), started))
         })
         .unwrap_or_else(|error| {
-            tracing::warn!(%error, "Could not read last Market Provider rank, waiting for Clients to reconnect");
+            tracing::warn!(
+                check = "rank_schedule",
+                category = error.code().unwrap_or("read"),
+                %error,
+                "Could not read last Market Provider rank, waiting for Clients to reconnect"
+            );
             (false, started + STARTUP_GRACE)
         })
 }
@@ -797,14 +836,27 @@ impl AppStore {
         )
     }
 
+    async fn read_rank_snapshot(&self, now: DateTime<Utc>) -> Result<RankSnapshot, AppError> {
+        let ready = self.token_market_readiness.snapshot(now.timestamp_millis());
+        self.read(move |conn| rank_snapshot(conn, now, ready.as_deref()))
+            .await
+    }
+
     pub(crate) async fn refresh_market_provider_rank(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<usize, AppError> {
+    ) -> Result<usize, (&'static str, AppError)> {
+        let identity = {
+            let conn = self.conn.lock().await;
+            crate::market_provider_identity::reconcile_conn(&conn, now)
+        };
+        let (snapshot, stage) = match identity {
+            Ok(_) => (self.read_rank_snapshot(now).await, "read"),
+            Err(error) => (Err(error), "identity"),
+        };
+        let category = if snapshot.is_ok() { "publish" } else { stage };
         let conn = self.conn.lock().await;
-        crate::market_provider_identity::reconcile_conn(&conn, now)?;
-        let ready = self.token_market_readiness.snapshot(now.timestamp_millis());
-        generate_conn(&conn, now, ready.as_deref())
+        finish_generation(&conn, now, snapshot).map_err(|error| (category, error))
     }
 }
 
@@ -855,8 +907,15 @@ pub(crate) mod tests {
         );
     }
 
+    fn refresh_effective_selections_tx(
+        tx: &Connection,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        replace_selections_tx(tx, &selections(tx, now)?, &now.to_rfc3339())
+    }
+
     fn candidate_tx(
-        tx: &Transaction<'_>,
+        tx: &Connection,
         profile_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Candidate, AppError> {
@@ -1485,17 +1544,15 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn claims_leave_v5_scores_and_tied_positions_unchanged() {
-        let c = database();
+    fn tied_sellers(c: &Connection) -> DateTime<Utc> {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let (_, today) = paid_days(now);
         for seller in ["a", "b"] {
-            insert_profile(&c, &format!("mp_{seller}"), Some(seller));
-            daily_listing(&c, seller, seller);
+            insert_profile(c, &format!("mp_{seller}"), Some(seller));
+            daily_listing(c, seller, seller);
             for i in 0..3 {
                 settled_days(
-                    &c,
+                    c,
                     seller,
                     &format!("{seller}-{i}"),
                     "paid",
@@ -1508,7 +1565,14 @@ pub(crate) mod tests {
         // One app, no available inventory, seven successful observations per seller.
         c.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
             .unwrap();
-        observe_shares(&c, now.timestamp(), 7, 86_400);
+        observe_shares(c, now.timestamp(), 7, 86_400);
+        now
+    }
+
+    #[test]
+    fn claims_leave_v5_scores_and_tied_positions_unchanged() {
+        let c = database();
+        let now = tied_sellers(&c);
         assert_eq!(generate_conn(&c, now, None).unwrap(), 2);
         let before = latest_rank_projections(&c).unwrap();
         assert_eq!(ALGORITHM_VERSION, "provider-rank-v5");
@@ -1522,6 +1586,128 @@ pub(crate) mod tests {
             2
         );
         assert_eq!(latest_rank_projections(&c).unwrap(), before);
+    }
+
+    // All persisted v5 metrics and choices for the tied-seller fixture.
+    fn assert_tied_generation(c: &Connection, now: DateTime<Utc>) {
+        let (_, today) = paid_days(now);
+        let day = |n| {
+            DateTime::from_timestamp((today - n) * 86_400, 0)
+                .unwrap()
+                .format("%Y-%m-%dT00:00:00Z")
+                .to_string()
+        };
+        let mut expected = Vec::new();
+        for (seller, position) in [("a", 1), ("b", 2)] {
+            let profile = format!("mp_{seller}");
+            let raw: String = c
+                .query_row(
+                    "SELECT json_array(rank_position,rank_state,score_bps,service_quality_bps,
+                  effective_choice_bps,fulfillment_bps,supply_breadth_bps,independent_buyer_count,
+                  observation_days,share_probe_count,ttft_ms,tps,json(metrics_json))
+                FROM market_provider_rank_entries WHERE market_provider_id=?1",
+                    params![profile],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+                serde_json::json!([
+                    position,"ranked",4668,6457,3127,4385,1667,3,7,7,null,null,{
+                        "shareProbeSuccesses":7,"shareProbeTotal":7,"shareServiceSeconds":1814400,
+                        "shareDownSeconds":0,"hostOnlineSamples":0,"hostObservedSamples":0,
+                        "fulfillmentSuccesses":3,"fulfillmentTotal":3,"forcedRefunds":0,
+                        "effectiveChoiceWeightMillis":3000,"dailyShareCount":1,"dailyAvailableCount":0,
+                        "tokenShareCount":0,"hasTokenMarket":false,"activeShareCount":0,"availableShareSeats":0,
+                        "hostTotal":0,"idleHostTotal":0,"countryCount":0,"appCount":1,
+                        "hasShareMarket":true,"hasClientMarket":false,"performanceSamples":0
+                    }
+                ])
+            );
+            for i in 0..3 {
+                expected.push(serde_json::json!([
+                    profile,
+                    format!("{seller}-{i}"),
+                    day(7),
+                    day(1),
+                    1,
+                    1000,
+                    now.to_rfc3339()
+                ]));
+            }
+        }
+        let rows = c.prepare("SELECT json_array(market_provider_id,buyer_user_id,first_selected_at,last_selected_at,
+            source_mask,weight_millis,refreshed_at) FROM market_provider_effective_selections ORDER BY market_provider_id,buyer_user_id")
+            .unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap()
+            .map(|row| serde_json::from_str::<serde_json::Value>(&row.unwrap()).unwrap()).collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+    }
+
+    #[tokio::test]
+    async fn rank_reads_while_writer_is_locked_and_ignores_stale_choices_on_both_backends() {
+        for memory in [false, true] {
+            let store = if memory {
+                crate::test_support::in_memory_store()
+            } else {
+                AppStore::new_in_memory_for_tests().unwrap()
+            };
+            let c = store.conn.lock().await;
+            let now = tied_sellers(&c);
+            c.execute("INSERT INTO market_provider_effective_selections VALUES('mp_b','stale','old','old',2,1000,'old')",[]).unwrap();
+            let guard = (!memory).then_some(c);
+            let snapshot = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                store.read_rank_snapshot(now),
+            )
+            .await
+            .expect("rank read waited for the main lock")
+            .unwrap();
+            drop(guard);
+            let c = store.conn.lock().await;
+            assert_eq!(finish_generation(&c, now, Ok(snapshot)).unwrap(), 2);
+            assert_tied_generation(&c, now);
+        }
+    }
+
+    #[test]
+    fn missing_profile_is_omitted_from_both_projections_before_numbering() {
+        let c = database();
+        let now = tied_sellers(&c);
+        let snapshot = rank_snapshot(&c, now, None).unwrap();
+        c.execute("DELETE FROM market_provider_profiles WHERE id='mp_a'", [])
+            .unwrap();
+        assert_eq!(finish_generation(&c, now, Ok(snapshot)).unwrap(), 1);
+        let ranks = latest_rank_projections(&c).unwrap();
+        assert_eq!(ranks.len(), 1);
+        assert_eq!(ranks["mp_b"].rank_position, Some(1));
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM market_provider_effective_selections WHERE market_provider_id='mp_b'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+        assert_eq!(c.query_row("SELECT provider_count FROM market_provider_rank_generations WHERE state='published'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn failed_read_or_publication_preserves_the_previous_generation_and_choices() {
+        let c = database();
+        let now = tied_sellers(&c);
+        generate_conn(&c, now, None).unwrap();
+        let later = now + Duration::days(1);
+        c.execute_batch(
+            "CREATE TEMP TRIGGER fail_rank BEFORE INSERT ON market_provider_rank_entries
+            BEGIN SELECT RAISE(ABORT,'test'); END;",
+        )
+        .unwrap();
+        assert!(generate_conn(&c, later, None).is_err());
+        c.execute_batch("DROP TRIGGER fail_rank; CREATE TEMP VIEW market_provider_share_windows AS SELECT 1 AS missing;").unwrap();
+        assert!(generate_conn(&c, later, None).is_err());
+        assert_tied_generation(&c, now);
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM market_provider_rank_generations WHERE state='failed'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
     }
 
     #[test]

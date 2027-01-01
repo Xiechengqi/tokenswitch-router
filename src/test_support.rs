@@ -109,6 +109,18 @@ pub(crate) fn database() -> Result<Connection, AppError> {
     Ok(conn)
 }
 
+/// Exercise AppStore::read's single-connection fallback. The historical
+/// new_in_memory_for_tests helper actually uses a disposable file.
+pub(crate) fn in_memory_store() -> crate::store::AppStore {
+    let mut store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    crate::schema::apply(&conn).unwrap();
+    store.conn = std::sync::Arc::new(crate::database_lock::DatabaseLock::new(conn));
+    assert!(store.conn.open_reader().is_none());
+    store
+}
+
 /// Seed a new file for persistence/multi-connection tests. Never overwrite an
 /// existing database, change its durability PRAGMAs, or own the caller's directory.
 pub(crate) fn database_at(path: impl AsRef<Path>) -> Result<Connection, AppError> {
