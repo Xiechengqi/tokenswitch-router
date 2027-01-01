@@ -11,6 +11,25 @@ pub(super) struct Limits {
     // An elapsed reset must not turn into an unknown wait while the Client syncs.
     expired: bool,
     forecast: Option<Forecast>,
+    most_used: Option<AccountWindow>,
+    five_hour_full: bool,
+}
+
+/// The most used current long window, even when there is no forecast.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct AccountWindow {
+    pub name: &'static str,
+    pub used_percent: f64,
+    pub observed_ms: i64,
+    pub resets_at_ms: i64,
+}
+
+pub(crate) fn account_window(q: &ShareUpstreamQuota, ts: i64) -> Option<AccountWindow> {
+    limits(q, false, ts).most_used
+}
+
+pub(crate) fn five_hour_full(q: &ShareUpstreamQuota, ts: i64) -> bool {
+    limits(q, false, ts).five_hour_full
 }
 
 /// Owner display and notices only. A missing end means the window is already full.
@@ -190,6 +209,7 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
         let used = tier.utilization;
         if used >= 100.0 {
             full_reset = full_reset.max(Some(reset));
+            result.five_hour_full |= length == 0 && reset > ts;
         }
         let Some(observed) = observed.filter(|_| reset > ts) else {
             continue;
@@ -203,6 +223,14 @@ fn limits(q: &ShareUpstreamQuota, blocked: bool, ts: i64) -> Limits {
         });
         if length == 0 {
             continue;
+        }
+        if result.most_used.is_none_or(|w| used > w.used_percent) {
+            result.most_used = Some(AccountWindow {
+                name,
+                used_percent: used,
+                observed_ms: observed,
+                resets_at_ms: reset,
+            });
         }
         let elapsed = observed - (reset - length);
         let mut runs_out_ms = None;

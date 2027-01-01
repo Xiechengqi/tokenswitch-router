@@ -105,9 +105,22 @@ export function notificationTypeKey(kind: string): MessageKey {
   return key in messages.en ? (key as MessageKey) : notificationKindKey(kind);
 }
 
+function ownShareLimit({ objectKind, eventKind, payload: { shares } }: UserNotification) {
+  return objectKind === "share_access" && (eventKind === "share_quota_low" || eventKind === "share_quota_exhausted")
+    && Array.isArray(shares) && shares.length === 1 && shares[0]?.own === true;
+}
+
+// Outgoing Share notices also reject IP addresses in place of a Share ID.
+function isIpLiteral(id: string) {
+  if (id.includes(":")) return /^[\da-f:.]+$/i.test(id) && URL.canParse(`https://[${id}]/`);
+  const octets = id.split(".");
+  return octets.length === 4 && octets.every(s => /^(0|[1-9]\d{0,2})$/.test(s) && Number(s) <= 255);
+}
+
 /** Password notices are stored as "service", but are not about a rental. */
 export function notificationCategoryKey(item: UserNotification): MessageKey {
   if (item.eventKind === "chat_reply") return "notificationCenter.kind.chat_reply";
+  if (ownShareLimit(item)) return "notificationCenter.category.ownLimit";
   if (item.objectKind === "share_access") return "notificationCenter.category.shareAccess";
   return `notificationCenter.category.${item.eventKind === "login_password_changed" ? "security" : item.category}`;
 }
@@ -227,6 +240,26 @@ function shareAccessNotice({ eventKind, payload }: UserNotification, locale: str
   const limit = grantAmount(first, "limit", locale);
   const time = date(first.resetsAtMs);
   if (!limit || (low && !used)) return null;
+  if (first.own === true) {
+    const title = interpolate(copy[low ? "notificationCenter.access.ownLow" : "notificationCenter.access.ownFull"], values);
+    const body = low ? (time ? "notificationCenter.access.ownLowBody" : "notificationCenter.access.ownLowTotal")
+      : (time ? "notificationCenter.access.ownFullBody" : "notificationCenter.access.ownFullTotal");
+    const parts = [interpolate(copy[body], { used, limit, time })];
+    if ("accountWindow" in first) {
+      const reading = date(first.observedMs);
+      const left = first.remainingPercent;
+      const window = first.accountWindow === "seven_day" ? "notificationCenter.access.accountWeekly"
+        : first.accountWindow === "30_day" ? "notificationCenter.access.accountMonthly" : null;
+      if (window && reading && Number.isInteger(left) && left >= 1 && left <= 100) {
+        parts.push(interpolate(copy[window], { left, at: reading }),
+          copy[low || first.accountReady !== true ? "notificationCenter.access.raise" : "notificationCenter.access.resume"],
+          copy["notificationCenter.access.accountUsage"]);
+      } else {
+        parts.push(copy["notificationCenter.access.accountUnknown"]);
+      }
+    }
+    return { title, summary: parts.join(zh ? "" : " ") };
+  }
   const body = low ? (time ? "notificationCenter.access.lowBody" : "notificationCenter.access.lowTotal")
     : (time ? "notificationCenter.access.fullBody" : "notificationCenter.access.fullTotal");
   return { title: interpolate(copy[low ? "notificationCenter.access.low" : "notificationCenter.access.full"], values),
@@ -405,6 +438,7 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
 
 export function shareAccessActionKey(item: UserNotification): MessageKey {
   if (item.objectKind !== "share_access") return "notificationCenter.view";
+  if (ownShareLimit(item)) return "notificationCenter.access.adjust";
   if (item.eventKind === "share_free_ended") return "notificationCenter.access.market";
   if (item.eventKind === "share_free_listed") return "notificationCenter.access.view";
   if (item.eventKind === "share_access_ended") return "notificationCenter.access.dashboard";
@@ -421,8 +455,12 @@ export function notificationHref(item: UserNotification): string {
       return shareMarketHref() + (offer ? "?offer=" + encodeURIComponent(offer) : "");
     }
     const id = Array.isArray(shares) && shares.length === 1 && shares[0]?.id;
-    return item.eventKind !== "share_access_ended" && typeof id === "string" && /^[!-~]+$/.test(id) && !id.includes("@")
-      ? "/?focusKind=share&focusId=" + encodeURIComponent(id) : "/?tab=mine";
+    if (item.eventKind === "share_access_ended" || typeof id !== "string" || !/^[!-~]+$/.test(id) || id.includes("@")) return "/?tab=mine";
+    if (ownShareLimit(item)) {
+      if (id.length > 320 || isIpLiteral(id)) return "/?tab=mine";
+      return "/?" + new URLSearchParams({ limits: id });
+    }
+    return "/?focusKind=share&focusId=" + encodeURIComponent(id);
   }
   if (item.eventKind === "share_account_failed" || item.eventKind === "share_account_ok") {
     const { accounts } = item.payload;

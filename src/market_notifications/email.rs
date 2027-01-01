@@ -184,6 +184,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.set_path("/");
         match item.payload["shares"].as_array()?.as_slice() {
             [] => return None,
+            [one] if super::share_access::is_own(item) => {
+                if let Some(id) = field(one, "id")
+                    .filter(|id| super::share_access::safe_id(id) && !id.contains(' '))
+                {
+                    url.query_pairs_mut().append_pair("limits", id);
+                } else {
+                    url.set_query(Some("tab=mine"));
+                }
+            }
             [one] if item.event_kind != "share_access_ended" => {
                 let id = field(one, "id").filter(|id| super::share_access::safe_id(id))?;
                 url.query_pairs_mut()

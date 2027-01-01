@@ -2442,6 +2442,11 @@ fn finish_tx(
             for row in rows {
                 let (channel, status) =
                     row.map_err(db_error("read notification channel status"))?;
+                // A failed attempt stays in the channel ledger, but must not
+                // turn an unseen cancellation into a visible owner warning.
+                if status == "failed" && channels == "superseded" && share_access::is_own(item) {
+                    continue;
+                }
                 if !outcomes
                     .iter()
                     .any(|outcome| outcome.starts_with(&format!("{channel}:")))

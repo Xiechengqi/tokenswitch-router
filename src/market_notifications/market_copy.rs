@@ -1191,6 +1191,68 @@ fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
                 en="The owner turned off your access, so new requests are refused. Contact the owner if you still need it.".into();
             }
         }
+        "share_quota_low" | "share_quota_exhausted" if super::share_access::is_own(item) => {
+            let low = item.event_kind == "share_quota_low";
+            let reset = utc(&first["resetsAtMs"]);
+            n.cta = "调整我的额度 / Adjust my limit";
+            if low {
+                n.title = format!(
+                    "{share}：你给自己设的额度剩余不足 20% / {share}: less than 20% of the limit you set for yourself is left"
+                );
+                let used = grant_amount(first, "used")?;
+                let limit = grant_amount(first, "limit")?;
+                zh = format!("已用 {used} / {limit}");
+                en = format!("{used} of {limit} used");
+                if let Some(time) = reset {
+                    zh.push_str(&format!("，{time} 重置"));
+                    en.push_str(&format!(", resets {time}"));
+                }
+                zh.push_str("。用完后你自己的请求会被拒绝。");
+                en.push_str(". Your own requests are refused once it runs out.");
+            } else {
+                n.title = format!(
+                    "{share}：你给自己设的额度已用完 / {share}: the limit you set for yourself is used up"
+                );
+                if let Some(time) = reset {
+                    zh = format!("你自己的请求会被拒绝，{time} 恢复。");
+                    en = format!("Your own requests are refused until {time}.");
+                } else {
+                    zh = "你自己的请求会被拒绝。".into();
+                    en = "Your own requests are refused.".into();
+                }
+            }
+            if let Some(window) = first.get("accountWindow") {
+                let period = match window.as_str() {
+                    Some("seven_day") => Some(("本周", "weekly")),
+                    Some("30_day") => Some(("本期", "current 30-day")),
+                    _ => None,
+                };
+                if let (Some((period, label)), Some(left @ 1..=100), Some(time)) = (
+                    period,
+                    first["remainingPercent"].as_u64(),
+                    utc(&first["observedMs"]),
+                ) {
+                    zh.push_str(&format!("账号{period}还剩约 {left}%（读数时间 {time}），"));
+                    en.push_str(&format!(
+                        " About {left}% of the account's {label} quota was left at {time}."
+                    ));
+                    if low || first["accountReady"].as_bool() != Some(true) {
+                        zh.push_str("需要的话可以调高。");
+                        en.push_str(" Raise your limit if you need to.");
+                    } else {
+                        zh.push_str("调高额度后马上能继续用。");
+                        en.push_str(" Raise your limit to continue right away.");
+                    }
+                    zh.push_str("账号的百分比包括别处和其他人的用量。");
+                    en.push_str(
+                        " The account percentage includes usage elsewhere and by other people.",
+                    );
+                } else {
+                    zh.push_str("账号余量暂时读不到，需要的话可以调高额度。");
+                    en.push_str(" The account's remaining quota can't be read right now. Raise your limit if you need to.");
+                }
+            }
+        }
         "share_quota_low" | "share_quota_exhausted" => {
             let limit = grant_amount(first, "limit")?;
             let reset = utc(&first["resetsAtMs"]);
