@@ -137,6 +137,6 @@ mod tests {
             .read_llm(600, 1000, 15, Duration::from_millis(100))
             .await;
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("interrupted"));
+        assert!(result.unwrap_err().to_string().contains("timed out"));
     }
 }
