@@ -15,6 +15,7 @@ export type Spare = {
   partial: boolean;
 };
 export type SpareSum = { accounts: number; dailyUsd: number; shareId: string | null };
+export const DEFAULT_SHARE_RATE_MILLI = 50;
 
 const usd = (value: number) => "$" + value.toLocaleString("en-US");
 
@@ -39,7 +40,7 @@ export function startTerms(share: Pick<Candidate, "shareId" | "spare">, policy: 
   return {
     shareId: share.shareId,
     totalDailyUsd: share.spare?.suggestDailyUsd || Math.max(30, Math.ceil(policy.minDailyUsd / STEP) * STEP),
-    rateMilli: median(peers) ?? 50,
+    rateMilli: median(peers) ?? DEFAULT_SHARE_RATE_MILLI,
   };
 }
 

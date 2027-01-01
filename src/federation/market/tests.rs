@@ -17,25 +17,44 @@ async fn only_numeric_stock_leaves_the_guide() {
     })
     .to_string();
     assert!(transport::json::<Value>(response(&body)).await.is_err());
-    let stock = read_guide(response(body)).await.unwrap();
+    let stock = read_guide("https://community.example.org", response(body))
+        .await
+        .unwrap();
     assert_eq!(stock.token, Some(json!({"models":2,"lowestPpm":100_000})));
     assert_eq!(stock.share, Some(json!({"offers":3,"from30":2520})));
     assert_eq!(stock.client, Some(json!({"available":5,"fromCents":0})));
-    assert!(read_guide(response("<html>legacy</html>")).await.is_err());
+    assert!(
+        read_guide(
+            "https://community.example.org",
+            response("<html>legacy</html>")
+        )
+        .await
+        .is_err()
+    );
     let missing = axum::http::Response::builder()
         .status(404)
         .body(r#"{"token":{}}"#)
         .unwrap();
-    assert!(read_guide(missing.into()).await.is_err());
+    assert!(
+        read_guide("https://community.example.org", missing.into())
+            .await
+            .is_err()
+    );
     let huge = json!({"client":{"available":1,"fromCents":0},"items":["x".repeat(GUIDE_LIMIT)]});
-    assert!(read_guide(response(huge.to_string())).await.is_err());
+    assert!(
+        read_guide("https://community.example.org", response(huge.to_string()))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn stock_without_a_price_still_counts() {
     let body =
         r#"{"token":{"open":true,"models":2,"lowestPpm":null},"share":{"open":true,"offers":3}}"#;
-    let stock = read_guide(response(body)).await.unwrap();
+    let stock = read_guide("https://community.example.org", response(body))
+        .await
+        .unwrap();
     assert_eq!(stock.token, Some(json!({"models":2,"lowestPpm":null})));
     assert_eq!(stock.share, Some(json!({"offers":3,"from30":null})));
     assert_eq!(stock.client, None);
@@ -64,11 +83,67 @@ async fn closed_malformed_or_out_of_range_items_do_not_affect_valid_markets() {
     ] {
         let mut body = guide.clone();
         body[market][key] = invalid;
-        let s = read_guide(response(body.to_string())).await.unwrap();
+        let s = read_guide("https://community.example.org", response(body.to_string()))
+            .await
+            .unwrap();
         assert_eq!(s.token.is_none(), market == "token", "{key}");
         assert_eq!(s.share.is_none(), market == "share", "{key}");
         assert_eq!(s.client.is_none(), market == "client", "{key}");
     }
+}
+
+#[tokio::test]
+async fn only_official_sites_supply_valid_bounded_anonymous_plans() {
+    let good = json!({"provider":"claude_oauth","plan":"max_5x","label":"Claude Max 5x",
+        "dailyUsd":430,"shareRateMilli":null,"tokenRatePpm":50000});
+    let mut rows = Vec::new();
+    for (key, invalid) in [
+        ("provider", json!("")),
+        ("label", json!("x".repeat(100))),
+        ("plan", json!("x".repeat(100))),
+        ("label", json!("account@example.com")),
+        ("dailyUsd", json!(0)),
+        ("dailyUsd", json!(5001)),
+        ("dailyUsd", json!(4.5)),
+        ("shareRateMilli", json!(-1)),
+        ("tokenRatePpm", json!(0)),
+        ("tokenRatePpm", json!("1")),
+    ] {
+        let mut plan = good.clone();
+        plan[key] = invalid;
+        rows.push(plan);
+    }
+    for i in 0..9 {
+        let mut plan = good.clone();
+        plan["owner"] = json!("private");
+        plan["dailyUsd"] = json!(430 + i);
+        rows.push(plan);
+    }
+    let body = json!({"origin":"https://ustokenswitch.cc","client":{"available":1},"plans":rows})
+        .to_string();
+    let community = read_guide("https://community.example.org", response(&body))
+        .await
+        .unwrap();
+    let official = read_guide("https://ustokenswitch.cc", response(body))
+        .await
+        .unwrap();
+    assert!(community.plans.is_empty());
+    assert!(community.client.is_some());
+    assert_eq!(official.client, community.client);
+    assert_eq!(official.plans.len(), 8);
+    assert_eq!(json!(official.plans)[0], good);
+}
+
+#[tokio::test]
+async fn official_estimates_are_visible_even_without_stock() {
+    let f = node("local.example.org");
+    let other = node("ustokenswitch.cc");
+    verify(&f, &other, "seed", TIME);
+    let result = f.market_snapshot(|| TIME, |origin| async move {
+        read_guide(&origin, response(r#"{"share":{"offers":0},"plans":[{"provider":"codex_oauth",
+            "plan":"pro_20x","label":"ChatGPT Pro 20x","dailyUsd":5000,"shareRateMilli":50,"tokenRatePpm":null}]}"#)).await
+    }).await;
+    assert_eq!(result["sites"][0]["plans"][0]["dailyUsd"], 5000);
 }
 
 fn in_stock() -> Stock {
@@ -112,7 +187,7 @@ async fn demand_only_single_flight_and_live_directory() {
         a,
         json!({"checkedAt":TIME, "sites":[{
             "name":"singapore","origin":other.origin,"token":null,"share":null,
-            "client":{"available":5,"fromCents":0}
+            "client":{"available":5,"fromCents":0},"plans":[]
         }]})
     );
     assert_eq!(request(&f, TIME + 299, &count, false).await, a);

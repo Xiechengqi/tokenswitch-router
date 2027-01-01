@@ -103,7 +103,7 @@ fn fund(c: &Connection, name: &str, usd: i64) {
         .unwrap();
 }
 
-fn share(c: &Connection, id: &str) {
+pub(crate) fn share(c: &Connection, id: &str) {
     let at = time(T).unwrap();
     c.execute(
         "INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,subdomain,app_type,

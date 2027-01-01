@@ -519,7 +519,7 @@ pub(crate) fn unsupported_tx(c: &Connection, installation: &str) -> Result<()> {
 }
 
 /// What the account behind a Share can serve, as its Client metered it. Only
-/// shown to the seller; nothing is refused or limited by it.
+/// its seller sees the individual reading. Nothing is refused or limited by it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Capacity {
@@ -569,6 +569,13 @@ pub(crate) fn capacity_tx(c: &Connection, installation: &str, item: &Capacity) -
     Ok(changed > 0)
 }
 
+/// Whole list-price dollars per day of the provider's full window.
+pub(crate) fn daily_usd(days: i64, used: i64, metered: &str) -> Option<i64> {
+    let picos = metered.parse::<i128>().ok()?.checked_mul(1000)?;
+    let daily = picos.checked_div(i128::from(used) * i128::from(days))? / quota_picos(1);
+    i64::try_from(daily).ok().filter(|v| *v > 0)
+}
+
 /// Whole dollars a day, or nothing without a recent figure.
 pub(super) fn capacity(c: &Connection, share: &str, ts: i64) -> Result<Value> {
     let row: Option<(i64, i64, String, i64)> = c
@@ -581,12 +588,9 @@ pub(super) fn capacity(c: &Connection, share: &str, ts: i64) -> Result<Value> {
         .optional()?;
     Ok(row
         .and_then(|(days, used, metered, observed)| {
-            let metered: i128 = metered.parse().ok()?;
-            let daily = metered.checked_mul(1000)? / i128::from(used * days) / quota_picos(1);
-            (daily > 0).then(|| {
-                json!({"dailyUsd": i64::try_from(daily).ok(), "windowDays": days,
-                    "usedMilli": used, "observedMs": observed})
-            })
+            let daily = daily_usd(days, used, &metered)?;
+            Some(json!({"dailyUsd": daily, "windowDays": days,
+                "usedMilli": used, "observedMs": observed}))
         })
         .unwrap_or(Value::Null))
 }
