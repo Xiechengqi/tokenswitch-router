@@ -490,6 +490,7 @@ async fn gateway_summary_names_the_seller_failure_without_a_401() {
     let trace =
         [(ID, 401), ("queue-1", 503)].map(|(id, status)| crate::models::ModelRouteAttempt {
             target_share_id: id.into(),
+            answer_model: None,
             position: 0,
             outcome: "response",
             reason: None,

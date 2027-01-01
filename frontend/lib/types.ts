@@ -959,6 +959,8 @@ export type ModelRoutingResolveResponse = {
 
 export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "timeout";
 export type ModelRouteAttempt = {
+  /** Fixed model at dispatch, only when different from the requested model. */
+  answerModel?: string;
   reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "history" | "own_limit" | "busy";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "waiting" | "response" | "ingress_rejected" | "busy"

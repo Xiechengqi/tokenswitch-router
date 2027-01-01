@@ -49,6 +49,48 @@ fn matches_request_view() {
 }
 
 #[tokio::test]
+async fn answer_models_survive_the_live_snapshot_and_history_reopen() {
+    let dir = TestDirectory::new().unwrap();
+    let metrics = registry(&dir, true);
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let traffic = &store.model_route_traffic;
+    let guard = traffic.begin("u", 1, start(Some("r"))).unwrap();
+    let mut h = headers(400);
+    h.attempts[0].answer_model = Some("first".into());
+    h.attempts[1].answer_model = Some("second".into());
+    guard.headers(h);
+    drop(guard);
+    let snapshot = serde_json::to_value(traffic.snapshot("u", None, None)).unwrap();
+    let attempts = &snapshot["events"][0]["attempts"];
+    assert_eq!(attempts[0]["answerModel"], "first");
+    assert_eq!(attempts[1]["answerModel"], "second");
+    metrics.flush_gateway_requests(&store).await.unwrap();
+    drop(metrics);
+
+    let reopened = registry(&dir, true);
+    let raw: String = reopened
+        .store
+        .open()
+        .unwrap()
+        .query_row("SELECT event FROM gateway_requests", [], |r| r.get(0))
+        .unwrap();
+    let mut event: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(&event["attempts"], attempts);
+    let facts = json!(classify(&event));
+    for attempt in event["attempts"].as_array_mut().unwrap() {
+        attempt.as_object_mut().unwrap().remove("answerModel");
+    }
+    assert_eq!(json!(classify(&event)), facts);
+    for range in ["24h", "7d"] {
+        let query = Query::try_from_uri(&format!("/?range={range}").parse().unwrap())
+            .unwrap()
+            .0;
+        let page = reopened.gateway_requests("u".into(), query).await.unwrap();
+        assert_eq!(&json!(page)["events"][0]["attempts"], attempts);
+    }
+}
+
+#[tokio::test]
 async fn filters_cover_all_pages_and_replay_keeps_the_first_copy() {
     let dir = TestDirectory::new().unwrap();
     let metrics = registry(&dir, true);

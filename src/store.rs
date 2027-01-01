@@ -723,6 +723,8 @@ pub struct UserModelRouteResolution {
     pub primary_unavailable: Option<ModelRoutePrimaryUnavailable>,
     pub target_share_id: String,
     pub subdomain: String,
+    /// Published policy at resolution time. For the attempt log only.
+    pub fixed_model: Option<String>,
     /// True when the request fell through to the user's explicit `*` route for
     /// this app instead of matching an exact model name. Observability only —
     /// the forwarded request is byte-identical either way.
@@ -787,6 +789,7 @@ pub(crate) fn effective_layer_rules(
 pub struct RouteCandidate {
     pub target_share_id: String,
     pub subdomain: String,
+    pub fixed_model: Option<String>,
     pub priority: usize,
     pub unavailable: Option<ModelRoutePrimaryUnavailable>,
 }
@@ -8885,16 +8888,28 @@ impl AppStore {
         else {
             return Ok(None);
         };
+        // Keep the queue intact for breaker bookkeeping, but never carry
+        // policy details for a Share excluded by this key.
+        let primary_allowed = key.is_none_or(|key| key.allows(&resolution.target_share_id));
+        if !primary_allowed {
+            resolution.fixed_model = None;
+        }
+        if let Some(key) = key.filter(|key| !key.share_ids.is_empty()) {
+            for candidate in &mut resolution.candidates {
+                if !key.allows(&candidate.target_share_id) {
+                    candidate.fixed_model = None;
+                }
+            }
+        }
         // An excluded primary must not leak its availability or mask a Key restriction.
-        if key.is_none_or(|key| key.allows(&resolution.target_share_id))
+        if primary_allowed
             && !resolution
                 .candidates
                 .iter()
                 .any(|candidate| candidate.unavailable.is_none())
+            && let Some(reason) = resolution.primary_unavailable
         {
-            if let Some(reason) = resolution.primary_unavailable {
-                return Err(reason.error(&resolution.target_share_id, &app_type));
-            }
+            return Err(reason.error(&resolution.target_share_id, &app_type));
         }
         resolution.observation_generation =
             self.model_route_runtime
@@ -9042,6 +9057,7 @@ impl AppStore {
                     primary_unavailable: None,
                     target_share_id: rule.target_share_id.clone(),
                     subdomain,
+                    fixed_model: None,
                     matched_wildcard: true,
                     route_id: rule.id.clone(),
                     candidates,
@@ -34183,6 +34199,24 @@ pub(crate) fn agent_layer_owns_app(
     .map_err(|e| AppError::Internal(format!("read agent layer rules failed: {e}")))
 }
 
+// Keep extraction inside the valid-JSON branch. Return bytes so even a lone
+// surrogate in a JSON string cannot fail libsql's conversion of a TEXT column.
+fn fixed_model_sql(app_param: &str) -> String {
+    format!(
+        "CASE WHEN json_valid(s.provider_model_policies_json) THEN
+            CASE WHEN json_extract(s.provider_model_policies_json, '$.' || {app_param} || '.policy.mode') = 'single'
+                  AND json_type(s.provider_model_policies_json, '$.' || {app_param} || '.policy.upstreamModel') = 'text'
+            THEN CAST(json_extract(s.provider_model_policies_json, '$.' || {app_param} || '.policy.upstreamModel') AS BLOB)
+            END
+         END"
+    )
+}
+
+fn read_fixed_model(row: &Row<'_>, index: usize) -> Option<String> {
+    let model = String::from_utf8(row.get(index).ok()?).ok()?;
+    (!model.trim().is_empty()).then_some(model)
+}
+
 /// Selects the one rule a request hits (plan §5.4).
 ///
 /// One statement covers route selection *and* the target's current Share
@@ -34216,9 +34250,10 @@ fn select_layered_model_route(
     let agent_key = agent
         .map(crate::agent_detect::AgentKey::as_str)
         .unwrap_or("");
+    let fixed_model = fixed_model_sql("?2");
     let matched = conn
         .query_row(
-            "SELECT r.requested_model,
+            &format!("SELECT r.requested_model,
                     r.target_share_id,
                     s.share_id IS NOT NULL,
                     COALESCE(s.subdomain, ''),
@@ -34238,7 +34273,7 @@ fn select_layered_model_route(
                     r.id,
                     COALESCE((SELECT revision FROM user_model_routing_profiles p WHERE p.user_id = r.user_id), 0),
                     r.agent_key,
-                    r.strategy
+                    r.strategy, {fixed_model}
              FROM user_model_routes r
              LEFT JOIN shares s ON s.share_id = r.target_share_id
              WHERE r.user_id = ?1 AND r.app_type = ?2
@@ -34249,7 +34284,7 @@ fn select_layered_model_route(
                                              AND a.agent_key = ?4)
                  THEN ?4 ELSE '' END
              ORDER BY CASE r.requested_model WHEN ?5 THEN 1 ELSE 0 END
-             LIMIT 1",
+             LIMIT 1"),
             params![user_id, app_type, requested_model, agent_key, WILDCARD_REQUESTED_MODEL],
             |row| {
                 let matched_model = row.get::<_, String>(0)?;
@@ -34263,13 +34298,22 @@ fn select_layered_model_route(
                     row.get::<_, u64>(16)?,
                     row.get::<_, String>(17)?,
                     read_model_route_strategy(row, 18)?,
+                    read_fixed_model(row, 19),
                 ))
             },
         )
         .optional()
         .map_err(|e| AppError::Internal(format!("resolve user model route failed: {e}")))?;
-    let Some((matched_model, target_share_id, target, route_id, revision, rule_layer, strategy)) =
-        matched
+    let Some((
+        matched_model,
+        target_share_id,
+        target,
+        route_id,
+        revision,
+        rule_layer,
+        strategy,
+        fixed_model,
+    )) = matched
     else {
         return Ok(None);
     };
@@ -34310,6 +34354,7 @@ fn select_layered_model_route(
         user_id: user_id.into(),
         revision,
         primary_unavailable,
+        fixed_model: fixed_model.filter(|_| primary_unavailable.is_none()),
         target_share_id,
         subdomain,
         matched_wildcard,
@@ -34411,6 +34456,7 @@ fn load_route_candidates(
     app_type: &str,
 ) -> Result<Vec<RouteCandidate>, AppError> {
     use crate::share_daily::whole::REFUSED_SQL;
+    let fixed_model = fixed_model_sql("?3");
     let mut statement = conn
         .prepare(&format!(
             "SELECT c.target_share_id,
@@ -34429,7 +34475,7 @@ fn load_route_candidates(
                     EXISTS (SELECT 1 FROM share_user_blocks b JOIN users u ON u.id=b.user_id
                             WHERE b.share_id=c.target_share_id AND b.released_ms IS NULL AND u.email_normalized=?2),
                     s.share_access_policy_version,s.bindings_json,s.capability_policy_json,
-                    c.priority, {REFUSED_SQL}
+                    c.priority, {REFUSED_SQL}, {fixed_model}
              FROM user_model_route_candidates c
              LEFT JOIN shares s ON s.share_id = c.target_share_id
              WHERE c.route_id = ?1
@@ -34445,12 +34491,13 @@ fn load_route_candidates(
                 target,
                 row.get::<_, usize>(14)?,
                 row.get::<_, bool>(15)?,
+                read_fixed_model(row, 16),
             ))
         })
         .map_err(|e| AppError::Internal(format!("query route candidates failed: {e}")))?;
     let mut candidates = Vec::new();
     for row in rows {
-        let (target_share_id, target, priority, rented) =
+        let (target_share_id, target, priority, rented, fixed_model) =
             row.map_err(|e| AppError::Internal(format!("read route candidates failed: {e}")))?;
         let access = classify_model_route_target(target, email, app_type);
         let (subdomain, unavailable) = match access {
@@ -34470,6 +34517,7 @@ fn load_route_candidates(
         candidates.push(RouteCandidate {
             target_share_id,
             subdomain,
+            fixed_model: fixed_model.filter(|_| unavailable.is_none()),
             priority,
             unavailable,
         });
