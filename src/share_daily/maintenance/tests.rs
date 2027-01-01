@@ -100,7 +100,7 @@ fn combine_paid_shares_seats_and_leases_respect_preferences_and_limit_edits() {
         .unwrap();
     let p: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(p["items"].as_array().unwrap().len(), 3);
-    assert!(copy(&p).unwrap().en.contains("public-seat"));
+    assert!(copy(&p, false).unwrap().en.contains("public-seat"));
     assert!(!raw.contains("private label") && !raw.contains('@') && !raw.contains("client-a"));
     for (rev, day, n) in [(1, 0, 1), (2, 0, 2), (3, 0, 2), (4, 1, 3), (5, 1, 3)] {
         edit(

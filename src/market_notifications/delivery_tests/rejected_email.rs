@@ -199,7 +199,7 @@ async fn held_back_mail_is_paced_and_new_mail_is_not() {
 }
 
 #[test]
-fn password_changes_supersede_pending_channels_and_use_english_security_notices() {
+fn password_changes_supersede_pending_channels_and_use_bilingual_security_notices() {
     let c = crate::test_support::database().unwrap();
     c.execute(
         "INSERT INTO users(id,email_normalized,status,created_at,last_login_at,email_verified_at)
@@ -227,14 +227,31 @@ fn password_changes_supersede_pending_channels_and_use_english_security_notices(
         assert!(kind(&notice.event_kind).unwrap().mandatory);
         assert!(notice_current_tx(&c, &notice, &at(version)).unwrap());
         let (subject, html, text) = render_email(&notice, "https://router.example");
-        assert_eq!(subject, "Your TokenSwitch login password changed");
-        assert_eq!(render(&notice, "https://router.example").1, text);
+        let (title, session) = if version == 0 {
+            (
+                "登录密码已设置 / Login password set",
+                "Other devices were signed out",
+            )
+        } else {
+            (
+                "登录密码已修改 / Login password changed",
+                "All devices were signed out",
+            )
+        };
+        assert_eq!(subject, format!("TokenSwitch: {title}"));
+        let telegram = render(&notice, "https://router.example").1;
+        assert_eq!(
+            text,
+            format!(
+                "TokenSwitch\n\n{telegram}\n\n不要把验证码或密码告诉任何人。 / Never share your sign-in codes or password."
+            )
+        );
         for body in [&html, &text] {
-            assert!(!has_both(body));
+            assert!(has_both(body));
+            assert!(!body.contains("Source") && !body.contains(source));
             for expected in [
-                source,
-                &at(version),
-                "All previous login sessions were revoked",
+                "2026-10-25 12:00 UTC",
+                session,
                 "sign in with an email code",
                 "reset your password",
                 "https://router.example/account/security/",
@@ -437,4 +454,33 @@ async fn only_current_mail_retries_with_new_credentials_and_never_repeats_telegr
         "SELECT attempts=1 AND provider_message_id='telegram-once' FROM market_notification_deliveries WHERE channel='telegram'",
         [], |r| r.get::<_,bool>(0)
     ).unwrap());
+}
+
+#[test]
+fn retry_keeps_the_frozen_english_receipt_without_rendering_again() {
+    let c = db();
+    let i = task(&c);
+    let first = sending(mail(&c, &i, envelope(), 0));
+    assert_eq!(first.envelope["subject"], "Transfer sent");
+    finish_attempt_tx(&c, &first, &Err(failure("timeout", true, None)), AT).unwrap();
+    let mut metadata = envelope();
+    for key in ["subject", "html", "text"] {
+        metadata.as_object_mut().unwrap().remove(key);
+    }
+    let retry = sending(
+        delivery::prepare_with_limits_tx(
+            &c,
+            &i,
+            "email",
+            "receipt",
+            metadata,
+            true,
+            &at(120),
+            &crate::config::ServiceNoticeLimits::default(),
+            |_| panic!("a frozen email must not be rendered again"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(retry.key, first.key);
+    assert_eq!(retry.envelope, first.envelope);
 }
