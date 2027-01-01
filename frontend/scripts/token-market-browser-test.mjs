@@ -880,6 +880,17 @@ try {
   assert.equal(await send.isEnabled(), true);
   await dismiss();
   assert.equal(new URL(page.url()).searchParams.has("offer"), false);
+  // OpenRouter is first in the catalog but busy. A model link follows the card.
+  await page.goto("https://fixture.test/token-market/?model=fixture");
+  await page.waitForURL(url => url.searchParams.get("offer") === "codex_oauth/fixture");
+  await sellers.getByRole("button", { name: /^OpenAI OAuth/, pressed: true }).waitFor();
+  await dismiss();
+  assert.equal(new URL(page.url()).searchParams.has("model"), false);
+  await page.goto("https://fixture.test/token-market/?model=unknown-model");
+  await connection.getByRole("heading", { name: "这个模型现在没有在卖" }).waitFor();
+  await connection.getByRole("button", { name: "看全部模型" }).click();
+  await connection.waitFor({ state: "hidden" });
+  assert.equal(new URL(page.url()).searchParams.has("model"), false);
   open = false;
   await page.goto("https://fixture.test/token-market/?offer=openrouter/fixture");
   await sellers.getByRole("button", { name: /^OpenRouter/, pressed: true }).waitFor();

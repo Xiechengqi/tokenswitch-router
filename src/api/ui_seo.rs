@@ -2,16 +2,28 @@
 //! request time we add the serving origin, indexing policy and an anonymous
 //! snapshot. Shared items also replace the matching metadata in the initial
 //! Next payload so the same title survives hydration.
-use std::{collections::BTreeMap, sync::LazyLock};
+mod token;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{ServerState, market_alerts::provider_family_name, share_daily};
+use crate::{
+    ServerState, market_alerts::provider_family_name, share_daily,
+    token_market::control::cached_catalog,
+};
+
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(750);
 
 #[derive(Deserialize)]
 struct PublicPage {
@@ -263,8 +275,12 @@ fn robots_meta_for(
     (class == RouteClass::Console || private_view).then_some("noindex")
 }
 
-fn head_injection(origin: &str, path: &str, robots: Option<&str>) -> String {
-    let url = escape_html(&format!("{origin}{path}"));
+fn head_injection(origin: &str, path: &str, robots: Option<&str>, model: Option<&str>) -> String {
+    let canonical = format!(
+        "{origin}{}",
+        model.map(token::path).as_deref().unwrap_or(path)
+    );
+    let url = escape_html(&canonical);
     let mut out =
         format!(r#"<link rel="canonical" href="{url}"/><meta property="og:url" content="{url}"/>"#);
     if let Some(robots) = robots {
@@ -278,10 +294,16 @@ fn head_injection(origin: &str, path: &str, robots: Option<&str>) -> String {
                 json!({"@type":"Organization","name":"TokenSwitch","url":"https://tokenswitch.org/","logo":format!("{origin}/router-logo.svg")}),
             ]
         } else {
-            vec![json!({"@type":"BreadcrumbList","itemListElement":[
-                {"@type":"ListItem","position":1,"name":"TokenSwitch Router","item":format!("{origin}/")},
-                {"@type":"ListItem","position":2,"name":page.name,"item":format!("{origin}{path}")},
-            ]})]
+            let mut items = vec![
+                json!({"@type":"ListItem","position":1,"name":"TokenSwitch Router","item":format!("{origin}/")}),
+                json!({"@type":"ListItem","position":2,"name":page.name,"item":format!("{origin}{path}")}),
+            ];
+            if let Some(id) = model {
+                items.push(
+                    json!({"@type":"ListItem","position":3,"name":model_name(id),"item":canonical}),
+                );
+            }
+            vec![json!({"@type":"BreadcrumbList","itemListElement":items})]
         };
         let ld = json!({"@context":"https://schema.org","@graph":graph});
         out.push_str(&format!(r#"<script type="application/ld+json" id="router-schema" data-path="{path}">{}</script>"#,escape_json_for_html(&ld.to_string())));
@@ -484,71 +506,6 @@ fn seat_price_line(seat: &Value) -> String {
 }
 
 /// The same wording as the cards: a discount, never a multiplier.
-fn list_price_text(ppm: u64) -> String {
-    if ppm == 1_000_000 {
-        return bilingual_text("List price", "官方原价");
-    }
-    if ppm > 1_000_000 {
-        let above = (ppm - 1_000_000) as f64 / 10_000.0;
-        return bilingual_text(
-            &format!("{above}% above list price"),
-            &format!("比官方价高 {above}%"),
-        );
-    }
-    let off = (1_000_000 - ppm) as f64 / 10_000.0;
-    let tenths = ppm as f64 / 100_000.0;
-    bilingual_text(
-        &format!("{off}% off list price"),
-        &format!("官方价 {tenths} 折"),
-    )
-}
-
-fn render_token_market_body(models: &[Value]) -> String {
-    if models.is_empty() {
-        return format!(
-            "<p>{}</p>",
-            bilingual_text("No models published yet.", "暂时没有已发布的模型。")
-        );
-    }
-    let mut out = String::from("<ul>");
-    for row in models {
-        let name = escape_html(row["model"].as_str().unwrap_or("Model"));
-        let mut facts = Vec::new();
-        if let Some(supplier) = row["supplier"].as_str() {
-            let (zh, en) = crate::secret_protection::supplier_name(supplier);
-            // The display helper falls back to the internal ID for unknown suppliers.
-            if en != supplier {
-                facts.push(if zh == en {
-                    escape_html(&en)
-                } else {
-                    bilingual_text(&en, &zh)
-                });
-            }
-        }
-        // Display the published multiplier only when the UI has a base tariff.
-        // Never copy a quote, account address or the raw JSON into a document.
-        if row["price"]["rates"]["standard/base"].is_object()
-            && let Some(ppm) = row["coefficientPpm"].as_u64()
-        {
-            facts.push(list_price_text(ppm));
-        }
-        if let (Some(ok), Some(total)) = (row["successes"].as_u64(), row["requests"].as_u64())
-            && total > 0
-        {
-            facts.push(bilingual_text(
-                &format!("{ok} of {total} requests succeeded in 24h"),
-                &format!("24 小时 {total} 次请求成功 {ok} 次"),
-            ));
-        }
-        out.push_str(&format!(
-            "<li><article><h2>{name}</h2><p>{}</p></article></li>",
-            facts.join(" · ")
-        ));
-    }
-    out.push_str("</ul>");
-    out
-}
-
 /// The shop's own rows at its default $30 a day, or none when it is empty.
 fn render_daily_body(catalog: &Value) -> Option<String> {
     let items = catalog["items"].as_array()?;
@@ -814,7 +771,7 @@ fn render_client_market_body(listings: &[Value]) -> String {
     out
 }
 
-fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
+fn render_home_body(stats: &Value, usage: Option<&Value>, catalog: Option<&Value>) -> String {
     let active_shares = stats
         .get("activeShares")
         .and_then(Value::as_u64)
@@ -837,22 +794,26 @@ fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
                 &format!("最近 24 小时用量：{tokens} Token。"),
             ));
         }
-        let models = usage
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|row| row.get("model").and_then(Value::as_str))
-                    .take(8)
-                    .collect::<Vec<_>>()
+        let available: BTreeSet<_> = catalog.into_iter().flat_map(token::on_sale).collect();
+        let models = usage["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["model"].as_str())
+            .take(8)
+            .map(|id| {
+                if available.contains(id) {
+                    token::link(id)
+                } else {
+                    escape_html(id)
+                }
             })
-            .unwrap_or_default()
+            .collect::<Vec<_>>()
             .join(", ");
         if !models.is_empty() {
-            out.push_str(&bilingual_text(
-                &format!(" Models in use: {models}."),
-                &format!("正在使用的模型：{models}。"),
-            ));
+            out.push_str(&bilingual_text(" Models in use: ", "正在使用的模型："));
+            out.push_str(&models);
+            out.push_str(&bilingual_text(".", "。"));
         }
     }
     out.push_str("</p>");
@@ -861,7 +822,6 @@ fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
 
 #[derive(Clone, Copy)]
 enum Market {
-    Token,
     Share,
     Client,
 }
@@ -869,16 +829,11 @@ enum Market {
 // Use only the public fields also shown on the cards. The preview, including
 // its list markup, is replaced together when the interactive catalog mounts.
 fn render_catalog(catalog: &Value, market: Market) -> String {
-    let key = match market {
-        Market::Token => "models",
-        Market::Share | Market::Client => "listings",
-    };
-    let Some(listings) = catalog[key].as_array() else {
+    let Some(listings) = catalog["listings"].as_array() else {
         return String::new();
     };
     let rows = &listings[..listings.len().min(50)];
     let mut body = match market {
-        Market::Token => render_token_market_body(rows),
         Market::Share => render_share_market_body(catalog, rows),
         Market::Client => render_client_market_body(rows),
     };
@@ -887,7 +842,6 @@ fn render_catalog(catalog: &Value, market: Market) -> String {
             .iter()
             .map(|row| {
                 match market {
-                    Market::Token => row["model"].as_str().unwrap_or("Model"),
                     Market::Share => row["shareName"].as_str().unwrap_or("Share"),
                     Market::Client => client_title(row),
                 }
@@ -1138,8 +1092,7 @@ fn flight_string(value: &str) -> String {
     escape_json_for_html(&quoted[1..quoted.len() - 1])
 }
 
-fn replace_share_metadata(shell: &mut String, title: &str, description: &str) {
-    let page = &PAGES["/share-market/"];
+fn replace_metadata(shell: &mut String, page: &PublicPage, title: &str, description: &str) {
     let Some(end) = shell.find("</head>") else {
         return;
     };
@@ -1162,14 +1115,9 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
                 .await
                 .ok()
                 .and_then(|v| serde_json::to_value(v).ok());
-            Some(render_home_body(&stats, usage.as_ref()))
-        }
-        "/token-market/" => {
-            let axum::Json(catalog) =
-                crate::token_market::control::models(axum::extract::State(state.clone()))
-                    .await
-                    .ok()?;
-            Some(render_catalog(&catalog, Market::Token))
+            // The home page never waits for the optional catalog.
+            let catalog = cached_catalog(state).now_or_never().and_then(Result::ok);
+            Some(render_home_body(&stats, usage.as_ref(), catalog.as_ref()))
         }
         "/share-market/" => {
             {
@@ -1186,7 +1134,7 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
             if let Some(body) = available_seats(catalog) {
                 return Some(body);
             }
-            let token_open = crate::token_market::control::cached_catalog(state)
+            let token_open = cached_catalog(state)
                 .await
                 .is_ok_and(|token| token["enabled"] == true && token["open"] == true);
             Some(empty_share_body(token_open))
@@ -1201,17 +1149,52 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
     }
 }
 
+async fn token_catalog(state: &ServerState) -> Option<Value> {
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, cached_catalog(state))
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn seo_document_response(
     state: &ServerState,
     doc: &DocumentRequest,
     path: &str,
-    robots: Option<&'static str>,
+    mut robots: Option<&'static str>,
 ) -> Response {
     let Some(mut shell) = shell_html(&shell_asset_path(path)) else {
         return not_found_document_response(&doc.method);
     };
     let origin = canonical_origin(state, &doc.host);
-    let mut head = head_injection(&origin, path, robots);
+    let mut preview = String::new();
+    let mut model = None;
+    // Private views never resolve a link, even when it also names a public model.
+    if robots.is_none() && path != "/login/" {
+        if doc.method == Method::GET {
+            preview = preview_intro(&PAGES[path]);
+        }
+        if path == token::PATH {
+            let offer = token::offer_from(doc.query.as_deref());
+            if doc.method == Method::GET || offer.is_some() {
+                let catalog = token_catalog(state).await;
+                (model, robots) =
+                    token::render(&mut shell, &mut preview, catalog.as_ref(), offer.as_deref());
+            }
+        } else if doc.method == Method::GET {
+            let snapshot = async {
+                if let Some(link) = ShareLink::parse(path, doc.query.as_deref())
+                    && let Some((title, description)) = link.load(state).await
+                {
+                    replace_metadata(&mut shell, &PAGES[path], &title, &description);
+                }
+                snapshot(state, path).await
+            };
+            if let Ok(Some(body)) = tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot).await {
+                preview.push_str(&body);
+            }
+        }
+    }
+    let mut head = head_injection(&origin, path, robots, model.as_deref());
     if doc
         .host
         .parse::<axum::http::uri::Authority>()
@@ -1226,25 +1209,6 @@ async fn seo_document_response(
         is_apex_host(&state.config.tunnel_domain, &doc.host),
         robots,
     );
-    let mut preview = String::new();
-    // /login/ has its own statically rendered introduction. Only the public
-    // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
-    if robots.is_none() && path != "/login/" && doc.method == Method::GET {
-        preview = preview_intro(&PAGES[path]);
-        let snapshot = async {
-            if let Some(link) = ShareLink::parse(path, doc.query.as_deref())
-                && let Some((title, description)) = link.load(state).await
-            {
-                replace_share_metadata(&mut shell, &title, &description);
-            }
-            snapshot(state, path).await
-        };
-        if let Ok(Some(body)) =
-            tokio::time::timeout(std::time::Duration::from_millis(750), snapshot).await
-        {
-            preview.push_str(&body);
-        }
-    }
     let Some(html) = inject_shell(shell, &head, &preview) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1295,20 +1259,13 @@ pub(super) fn robots_txt(state: &ServerState, host: &str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-pub(super) fn sitemap_xml(state: &ServerState, host: &str) -> Response {
+pub(super) async fn sitemap_xml(state: &ServerState, host: &str) -> Response {
     if !is_apex_host(&state.config.tunnel_domain, host) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let origin = canonical_origin(state, host);
-    let mut xml = String::with_capacity(1024);
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
-    for page in PAGES.keys() {
-        xml.push_str(&format!(
-            "  <url><loc>{}</loc></url>\n",
-            escape_html(&format!("{}{}", origin, page))
-        ));
-    }
-    xml.push_str("</urlset>\n");
+    let catalog = token_catalog(state).await;
+    let xml = sitemap_body(&origin, catalog.as_ref());
     Response::builder()
         .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
         .header(header::CACHE_CONTROL, "public, max-age=3600")
@@ -1316,9 +1273,29 @@ pub(super) fn sitemap_xml(state: &ServerState, host: &str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn sitemap_body(origin: &str, catalog: Option<&Value>) -> String {
+    let mut xml = String::with_capacity(1024);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    let models = catalog
+        .into_iter()
+        .flat_map(token::on_sale)
+        .take(200)
+        .map(token::path);
+    for page in PAGES.keys().cloned().chain(models) {
+        xml.push_str(&format!(
+            "  <url><loc>{}</loc></url>\n",
+            escape_html(&format!("{}{}", origin, page))
+        ));
+    }
+    xml.push_str("</urlset>\n");
+    xml
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod token_pages;
 
     #[test]
     fn route_classification() {
@@ -1418,7 +1395,7 @@ mod tests {
         let shell = format!(
             "<html><head><title>Any title</title></head><body>{PREVIEW}</div></body></html>"
         );
-        let head = head_injection("https://example.test", "/", None);
+        let head = head_injection("https://example.test", "/", None, None);
         let out = inject_shell(shell, &head, &preview_intro(&PAGES["/"])).unwrap();
         assert!(out.contains("<title>Any title</title>"));
         assert!(out.contains(r#"<link rel="canonical" href="https://example.test/"/>"#));
@@ -1440,7 +1417,7 @@ mod tests {
                 robots_meta_for(false, class, path, None),
                 Some("noindex, nofollow")
             );
-            let head = head_injection("https://example.test", path, None);
+            let head = head_injection("https://example.test", path, None, None);
             assert!(head.contains(if path == "/" {
                 "WebSite"
             } else {
@@ -1461,7 +1438,7 @@ mod tests {
         ] {
             let robots = robots_meta_for(true, classify_route(path).unwrap(), path, Some(query));
             assert_eq!(robots, Some("noindex"));
-            let head = head_injection("https://example.test", path, robots);
+            let head = head_injection("https://example.test", path, robots, None);
             assert!(!head.contains("application/ld+json"));
             assert!(!head.contains(query));
         }
@@ -1478,30 +1455,39 @@ mod tests {
         }
     }
 
-    fn share_document(path: &str, query: &str, item: &Value) -> String {
-        let page = &PAGES["/share-market/"];
+    fn test_shell(path: &str) -> String {
+        let page = &PAGES[path];
         let (t, d) = (&page.title, &page.description);
-        let mut shell = format!(
+        format!(
             r#"<head><title>{t}</title><meta name="description" content="{d}"/>
             <meta property="og:title" content="{t}"/><meta property="og:description" content="{d}"/>
             <meta name="twitter:title" content="{t}"/><meta name="twitter:description" content="{d}"/></head>
             <body>{PREVIEW}</div><script>self.__next_f.push([1,"[\"{t}\",\"{d}\"]"])</script></body>"#
-        );
+        )
+    }
+
+    fn share_document(path: &str, query: &str, item: &Value) -> String {
+        let mut shell = test_shell("/share-market/");
         if let Some(link) = ShareLink::parse(path, Some(query))
             && let Some((title, description)) =
                 link.metadata(&json!({"items":[item]}), 1_798_420_000_000)
         {
-            replace_share_metadata(&mut shell, &title, &description);
+            replace_metadata(&mut shell, &PAGES[path], &title, &description);
         }
         inject_shell(
             shell,
-            &head_injection("https://example.test", path, None),
+            &head_injection("https://example.test", path, None, None),
             "",
         )
         .unwrap()
     }
 
     fn check_share_tags(html: &str, title: &str, description: &str) {
+        assert!(html.contains(r#"rel="canonical" href="https://example.test/share-market/""#));
+        check_tags(html, title, description);
+    }
+
+    fn check_tags(html: &str, title: &str, description: &str) {
         let (head, payload) = html.split_once("</head>").unwrap();
         assert_eq!(head.matches("<title>").count(), 1);
         assert!(head.contains(&format!("<title>{}</title>", escape_html(title))));
@@ -1515,7 +1501,6 @@ mod tests {
             assert_eq!(head.matches(attr).count(), 1);
             assert!(head.contains(&format!(r#"{attr} content="{}""#, escape_html(text))));
         }
-        assert!(head.contains(r#"rel="canonical" href="https://example.test/share-market/""#));
         assert!(!html.contains("private@example.test") && !html.contains("private-share"));
         let js = payload
             .split_once("[1,")
@@ -1749,36 +1734,6 @@ mod tests {
         assert!(body.contains("Sunny") && body.contains("12.00") && body.contains("付费座位"));
         assert!(body.contains(r#""numberOfItems":1"#));
         assert!(!body.contains("Full") && !body.contains("reserved"));
-    }
-
-    #[test]
-    fn token_snapshot_uses_shop_names_and_omits_unknown_suppliers() {
-        let body = render_token_market_body(&[
-            json!({"supplier":"codex_oauth"}),
-            json!({"supplier":"codex"}),
-            json!({"supplier":"router_verified"}),
-            json!({"supplier":"internal_id"}),
-        ]);
-        assert!(body.contains("OpenAI OAuth") && body.contains("OpenAI API Key"));
-        assert!(body.contains("Custom source") && body.contains("自定义来源"));
-        for id in ["codex", "router_verified", "internal_id"] {
-            assert!(!body.contains(id));
-        }
-    }
-
-    #[test]
-    fn token_snapshot_only_uses_public_card_fields() {
-        let row = json!({"model":"model</script>", "supplier":"test", "quote":"private-quote",
-            "price":{"rates":{"standard/base":{}}},"coefficientPpm":125000,
-            "requests":44,"successes":43});
-        let value = json!({"models":vec![row; 51],"email":"private@example.test"});
-        let out = render_catalog(&value, Market::Token);
-        assert_eq!(out.matches("<article>").count(), 50);
-        assert!(out.contains("model&lt;/script&gt;"));
-        assert!(out.contains("87.5% off list price") && out.contains("官方价 1.25 折"));
-        assert!(out.contains("43 of 44 requests succeeded"));
-        assert!(out.contains(r#""numberOfItems":50"#));
-        assert!(!out.contains("private"));
     }
 
     #[test]

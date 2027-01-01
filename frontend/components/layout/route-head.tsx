@@ -29,11 +29,20 @@ function updateHead(pathname: string) {
       document.head.querySelector('meta[name="robots"]:not([data-router])')) return;
   const path = publicPath(pathname);
   const canonical = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]');
-  const origin = canonical ? new URL(canonical.href).origin : location.origin;
+  const previous = canonical && new URL(canonical.href);
+  const origin = previous?.origin ?? location.origin;
+  const model = previous?.searchParams.get("model");
   const url = origin + (path ?? pathname);
   const params = new URLSearchParams(location.search);
   const restricted = !path || (path === "/login/" && params.size > 0) || isPrivateQuery(params);
   const robots = document.head.querySelector<HTMLMetaElement>('meta[data-router][name="robots"]');
+  // Only the server can verify a published model. Keep its canonical and
+  // breadcrumb (or noindex) when the drawer resolves ?model= to ?offer=.
+  if (path === "/token-market/" && !restricted) {
+    const offer = params.get("offer");
+    const requested = offer === null ? params.get("model") : offer.slice(offer.indexOf("/") + 1);
+    if (requested && (requested === model || robots)) return;
+  }
   if (restricted && !robots) {
     const tag = document.createElement("meta");
     tag.dataset.router = "";
@@ -52,7 +61,7 @@ function updateHead(pathname: string) {
   if (!og) document.head.append(meta);
   const schema = document.getElementById("router-schema");
   if (!path || restricted) schema?.remove();
-  else if (schema?.dataset.path !== path) {
+  else if (model || schema?.dataset.path !== path) {
     schema?.remove();
     const tag = document.createElement("script");
     tag.id = "router-schema";

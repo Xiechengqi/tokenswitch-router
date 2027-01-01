@@ -158,6 +158,16 @@ try {
     await page.unroute(api);
     console.log("PASS anonymous model markup follows visible results and escapes HTML");
 
+    const unknown = await page.goto(base + "/token-market/?model=%3Cscript%3Eunknown-model%3C%2Fscript%3E");
+    assert.equal(unknown.status(), 200);
+    assert.equal(unknown.headers()["x-robots-tag"], "noindex");
+    assert.doesNotMatch(await unknown.text(), /unknown-model/);
+    await page.getByRole("heading", { name: "This model is not on sale right now" }).waitFor();
+    assert.equal(await page.title(), pages["/token-market/"].title);
+    assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"), canonical + "/token-market/");
+    assert.equal(await page.locator('meta[name="robots"]').getAttribute("content"), "noindex");
+    assert.equal(await page.locator("#router-schema").count(), 0);
+
     await page.setViewportSize({ width: 375, height: 812 });
     for (const path of ["/", "/token-market/", "/share-market/", "/client-market/", "/login/"]) {
       await page.goto(base + path);
