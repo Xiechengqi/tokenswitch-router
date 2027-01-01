@@ -7,6 +7,8 @@ use super::*;
 use crate::share_capabilities::ShareOperation;
 use crate::share_value_pricing::{TARIFF_POLICY, ValueQuota};
 
+pub(super) mod reconcile;
+
 /// A refused resize, restore or revocation is tried again after this long.
 const HEAL_MS: i64 = 10 * MINUTE_MS;
 
@@ -99,6 +101,52 @@ impl Purpose {
     }
 }
 
+// Kept independent of storage so the worker can calculate exactly the
+// same limits from a page of subscriptions without loading each Share.
+struct Limits {
+    whole: bool,
+    trial: bool,
+    trial_ends: Option<i64>,
+    daily: i64,
+    trial_micros: i64,
+    max_parallel: i64,
+    share_limit: Option<i64>,
+}
+
+impl Limits {
+    fn terms(
+        &self,
+        tariff: &str,
+        allowed_operations: Option<Vec<ShareOperation>>,
+    ) -> ShareUserPolicy {
+        let mut grant = ShareUserPolicy {
+            token_period: ShareTokenPeriod::Lifetime,
+            allowed_apps: crate::share_market::daily::daily_apps(),
+            allowed_operations,
+            ..ShareUserPolicy::default()
+        };
+        // A whole Share has only the provider and Share limits.
+        if !self.whole {
+            let micros = if self.trial {
+                self.trial_micros
+            } else {
+                grant.token_period = ShareTokenPeriod::Day;
+                self.daily * 1_000_000
+            };
+            grant.parallel_limit =
+                u32::try_from(parallel(self.daily, self.max_parallel, self.share_limit)).ok();
+            grant.value_quota = Some(ValueQuota {
+                limit_usd_micros: micros.to_string(),
+                tariff_policy_id: tariff.into(),
+                unpriced_usage: Default::default(),
+            });
+            grant.expires_at = self.trial_ends;
+            grant.daily_quota = true;
+        }
+        grant
+    }
+}
+
 fn terms(c: &Connection, s: &Sub, daily: i64) -> Result<ShareUserPolicy> {
     let policy = policy(c)?;
     let share =
@@ -108,38 +156,21 @@ fn terms(c: &Connection, s: &Sub, daily: i64) -> Result<ShareUserPolicy> {
     } else {
         share.adopted.then(Vec::new)
     };
-    if s.whole {
-        // No quota at all: the provider's limits and the Share's own ceiling
-        // on concurrent requests apply, and any model works.
-        return Ok(ShareUserPolicy {
-            token_period: ShareTokenPeriod::Lifetime,
-            allowed_apps: crate::share_market::daily::daily_apps(),
-            allowed_operations,
-            ..ShareUserPolicy::default()
-        });
-    }
-    let (micros, period) = if s.trial {
-        (policy.trial_usd_micros, ShareTokenPeriod::Lifetime)
+    let tariff = if s.whole {
+        TARIFF_POLICY
     } else {
-        (daily * 1_000_000, ShareTokenPeriod::Day)
+        crate::share_market::daily::tariff_tx(c, &s.share)?.unwrap_or(TARIFF_POLICY)
     };
-    Ok(ShareUserPolicy {
-        parallel_limit: u32::try_from(parallel(daily, policy.max_parallel, share.parallel_limit))
-            .ok(),
-        value_quota: Some(ValueQuota {
-            limit_usd_micros: micros.to_string(),
-            tariff_policy_id: crate::share_market::daily::tariff_tx(c, &s.share)?
-                .unwrap_or(TARIFF_POLICY)
-                .into(),
-            unpriced_usage: Default::default(),
-        }),
-        token_period: period,
-        allowed_apps: crate::share_market::daily::daily_apps(),
-        allowed_operations,
-        expires_at: s.trial_ends,
-        daily_quota: true,
-        ..ShareUserPolicy::default()
-    })
+    Ok(Limits {
+        whole: s.whole,
+        trial: s.trial,
+        trial_ends: s.trial_ends,
+        daily,
+        trial_micros: policy.trial_usd_micros,
+        max_parallel: policy.max_parallel,
+        share_limit: share.parallel_limit,
+    }
+    .terms(tariff, allowed_operations))
 }
 
 /// `daily` is the whole quota the buyer should have afterwards.
@@ -155,7 +186,7 @@ pub(super) fn queue(
         Purpose::Revoke => None,
         _ => Some(terms(c, s, daily)?),
     };
-    enqueue(c, s, purpose, lot, grant, ts)
+    enqueue(c, s.into(), purpose, lot, grant, ts)
 }
 
 /// Change only the operations on the last applied grant. In particular a
@@ -201,12 +232,30 @@ pub(super) fn refresh_search(c: &Connection, s: &Sub, ts: i64) -> Result<()> {
     if enabled && let Some(quota) = &mut grant.value_quota {
         quota.tariff_policy_id = crate::share_value_pricing::RESOURCE_TARIFF_POLICY.into();
     }
-    enqueue(c, s, Purpose::Resize, None, Some(grant), ts).map(drop)
+    enqueue(c, s.into(), Purpose::Resize, None, Some(grant), ts).map(drop)
+}
+
+struct Recipient {
+    id: String,
+    share: String,
+    entitlement: String,
+    email: String,
+}
+
+impl From<&Sub> for Recipient {
+    fn from(s: &Sub) -> Self {
+        Self {
+            id: s.id.clone(),
+            share: s.share.clone(),
+            entitlement: s.entitlement.clone(),
+            email: s.email.clone(),
+        }
+    }
 }
 
 fn enqueue(
     c: &Connection,
-    s: &Sub,
+    s: Recipient,
     purpose: Purpose,
     lot: Option<&str>,
     grant: Option<ShareUserPolicy>,
@@ -386,6 +435,8 @@ pub(super) fn unhealed(c: &Connection, ts: i64) -> Result<Vec<String>> {
             WHERE subscription_id=s.id ORDER BY share_sequence DESC LIMIT 1)
          WHERE s.status IN ('active','renewing','closing') AND o.status='rejected'
            AND julianday(o.updated_at)<=julianday(?1)
+           AND NOT EXISTS(SELECT 1 FROM share_daily_events e WHERE e.subject=s.id
+              AND e.kind='grant_reconciled' AND e.detail_json->>'operationId'=o.id)
            AND NOT EXISTS(SELECT 1 FROM share_daily_lots l WHERE l.subscription_id=s.id AND l.status='pending')
          LIMIT 50",
         params![time(ts - HEAL_MS)?],
