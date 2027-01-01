@@ -8,7 +8,7 @@ import { publicPages, markets, type PublicPath } from "@/lib/public-pages";
 
 const focus = "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
 
-export function PublicIntro({ path }: { path: PublicPath }) {
+export function PublicIntro({ path, hideDescription }: { path: PublicPath; hideDescription?: boolean }) {
   const { session } = useAuth();
   const { locale } = useLocaleText();
   const zh = locale === "zh-CN";
@@ -22,7 +22,7 @@ export function PublicIntro({ path }: { path: PublicPath }) {
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-tight text-foreground">{title}</h1>
-          <p className="text-sm leading-5 text-slate-600">{zh ? page.zhDescription : page.description}</p>
+          {!hideDescription && <p className="text-sm leading-5 text-slate-600">{zh ? page.zhDescription : page.description}</p>}
         </div>
         {path !== "/" && (
           <nav aria-label={zh ? "其他市场" : "Related markets"} className="flex flex-wrap gap-x-4">

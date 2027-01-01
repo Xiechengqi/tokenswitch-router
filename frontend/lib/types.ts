@@ -3615,6 +3615,7 @@ export type MarketProvider = {
   inventory: {
     activeShareCount: number;
     availableShareSeats: number;
+    seatsRetired?: boolean;
     dailyShareCount: number;
     dailyAvailableCount: number;
     tokenShareCount: number;

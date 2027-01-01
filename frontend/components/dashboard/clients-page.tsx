@@ -14,6 +14,7 @@ import { Loader2 } from "lucide-react";
 import Link from "next/link";
 import { ClientShareMarketProvider } from "./client-share-market";
 import { ClientBoard } from "@/components/dashboard/client-board";
+import { personalClients } from "./board-share-view";
 import { HomeMap } from "@/components/dashboard/home-map";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -23,9 +24,9 @@ import type { MineInfo } from "./home-mine";
 import { HomeMine } from "./lazy-board";
 import { readMine } from "./home-mine-preview";
 
-function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trials }: {
+function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trials, showPlan }: {
   actor: string; userId?: string; signedIn: boolean; intro: boolean; guide: ReturnType<typeof useMarketGuide>;
-  info?: MineInfo; publish: (info: MineInfo) => void; trials?: MineInfo["trials"];
+  info?: MineInfo; publish: (info: MineInfo) => void; trials?: MineInfo["trials"]; showPlan: boolean;
 }) {
   // Known before the session is confirmed, so a reload does not move the page.
   const [last] = useState(() => readMine(actor));
@@ -46,7 +47,7 @@ function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trial
         {userId && <HomeMine userId={userId} guide={guide} publish={publish} />}
       </div>
       {intro && <PublicIntro path="/" />}
-      <MarketGuide {...display} hasMine={hasMine} spare={info?.spare}
+      <MarketGuide {...display} hasMine={hasMine} showPlan={showPlan} spare={info?.spare}
         trials={!signedIn && display.data !== guide.data ? guideTrials(display.data) : trials} />
     </>
   );
@@ -64,6 +65,9 @@ export function ClientsPage() {
   const userId = session?.authenticated ? session.user?.id : undefined;
   const signedIn = authLoading || !!userId;
   const trials = signedIn ? info?.trials : guideTrials(guide.data);
+  const showPlan = !authLoading && (!session?.authenticated || (
+    !!data?.clients && !!session.user?.email && personalClients(data.clients, session.user.email, []).count === 0
+  ));
   const params = useSearchParams();
   const mine = params.get("tab") === "mine";
   const initialLoading = loading && !data && !error;
@@ -83,7 +87,7 @@ export function ClientsPage() {
     <ClientShareMarketProvider onChanged={refresh}>
       <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing || initialLoading}>
         <HomeStart key={actor} actor={actor} userId={userId} signedIn={signedIn} intro={pendingEmail === null}
-          guide={guide} info={info} publish={publish} trials={trials} />
+          guide={guide} info={info} publish={publish} trials={trials} showPlan={showPlan} />
         {initialLoading ? (
           <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden />

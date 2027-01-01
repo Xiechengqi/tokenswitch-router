@@ -1,12 +1,58 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import type { ShareMarketSeat } from "@/lib/types";
 import { DAY, listedOffers, type Offer, type Words } from "./model";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, relistHint, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, oldSeatRows, relistHint, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
 const now = 10 * DAY;
+
+const seat = (status: string, subscription?: string) => ({
+  status, readOnly: status === "retired", subscription: subscription ? { status: subscription } : undefined,
+}) as ShareMarketSeat;
+const seats = (status: string, ...items: ShareMarketSeat[]) => ({
+  id: "listing", shareId: "share", shareName: "Studio", status, seats: items,
+});
+
+test("old seat rows prefer the trimmed subdomain and fall back to the Share name when blank", () => {
+  const listing = seats("active", seat("available"));
+  assert.equal(oldSeatRows([{ ...listing, subdomain: "  studio-a  " }])[0].shareName, "studio-a");
+  assert.equal(oldSeatRows([{ ...listing, subdomain: "   " }])[0].shareName, listing.shareName);
+});
+
+test("only active old listings without outstanding rentals can switch to daily quota", () => {
+  assert.deepEqual(oldSeatRows([seats("active", seat("available"), seat("retired", "released"), seat("disabled"))]), [
+    { id: "listing", shareId: "share", shareName: "Studio", free: 1, rented: 0, canSwitch: true },
+  ]);
+  for (const [state, subscription] of [
+    ["occupied", "active"], ["reserved", "grant_pending"], ["revoking", "revoke_pending"],
+    ["revoking", "revoke_failed"], ["occupied", "billing_suspended"],
+    ["reserved"], ["occupied"], ["revoking"],
+  ]) {
+    const busy = seat(state, subscription);
+    const [active] = oldSeatRows([seats("active", seat("available"), busy)]);
+    assert.equal(active.free, 1);
+    assert.equal(active.rented, 1);
+    assert.equal(active.canSwitch, false);
+    const [closed] = oldSeatRows([seats("closed", seat("disabled"), busy)]);
+    assert.equal(closed.free, 0);
+    assert.equal(closed.rented, 1);
+    assert.equal(closed.canSwitch, false);
+  }
+});
+
+test("stopped seats without a live subscription drop out, including failed grants and history", () => {
+  assert.deepEqual(oldSeatRows([
+    seats("closed"), seats("closed", seat("available"), seat("disabled")),
+    seats("closed", seat("retired", "released"), seat("occupied", "grant_failed")),
+  ]), []);
+  const [row] = oldSeatRows([seats("active", seat("occupied", "active"), seat("reserved", "grant_pending"), seat("retired", "released"))]);
+  assert.equal(row.rented, 2);
+  assert.equal(row.canSwitch, false);
+});
+
 const offer = (id: string, fields: Partial<Offer> = {}): Offer => ({
   id, shareId: id, shareName: id, status: "active", revision: 1, providerType: "codex", appType: "codex",
   providerIdentity: null, subscriptionLevel: "ChatGPT Pro", models: [], fixedModel: null,

@@ -19,7 +19,7 @@ export type ClientShareSeatContext = {
   subscriptions: ShareMarketSubscription[];
   nextCursor: string | null;
 };
-export type ClientShareOwnerContext = { shareId: string; listings: ShareMarketListing[] };
+export type ClientShareOwnerContext = { shareId: string; seatsRetired?: boolean; listings: ShareMarketListing[] };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const id = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f,]/.test(v);
 const cursor = (v: unknown): v is string | null => v === null || typeof v === "string" && v.length > 0 && v.length <= 2048;

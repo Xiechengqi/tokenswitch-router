@@ -5,9 +5,9 @@ import Link from "next/link";
 import { Alert, Button } from "@heroui/react";
 import { ExternalLink } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { lazyModule } from "@/components/common/lazy-module";
 import { useClientConsole } from "@/components/dashboard/client-console";
 import { CLIENT_MARKET_POLL_MS } from "@/components/dashboard/client-market/host-utils";
-import { useOpenMarkets } from "@/components/dashboard/client-market/rental-account";
 import { clientTunnelDisplayUrl } from "@/components/dashboard/share-dashboard-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
@@ -17,9 +17,13 @@ import { getOnlineListings } from "@/lib/online-client-market";
 import { formatDateTime, formatRelativeTime } from "@/lib/utils";
 import { bindVisibleInterval } from "@/lib/visible-interval";
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
+import type { SellerPlansProps } from "./guide/seller-plans";
+import { useMarketGuide, useMarketNetwork } from "./guide/use-market-guide";
 import { sellerRentalHint, sellerRentalStock, sellerStartState, type SellerActivity, type SellerMarket } from "./seller-start-state";
 import { SellBalanceLink, SellerSteps } from "./seller-steps";
 import { CopyValue, useWords } from "./token/common";
+
+const [SellerPlans] = lazyModule<SellerPlansProps>(async () => (await import("./guide/seller-plans")).SellerPlans, { quiet: true });
 
 type Options = SellerActivity & {
   enabled: boolean;
@@ -85,9 +89,8 @@ export function useSellerStart(market: SellerMarket, options: Options) {
 
 type Start = NonNullable<ReturnType<typeof sellerStartState>["start"]>;
 
-function RentalHint({ market }: { market: SellerMarket }) {
+function RentalHint({ market, tokenOpen }: { market: SellerMarket; tokenOpen: boolean }) {
   const w = useWords();
-  const { token } = useOpenMarkets(market === "share");
   const [stock, setStock] = React.useState<ReturnType<typeof sellerRentalStock> | null>();
   React.useEffect(() => {
     if (market !== "token") return;
@@ -101,7 +104,7 @@ function RentalHint({ market }: { market: SellerMarket }) {
     return () => { controller.abort(); stop(); };
   }, [market]);
   if (market === "token" && stock === undefined) return null;
-  const hint = sellerRentalHint(market, w, token, stock ?? undefined);
+  const hint = sellerRentalHint(market, w, tokenOpen, stock ?? undefined);
   return hint && <p className="text-sm leading-5">
     <Link className="rounded text-sky-800 underline underline-offset-2 hover:text-sky-950 focus-visible:outline-offset-[-2px]" href={hint.href}>
       {hint.text}
@@ -114,6 +117,10 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
   const { t, locale } = useLocaleText();
   const w = useWords();
   const { openConsole } = useClientConsole();
+  const showPlans = market !== "client" && (steps[current] === "install" || steps[current] === "share");
+  const { data: guide } = useMarketGuide(false, showPlans);
+  const plans = guide?.plans;
+  const { data: network } = useMarketNetwork(Array.isArray(plans) && plans.length < 3);
   const [rate, setRate] = React.useState<number>();
   React.useEffect(() => {
     if (commissionBps !== undefined) return;
@@ -205,11 +212,14 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
           {w("登录后开始", "Sign in to start")}
         </Button>
       )}
-      {start.showRentalHint && <RentalHint market={market} />}
+      {start.showRentalHint && <RentalHint market={market} tokenOpen={guide?.token?.open === true} />}
     </>;
   }
 
-  return (
+  return <>
+    {showPlans && Array.isArray(plans) && (
+      <SellerPlans market={market} plans={plans} sites={network?.sites} bps={bps} w={w} />
+    )}
     <SellerSteps current={current} steps={steps.map((step, index) => ({
       title: <>
         {titles[step]}
@@ -222,5 +232,5 @@ function SellerStart({ start, onList, commissionBps }: { start: Start; onList?: 
       </>,
       content: index === current && action(),
     }))} />
-  );
+  </>;
 }
