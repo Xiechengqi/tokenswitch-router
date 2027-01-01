@@ -25,6 +25,7 @@ import {
   ownedShareBlockedReasonKey,
   ownedShareReopenListingId,
   ownedSeatSections,
+  ownerSeatActions,
   partitionOwnedListings,
   reopenableListingSeats,
 } from "./owner-workspace-utils";
@@ -145,6 +146,22 @@ function rentedSeat(
     ...seat,
   } as ShareMarketSeat;
 }
+
+test("daily sales hide create, add, copy and reopen but keep price edits and stopping", () => {
+  const idle = rentedSeat("free", "available");
+  const active = listing("on", "active", [idle]);
+  const closed = listing("off", "closed", []);
+  for (const retired of [false, true]) {
+    assert.equal(ownerSeatActions(retired).create, !retired);
+    assert.deepEqual(ownerSeatActions(retired, active, idle), {
+      create: !retired, add: !retired, reopen: false, copy: !retired, edit: true, close: true,
+    });
+    assert.equal(ownerSeatActions(retired, closed).reopen, !retired);
+    const rented = ownerSeatActions(retired, active, rentedSeat("used", "occupied", { subscriptionStatus: "active" }));
+    assert.equal(rented.edit, false);
+    assert.equal(rented.copy, false);
+  }
+});
 
 test("completed seats are released or retired only", () => {
   assert.equal(isCompletedSeat(rentedSeat("a", "retired", { readOnly: true })), true);

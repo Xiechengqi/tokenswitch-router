@@ -87,6 +87,7 @@ export function ClientShareOwnerManagement({ shareId, actor, onClose, onChanged 
     ?? listings.find(listing => listing.status === "active") ?? listings[0] ?? null;
   if (actor !== valueReadinessActor()) return null;
   if (context && selected) return <ShareMarketOwnerSeatManager
+    seatsRetired={!!context.seatsRetired}
     listings={listings} selected={selected} refreshing={refreshing} onClose={onClose} onChanged={changed} onInteractionChange={interactionChanged}
     selector={listings.length > 1 ? <CompactSelect ariaLabel={t("clientShares.listing")} value={selected.id}
       disabled={refreshing} onChange={setSelectedId} options={listings.map(listing => ({ value: listing.id,

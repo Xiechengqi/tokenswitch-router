@@ -51,8 +51,13 @@ export function actorBoundValue<T>(
   return snapshot?.actorKey === actorKey ? snapshot.value : null;
 }
 
-export function availableShares(inventory: MarketProvider["inventory"]) {
-  return inventory.availableShareSeats + (inventory.dailyAvailableCount ?? 0);
+function hasShareListings(inventory: MarketProvider["inventory"], items?: MarketProviderDailySupply[]) {
+  return !!items?.length || (inventory.seatsRetired ? inventory.dailyShareCount > 0 : inventory.hasShareMarket);
+}
+
+export function availableShares(inventory: MarketProvider["inventory"], items?: MarketProviderDailySupply[]) {
+  const daily = items ? items.filter((item) => item.available).length : inventory.dailyAvailableCount ?? 0;
+  return daily + (inventory.seatsRetired ? 0 : inventory.availableShareSeats);
 }
 
 function availableTokens(inventory: MarketProvider["inventory"]) {
@@ -71,11 +76,38 @@ export function tokenSupplyDetail(inventory: MarketProvider["inventory"], t: Tra
   return t(count === 1 ? "providers.detail.tokenSupplyReadyOne" : "providers.detail.tokenSupplyReady", { count, ready });
 }
 
-export function hasAvailableSupply({ inventory }: MarketProvider, market: ProviderMarketFilter = "all") {
-  const share = inventory.hasShareMarket && availableShares(inventory) > 0;
+export function providerSupplySummary(
+  inventory: MarketProvider["inventory"], items: MarketProviderDailySupply[] | undefined, t: Translate, w: Words,
+) {
+  const shares = availableShares(inventory, items);
+  const { availableShareSeats: free, idleHostTotal: idle } = inventory;
+  return [
+    hasShareListings(inventory, items) && (items !== undefined || shares > 0)
+      ? { key: "share", available: shares, label: t("providers.supply.shareAvailable", { count: shares }) }
+      : null,
+    inventory.hasTokenMarket ? tokenSupplySummary(inventory, t) : null,
+    inventory.hasClientMarket
+      ? { key: "client", available: idle, label: t("providers.supply.clientAvailable", { count: idle }) }
+      : null,
+    inventory.seatsRetired && free > 0
+      ? { key: "seats", available: free, label: w(`旧车位 · ${free} 个空闲`, `Old seats · ${free} free`) }
+      : null,
+  ].filter((item) => item !== null);
+}
+
+export function hasAvailableSupply({ inventory }: MarketProvider, market: ProviderMarketFilter = "all", items?: MarketProviderDailySupply[]) {
+  const share = inventory.seatsRetired
+    ? availableShares(inventory, items) > 0
+    : inventory.hasShareMarket && availableShares(inventory) > 0;
   const token = inventory.hasTokenMarket && availableTokens(inventory) > 0;
   const client = inventory.hasClientMarket && inventory.idleHostTotal > 0;
   return { share, token, client, all: share || token || client }[market];
+}
+
+export function showExploration(provider: MarketProvider, items?: MarketProviderDailySupply[]) {
+  const { inventory } = provider;
+  const oldSeats = inventory.seatsRetired && (inventory.activeShareCount > 0 || inventory.availableShareSeats > 0);
+  return provider.exploration && provider.status !== "paused" && (!oldSeats || hasAvailableSupply(provider, "all", items));
 }
 
 function byUptime(a: MarketProviderDailySupply, b: MarketProviderDailySupply) {
@@ -212,10 +244,10 @@ export function providerResults(providers: MarketProvider[], filters: ProviderFi
   const sort = page ? filters.sort ?? "rank" : "rank";
   const results = providers.flatMap((provider) => {
     const items = page && Object.hasOwn(page.offers, provider.id) ? page.offers[provider.id] : [];
-    if (market === "share" && !provider.inventory.hasShareMarket && !items.length) return [];
+    if (market === "share" && !hasShareListings(provider.inventory, items)) return [];
     if (market === "token" && !provider.inventory.hasTokenMarket) return [];
     if (market === "client" && !provider.inventory.hasClientMarket) return [];
-    if (availableOnly && !hasAvailableSupply(provider, market)) return [];
+    if (availableOnly && !hasAvailableSupply(provider, market, page ? items : undefined)) return [];
 
     const name = [provider.displayName, nameOf?.(provider)].join(" ").toLowerCase();
     const remaining = terms.filter((term) => !name.includes(term));

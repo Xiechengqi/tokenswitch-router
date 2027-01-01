@@ -164,6 +164,7 @@ async fn client_owner_entry_and_context_include_full_stopped_and_disabled_seats_
         .unwrap();
     assert_eq!(context.listings.len(), 1);
     assert_eq!(context.listings[0].id, listing);
+    assert!(!context.seats_retired);
     let owned_seat = &context.listings[0].seats[0];
     assert_eq!(owned_seat.id, seat);
     assert_eq!(owned_seat.subscription.as_ref().unwrap().id, sub);
@@ -198,6 +199,8 @@ async fn client_owner_entry_and_context_include_full_stopped_and_disabled_seats_
     );
     {
         let conn = store.conn.lock().await;
+        conn.execute("UPDATE share_daily_policy SET sales_enabled=1", [])
+            .unwrap();
         conn.execute(
             "UPDATE share_market_listings SET status='closed' WHERE id=?1",
             params![listing],
@@ -226,6 +229,7 @@ async fn client_owner_entry_and_context_include_full_stopped_and_disabled_seats_
         .await
         .unwrap();
     assert_eq!(context.listings[0].status, "closed");
+    assert!(context.seats_retired);
     assert_eq!(context.listings[0].seats[0].status, "disabled");
     let outsider = store.client_share_entries(None, &ids).await.unwrap();
     assert_eq!(outsider[0].entry_kind, "none");

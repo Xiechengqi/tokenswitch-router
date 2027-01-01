@@ -77,6 +77,8 @@ pub struct MarketProviderInventoryView {
     pub has_token_market: bool,
     pub active_share_count: i64,
     pub available_share_seats: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seats_retired: bool,
     pub host_total: i64,
     pub idle_host_total: i64,
     pub country_count: i64,
@@ -554,11 +556,11 @@ struct ProviderListKey {
     official_email: Option<String>,
     profile_count: i64,
     profiles_updated_at: String,
+    seats_retired: bool,
 }
 
-/// The ordered public list only changes with a new generation, the official
-/// operator, or a profile edit (name or status). Anonymous traffic reuses it
-/// instead of re-reading every rank entry under the store lock.
+/// The list also tracks the live seat policy between rank generations.
+/// Anonymous traffic reuses it without re-reading every rank entry.
 static PROVIDER_LIST_CACHE: Mutex<Option<(ProviderListKey, Arc<Vec<MarketProviderView>>)>> =
     Mutex::new(None);
 
@@ -567,11 +569,13 @@ fn published_providers(
     generation_id: &str,
     official_email: Option<&str>,
 ) -> Result<Arc<Vec<MarketProviderView>>, AppError> {
-    let (profile_count, profiles_updated_at): (i64, String) = conn
+    let (profile_count, profiles_updated_at, seats_retired) = conn
         .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM market_provider_profiles",
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''),
+                    (SELECT sales_enabled FROM share_daily_policy WHERE id=1)
+             FROM market_provider_profiles",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(map_db("read Market Provider profile revision"))?;
     let key = ProviderListKey {
@@ -579,6 +583,7 @@ fn published_providers(
         official_email: official_email.map(|value| value.trim().to_ascii_lowercase()),
         profile_count,
         profiles_updated_at,
+        seats_retired,
     };
     if let Some((cached_key, providers)) = PROVIDER_LIST_CACHE
         .lock()
@@ -594,7 +599,10 @@ fn published_providers(
             internal_provider_views(conn, generation_id, official_email)?,
         )
         .into_iter()
-        .map(|provider| provider.public)
+        .map(|mut provider| {
+            provider.public.inventory.seats_retired = seats_retired;
+            provider.public
+        })
         .collect::<Vec<_>>(),
     );
     if let Ok(mut cache) = PROVIDER_LIST_CACHE.lock() {
@@ -875,7 +883,11 @@ impl LiveSupply {
             Some(id) => crate::share_daily::provider_record(conn, &id, ts, !self.daily.is_empty())?,
             None => None,
         };
-        provider.inventory = self.inventory;
+        // The list already read the live policy. Keep it out of rank metrics.
+        provider.inventory = MarketProviderInventoryView {
+            seats_retired: provider.inventory.seats_retired,
+            ..self.inventory
+        };
         Ok(MarketProviderDetailView {
             provider,
             seller_record,
@@ -1423,12 +1435,67 @@ mod tests {
         );
         let mut inventory = saved.inventory;
         inventory.update_market_flags();
+        assert!(!inventory.seats_retired);
+        assert!(json!(inventory).get("seatsRetired").is_none());
         assert_eq!(inventory.daily_share_count, 0);
         assert_eq!(inventory.daily_available_count, 0);
         assert_eq!(inventory.token_share_count, 0);
         assert_eq!(inventory.token_ready_count, None);
         assert!(!inventory.has_token_market);
         assert!(inventory.has_share_market && inventory.has_client_market);
+    }
+
+    #[test]
+    fn seat_policy_is_live_for_list_and_detail_without_per_provider_queries() {
+        let mut c = database();
+        let now = Utc::now();
+        c.execute_batch(
+            "UPDATE token_market_settings SET enabled=1;
+             UPDATE share_daily_policy SET sales_enabled=1;",
+        )
+        .unwrap();
+        for (start, size) in [(0, 1), (1, 10)] {
+            for n in start..size {
+                let seller = format!("seller-{n}");
+                rank::tests::insert_profile(&c, &format!("mp_{n}"), Some(&seller));
+                rank::tests::token_listing(&c, &seller, &format!("token-{n}"));
+            }
+            let at = now + Duration::seconds(size);
+            assert_eq!(rank::generate_conn(&c, at, None).unwrap(), size as usize);
+            let generation = latest_generation_view(&c, at).unwrap();
+            let metrics: String = c.query_row(
+                "SELECT metrics_json FROM market_provider_rank_entries WHERE generation_id=?1 LIMIT 1",
+                params![generation.id], |r| r.get(0),
+            ).unwrap();
+            assert!(!metrics.contains("seatsRetired"));
+            for enabled in [true, false, true] {
+                c.execute(
+                    "UPDATE share_daily_policy SET sales_enabled=?1",
+                    params![enabled],
+                )
+                .unwrap();
+                c.query_log = Some(Default::default());
+                let list = published_providers(&c, &generation.id, None).unwrap();
+                let log = c.query_log.take().unwrap();
+                assert_eq!(log.lock().unwrap().len(), 2);
+                assert_eq!(list.len(), size as usize);
+                assert!(list.iter().all(|p| p.inventory.seats_retired == enabled));
+                let provider = list[0].clone();
+                let ts = at.timestamp_millis();
+                let detail = live_supply(&c, Some(&provider.id), ts, None)
+                    .unwrap()
+                    .remove(&provider.id)
+                    .unwrap()
+                    .detail(&c, provider, ts)
+                    .unwrap();
+                for inventory in [json!(list[0].inventory), json!(detail.provider.inventory)] {
+                    assert_eq!(
+                        inventory.get("seatsRetired"),
+                        enabled.then_some(json!(true)).as_ref()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

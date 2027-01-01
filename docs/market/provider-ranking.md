@@ -103,6 +103,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
 
 - `inventory.dailyShareCount` 是每日挂售数，`dailyAvailableCount` 是其中可买数。`activeShareCount`、`availableShareSeats` 保留旧车位口径。`hasShareMarket` 表示每日额度或旧车位任一在售。`tokenShareCount` 按 Share 去重，非零时 `hasTokenMarket` 为真。旧代次缺少的这些计数按 0 读取。
+- `inventory.seatsRetired` 跟随每日额度销售开关，开启时返回 `true`，关闭时省略。开启后 Share 可买数只计每日挂售，空闲旧车位单列。只剩旧车位时隐藏「探索推荐」，排名和顺序不变。
 - `inventory.tokenReadyCount` 是在售 Token Share 中能接单的个数。Router 每分钟采样，同一 Share 只要有一个报价为 `ready` 或 `busy` 就计一次。其他状态和未采到的挂售都不计。市场未开放或暂停接新单时，采样结果为空，能接单数为 0。只公开数量，不公开 Share 标识或停单原因。
 - 采样结果只保存在内存中，采样失败保留上一次结果。发布时将数量写入 `metrics_json` 供列表使用，详情按请求时的在售挂售和最近采样统计。读取采样时还没有结果或结果已超过 5 分钟，就省略该字段。旧代次也省略。字段缺省时页面沿用挂售数，已知为 0 时列表显示灰点。Token 筛选始终按是否有挂售判断。
 - 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和卖家断线秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v5 只和 v5 比较名次升降。
@@ -112,7 +113,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 - `uptimeMilli` 是商店[近 7 天可用率](../../src/share_daily/outage.rs)的千分值，平台断线视为可用，观测不足一小时为 `null`。`steady` 沿用商店的 `STEADY`，无数据时为真，为假时显示“常中断”。排名生成只用库存，不计算挂售的周可用率、模型清单和 30 天价格。旧车位和 Client 仍分别使用 `shareSupply`、`clientSupply`。Token 只给数量。
 - 个人接口的 `downtime` 仅含登录卖家近 90 天扣除平台断线后仍有断线的 Share，按卖家断线秒数降序取前 3 个。每行只含 `shareName`、`downSeconds` 和 `serviceSeconds`。排名无中断数据时返回空数组。“我的排名”在卖家可用率低于 99.5% 时显示总时长和明细，并链接到 Share 市场的挂售页。
 - 公开 Share 名取不含邮箱的子域名，缺失或含 `@` 时由挂售编号派生匿名标签。公开响应不含邮箱、用户 ID、买家明细、中断原因、余额、合同金额或收入。
-- 公开接口使用强 ETag。挂售接口使用 `public, max-age=5`，在同一个只读快照里批量读取，并发请求共用 5 秒内的成功结果。列表和详情沿用 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、档案数量和更新时间失效。个人接口使用 `private, no-store`。
+- 公开接口使用强 ETag。挂售接口使用 `public, max-age=5`，在同一个只读快照里批量读取，并发请求共用 5 秒内的成功结果。列表和详情沿用 `public, max-age=60, stale-while-revalidate=300`。列表缓存按代次、官方配置、每日额度销售开关、档案数量和更新时间失效。个人接口使用 `private, no-store`。
 - 公开名仍为 2–32 个字符，折叠空白，忽略大小写判重。不能包含邮箱、链接、控制字符或冒用官方及系统名称。改名写入身份事件。
 
 ## Share 商品中的卖家
