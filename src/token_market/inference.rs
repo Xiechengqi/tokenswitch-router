@@ -23,6 +23,8 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+mod queries;
+
 pub(super) const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 /// How long to wait for EOF after a terminal. Some upstreams never close.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -68,6 +70,16 @@ fn principal(
     raw: &str,
     digest: &str,
 ) -> Result<KeyLookup<Buyer>> {
+    Ok(lookup(c, digest)?.map(|(buyer, legacy)| {
+        // Upgrade pre-0180 credentials only on the existing writable path.
+        if legacy && vault.save(c, &buyer.uid, &buyer.key, raw).is_err() {
+            tracing::warn!("could not upgrade a legacy Token Market API key");
+        }
+        buyer
+    }))
+}
+
+fn lookup(c: &Connection, digest: &str) -> Result<KeyLookup<(Buyer, bool)>> {
     let row = c
         .query_row(
             "SELECT u.id,u.email_normalized,k.id,s.key_id IS NULL,
@@ -105,19 +117,15 @@ fn principal(
     if overflow::subscription(c, &key)?.is_some() {
         return Ok(Err(KeyError::Invalid));
     }
-    // A pre-0180 digest cannot be displayed until its owner next uses the
-    // original Key. Never disrupt an otherwise valid call on a storage error.
-    if legacy && vault.save(c, &uid, &key, raw).is_err() {
-        tracing::warn!("could not upgrade a legacy Token Market API key");
-    }
-    Ok(Ok(Buyer {
+    let buyer = Buyer {
         uid,
         email,
         key,
         key_hash: Some(digest.to_owned()),
         session: None,
         overflow: None,
-    }))
+    };
+    Ok(Ok((buyer, legacy)))
 }
 
 pub(super) fn verify(c: &Connection, b: &Buyer, ts: i64) -> Result<()> {
@@ -244,9 +252,18 @@ async fn buyer_response(
         Err(reason) => return reject(reason),
     };
     let digest = hash(raw);
+    let query = queries::Query::parse(parts);
     let buyer = state
         .abuse
         .lookup(&ip, &digest, async {
+            if let Some(query) = &query {
+                let digest = digest.clone();
+                let found = state.store.read(move |c| lookup(c, &digest)).await?;
+                // /models is also the documented one-time upgrade for old keys.
+                if !query.upgrades_legacy_key() || !matches!(found, Ok((_, true))) {
+                    return Ok(found.map(|(buyer, _)| buyer));
+                }
+            }
             principal(
                 &*state.store.conn.lock().await,
                 &state.store.token_market_keys,
@@ -256,7 +273,7 @@ async fn buyer_response(
         })
         .await;
     let result = match buyer {
-        Ok(Ok(b)) => api(state, b, peer, origin, parts, body).await,
+        Ok(Ok(b)) => api(state, b, peer, origin, parts, body, query).await,
         Ok(Err(reason)) => return reject(reason),
         Err(error) => Err(error),
     };
@@ -268,6 +285,13 @@ async fn buyer_response(
     response
 }
 
+// SDKs disagree about whether a base URL ends in /v1. Accept both.
+fn api_path(path: &str) -> &str {
+    path.strip_prefix("/v1")
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(path)
+}
+
 async fn api(
     state: &ServerState,
     b: Buyer,
@@ -275,40 +299,13 @@ async fn api(
     origin: ClientMetadata,
     parts: &axum::http::request::Parts,
     body: Body,
+    query: Option<queries::Query>,
 ) -> Result<Response> {
     state.store.check_non_market_email(&b.email)?;
-    // SDKs disagree about whether a base URL ends in /v1. Accept both.
-    let path = parts.uri.path();
-    let path = path
-        .strip_prefix("/v1")
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or(path);
-    if parts.method == Method::GET && path == "/models" {
-        let c = state.store.conn.lock().await;
-        verify(&c, &b, now())?;
-        let rules = keys::usable_tx(&c, &b.key, now())?;
-        let models = supply::products(&c)?
-            .into_iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| keys::Scope::narrow(rules.scope.as_ref(), p))
-            .filter_map(|p| {
-                let apis: Vec<_> = p
-                    .variants()
-                    .filter(|v| {
-                        supply::quotes(&c, &state.store, v, now()).is_ok_and(|q| {
-                            q.values()
-                                .any(|t| rules.cap().is_none_or(|m| t.coefficient_ppm <= m))
-                        })
-                    })
-                    .map(|v| v.api)
-                    .collect();
-                (!apis.is_empty()).then(
-                    || json!({"object":"model","id":p.model,"owned_by":"tokenswitch","apis":apis}),
-                )
-            })
-            .collect::<Vec<_>>();
-        return Ok(Json(json!({"object":"list","data":models})).into_response());
+    if let Some(query) = query {
+        return query.respond(state, b, parts.uri.path()).await;
     }
+    let path = api_path(parts.uri.path());
     if let Some(action) = path.strip_prefix("/intents/")
         && parts.method == Method::POST
     {
@@ -372,12 +369,7 @@ async fn api(
 }
 
 fn purchase_endpoint(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<request::Endpoint> {
-    let path = uri.path();
-    let path = path
-        .strip_prefix("/v1")
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or(path);
-    let endpoint = request::Endpoint::from_uri(path, uri.query())?;
+    let endpoint = request::Endpoint::from_uri(api_path(uri.path()), uri.query())?;
     if headers.contains_key(header::CONTENT_ENCODING) {
         return Err(invalid("compressed inputs are not supported"));
     }
@@ -2537,7 +2529,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn market_state() -> ServerState {
+    pub(super) fn market_state() -> ServerState {
         use crate::proxy::tests::{proxy_test_config, proxy_test_state};
         proxy_test_state(&proxy_test_config("market-key"), Arc::default())
     }
@@ -2558,7 +2550,7 @@ pub(crate) mod tests {
         handle(state.clone(), req).await
     }
 
-    async fn payload(response: Response) -> Value {
+    pub(super) async fn payload(response: Response) -> Value {
         let bytes = axum::body::to_bytes(response.into_body(), 8192)
             .await
             .unwrap();
