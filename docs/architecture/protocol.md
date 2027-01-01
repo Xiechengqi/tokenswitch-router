@@ -910,7 +910,7 @@ Router Web 只把进行中的任务写入 `sessionStorage`（`tokenswitch_router
 
 管理员通过 `GET /v1/admin/upgrade/settings` 读取本机共享的升级下载设置，通过 `PATCH` 更新速率分组 `rate: {value,unit}`、代理分组 `proxy: {mode,customUrl}` 或空闲等待分组 `idle: {minutes}`（1–1440 或 `null`，单独存放在 `upgrade-idle-settings.json`，共用 revision）。弹窗固定使用十进制 MB/s，提交时将限速换算为整数 B/s，例如 1 MB/s 对应 `{"value":1000000,"unit":"B/s"}`。留空使用 `null`。两组可一起提交，校验通过后原子写入 Router 数据目录。各浏览器打开弹窗时读取最新值。
 
-带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond`、HTTPS 下载前缀 `githubProxyBaseUrl` 和空闲等待 `idleMinutes`。设置了 `idleMinutes` 时，下载和校验完成后进入可中断的 `waiting_idle` 阶段，直到 N 分钟内没有经 Router 代理的 AI 请求且无进行中请求才安装重启；没有超时，`POST /v1/admin/upgrade/skip-idle-wait {taskId}` 跳过等待（非等待阶段返回 `409 UPGRADE_NOT_WAITING`）。任务使用提交时的选项，返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
+带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond`、HTTPS 下载前缀 `githubProxyBaseUrl` 和空闲等待 `idleMinutes`。设置了 `idleMinutes` 时，下载和校验完成后进入可中断的 `waiting_idle` 阶段，优先等经 Router 代理的 AI 请求连续空闲 N 分钟再安装重启。等待满 `max(10, N)` 分钟仍未满足时，快照记入 `idleWait.relaxedAt`，此后只要没有进行中的 AI 请求就安装。等待没有总时限。`POST /v1/admin/upgrade/skip-idle-wait {taskId}` 跳过等待（非等待阶段返回 `409 UPGRADE_NOT_WAITING`）。任务使用提交时的选项，返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
 
 `GET /v1/admin/upgrade/stream?taskId=...&afterSeq=...` 发送 `log/state/done`，日志 `id=<taskId>:<seq>`，支持同任务的 `Last-Event-ID`。state 含 revision、不重复日志正文；广播只是唤醒，快照负责历史及 lag 补发。重启交接的 state 发出后结束旧 SSE，由浏览器轮询新进程，避免流阻塞优雅退出；仅任务终态发送 done。浏览器按 taskId、revision、seq 合并，不能让旧任务或迟到读请求回退结果。
 

@@ -128,6 +128,9 @@ pub struct UpgradeIdleWait {
     /// When the staged binary started waiting.
     #[serde(default)]
     pub since: Option<String>,
+    /// When the wait switched to installing as soon as no request is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaxed_at: Option<String>,
     /// AI requests running at the last published check.
     #[serde(default)]
     pub in_flight: usize,
@@ -140,9 +143,24 @@ pub struct UpgradeIdleWait {
     /// An administrator chose to install without waiting.
     #[serde(default)]
     pub skipped: bool,
-    /// The quiet window passed (or was skipped); installation follows.
+    /// The wait ended naturally or was skipped; installation follows.
     #[serde(default)]
     pub finished: bool,
+}
+
+impl UpgradeIdleWait {
+    pub fn new(minutes: u32) -> Self {
+        Self {
+            minutes,
+            since: None,
+            relaxed_at: None,
+            in_flight: 0,
+            last_activity_at: None,
+            ready_at: None,
+            skipped: false,
+            finished: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,15 +228,7 @@ impl UpgradeTaskSnapshot {
             last_seq: 0,
             logs_truncated: false,
             logs: Vec::new(),
-            idle_wait: idle_minutes.map(|minutes| UpgradeIdleWait {
-                minutes,
-                since: None,
-                in_flight: 0,
-                last_activity_at: None,
-                ready_at: None,
-                skipped: false,
-                finished: false,
-            }),
+            idle_wait: idle_minutes.map(UpgradeIdleWait::new),
         }
     }
 
@@ -637,6 +647,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_journal_stays_readable_by_older_binaries() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldIdleWait {
+            minutes: u32,
+            since: Option<String>,
+            in_flight: usize,
+            last_activity_at: Option<String>,
+            ready_at: Option<String>,
+            skipped: bool,
+            finished: bool,
+        }
+
         let directory =
             std::env::temp_dir().join(format!("router-upgrade-idle-journal-{}", Uuid::new_v4()));
         let path = directory.join("current.json");
@@ -648,6 +670,9 @@ mod tests {
         handle
             .update(|next| {
                 next.phase = UpgradePhase::WaitingIdle;
+                let wait = next.idle_wait.as_mut().unwrap();
+                wait.relaxed_at = Some(Utc::now().to_rfc3339());
+                wait.in_flight = 2;
                 Ok(())
             })
             .await
@@ -655,10 +680,24 @@ mod tests {
         assert_eq!(handle.snapshot().await.phase, UpgradePhase::WaitingIdle);
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("waiting_idle"));
+        // Round-trip the nested object through the pre-relaxation schema.
+        let mut old: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(old["idleWait"]["relaxedAt"].is_string());
+        let legacy: OldIdleWait = serde_json::from_value(old["idleWait"].take()).unwrap();
+        assert_eq!(legacy.in_flight, 2);
+        old["idleWait"] = serde_json::to_value(legacy).unwrap();
+        let restored: UpgradeTaskSnapshot = serde_json::from_value(old).unwrap();
+        restored.validate().unwrap();
+        let wait = restored.idle_wait.unwrap();
+        assert!(wait.relaxed_at.is_none());
+        assert_eq!(wait.in_flight, 2);
+
         let recovered = load_snapshot(path).await.unwrap().unwrap();
         assert_eq!(recovered.phase, UpgradePhase::Validating);
         assert!(recovered.phase.cancellable());
-        assert_eq!(recovered.idle_wait.unwrap().minutes, 10);
+        let wait = recovered.idle_wait.unwrap();
+        assert_eq!(wait.minutes, 10);
+        assert!(wait.relaxed_at.is_some());
         fs::remove_dir_all(directory).unwrap();
     }
 
