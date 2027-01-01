@@ -410,6 +410,8 @@ async fn pages_finish_while_the_writer_is_locked_after_authentication() {
     let db = &state.store.conn;
     assert_eq!(db.readers.available_permits(), 4);
     for path in PATHS {
+        // Drain any permit left by the previous page's seller profile read.
+        let _ = futures_util::poll!(Box::pin(db.reader_wait.notified()));
         let gate = db.readers.clone().acquire_many_owned(4).await.unwrap();
         let mut page = Box::pin(request(&state, path));
         tokio::select! {
