@@ -203,7 +203,7 @@ export const ShareConnectDialog = React.memo(function ShareConnectDialog({
                 )}
                 <ConnectionFields
                   onCopied={onCopied}
-                  shareId={share.shareId} baseUrl={baseUrl} credentials={credentials}
+                  shareId={share.shareId} shareName={displayName} baseUrl={baseUrl} credentials={credentials}
                   apps={canConnect ? shareApps : []} runtimes={share.appRuntimes} responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch}
                   requestLogin={requestLogin}
                   hint={shareAppLabel
@@ -368,8 +368,9 @@ type ConnectionProps = {
   children?: React.ReactNode;
 };
 
-function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, responsesWebsocket, allowWebSearch, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
+function ConnectionFields({ shareId, shareName, baseUrl, credentials, apps = [], runtimes, responsesWebsocket, allowWebSearch, models, sampleModel, hint, requestLogin, children, onCopied }: ConnectionProps & {
   onCopied?: () => void;
+  shareName?: string;
   baseUrl: string;
   credentials: ReturnType<typeof useShareConnectionToken>;
   runtimes?: ShareView["appRuntimes"];
@@ -382,7 +383,7 @@ function ConnectionFields({ shareId, baseUrl, credentials, apps = [], runtimes, 
   const busy = loading || credentials.loading || (!!session?.authenticated && !credentials.matchesActor);
   return (
     <div className="grid min-w-0 gap-3">
-      <ShareSetupGuide key={shareId} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
+      <ShareSetupGuide key={shareId} shareName={shareName} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
         runtimes={runtimes} responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">
@@ -500,7 +501,7 @@ export function ShareConnectCredentials({ subdomain, baseUrl, apps, ...props }: 
   return (
     <>
       <SellerRequestNotice />
-      <ConnectionFields {...props} apps={apps?.length ? apps : recovered} baseUrl={address} credentials={credentials}
+      <ConnectionFields {...props} shareName={subdomain} apps={apps?.length ? apps : recovered} baseUrl={address} credentials={credentials}
         requestLogin={() => window.dispatchEvent(new CustomEvent(ROUTER_OPEN_LOGIN_EVENT))} />
     </>
   );

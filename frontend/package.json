@@ -19,7 +19,7 @@
     "test:share-email-usage": "tsx --test components/dashboard/share-email-usage.test.tsx",
     "test:share-market": "tsx --test components/chat/chat-system-event.test.ts components/dashboard/share-market/rental-quota-utils.test.ts lib/share-catalog.test.ts lib/provider-presentation.test.ts components/dashboard/share-market/buyer-catalog-utils.test.ts lib/share-checkout.test.ts lib/share-termination.test.ts lib/share-control-progress.test.ts lib/market-trial-policy.test.ts components/dashboard/share-market/owner-workspace-utils.test.ts components/dashboard/share-market/market-share-identity.test.ts components/dashboard/share-market/subscription-utils.test.ts components/dashboard/share-market/seat-quota.test.ts lib/share-seat-terms.test.ts lib/agent-client-compatibility.test.ts components/dashboard/share-free-users.test.tsx",
     "test:token-units": "tsx --test lib/token-units.test.ts",
-    "test:token-market": "tsx --test components/market/token/*.test.ts",
+    "test:token-market": "tsx --test components/market/token/*.test.ts lib/app-import.test.ts",
     "test:share-daily": "tsx --test components/market/daily/*.test.ts",
     "test:share-daily-many": "tsx --test components/market/daily/list-many.test.ts",
     "test:token-market-browser": "node scripts/token-market-browser-test.mjs",

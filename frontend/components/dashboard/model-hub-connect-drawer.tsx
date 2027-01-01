@@ -8,12 +8,13 @@ import { Button, Drawer } from "@heroui/react";
 import { Copy } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { field } from "@/components/market/token/common";
-import { maskKey } from "@/components/market/token/setup";
+import { maskKey, setupSteps, toolNames } from "@/components/market/token/setup";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
+import { AppImport } from "./lazy-share-connect";
 import { ToolKey } from "./tool-key";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
-  AGENT_ACCESS_API_KEY_ENV, AGENT_ACCESS_API_KEY_PLACEHOLDER, AGENT_ACCESS_MODEL_PLACEHOLDER, agentAccessSnippets, type AgentAccessNote,
+  AGENT_ACCESS_API_KEY_ENV, AGENT_ACCESS_API_KEY_PLACEHOLDER, AGENT_ACCESS_MODEL_PLACEHOLDER, agentAccessSnippets, agentEntryBase, type AgentAccessNote,
 } from "@/lib/agent-access";
 import type { MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, type ModelRoutingProtocol } from "@/lib/model-routing";
@@ -33,7 +34,7 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
 
 export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, viaSeller, allowWebSearch, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
-  agentKey: AgentKey; app: ModelRoutingProtocol; apiBaseUrl: string;
+  agentKey: AgentKey | null; app: ModelRoutingProtocol; apiBaseUrl: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
   model: string;
   /** Requests recognised as this tool in the traffic window; null when unknown. */
@@ -48,15 +49,23 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
   const [modelId, setModelId] = React.useState("");
   const [picked, setPicked] = React.useState<string | null>(null);
   React.useEffect(() => { setPicked(null); setModelId(""); }, [agentKey, app, credentials.actor]);
-  const snippets = React.useMemo(() => agentAccessSnippets(agentKey, apiBaseUrl, allowWebSearch), [agentKey, apiBaseUrl, allowWebSearch]);
-  const snippet = snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0];
-  const agent = AGENT_DISPLAY_NAMES[agentKey];
+  const snippets = React.useMemo(() => agentKey ? agentAccessSnippets(agentKey, apiBaseUrl, allowWebSearch) : [], [agentKey, apiBaseUrl, allowWebSearch]);
+  const agent = agentKey ? AGENT_DISPLAY_NAMES[agentKey] : toolNames.gemini;
+  const tool = !agentKey ? "gemini" : agentKey === "claude-code" ? "claude" : agentKey === "codex" ? "codex" : null;
   const rawToken = credentials.secret?.tool === agent ? credentials.secret.value : "";
   const maskedToken = rawToken ? maskKey(rawToken) : "";
   // Suggestions can come from request logs. Keep substitutions safe in JSON, TOML and shell strings.
   const modelPattern = /^[a-z0-9][a-z0-9._+:/@\[\]-]*$/i;
   const suggested = modelPattern.test(model) ? model : "";
   const selectedModel = suggested || (modelPattern.test(modelId.trim()) ? modelId.trim() : "");
+  const snippet = agentKey
+    ? snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0]
+    : apiBaseUrl && {
+        file: null, notes: [],
+        code: setupSteps("gemini", {
+          baseUrl: agentEntryBase(apiBaseUrl), key: AGENT_ACCESS_API_KEY_PLACEHOLDER, model: selectedModel, api: "gemini", share: true,
+        })[0].code,
+      };
   const fill = (code: string, key: string) => code.replaceAll(AGENT_ACCESS_API_KEY_PLACEHOLDER, key || AGENT_ACCESS_API_KEY_PLACEHOLDER)
     .replaceAll(AGENT_ACCESS_MODEL_PLACEHOLDER, selectedModel || AGENT_ACCESS_MODEL_PLACEHOLDER);
   const block = (code: string) => <div className="grid min-w-0 gap-2">
@@ -83,6 +92,9 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
             })}
           </div> : null}
           {open && <ToolKey key={credentials.actor + agent} name={agent} credentials={credentials} />}
+          {open && rawToken && tool && snippet && (
+            <AppImport key={tool} tool={tool} source="gateway" apiKey={rawToken} baseUrl={apiBaseUrl} model={selectedModel} allowWebSearch={allowWebSearch} />
+          )}
           {snippet ? <>
             <p>{snippet.file ? t("gateway.connect.file", { file: snippet.file }) : t("gateway.connect.shell")}</p>
             {!suggested && snippet.code.includes(AGENT_ACCESS_MODEL_PLACEHOLDER) ? <label className="grid min-w-0 gap-1">{t("gateway.connect.model", { placeholder: AGENT_ACCESS_MODEL_PLACEHOLDER })}
@@ -95,7 +107,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
             {snippet.code.includes(AGENT_ACCESS_API_KEY_ENV) ? <><p>{t("gateway.connect.env")}</p>{block(`export ${AGENT_ACCESS_API_KEY_ENV}="${AGENT_ACCESS_API_KEY_PLACEHOLDER}"`)}</>
               : snippet.code.includes(AGENT_ACCESS_API_KEY_PLACEHOLDER) ? null : <><p>{t("gateway.connect.keyField")}</p>{block(AGENT_ACCESS_API_KEY_PLACEHOLDER)}</>}
           </> : null}
-          <p className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs leading-5 text-slate-600">{t("gateway.connect.detect", { agent })}</p>
+          {agentKey && <p className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs leading-5 text-slate-600">{t("gateway.connect.detect", { agent })}</p>}
           {requests === null ? null : <p role="status" className="flex items-center gap-2 text-xs">
             <span aria-hidden className={cn("model-route-dot shrink-0", requests ? "bg-emerald-500" : "bg-slate-300")} />
             {requests ? t("gateway.connect.seen", { agent, count: requests, minutes: TRAFFIC_WINDOW_MS / 60_000 }) : t("gateway.connect.notSeen", { agent })}
