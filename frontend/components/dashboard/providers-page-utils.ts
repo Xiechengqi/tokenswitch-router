@@ -341,6 +341,18 @@ export function rowQuality(provider: MarketProvider, locale: string) {
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
+export function clientReclaimText(
+  counts: MarketProvider["quality"]["clientReclaims"],
+  t: Translate,
+  section: "providers" | "providerStanding" = "providers",
+) {
+  return counts ? t(`${section}.clientReclaims`, counts) : null;
+}
+
+export function providerClientRecord({ inventory, clientRecord }: Pick<MarketProviderDetail, "inventory" | "clientRecord">) {
+  return inventory.hasClientMarket ? clientRecord : undefined;
+}
+
 export function downtimeHours(seconds: number, t: Translate) {
   if (seconds < 3600) return t("providerStanding.lessThanHour");
   const count = Math.round(seconds / 3600);

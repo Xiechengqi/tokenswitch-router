@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::db::{Connection, TransactionBehavior, params};
 use crate::error::AppError;
+use crate::market_providers::ClientReclaims;
 use crate::share_daily::outage::PLATFORM_JSON;
 use crate::store::AppStore;
 use crate::token_market::listing_notices::ReadyShares;
@@ -137,6 +138,8 @@ struct ProviderMetrics {
     fulfillment_total: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     forced_refunds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_reclaims: Option<ClientReclaims>,
     effective_choice_weight_millis: i64,
     #[serde(flatten)]
     inventory: crate::market_providers::MarketProviderInventoryView,
@@ -545,6 +548,14 @@ fn candidates_tx(
         supply.values().filter_map(|live| live.seller_id.as_deref()),
         now.timestamp_millis(),
     )?;
+    let records = crate::online_client_market::rental_records(
+        tx,
+        supply
+            .values()
+            .filter(|live| live.inventory.has_client_market)
+            .filter_map(|live| live.seller_id.as_deref()),
+        now.timestamp(),
+    );
     let mut statement = tx.prepare(HISTORY_SQL)?;
     let rows = statement.query_map(history_params(now), |r| {
         let metrics = ProviderMetrics {
@@ -558,6 +569,7 @@ fn candidates_tx(
             fulfillment_successes: r.get(8)?,
             fulfillment_total: r.get(9)?,
             forced_refunds: None,
+            client_reclaims: None,
             performance_samples: r.get(12)?,
             inventory: Default::default(),
         };
@@ -603,6 +615,15 @@ fn candidates_tx(
             .as_ref()
             .and_then(|id| refunds.get(id))
             .copied();
+        metrics.client_reclaims = live
+            .seller_id
+            .as_ref()
+            .and_then(|id| records.get(id))
+            .filter(|record| record.frequent_reclaims)
+            .map(|record| ClientReclaims {
+                reclaimed: record.reclaimed,
+                rentals: record.rentals,
+            });
         let metrics_json = serde_json::to_string(&metrics).map_err(|error| {
             AppError::Internal(format!("encode Market Provider metrics failed: {error}"))
         })?;
@@ -1544,7 +1565,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    fn tied_sellers(c: &Connection) -> DateTime<Utc> {
+    pub(crate) fn tied_sellers(c: &Connection) -> DateTime<Utc> {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let (_, today) = paid_days(now);
         for seller in ["a", "b"] {

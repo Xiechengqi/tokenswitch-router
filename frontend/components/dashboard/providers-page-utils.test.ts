@@ -1,18 +1,23 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
+import type { SellerRentalRecord } from "@/lib/online-client-market";
 import type { MarketProvider, MarketProviderDailySupply, MarketProviderOffers } from "@/lib/types";
 import { choices, cost, forcedRefundCount, forcedRefundText, money, percent, type Words } from "@/components/market/daily/model";
 import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
+import { ClientSellerRecord } from "./client-market/seller-record-block";
 import {
   actorBoundValue,
   availableShares,
   basisPointsScore,
   canReuseProviderOffers,
+  clientReclaimText,
   dailySupplyHref,
   dailySupplySoldOut,
   dailySupplySummary,
@@ -22,6 +27,7 @@ import {
   formatBasisPointScore,
   hasAvailableSupply,
   isFormallyRanked,
+  providerClientRecord,
   providerLoadError,
   providerMarketFilter,
   providerResults,
@@ -160,6 +166,43 @@ test("only public admin and timeout refunds appear on cards, provider rows and s
     assert.equal(forcedRefundText(count, zh), `90 天内 ${count} 次被判退或超时退款`);
     assert.equal(forcedRefundText(count, zh, "providerStanding"), `90 天内 ${count} 次被判退或超时退款，买家在供应商页能看到。`);
   }
+});
+
+test("Client reclaims use the published counts in both languages and disappear on older snapshots", () => {
+  const counts = { reclaimed: 7, rentals: 12 };
+  for (const t of [zh, en]) {
+    assert.equal(clientReclaimText(undefined, t), null);
+    assert.equal(clientReclaimText(undefined, t, "providerStanding"), null);
+  }
+  assert.equal(clientReclaimText(counts, zh), "90 天内租出 Client 12 次，中途收回 7 次");
+  assert.equal(clientReclaimText(counts, en), "Ended 7 of 12 Client rentals early in 90 days");
+  assert.equal(clientReclaimText(counts, zh, "providerStanding"), "90 天内租出 Client 12 次，中途收回 7 次。买家在供应商页能看到。");
+  assert.equal(clientReclaimText(counts, en, "providerStanding"), "Ended 7 of 12 Client rentals early in 90 days. Buyers can see this on the Providers page.");
+});
+
+test("provider detail shows the live Client record without a second card and only highlights frequent reclaims", () => {
+  const render = (clientRecord?: SellerRentalRecord, hasClientMarket = true) => {
+    const inventory = { ...provider("p").inventory, hasClientMarket };
+    const record = providerClientRecord({ inventory, clientRecord });
+    return renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(ClientSellerRecord, { record, inline: true }) }));
+  };
+  const fresh: SellerRentalRecord = {
+    everRented: false, rentals: 0, active: 0, reclaimed: 0, violationClaimed: 0,
+    longestDays: null, medianDays: null, medianReclaimHours: null, frequentReclaims: false,
+  };
+  const calm = { ...fresh, everRented: true, rentals: 1, active: 1 };
+  const frequent = { ...calm, rentals: 12, reclaimed: 7, violationClaimed: 5, medianReclaimHours: 9, frequentReclaims: true };
+  assert.equal(render(), "");
+  assert.equal(render(frequent, false), "");
+  assert.equal(render(fresh).replace(/<[^>]*>/g, ""), "Never rented");
+  assert.match(render(calm), /Reclaimed early<\/dt><dd[^>]*>0<\/dd>/);
+  assert.doesNotMatch(render(calm), /text-amber/);
+  const html = render(frequent);
+  assert.doesNotMatch(html, /\bborder\b/);
+  assert.match(html, /Rental record.*Last 90 days.*Rentals.*>12</);
+  assert.match(html, /Reclaimed early<\/dt><dd[^>]*><span class="text-amber-800">7 \(5 called a tenant violation\)<\/span>/);
+  assert.match(html, /Usual use before a reclaim.*9 hours/);
+  assert.ok(html.replaceAll("&#x27;", "'").includes(en("clientMarket.record.note")));
 });
 
 test("the score measures activation and the Share record is for reference", () => {
