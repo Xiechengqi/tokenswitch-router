@@ -538,6 +538,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reply_counts_are_read_once_per_set_of_shares() {
+        let (_dir, metrics) = metrics(&[("a", "m", 0, "success"), ("b", "m", 0, "success")]).await;
+        let count = |ids: &[&str]| {
+            let ids = ids.iter().map(|id| id.to_string()).collect();
+            let metrics = &metrics;
+            async move { metrics.share_replies(ids, TS).await.map(|c| c.len()).ok() }
+        };
+        assert_eq!(count(&["a"]).await, Some(1));
+        rusqlite::Connection::open(metrics.path())
+            .unwrap()
+            .execute("DELETE FROM llm_request_metrics", [])
+            .unwrap();
+        // The selling page polls: same Shares, no second read. Another set is read.
+        assert_eq!(count(&["a"]).await, Some(1));
+        assert_eq!(count(&["a", "b"]).await, Some(0));
+    }
+
+    #[tokio::test]
     async fn unavailable_metrics_still_return_ok_with_unknown_counts() {
         let store = AppStore::new_in_memory_for_tests().unwrap();
         let dir = TestDirectory::new().unwrap();
