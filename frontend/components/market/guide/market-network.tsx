@@ -1,7 +1,7 @@
 "use client";
 
 import type { MarketGuideResponse } from "./compare";
-import { clientStat, shareStat, tokenStat, useMarketData, type NetworkSite } from "./use-market-guide";
+import { clientStat, shareStat, tokenStat, useMarketNetwork, type NetworkSite } from "./use-market-guide";
 import { useWords, type Catalog, type Words } from "../token/common";
 
 const markets = ["token", "share", "client"] as const;
@@ -21,7 +21,7 @@ export function emptyGuide(guide?: MarketGuideResponse) {
 }
 
 export function MarketNetwork({ market }: { market?: Market }) {
-  const { data } = useMarketData<{ sites: NetworkSite[] }>("/v1/market-network", false);
+  const { data } = useMarketNetwork();
   return networkPanel(data?.sites, market, useWords());
 }
 

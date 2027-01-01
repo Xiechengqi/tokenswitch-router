@@ -14,7 +14,7 @@ import { emptyGuide, MarketNetwork } from "./market-network";
 import type { GuideTrials } from "./trials";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
 import { cn } from "@/lib/utils";
-import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily } from "./compare";
+import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type GuidePlan, type MarketGuideFamily } from "./compare";
 
 const STORAGE_KEY = "tokenswitch.market-guide.collapsed";
 const PRODUCT_ORDER = ["openai", "anthropic", "google", "xai"] as const;
@@ -94,12 +94,16 @@ function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: n
   );
 }
 
-function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell: string }[]; spare?: SpareSum }) {
+function SellLinks({ cards, spare, plan }: { cards: { key: string; href: string; sell: string }[]; spare?: SpareSum; plan?: GuidePlan }) {
   const w = useWords();
   const idle = idleAccounts(spare, w);
+  const example = plan && w(
+    `有闲置账号或机器？比如 ${plan.label}，每天约能供 $${plan.dailyUsd} 额度`,
+    `Have a spare account or machine? ${plan.label}, for example, can supply about $${plan.dailyUsd} of quota a day.`,
+  );
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
-      <span className="min-w-0 tabular-nums">{idle?.text ?? w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
+      <span className="min-w-0 tabular-nums">{idle?.text ?? example ?? w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
       {cards.map((card) => (
         <Link key={card.key} href={(card.key === "share" && idle?.href) || card.href + "?view=selling"}
           className={cn("inline-flex h-9 items-center rounded font-medium text-accent hover:underline", cardFocus)}>
@@ -110,8 +114,8 @@ function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide({ data: guide, settled, failed, hasMine, spare, trials }: ReturnType<typeof useMarketGuide> & {
-  hasMine: boolean; spare?: SpareSum; trials?: GuideTrials;
+export function MarketGuide({ data: guide, settled, failed, hasMine, showPlan, spare, trials }: ReturnType<typeof useMarketGuide> & {
+  hasMine: boolean; showPlan: boolean; spare?: SpareSum; trials?: GuideTrials;
 }) {
   const { t } = useLocaleText();
   const w = useWords();
@@ -271,7 +275,7 @@ export function MarketGuide({ data: guide, settled, failed, hasMine, spare, tria
 
         {settled && !failed && emptyGuide(guide) && <MarketNetwork />}
 
-        <SellLinks cards={cards} spare={hasMine ? undefined : spare} />
+        <SellLinks cards={cards} spare={hasMine ? undefined : spare} plan={showPlan && !failed ? guide?.plans?.[0] : undefined} />
 
         {compareOpen && selected && comparison ? (
           <section aria-label={compareTitle} className="grid min-w-0 gap-3 rounded-xl border border-border bg-white p-4 shadow-sm">

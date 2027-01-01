@@ -17,6 +17,7 @@ import { BuyerAccess } from "./access";
 import { shareReason } from "./messages";
 import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuota, money, nearest, nextReset, poolDeadline, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
 import { SearchField, TermsFields, useRate } from "./selling";
+import { DEFAULT_SHARE_RATE_MILLI } from "./spare";
 import { poolShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerHistory } from "./seller-record";
@@ -394,7 +395,7 @@ function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: 
   const [terms, setTerms] = React.useState({ totalDailyUsd: 300, minDailyUsd: Math.max(30, policy.minDailyUsd), trialEnabled: true });
   const [target, setTarget] = React.useState(150);
   const [days, setDays] = React.useState(3);
-  const rate = useRate(50);
+  const rate = useRate(DEFAULT_SHARE_RATE_MILLI);
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
   const goal = Math.min(total, Math.max(min, target));
   const least = poolMinimum(goal, policy.maxBuyers);

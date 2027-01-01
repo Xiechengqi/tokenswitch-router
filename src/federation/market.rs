@@ -1,5 +1,6 @@
 //! Visitor-triggered market summaries. No discovery cycle or business DB work.
 use super::*;
+use crate::market_guide::plans;
 use anyhow::ensure;
 use axum::{Json, extract::State};
 use futures_util::{StreamExt, stream};
@@ -21,6 +22,7 @@ struct Stock {
     token: Option<Value>,
     share: Option<Value>,
     client: Option<Value>,
+    plans: Vec<plans::Plan>,
 }
 
 // A missing price still means stock: only the count is shown then.
@@ -35,12 +37,20 @@ fn item(section: &Value, count: &str, price: &str, range: RangeInclusive<i64>) -
         .then(|| json!({(count): n, (price): p}))
 }
 
-async fn read_guide(response: reqwest::Response) -> Result<Stock> {
+async fn read_guide(origin: &str, response: reqwest::Response) -> Result<Stock> {
     // The guide includes a card for every Share offer. Keep discovery's smaller limit intact.
     let guide: Value = transport::json_limited(response, GUIDE_LIMIT).await?;
     let (token, share, client) = (&guide["token"], &guide["share"], &guide["client"]);
+    let plans: Vec<_> = guide["plans"]
+        .as_array()
+        .filter(|_| official_name(origin).is_some())
+        .into_iter()
+        .flatten()
+        .filter_map(plans::Plan::from_peer)
+        .take(plans::LIMIT)
+        .collect();
     ensure!(
-        token.is_object() || share.is_object() || client.is_object(),
+        token.is_object() || share.is_object() || client.is_object() || !plans.is_empty(),
         "missing market guide"
     );
     Ok(Stock {
@@ -58,6 +68,7 @@ async fn read_guide(response: reqwest::Response) -> Result<Stock> {
             })
             .flatten(),
         client: item(client, "available", "fromCents", 0..=100_000_000),
+        plans,
     })
 }
 
@@ -67,7 +78,7 @@ async fn fetch(origin: String) -> Result<Stock> {
         .get(format!("{origin}/v1/market-guide"))
         .send()
         .await?;
-    read_guide(response).await
+    read_guide(&origin, response).await
 }
 
 struct Cached {
@@ -95,12 +106,18 @@ impl Cache {
             .iter()
             .filter_map(|e| {
                 let s = &self.sites.get(&e.origin)?.stock;
-                (s.token.is_some() || s.share.is_some() || s.client.is_some()).then(|| {
-                    json!({
-                        "name": e.name, "origin": e.origin,
-                        "token": s.token, "share": s.share, "client": s.client,
-                    })
-                })
+                if s.token.is_none()
+                    && s.share.is_none()
+                    && s.client.is_none()
+                    && s.plans.is_empty()
+                {
+                    return None;
+                }
+                Some(json!({
+                    "name": e.name, "origin": e.origin,
+                    "token": s.token, "share": s.share, "client": s.client,
+                    "plans": s.plans,
+                }))
             })
             .collect();
         json!({"checkedAt": self.checked_at, "sites": sites})
