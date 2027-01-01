@@ -33766,16 +33766,16 @@ fn split_model_routing_layers(
     (default_routes, layers)
 }
 
-pub(crate) fn share_grants_allow(
+pub(crate) fn share_grant_manager(
     grants: Option<String>,
     email: &str,
     now_ms: i64,
-) -> Result<bool, crate::db::Error> {
-    Ok(active_share_grant_for_email(
-        &parse_share_user_grants(grants)?,
-        email,
-        now_ms,
-    ))
+) -> Result<Option<crate::models::ShareGrantManager>, crate::db::Error> {
+    let grants = parse_share_user_grants(grants)?;
+    Ok(
+        crate::share_account_identity::active_share_grant(&grants, email, now_ms)
+            .map(|grant| grant.manager),
+    )
 }
 
 fn active_share_grant_for_email(

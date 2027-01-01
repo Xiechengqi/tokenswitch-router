@@ -61,6 +61,7 @@ function syncFocusToUrl(target: DashboardFocusTarget | null, pathname: string) {
   const url = new URL(window.location.href);
   url.pathname = route;
   if (target) {
+    if (target.source === "share-link") url.searchParams.delete("limits");
     url.searchParams.set("focusKind", target.kind);
     url.searchParams.set("focusId", target.id);
   } else {

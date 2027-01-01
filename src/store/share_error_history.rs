@@ -373,15 +373,44 @@ fn path_only(path: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or_default()
 }
 
+// Known Router and Client error codes long enough to look like a key.
+const ERROR_CODES: &[&str] = &[
+    "tokenswitch_share_concurrency_limit_exceeded",
+    "tokenswitch_user_concurrency_limit_exceeded",
+    "tokenswitch_provider_account_concurrency_limit_exceeded",
+    "tokenswitch_free_share_ip_concurrency_limit_exceeded",
+    "tokenswitch_image_concurrency_limit_exceeded",
+    "tokenswitch_provider_account_identity_stale",
+    "tokenswitch_share_binding_integrity_failed",
+    "tokenswitch_provider_idempotency_conflict",
+    "tokenswitch_devin_content_policy_blocked",
+    "tokenswitch_devin_tool_configuration_rejected",
+    "tokenswitch_devin_upstream_unauthenticated",
+];
+
+fn request_uuid(value: &str) -> bool {
+    value.len() == 36 && Uuid::try_parse(value).is_ok()
+}
+
+fn diagnostic_date(body: &str, date: regex::Match<'_>) -> bool {
+    let adjacent = |c: char| c.is_alphanumeric() || matches!(c, '+' | '-');
+    if body[..date.start()].ends_with(adjacent) || body[date.end()..].starts_with(adjacent) {
+        return false;
+    }
+    DateTime::parse_from_rfc3339(date.as_str()).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(date.as_str(), "%Y-%m-%d %H:%M UTC").is_ok()
+}
+
 // Use the same credential patterns for JSON field names, text headers,
 // and the partial JSON captured when the 8 KiB budget runs out.
-fn mask_text(body: &str) -> String {
+fn mask_text(body: &str, partial: bool) -> String {
     static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r#"(?i)\bcookie\s*[:=][^\n]*|\b(?:(?:proxy[_-]?)?authorization|(?:set[_-]?)?cookie|"#,
             r#"(?:x[_-]?)?api[_-]?key|(?:access[_-]?|refresh[_-]?|id[_-]?|session[_-]?)?token|"#,
             r#"(?:client[_-]?)?secret|password|passwd|pwd|auth|sig(?:nature)?)"#,
-            r#"["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"?|'[^']*'?|[^\n,;}]+)"#,
+            // Without a complete JSON tree we cannot locate the end of a secret object.
+            r#"["']?\s*[:=]\s*(?:[\[{](?s:.*)|"(?:\\.|[^"\\])*"?|'[^']*'?|[^\n,;}]+)"#,
         ))
         .expect("credential pattern")
     });
@@ -390,7 +419,42 @@ fn mask_text(body: &str) -> String {
         let end = field.find([':', '=']).unwrap();
         format!("{}\"***\"", &field[..=end])
     });
-    crate::request_moderation::redact::mask(&redacted)
+    let mut masked = crate::request_moderation::redact::mask(&redacted);
+    if masked == redacted {
+        return masked;
+    }
+    static DIAGNOSTIC: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2}(?: [0-9]{2}:[0-9]{2} UTC|",
+            r"[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})))",
+            r"|\b(?P<code>tokenswitch_[a-z0-9_]{28,})\b",
+            r#"|[,{]\s*"(?:request_id|requestId)"\s*:\s*"(?P<id>[0-9a-fA-F-]{36})""#,
+        ))
+        .expect("diagnostic pattern")
+    });
+    for caps in DIAGNOSTIC.captures_iter(&redacted) {
+        let Some(value) = caps
+            .name("date")
+            .filter(|m| diagnostic_date(&redacted, *m))
+            .or_else(|| {
+                caps.name("code")
+                    .filter(|m| ERROR_CODES.contains(&m.as_str()))
+            })
+            .or_else(|| {
+                caps.name("id")
+                    .filter(|m| partial && request_uuid(m.as_str()))
+            })
+        else {
+            continue;
+        };
+        // mask preserves byte offsets. Never undo part of a wider mask, such
+        // as a Bearer credential, URL, JWT or a longer unknown key.
+        if masked[..value.start()].ends_with('*') || masked[value.end()..].starts_with('*') {
+            continue;
+        }
+        masked.replace_range(value.range(), value.as_str());
+    }
+    masked
 }
 
 fn mask_json(value: &mut serde_json::Value) -> bool {
@@ -424,6 +488,10 @@ fn mask_json(value: &mut serde_json::Value) -> bool {
                 ) {
                     *value = Value::String("***".into());
                     changed = true;
+                } else if matches!(key.as_str(), "request_id" | "requestId")
+                    && value.as_str().is_some_and(request_uuid)
+                {
+                    continue;
                 } else {
                     changed |= mask_json(value);
                 }
@@ -435,7 +503,7 @@ fn mask_json(value: &mut serde_json::Value) -> bool {
             }
         }
         Value::String(text) => {
-            let masked = mask_text(text);
+            let masked = mask_text(text, false);
             if masked != *text {
                 *text = masked;
                 changed = true;
@@ -458,7 +526,7 @@ fn sanitize_body(body: &mut String, truncated: &mut bool) {
                 *body = json.to_string();
             }
         }
-        Err(_) => *body = mask_text(body),
+        Err(_) => *body = mask_text(body, body.trim_start().starts_with(['{', '['])),
     }
     if body.len() > SHARE_REQUEST_ERROR_SNAPSHOT_BODY_LIMIT_BYTES {
         *body = truncate_error_snapshot_body(body.as_bytes()).0;
@@ -469,6 +537,150 @@ fn sanitize_body(body: &mut String, truncated: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUEST: &str = "12345678-1234-4abc-8def-123456789012";
+    const DATE: &str = "2027-01-06T01:39:16Z";
+    const CODE: &str = "tokenswitch_share_concurrency_limit_exceeded";
+
+    // Drop the closing brace to exercise the same fallback as a cut-off snapshot.
+    fn snapshots(value: serde_json::Value) -> [String; 2] {
+        [false, true].map(|mut truncated| {
+            let mut body = value.to_string();
+            if truncated {
+                body.pop();
+            }
+            sanitize_body(&mut body, &mut truncated);
+            body
+        })
+    }
+
+    #[test]
+    fn diagnostic_formats_never_expose_credentials_or_contact_details() {
+        for text in [
+            "13800138000",
+            "138-0013-8000",
+            "+86 138 0013 8000",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "alice@example.org",
+            "sk-1234567890abcdef",
+            "eyJhbGciOiJIUzI1NiJ9.abcdefghijk.xyz01234",
+            "tokenswitch_unknown_error_still_a_possible_secret",
+        ] {
+            for body in snapshots(serde_json::json!({"message":text})) {
+                assert!(body.contains(&"*".repeat(text.len())), "{body}");
+            }
+        }
+        for text in [
+            format!("Bearer {REQUEST}"),
+            format!("sk-{REQUEST}"),
+            format!("token={DATE}"),
+            format!("Bearer {DATE}"),
+            format!("https://example.org/{DATE}"),
+            format!("Bearer {CODE}"),
+            format!("https://example.org/{CODE}"),
+            format!("prefix_{CODE}"),
+            format!("{CODE}_suffix"),
+            format!("sk-{CODE}"),
+            format!("eyJhbGciOiJIUzI1NiJ9.{CODE}.xyz01234"),
+        ] {
+            for body in snapshots(serde_json::json!({"message":text})) {
+                assert!(
+                    !body.contains("12345678")
+                        && !body.contains("2027-01-06")
+                        && !body.contains("tokenswitch"),
+                    "{body}"
+                );
+            }
+        }
+        for key in [
+            "password",
+            "token",
+            "cookie",
+            "X-Api-Key",
+            "client_secret",
+            "Authorization",
+        ] {
+            for body in snapshots(serde_json::json!({key:format!("{DATE} {CODE} {REQUEST}")})) {
+                assert!(
+                    !body.contains("2027")
+                        && !body.contains("tokenswitch")
+                        && !body.contains("1234"),
+                    "{body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_invalid_and_adjacent_dates_keep_the_original_mask() {
+        for text in [
+            "2027-01-06",
+            "2027-13-45T01:39:16Z",
+            "2027-02-29T01:39:16Z",
+            "2027-02-29 01:39 UTC",
+            "2027-01-06 24:00 UTC",
+            "2027-01-06 01:60 UTC",
+            "2027-01-06T01:39:16+25:00",
+            "2027-01-06T01:39:16",
+            "2027-01-06T01:39:16Zx",
+            "a2027-01-06 01:39 UTC",
+            "+2027-01-06T01:39:16Z",
+            "2027-01-06 01:39 UTC-",
+            "138001380002027-01-06T01:39:16Z",
+            "2027-01-06T01:39:16Z13800138000",
+            "41111111111111112027-01-06 01:39 UTC",
+            "2027-01-06 01:39 UTC4111111111111111",
+        ] {
+            let expected = crate::request_moderation::redact::mask(text);
+            assert_ne!(text, expected);
+            for body in snapshots(serde_json::json!({"message":text})) {
+                assert!(body.contains(&expected), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_exact_request_id_fields_can_keep_a_whole_uuid() {
+        for input in [
+            serde_json::json!({"message":REQUEST}),
+            serde_json::json!({"request-id":REQUEST}),
+            serde_json::json!({"requestId":format!("Bearer {REQUEST}")}),
+            serde_json::json!({"request_id":format!("{REQUEST}x")}),
+            serde_json::json!({"request_id":"1234567812344abc8def123456789012"}),
+            serde_json::json!({"requestId":"12345678-1234-4abc-8def-12345678901g"}),
+            serde_json::json!({"requestId":[REQUEST]}),
+            serde_json::json!({"message":format!(r#"{{"request_id":"{REQUEST}"}}"#)}),
+            serde_json::json!({"password":{"other":"private", "request_id":REQUEST}}),
+        ] {
+            for body in snapshots(input) {
+                assert!(!body.contains("12345678"), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn complete_and_truncated_snapshots_keep_only_recognized_diagnostics() {
+        let message = "重置，2027-01-06 01:39 UTC（还有 5 天） 2028-02-29T14:59:59.123-05:00";
+        for body in snapshots(serde_json::json!({
+            "message":message, "resetsAt":DATE, "error":{"code":CODE, "request_id":REQUEST},
+            "requestId":REQUEST, "secret":DATE, "token":REQUEST, "password":CODE,
+            "user":"alice@example.org",
+        })) {
+            assert!(body.contains(message) && !body.contains("alice"), "{body}");
+            assert_eq!(body.matches(DATE).count(), 1, "{body}");
+            assert_eq!(body.matches(CODE).count(), 1, "{body}");
+            assert_eq!(body.matches(REQUEST).count(), 2, "{body}");
+        }
+        for code in ERROR_CODES {
+            assert!(code.len() >= 40);
+            let text = format!("error: {code}.");
+            for body in snapshots(serde_json::json!({"message":text})) {
+                assert!(body.contains(&text), "{body}");
+            }
+        }
+    }
 
     #[test]
     fn sensitive_fields_are_masked_without_destroying_diagnostics() {

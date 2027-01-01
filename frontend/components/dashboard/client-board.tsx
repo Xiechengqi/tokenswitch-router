@@ -7,9 +7,10 @@ import { Button, Card, toast } from "@heroui/react";
 import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, Search, Server, Star, X } from "lucide-react";
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { connectRequested, readConnectIntent } from "@/lib/share-onboarding";
 import { useRentalConnect } from "./use-rental-connect";
+import { useDashboardData } from "./dashboard-data";
 import { canConnectShare } from "@/lib/share-onboarding";
 import { preloadOnIntent } from "@/components/common/lazy-module";
 import { ShareConnectDialog, preloadShareConnect } from "./lazy-share-connect";
@@ -67,7 +68,7 @@ import { buildClientInstallCommand, buildClientUninstallCommand } from "@/lib/cl
 
 import { ClientRentalButton } from "@/components/dashboard/client-rental-button";
 import { clientRentalMode } from "@/lib/client-rental-mode";
-import { gatewayAddRouteHref } from "@/lib/dashboard-nav";
+import { gatewayAddRouteHref, shareLimitsTarget } from "@/lib/dashboard-nav";
 import { getShareMarketCatalog } from "@/lib/api";
 import { listingIdleCount } from "./share-market/seat-availability";
 import { ClientLinkButton } from "@/components/dashboard/client-link-button";
@@ -1038,6 +1039,16 @@ export function ClientBoard({
     }
   }, [focus, selectedShareId]);
   const openEditShare = React.useCallback((share: ShareView, focusLimits?: boolean) => setEditingShare({ share, focusLimits }), []);
+  const limits = useSearchParams().get("limits");
+  const { data, stale } = useDashboardData();
+  React.useEffect(() => {
+    if (!limits) return;
+    // Read the live URL because setFocus consumes limits synchronously, even on a repeated effect.
+    const target = shareLimitsTarget(location.search, authed && data && !stale ? shareById : null);
+    if (!target) return;
+    focus.setFocus({ kind: "share", id: target.id, source: "share-link" });
+    if (target.edit) openEditShare(target.edit, true);
+  }, [authed, data, stale, limits, shareById, focus.setFocus, openEditShare]);
   const closeEditShare = React.useCallback(() => setEditingShare(null), []);
   const closeConnectDialog = React.useCallback((open: boolean) => { if (!open) setConnectShare(null); }, []);
   const handleSaved = React.useCallback(async ({ appliedSynchronously }: { appliedSynchronously: boolean }) => {

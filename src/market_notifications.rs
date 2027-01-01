@@ -53,7 +53,7 @@ mod safety;
 mod safety_tests;
 mod seller;
 mod share_access;
-pub(crate) use share_access::count_tx as free_user_count_tx;
+pub(crate) use share_access::{count_tx as free_user_count_tx, safe_id as safe_share_id};
 mod share_account;
 mod topup;
 mod tracking;

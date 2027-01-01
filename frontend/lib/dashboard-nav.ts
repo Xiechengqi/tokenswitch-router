@@ -157,6 +157,16 @@ export function shareCardUrl(origin: string, shareId: string) {
   return new URL(shareCardHref(shareId), origin).href;
 }
 
+/** A null list is still waiting for the signed-in dashboard. A missing card uses the usual focus warning. */
+export function shareLimitsTarget<T extends { canManage?: boolean }>(search: string, shares: ReadonlyMap<string, T> | null) {
+  if (!shares) return null;
+  const params = new URLSearchParams(search);
+  const ids = params.getAll("limits");
+  if (ids.length !== 1 || !ids[0] || ["focusKind", "drawerKind", "action", "tab"].some(key => params.has(key))) return null;
+  const share = shares.get(ids[0]);
+  return { id: ids[0], edit: share?.canManage ? share : null };
+}
+
 export function pathnameForDashboardShell(pathname: string): DashboardShellActive {
   if (pathname.startsWith("/account")) return "account";
   if (pathname.startsWith("/client-market")) return "client-market";
