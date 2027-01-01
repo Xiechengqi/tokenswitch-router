@@ -244,7 +244,10 @@ async fn gateway_limit_and_cooldown_share_one_timeout_then_recover_after_a_secon
         .await
         .unwrap()
         .unwrap();
-    let (parts, _) = Request::post(PATH).body(Body::empty()).unwrap().into_parts();
+    let (parts, _) = Request::post(PATH)
+        .body(Body::empty())
+        .unwrap()
+        .into_parts();
     let at = Utc::now().timestamp() + 7200;
     let request = async |cooldown: bool| {
         let mut r = if cooldown {
@@ -315,7 +318,9 @@ async fn gateway_limit_and_cooldown_share_one_timeout_then_recover_after_a_secon
     let direct = (StatusCode::TOO_MANY_REQUESTS, RAW).into_response();
     let direct = finish(&f, PATH, &buyer.id, direct).await;
     assert_eq!(
-        axum::body::to_bytes(direct.into_body(), 8192).await.unwrap(),
+        axum::body::to_bytes(direct.into_body(), 8192)
+            .await
+            .unwrap(),
         RAW
     );
     assert_eq!(reads.load(AtomicOrdering::Relaxed), 0);
@@ -346,7 +351,10 @@ async fn limit_summary_uses_only_safe_resolved_names_without_waiting_for_a_secon
         .unwrap();
     route.subdomain = "private@example.org".into();
     route.candidates[0].subdomain = "west".into();
-    let (parts, _) = Request::post(PATH).body(Body::empty()).unwrap().into_parts();
+    let (parts, _) = Request::post(PATH)
+        .body(Body::empty())
+        .unwrap()
+        .into_parts();
     let r = (StatusCode::TOO_MANY_REQUESTS, wait(7200), RAW).into_response();
     let mut r = refusals::client(r, &parts, Some("queue-1"), Some(&buyer.id), Some(OWNER));
     let mut reasons = HashMap::new();
@@ -374,7 +382,10 @@ async fn limit_summary_uses_only_safe_resolved_names_without_waiting_for_a_secon
     .unwrap();
     let v = payload(r).await;
     let msg = v["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("Share 达到上游限额；west 达到上游限额。west 预计"), "{msg}");
+    assert!(
+        msg.contains("Share 达到上游限额；west 达到上游限额。west 预计"),
+        "{msg}"
+    );
     assert!(!msg.contains('@') && !v.to_string().contains("slow down"));
 }
 
