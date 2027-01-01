@@ -670,6 +670,10 @@ fn supply_page(
         );
         if !listing.current {
             summary["ended"] = json!(listing::last_end(c, installation, s, &user.email)?);
+        } else if let Some(at) =
+            crate::store::market_restore_by_tx(c, &state.config, &s.share_id, ts)?
+        {
+            summary["restoreByMs"] = json!(at);
         }
         summary["confirmed"] = json!(
             listing.current

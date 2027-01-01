@@ -17,6 +17,7 @@ mod interruptions;
 mod listings;
 mod market_reads;
 mod market_uptime;
+mod offline_retention;
 mod order_failures;
 mod performance;
 mod periods;
@@ -128,7 +129,7 @@ pub(crate) fn market() -> (Connection, String) {
     (c, offer)
 }
 
-fn stock(c: &Connection) -> String {
+pub(crate) fn stock(c: &Connection) -> String {
     for name in ["seller", "ann", "bob"] {
         user(c, name, T);
     }

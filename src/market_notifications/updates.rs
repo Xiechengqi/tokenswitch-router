@@ -146,6 +146,10 @@ fn ended(reason: &str) -> (&'static str, &'static str) {
         "offer_closed" | "share_deleted" => {
             ("Share 已下架。", "The Share was taken off the market.")
         }
+        "client_gone" => (
+            "卖家的 Client 连续 7 天没有上线。",
+            "The seller’s Client was offline for 7 consecutive days.",
+        ),
         "unavailable" => (
             "续订时 Share 一直不可用。",
             "The Share stayed unavailable during renewal.",
@@ -219,6 +223,20 @@ fn seller_exit(p: &Value) -> Option<(String, String)> {
 
 fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
     let buyer = p["role"] == "buyer";
+    if reason == "client_gone" {
+        return if buyer {
+            let (zh, en) = ended(reason);
+            (
+                format!("{zh}订阅已结束，剩余的钱已退回。"),
+                format!("{en} Your subscription ended and the remaining balance was refunded."),
+            )
+        } else {
+            (
+                "Client 连续 7 天没有上线，挂售已下架。".into(),
+                "Your Client was offline for 7 consecutive days. The listing was removed.".into(),
+            )
+        };
+    }
     let (zh, en) = match reason {
         "exit" if buyer => ("你已提前退出。", "You left early."),
         "cancelled" if buyer => ("你关闭了续订。", "You turned off renewal."),
@@ -450,7 +468,12 @@ pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCo
             };
             trial_body(reason, p)
         }
-        "share_daily_ended" => paid_end_body(reason, p),
+        "share_daily_ended" => {
+            if seller && reason == "client_gone" {
+                title = ("挂售已下架", "Listing removed");
+            }
+            paid_end_body(reason, p)
+        }
         "share_daily_declined" => {
             let end = utc_before_han(&p["atMs"], external, false);
             if p["declined"] != true {

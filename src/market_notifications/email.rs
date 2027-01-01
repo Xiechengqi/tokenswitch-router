@@ -361,6 +361,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         return Some(url.to_string());
     }
     if item.event_kind.starts_with("token_listing_")
+        || item.payload["notificationObjectKind"] == "token_listing"
         || item.event_kind.starts_with("token_source_")
         || item.event_kind == "market_sold"
     {

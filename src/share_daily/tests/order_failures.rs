@@ -17,7 +17,7 @@ pub(super) fn reopen(c: &Connection) -> Connection {
     Connection::open(path).unwrap()
 }
 
-fn router(c: &Connection) -> AppStore {
+pub(super) fn router(c: &Connection) -> AppStore {
     let mut store = AppStore::new_in_memory_for_tests().unwrap();
     store.conn = std::sync::Arc::new(crate::database_lock::DatabaseLock::new(reopen(c)));
     store

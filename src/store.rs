@@ -14582,6 +14582,7 @@ impl AppStore {
             live_model_health_status_by_share,
             client_tunnels,
             market_capable,
+            (market_shares, market_clients),
             share_counts,
             affected_buyers,
             mut current_rentals,
@@ -14663,6 +14664,10 @@ impl AppStore {
                     .and_then(|rows| rows.collect::<crate::db::Result<HashMap<_, _>>>())
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 },
+                market_shares_tx(
+                    &conn,
+                    &(now - Duration::seconds(config.market_share_retention_secs())).to_rfc3339(),
+                )?,
                 crate::share_daily::views::client_counts(&conn, viewer_email)?,
                 crate::share_daily::views::affected_buyers_by_share(&conn)?,
                 {
@@ -15042,6 +15047,13 @@ impl AppStore {
                         &share.user_grants,
                     ),
                 };
+                if let Some(at) = &mut view.cleanup_at
+                    && market_shares.contains(&view.share_id)
+                {
+                    *at += Duration::seconds(
+                        config.market_share_retention_secs() - config.client_stale_secs,
+                    );
+                }
                 (view.operational_summary, view.service_readiness) =
                     share_operational_evaluation(&view, active_edit.as_ref(), Utc::now());
                 if view.can_manage || viewer_is_admin {
@@ -15237,6 +15249,11 @@ impl AppStore {
                         view.market_unlist_at =
                             Some(view.installation.last_seen_at + Duration::seconds(retention));
                     } else {
+                        let retention = if market_clients.contains(&view.installation.id) {
+                            retention.max(config.market_share_retention_secs())
+                        } else {
+                            retention
+                        };
                         view.removal_at = automatic_client_cleanup_at(
                             view.installation.last_seen_at,
                             market_capable
@@ -15778,8 +15795,10 @@ impl AppStore {
         let cutoff = (Utc::now() - Duration::seconds(config.lease_retention_secs)).to_rfc3339();
         let log_cutoff_ts =
             (Utc::now() - Duration::days(i64::from(config.request_log_retention_days))).timestamp();
-        let stale_cutoff = (Utc::now() - Duration::seconds(config.client_stale_secs)).to_rfc3339();
         let now = Utc::now();
+        let stale_cutoff = (now - Duration::seconds(config.client_stale_secs)).to_rfc3339();
+        let market_cutoff =
+            (now - Duration::seconds(config.market_share_retention_secs())).to_rfc3339();
         let installation_retention_cutoff =
             (now - Duration::seconds(config.client_installation_retention_secs)).to_rfc3339();
         let paused_cutoff =
@@ -15824,6 +15843,26 @@ impl AppStore {
                 &connected_clients,
                 now.timestamp(),
             )?;
+            // Pending Client unlisting pins runtime while Share buyers exist.
+            // Finish overdue subscriptions first, or each side waits for the
+            // other forever. Leases and Client settlement keep their own locks.
+            let blocked = tx.prepare(
+                "SELECT DISTINCT b.share_id FROM online_client_listings l
+                 JOIN installations i ON i.id=l.installation_id
+                 JOIN online_client_share_buyers b ON b.installation_id=i.id
+                 JOIN shares s ON s.share_id=b.share_id AND s.installation_id=i.id
+                 WHERE l.unlist_pending=1 AND i.last_seen_at<=?1
+                   AND NOT EXISTS(SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)",
+            )?.query_map(params![market_cutoff], |r| r.get::<_,String>(0))?
+                .collect::<crate::db::Result<Vec<_>>>()?;
+            for share in blocked {
+                crate::share_market::retire_deleted_share_market_tx(
+                    &tx,
+                    &share,
+                    "client_gone",
+                    &now.to_rfc3339(),
+                )?;
+            }
             let mut stale_subdomains =
                 collect_stale_installation_subdomains_tx(&tx, &stale_cutoff)?;
             let deleted_leases = tx
@@ -15836,6 +15875,10 @@ impl AppStore {
                 .map_err(|e| AppError::Internal(format!("delete expired leases failed: {e}")))?
                 as usize;
 
+            let (market_shares, retained_clients) = market_shares_tx(&tx, &market_cutoff)?;
+            let retained = |share: &str, client: &str| {
+                market_shares.contains(share) && retained_clients.contains(client)
+            };
             let expired_installation_ids = {
                 let mut stmt = tx
                     .prepare(
@@ -15877,7 +15920,9 @@ impl AppStore {
                     .map_err(|e| {
                         AppError::Internal(format!("query expired installations failed: {e}"))
                     })?;
-                collect_rows(rows)?
+                let mut ids = collect_rows(rows)?;
+                ids.retain(|id| !retained_clients.contains(id));
+                ids
             };
             let expired_installation_id_set = expired_installation_ids
                 .iter()
@@ -15906,14 +15951,24 @@ impl AppStore {
             };
             let mut deleted_stale_shares = 0;
             for (share_id, installation_id) in &stale_installation_shares {
-                if expired_installation_id_set.contains(installation_id) {
-                    // The final installation purge below still needs the share row
-                    // to discover and remove all share-scoped historical records.
-                    deleted_stale_shares += 1;
+                if retained(share_id, installation_id) {
                     continue;
                 }
-                deleted_stale_shares +=
-                    usize::from(retire_share_tx(&tx, share_id, installation_id)?);
+                let reason = if market_shares.contains(share_id) {
+                    "client_gone"
+                } else {
+                    "share_deleted"
+                };
+                deleted_stale_shares += usize::from(retire_share_with_reason_tx(
+                    &tx,
+                    share_id,
+                    installation_id,
+                    reason,
+                )?);
+                // The installation purge can no longer discover this Share.
+                if expired_installation_id_set.contains(installation_id) {
+                    delete_share_auxiliary_rows_tx(&tx, share_id)?;
+                }
             }
 
             let deleted_stale_leases = tx
@@ -15971,7 +16026,10 @@ impl AppStore {
                     })?;
                 collect_rows(rows)?
                     .into_iter()
-                    .filter(|(_, _, subdomain)| !active_route_connections.contains_key(subdomain))
+                    .filter(|(share, client, subdomain)| {
+                        !retained(share, client)
+                            && !active_route_connections.contains_key(subdomain)
+                    })
                     .collect::<Vec<_>>()
             };
             let (deleted_stale_active_offline_shares, deleted_stale_active_offline_leases) =
@@ -16030,6 +16088,9 @@ impl AppStore {
             };
             let mut deleted_paused_shares = 0;
             for (share_id, installation_id) in paused_shares {
+                if retained(&share_id, &installation_id) {
+                    continue;
+                }
                 deleted_paused_shares +=
                     usize::from(retire_share_tx(&tx, &share_id, &installation_id)?);
             }
@@ -20325,6 +20386,55 @@ fn share_subdomain_save_error(error: AppError) -> AppError {
     }
 }
 
+// Seller pages use the same clock as GC. A Share outage can start earlier
+// (paused) or later (delayed probe) than the last Client heartbeat.
+pub(crate) fn market_restore_by_tx(
+    conn: &Connection,
+    config: &Config,
+    share: &str,
+    now_ms: i64,
+) -> Result<Option<i64>, AppError> {
+    let seen = conn.batch_row(crate::db::By::Share,
+        "SELECT unixepoch(i.last_seen_at)*1000,s.share_id FROM shares s
+         JOIN installations i ON i.id=s.installation_id WHERE s.share_id IN (SELECT value FROM json_each(?1))",
+        params![share], |r| r.get::<_, Option<i64>>(0),
+    ).optional()?.flatten();
+    Ok(seen
+        .filter(|at| now_ms - at >= 3_600_000)
+        .map(|at| at + config.market_share_retention_secs() * 1000)
+        .filter(|at| *at > now_ms))
+}
+
+// The Share set also includes overdue commitments so retirement records
+// the correct reason. Only a recently seen Client defers runtime removal.
+fn market_shares_tx(
+    conn: &Connection,
+    cutoff: &str,
+) -> Result<(HashSet<String>, HashSet<String>), AppError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.share_id, i.id, i.last_seen_at > ?1
+         FROM shares s JOIN installations i ON i.id=s.installation_id
+         WHERE s.share_id IN (SELECT share_id FROM ({}))",
+        crate::share_market::SHARE_COMMITMENTS,
+    ))?;
+    let mut shares = HashSet::new();
+    let mut clients = HashSet::new();
+    for row in stmt.query_map(params![cutoff], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (share, client, recent) = row?;
+        shares.insert(share);
+        if recent {
+            clients.insert(client);
+        }
+    }
+    Ok((shares, clients))
+}
+
 fn collect_stale_installation_subdomains_tx(
     conn: &Connection,
     stale_cutoff: &str,
@@ -20680,6 +20790,15 @@ pub(crate) fn retire_share_tx(
     share_id: &str,
     installation_id: &str,
 ) -> Result<bool, AppError> {
+    retire_share_with_reason_tx(conn, share_id, installation_id, "share_deleted")
+}
+
+fn retire_share_with_reason_tx(
+    conn: &Connection,
+    share_id: &str,
+    installation_id: &str,
+    reason: &str,
+) -> Result<bool, AppError> {
     let exists = conn
         .query_row(
             "SELECT 1 FROM shares WHERE share_id = ?1 AND installation_id = ?2",
@@ -20709,12 +20828,7 @@ pub(crate) fn retire_share_tx(
         ));
     }
     let retired_at = Utc::now().to_rfc3339();
-    crate::share_market::retire_deleted_share_market_tx(
-        conn,
-        share_id,
-        "share_deleted",
-        &retired_at,
-    )?;
+    crate::share_market::retire_deleted_share_market_tx(conn, share_id, reason, &retired_at)?;
     let deleted = conn
         .execute(
             "DELETE FROM shares WHERE share_id = ?1 AND installation_id = ?2",
@@ -22975,17 +23089,19 @@ fn client_notification_deadline(
 ) -> Result<Option<ClientDeadline>, AppError> {
     // Match the dashboard card: a listing expires even if a lease protects
     // the installation. A protected, unlisted machine has no removal date.
-    let (last_seen, listed, protected) = conn.query_row(
-        "SELECT i.last_seen_at, COALESCE(l.state!='unlisted',0),
-                EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=i.id)
+    let (last_seen, listed, protected, has_market_share) = conn.query_row(
+        &format!("SELECT i.last_seen_at, COALESCE(l.state!='unlisted',0),
+                EXISTS(SELECT 1 FROM client_runtime_gc_protection p WHERE p.installation_id=i.id),
+                EXISTS(SELECT 1 FROM shares s WHERE s.installation_id=i.id AND s.share_id IN (SELECT share_id FROM ({})))
          FROM installations i LEFT JOIN online_client_listings l ON l.installation_id=i.id
-         WHERE i.id=?1",
+         WHERE i.id=?1", crate::share_market::SHARE_COMMITMENTS),
         params![installation_id],
         |r| {
             Ok((
                 parse_dt_sql(&r.get::<_, String>(0)?)?,
                 r.get::<_, bool>(1)?,
                 r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         },
     )?;
@@ -22993,6 +23109,11 @@ fn client_notification_deadline(
         let at = last_seen + Duration::seconds(retention_secs);
         (at > now).then_some(ClientDeadline::Unlist(at))
     } else {
+        let retention_secs = if has_market_share {
+            retention_secs.max(crate::config::MARKET_SHARE_RETENTION_SECS)
+        } else {
+            retention_secs
+        };
         automatic_client_cleanup_at(last_seen, protected, retention_secs)
             .filter(|t| *t > now)
             .map(ClientDeadline::Remove)

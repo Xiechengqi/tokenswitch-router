@@ -1907,9 +1907,9 @@ Environment:
   TOKENSWITCH_ROUTER_LEASE_RETENTION_SECS  Lease retention period, default 86400
   TOKENSWITCH_ROUTER_REQUEST_LOG_RETENTION_DAYS Request history retention, default 30 (1-365)
   TOKENSWITCH_ROUTER_SHARE_ERROR_RETENTION_DAYS Share error history retention, default 3 (1-365)
-  TOKENSWITCH_ROUTER_CLIENT_STALE_SECS     Mark clients offline and purge shares after no heartbeat, default 3600
-  TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS Unlist offline Clients and remove eligible runtime records, default 21600
-  TOKENSWITCH_ROUTER_PAUSED_SHARE_STALE_SECS Delete paused shares after no update, default 3600
+  TOKENSWITCH_ROUTER_CLIENT_STALE_SECS     Remove ordinary Shares after no heartbeat, default 3600. Listings and unfinished subscriptions retain Shares for at least 7 days
+  TOKENSWITCH_ROUTER_CLIENT_INSTALLATION_RETENTION_SECS Unlist offline Clients and remove runtime records once obligations and Share retention end, default 21600
+  TOKENSWITCH_ROUTER_PAUSED_SHARE_STALE_SECS Delete paused Shares without market commitments after no update, default 3600
 Default env file:
   $HOME/.tokenswitch-router/.env
   The file is auto-created on first start when missing.

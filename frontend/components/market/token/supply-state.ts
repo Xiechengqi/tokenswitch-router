@@ -257,6 +257,14 @@ type State = { tone: RentalTone; label: string; fix?: string };
 
 /** What a Share is doing now and, if the seller can change that, how. */
 export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.capacityReason): State {
+  if (reason === "offline" && s?.schedule?.restoreByMs) {
+    const at = new Date(s.schedule.restoreByMs).toLocaleString(w("zh-CN", "en-US"), { dateStyle: "medium", timeStyle: "short" });
+    return { tone: "danger", label: w("离线中", "Offline"),
+      fix: w(`${at} 前恢复就保留挂售。`, `Reconnect before ${at} to keep your listing.`) };
+  }
+  if (reason === "listing_ended" && s?.schedule?.ended?.reason === "client_gone")
+    return { tone: "warn", label: w("已下架", "Removed"),
+      fix: w("Client 连续 7 天没有上线，挂售已下架。", "Your Client was offline for 7 consecutive days. The listing was removed.") };
   if (reason === "market_waiting" && s?.unlistedModels) {
     const { first, count } = s.unlistedModels;
     const name = first && unlistedModelName(first);

@@ -117,7 +117,7 @@ export function Subscriptions({
               {past.map((s) => (
                 <li key={s.id} className={cn("flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 last:border-b-0", s.id === focus && "bg-sky-50")}>
                   <Who offered={s} tag={s.kind === "trial" ? <Tag tone="idle">{w("试用", "Trial")}</Tag> : null}>
-                    {s.shareName} · {endReason(s.endReason, w)}
+                    {s.shareName} · {endReason(s.endReason, w, s.kind === "trial")}
                     <SpeedLine speed={s.speed} personal ownLimits={s.ownLimits} />
                   </Who>
                   <span className={cn(sub, "tabular-nums")}>

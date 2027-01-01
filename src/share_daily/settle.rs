@@ -55,15 +55,25 @@ pub(super) fn lot_days(c: &Connection, id: &str, ts: i64) -> Result<()> {
 }
 
 /// The buyer leaves for good: today up to this moment by the usual formula,
-/// every later day in full. Earlier days settle as they always would.
+/// every later day in full. After permanent offline removal no more daily
+/// statements can arrive. Finish outstanding days from the last snapshots.
 pub(super) fn stop(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()> {
-    for l in remaining(c, s, ts)? {
+    let from = if reason == "client_gone" {
+        s.created
+    } else {
+        ts
+    };
+    for l in remaining(c, s, from)? {
         require_sound(c, &l.id, ts)?;
         let done = settled(c, &l.id)?;
-        for day in l.first_day.max(day_of(ts))..l.first_day + l.days {
+        for day in l.first_day.max(day_of(from))..l.first_day + l.days {
             if !done.contains(&day) {
-                settle_day(c, s, &l, day, ts.max(day * DAY_MS), true, ts)?;
+                let end = ts.clamp(day * DAY_MS, (day + 1) * DAY_MS);
+                settle_day(c, s, &l, day, end, true, ts)?;
             }
+        }
+        if reason == "client_gone" {
+            finish(c, &l.id, ts)?;
         }
     }
     renewal::close(c, s, reason, ts)
