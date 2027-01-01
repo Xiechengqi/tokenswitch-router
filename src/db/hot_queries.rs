@@ -85,6 +85,7 @@ const ALLOWED: &[&str] = &[
     "online_client_leases online_client_exclusive (installation_id=?)", // Unique unreleased lease.
     "online_client_leases sqlite_autoindex_online_client_leases_1 (id=?)", // One bound lease.
     "share_market_listings idx_share_market_active_listing (share_id=?)", // Only the active listing.
+    "share_market_listings idx_share_market_listings_market_provider (market_provider_id=? AND status=?)", // One seller's own active listings.
     "share_market_subscriptions share_market_live_subscriptions (share_id=?)", // Only unreleased grants.
     "share_daily_offers uq_share_daily_offer_share (share_id=?)", // One non-closed offer.
     "share_daily_subscriptions share_daily_live_whole (share_id=?)", // Non-ended whole rentals for this Share.
@@ -161,6 +162,7 @@ impl Connection {
         };
         let indexes = catalog("SELECT name,tbl_name FROM sqlite_schema WHERE type='index'");
         let views = catalog("SELECT name,sql FROM sqlite_schema WHERE type='view'");
+        let mut bad = Vec::new();
         for sql in statements {
             let plan = self
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -194,11 +196,9 @@ impl Connection {
                     continue;
                 }
                 let key = format!("{table} {path}");
-                assert!(
-                    op == "SEARCH" && ALLOWED.contains(&key.as_str()),
-                    "unbounded or unexpected {op} {key}\n{sql}\n{}",
-                    plan.join("\n")
-                );
+                if op != "SEARCH" || !ALLOWED.contains(&key.as_str()) {
+                    bad.push(format!("{op} {key}\n{sql}\n{}", plan.join("\n")));
+                }
                 if table == "market_journal_postings" {
                     if path.contains("(journal_id=?") {
                         journal_lookups += 1;
@@ -224,5 +224,10 @@ impl Connection {
                 assert!(journal_lookups >= 3, "{sql}\n{}", plan.join("\n"));
             }
         }
+        assert!(
+            bad.is_empty(),
+            "unbounded or unexpected reads:\n{}",
+            bad.join("\n\n")
+        );
     }
 }
