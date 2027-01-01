@@ -32,6 +32,11 @@ pub(super) fn code(v: &Value) -> &str {
         .unwrap_or_default()
 }
 
+pub(super) fn policy(code: &str, document: &Value) -> bool {
+    use crate::request_moderation::feedback::Signal;
+    Signal::code(code).is_some() || Signal::event(document, None).is_some()
+}
+
 // Stream terminals have already committed 200. For native HTTP errors,
 // respect authentication, throttling and availability before trusting a
 // policy code in a legacy response body.
@@ -40,10 +45,7 @@ pub(super) fn provider(
     document: &Value,
     http_status: Option<u16>,
 ) -> Option<(Effect, &'static str)> {
-    use crate::request_moderation::feedback::Signal;
-    if matches!(http_status, None | Some(400 | 403 | 422))
-        && (Signal::code(code).is_some() || Signal::event(document, None).is_some())
-    {
+    if matches!(http_status, None | Some(400 | 403 | 422)) && policy(code, document) {
         return Some((Effect::Neutral, "invalid_request"));
     }
     Some(match code {
