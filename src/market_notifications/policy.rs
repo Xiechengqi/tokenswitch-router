@@ -54,6 +54,36 @@ pub(super) fn token_open(c: &Connection, user: &str, event: &str, p: &Value) -> 
     crate::token_market::buyer_open_tx(c, user).ok()
 }
 
+// One indexed lookup per batch, preserving the order in the notice snapshot.
+pub(super) fn current_exits_tx(
+    conn: &Connection,
+    user: &str,
+    items: &[Value],
+) -> Result<Vec<Value>, AppError> {
+    let ids: Vec<_> = items
+        .iter()
+        .filter_map(|p| p["subscriptionId"].as_str())
+        .collect();
+    let mut query = conn.prepare(
+        "SELECT id FROM share_daily_subscriptions WHERE id IN (SELECT value FROM json_each(?1))
+         AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL",
+    )?;
+    let live = query
+        .query_map(params![json!(ids).to_string(), user], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    Ok(items
+        .iter()
+        .filter(|p| {
+            p["subscriptionId"]
+                .as_str()
+                .is_some_and(|id| live.contains(id))
+        })
+        .cloned()
+        .collect())
+}
+
 pub(super) fn notice_current_tx(
     conn: &Connection,
     item: &Claimed,
@@ -344,11 +374,10 @@ pub(super) fn notice_current_tx(
              WHERE buyer_user_id=?1 AND share_id=?2 AND kind='paid' AND status!='ended')",
             params![item.recipient_user_id, field("shareId")], |r| r.get(0),
         )?),
-        "share_daily_exit_available" => Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions
-             WHERE id=?1 AND buyer_user_id=?2 AND status='active' AND exit_notice_ms IS NOT NULL)",
-            params![field("subscriptionId"), item.recipient_user_id], |r| r.get(0),
-        )?),
+        "share_daily_exit_available" => {
+            let parts = item.payload["items"].as_array().map_or(std::slice::from_ref(&item.payload), Vec::as_slice);
+            Ok(!current_exits_tx(conn, &item.recipient_user_id, parts)?.is_empty())
+        }
         "share_daily_declined" => Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o ON o.id=s.offer_id
              WHERE s.id=?1 AND s.buyer_user_id=?2 AND s.status IN ('pending','active')

@@ -70,6 +70,7 @@ const RULES: &[(&str, &str, &str, Rule)] = &[
     ("client_ai_unreachable", "market", "client_lease", Rule::Lease),
     ("client_lease_changed", "market", "client_lease", Rule::Lease),
     ("share_daily_down", "market", "share_daily", Rule::Daily),
+    ("share_daily_exit_available", "market", "share_daily", Rule::Daily),
     ("share_daily_renewal", "market", "share_daily", Rule::Daily),
     ("share_daily_renewal_short", "market", "share_daily", Rule::Daily),
     ("share_daily_paused", "market", "share_daily", Rule::Daily),
@@ -212,6 +213,7 @@ struct Subscription {
     share: String,
     status: String,
     seq: i64,
+    can_exit: bool,
 }
 
 enum Part<'a> {
@@ -289,13 +291,37 @@ fn renewal_periods(n: &Notice) -> Option<Vec<(&str, i64)>> {
     (periods.len() as u64 == count && periods.first() == Some(&first)).then_some(periods)
 }
 
-fn daily(db: &mut Reader<'_>, rows: &[&Notice], user: &str, now: i64, ended: &mut HashSet<String>) {
+fn daily(
+    db: &mut Reader<'_>,
+    rows: &[&Notice],
+    user: &str,
+    now: i64,
+    ended: &mut HashSet<String>,
+    page: &mut [super::NotificationView],
+) {
     let mut ids = HashSet::new();
     let mut outages = Vec::new();
+    let mut exits = Vec::new();
     let mut renewals = Vec::new();
     let mut single = Vec::new();
     for &n in rows {
-        if n.kind == "share_daily_down" {
+        if n.kind == "share_daily_exit_available" {
+            let p = &n.payload;
+            let parts = p["items"]
+                .as_array()
+                .map_or(std::slice::from_ref(p), Vec::as_slice);
+            let keys = parts
+                .iter()
+                .map(|part| part["subscriptionId"].as_str())
+                .collect::<Option<Vec<_>>>();
+            if let Some(keys) = keys
+                && keys.first().copied() == Some(n.object.as_str())
+                && p.get("role").is_none_or(|role| role == "buyer")
+            {
+                ids.extend(keys.iter().copied());
+                exits.push((n, keys));
+            }
+        } else if n.kind == "share_daily_down" {
             if let Some(parts) = parts(n) {
                 for part in &parts {
                     if let Part::Buyer(id, _) = part {
@@ -325,7 +351,7 @@ fn daily(db: &mut Reader<'_>, rows: &[&Notice], user: &str, now: i64, ended: &mu
         }
     }
     let subs = db.by_id(
-        "SELECT id,share_id,status,period_seq FROM share_daily_subscriptions
+        "SELECT id,share_id,status,period_seq,status='active' AND exit_notice_ms IS NOT NULL FROM share_daily_subscriptions
         WHERE id IN (SELECT value FROM json_each(?1)) AND buyer_user_id=?2",
         &ids,
         Some(user),
@@ -334,9 +360,40 @@ fn daily(db: &mut Reader<'_>, rows: &[&Notice], user: &str, now: i64, ended: &mu
                 share: r.get(1)?,
                 status: r.get(2)?,
                 seq: r.get(3)?,
+                can_exit: r.get(4)?,
             })
         },
     );
+    for (n, keys) in exits {
+        if keys
+            .iter()
+            .all(|&id| subs.get(id).is_some_and(|s| !s.can_exit))
+        {
+            ended.insert(n.id.clone());
+        }
+    }
+    // Keep historical lists intact. Only actionable rows show the remaining
+    // subscriptions, using the same page-wide lookup as the unread count.
+    for n in page
+        .iter_mut()
+        .filter(|n| n.event_kind == "share_daily_exit_available" && !ended.contains(&n.id))
+    {
+        if let Some(items) = n.payload.get_mut("items").and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                item["subscriptionId"]
+                    .as_str()
+                    .and_then(|id| subs.get(id))
+                    .is_none_or(|s| s.can_exit)
+            });
+            if items.len() == 1 {
+                n.payload = items.remove(0);
+                n.object_id = n.payload["subscriptionId"]
+                    .as_str()
+                    .unwrap_or(&n.object_id)
+                    .to_owned();
+            }
+        }
+    }
     for (n, at, periods) in renewals {
         if periods.into_iter().all(|(id, seq)| {
             subs.get(id)
@@ -517,7 +574,18 @@ fn voucher_status(status: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn classify(c: &Connection, viewer: &Viewer<'_>, notices: &[Notice], now: i64) -> HashSet<String> {
+    classify_page(c, viewer, notices, now, &mut [])
+}
+
+fn classify_page(
+    c: &Connection,
+    viewer: &Viewer<'_>,
+    notices: &[Notice],
+    now: i64,
+    page: &mut [super::NotificationView],
+) -> HashSet<String> {
     let mut groups: HashMap<Rule, Vec<&Notice>> = HashMap::new();
     for n in notices {
         if let Some((_, group)) = rule(&n.scope, &n.kind)
@@ -543,7 +611,7 @@ fn classify(c: &Connection, viewer: &Viewer<'_>, notices: &[Notice], now: i64) -
         };
         match group {
             Rule::Resolved => mark(&|_| Some(true)),
-            Rule::Daily => daily(&mut db, &rows, viewer.user_id, now, &mut ended),
+            Rule::Daily => daily(&mut db, &rows, viewer.user_id, now, &mut ended, page),
             Rule::Listing | Rule::Offline => {
                 let latest = if group == Rule::Listing {
                     db.latest(LISTINGS, &ids, viewer.user_id)
@@ -851,7 +919,7 @@ pub(super) fn past_unread(
         tracing::warn!("notification history unavailable; keeping notices current");
         return 0;
     };
-    let mut ended = classify(c, viewer, &notices, c.page_time().timestamp_millis());
+    let mut ended = classify_page(c, viewer, &notices, c.page_time().timestamp_millis(), page);
     for n in page {
         n.ended = if n.read_at.is_some() {
             ended.remove(&n.id)

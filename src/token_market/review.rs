@@ -2,13 +2,28 @@
 //! All transitions run inside the caller's immediate transaction.
 use super::*;
 
-fn notify(c: &Connection, id: &str, kind: &str, seq: i64, ts: i64) -> Result<()> {
-    let (buyer, seller, model, paid): (String, String, String, i64) = c.query_row(
-        "SELECT buyer,seller,model,paid_units FROM token_market_orders WHERE id=?1",
+fn notify(
+    c: &Connection,
+    id: &str,
+    kind: &str,
+    seq: i64,
+    ts: i64,
+    restriction: Option<&str>,
+) -> Result<()> {
+    let (buyer, seller, model, paid, fee): (String, String, String, i64, i64) = c.query_row(
+        "SELECT buyer,seller,model,paid_units,fee_units FROM token_market_orders WHERE id=?1",
         params![id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     for (role, uid) in [("buyer", buyer), ("provider", seller)] {
+        let mut payload =
+            json!({"orderId":id,"role":role,"model":model,"amountUnits":paid.to_string()});
+        if let Some(reason) = restriction {
+            payload["restrictionKind"] = json!(reason);
+            if role == "provider" {
+                payload["earningUnits"] = json!((paid - fee).to_string());
+            }
+        }
         crate::market_notifications::enqueue_user_notification_tx(
             c,
             role,
@@ -17,7 +32,7 @@ fn notify(c: &Connection, id: &str, kind: &str, seq: i64, ts: i64) -> Result<()>
             "token_order",
             id,
             &format!("token:{id}:{seq}:{role}"),
-            json!({"orderId":id,"role":role,"model":model,"amountUnits":paid.to_string()}),
+            payload,
             &time(ts)?,
         )?;
     }
@@ -121,7 +136,7 @@ pub(super) fn restrict(
         c.execute("UPDATE token_market_restrictions SET review_ms=(SELECT unlock_ms FROM token_market_orders WHERE id=?1)
             WHERE order_id=?1 AND kind='claim' AND released_ms IS NULL",params![id])?;
     } else if state == "pending" {
-        notify(c, id, "token_restricted", seq, ts)?
+        notify(c, id, "token_restricted", seq, ts, Some(kind))?
     }
     Ok(())
 }
@@ -324,7 +339,7 @@ pub(crate) fn act(
     )?;
     bump(c, id)?;
     if let Some(kind) = notification {
-        notify(c, id, kind, seq, ts)?;
+        notify(c, id, kind, seq, ts, None)?;
     }
     Ok(())
 }
@@ -355,7 +370,7 @@ fn repair(c: &Connection, id: &str, ts: i64) -> Result<()> {
             json!({"reason":reason}),
             ts,
         )?;
-        notify(c, id, kind, seq, ts)?;
+        notify(c, id, kind, seq, ts, None)?;
     }
     Ok(())
 }

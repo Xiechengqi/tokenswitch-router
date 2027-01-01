@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, ChevronDown, Loader2, RefreshCw, Settings2 } f
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { appendNotificationPage, canMarkNotificationRead, clientNotificationActions, getNotifications, groupNotifications, hasQuotaFit, isChannelNotice, isNotificationUnread, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareAccessActionKey, shareTrialAction,
+import { appendNotificationPage, canMarkNotificationRead, clientNotificationActions, getNotifications, groupNotifications, groupedMarketAction, hasQuotaFit, isChannelNotice, isNotificationUnread, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareAccessActionKey, shareTrialAction,
   notificationCountMismatch, pastNotificationSummary, reconcileNotificationPage, shouldLoadMoreForUnread, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
 import { retiredAlertLabel } from "@/lib/alerting";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
@@ -275,6 +275,7 @@ export function NotificationsBell() {
               const resolved = item.category === "system" && item.eventKind === "operator_alert_resolved";
               const order = item.eventKind === "voucher_order_updated";
               const clientActions = clientNotificationActions(item);
+              const batch = groupedMarketAction(item);
               const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
               const alertCopy = localizedNotice(item, locale, clock.at);
               const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
@@ -324,7 +325,7 @@ export function NotificationsBell() {
                   {item.eventKind === "earnings_converted" && (
                     <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
                   )}
-                  {item.objectKind === "token_listing" && item.eventKind !== "market_sold" ? (
+                  {item.objectKind === "token_listing" && item.eventKind !== "market_sold" && item.eventKind !== "share_daily_ended" ? (
                     <p className={cn("mt-1 wrap-anywhere text-xs leading-5", item.ended ? "text-slate-500" : "text-slate-600")}>
                       {typeof item.payload.share === "string" && <span className="font-medium">{item.payload.share} · </span>}
                       {listingMessage(alertWords, item.payload.reason, item.payload.allShares === true)}
@@ -388,7 +389,7 @@ export function NotificationsBell() {
                       {trial ? alertWords(trial.zh, trial.en) : t(sellerListings ? "notificationCenter.viewListings" : "shareMarket.fit.action")}
                     </a>
                   ) : channelNotice || item.category !== "system" || session?.isAdmin ? (
-                    <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(shareAccessActionKey(item))}</a>
+                    <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{batch ? alertWords(batch.zh, batch.en) : t(shareAccessActionKey(item))}</a>
                   ) : null}
                   {!item.ended && advice ? (
                     <a href={advice.href} className="ml-3 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{alertWords("看这份包月", "View subscription")}</a>

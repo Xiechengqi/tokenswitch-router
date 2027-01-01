@@ -18,6 +18,10 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
             }
         }
         "share_daily_ended" if p["role"] == "provider" => "查看挂售 / View listings",
+        "share_daily_ended" | "share_daily_exit_available" if p["items"].is_array() => {
+            "查看订阅 / View subscriptions"
+        }
+        "token_restricted" if p["items"].is_array() => "查看订单 / View orders",
         "share_daily_failed"
         | "share_daily_ended"
         | "share_daily_declined"
@@ -226,23 +230,8 @@ fn seller_exit(p: &Value) -> Option<(String, String)> {
     ))
 }
 
-fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
-    let buyer = p["role"] == "buyer";
-    if reason == "client_gone" {
-        return if buyer {
-            let (zh, en) = ended(reason);
-            (
-                format!("{zh}订阅已结束，剩余的钱已退回。"),
-                format!("{en} Your subscription ended and the remaining balance was refunded."),
-            )
-        } else {
-            (
-                "Client 连续 7 天没有上线，挂售已下架。".into(),
-                "Your Client was offline for 7 consecutive days. The listing was removed.".into(),
-            )
-        };
-    }
-    let (zh, en) = match reason {
+fn paid_end_reason(reason: &str, buyer: bool) -> (&'static str, &'static str) {
+    match reason {
         "exit" if buyer => ("你已提前退出。", "You left early."),
         "cancelled" if buyer => ("你关闭了续订。", "You turned off renewal."),
         "balance" if buyer => ("余额不够，没有续订。", "Your balance was too low to renew."),
@@ -255,7 +244,34 @@ fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
             "You did not accept the service changes, so it was not renewed.",
         ),
         _ => ended(reason),
-    };
+    }
+}
+
+fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
+    let buyer = p["role"] == "buyer";
+    if reason == "client_gone" {
+        return if buyer {
+            let (zh, en) = ended(reason);
+            (
+                format!("{zh}订阅已结束，剩余的钱已退回。"),
+                format!("{en} Your subscription ended and the remaining balance was refunded."),
+            )
+        } else if p["share"].is_string() {
+            let share = daily_share(p);
+            (
+                format!("Client 连续 7 天没有上线，{share} 的挂售已下架。"),
+                format!(
+                    "Your Client was offline for 7 consecutive days. The listing for {share} was removed."
+                ),
+            )
+        } else {
+            (
+                "Client 连续 7 天没有上线，挂售已下架。".into(),
+                "Your Client was offline for 7 consecutive days. The listing was removed.".into(),
+            )
+        };
+    }
+    let (zh, en) = paid_end_reason(reason, buyer);
     let cause = (reason == "exit" && p["role"] == "provider")
         .then(|| seller_exit(p))
         .flatten();
@@ -330,11 +346,234 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
     (zh, en)
 }
 
+fn exit_body(reason: &str) -> (String, String) {
+    let (zh, en) = match reason {
+        "private_use" => (
+            "卖家超出了整租账号的自查额度。",
+            "The seller exceeded the account's self-check allowance.",
+        ),
+        "downgraded" => ("整租账号的套餐降级了。", "The account was downgraded."),
+        _ => (
+            "Share 长时间不可用。",
+            "The Share was unavailable for an extended period.",
+        ),
+    };
+    (
+        format!("{zh}你可以继续使用，也可以提前退出，退回剩余天数的费用。"),
+        format!("{en} You can stay or leave now for a refund of the remaining days."),
+    )
+}
+
+fn money(units: i128) -> String {
+    email::unit_amount(units).replacen("USD ", "$", 1)
+}
+
+fn share_batch(event: &str, items: &[Value], reason: &str, seller: bool) -> LocalizedCopy {
+    // Keep first appearance order. Several buyers can lose the same listing.
+    let mut positions = std::collections::HashMap::new();
+    let mut shares: Vec<(&str, i128)> = Vec::new();
+    let mut total = 0;
+    for item in items {
+        let key = item["shareId"]
+            .as_str()
+            .or_else(|| item["subscriptionId"].as_str());
+        let index = *positions.entry(key).or_insert_with(|| {
+            shares.push((daily_share(item), 0));
+            shares.len() - 1
+        });
+        let refund = item["refundUnits"]
+            .as_str()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        shares[index].1 += i128::from(refund);
+        total += i128::from(refund);
+    }
+    let n = if seller { items.len() } else { shares.len() };
+    let (title_zh, title_en, mut zh, mut en) = if event == "share_daily_exit_available" {
+        let (zh, en) = exit_body(reason);
+        (
+            format!("{n} 份订阅可以提前退出并退款"),
+            if n == 1 {
+                "You can leave 1 subscription with a refund".into()
+            } else {
+                format!("You can leave {n} subscriptions with a refund")
+            },
+            zh,
+            en,
+        )
+    } else if seller && reason == "client_gone" {
+        let count = shares.len();
+        let subscriptions = items
+            .iter()
+            .filter(|item| item["subscriptionId"].is_string())
+            .count();
+        let (mut zh, mut en) = if count == 1 {
+            (
+                "Client 连续 7 天没有上线，挂售已下架。".to_owned(),
+                "Your Client was offline for 7 consecutive days. The listing was removed."
+                    .to_owned(),
+            )
+        } else {
+            (
+                "Client 连续 7 天没有上线，这些挂售已下架。".to_owned(),
+                "Your Client was offline for 7 consecutive days. These listings were removed."
+                    .to_owned(),
+            )
+        };
+        if subscriptions > 0 {
+            zh += &format!("{subscriptions} 份订阅已结束");
+            en += &format!(
+                " {subscriptions} {} ended.",
+                if subscriptions == 1 {
+                    "subscription"
+                } else {
+                    "subscriptions"
+                }
+            );
+            if total > 0 {
+                let amount = money(total);
+                zh += &format!("，没用完的费用共 {amount} 已退给买家");
+                en += &format!(" Buyers received a total of {amount} for unused time.");
+            }
+            zh.push('。');
+        }
+        (
+            format!("{count} 份挂售已下架"),
+            format!(
+                "{count} {} removed",
+                if count == 1 { "listing" } else { "listings" }
+            ),
+            zh,
+            en,
+        )
+    } else {
+        let (zh, en) = paid_end_reason(reason, !seller);
+        let (mut zh, mut en) = (zh.to_owned(), en.to_owned());
+        if total > 0 {
+            let amount = money(total);
+            if seller {
+                zh += &format!("剩余时间的费用共 {amount} 已退给买家。");
+                en +=
+                    &format!(" A total of {amount} for the remaining time was refunded to buyers.");
+            } else {
+                zh += &format!("剩余时间的费用共 {amount} 已退回钱包，");
+                en +=
+                    &format!(" A total of {amount} for the remaining time is back in your wallet.");
+            }
+        }
+        if seller {
+            (
+                format!("{n} 份订阅已结束"),
+                format!("{n} subscriptions have ended"),
+                zh,
+                en,
+            )
+        } else {
+            zh += "不会再扣续订费。";
+            en += " There will be no further renewal charges.";
+            (
+                format!("{n} 份 Share 订阅已结束"),
+                if n == 1 {
+                    "1 Share subscription has ended".into()
+                } else {
+                    format!("{n} Share subscriptions have ended")
+                },
+                zh,
+                en,
+            )
+        }
+    };
+    let list = |zh| {
+        daily_list(&shares, zh, "个 Share", |&(name, refund)| {
+            if !seller && refund > 0 {
+                format!("{name} {}", money(refund))
+            } else {
+                name.into()
+            }
+        })
+    };
+    zh += &format!("\n{}", list(true));
+    en += &format!("\n{}", list(false));
+    LocalizedCopy {
+        title_zh,
+        title_en,
+        zh,
+        en,
+    }
+}
+
+fn hold_batch(items: &[Value], seller: bool) -> LocalizedCopy {
+    let n = items.len();
+    let mut models = std::collections::BTreeMap::new();
+    for item in items {
+        *models.entry(model(item)).or_insert(0) += 1;
+    }
+    let mut models: Vec<_> = models.into_iter().collect();
+    models.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let list = |zh| {
+        daily_list(&models, zh, "个模型", |(name, count)| {
+            format!("{name} ×{count}")
+        })
+    };
+    let sum = items.iter().try_fold(0_i128, |sum, item| {
+        let units = item
+            .get("earningUnits")
+            .filter(|_| seller)
+            .unwrap_or(&item["amountUnits"]);
+        let amount = units.as_str()?.parse::<i64>().ok().filter(|v| *v >= 0)?;
+        Some(sum + i128::from(amount))
+    });
+    let (title_zh, title_en, mut zh, mut en) = if seller {
+        (
+            format!("{n} 笔 Token 订单收益已冻结"),
+            format!("Earnings on {n} Token orders are on hold"),
+            sum.map_or_else(
+                || "暂不结算。".into(),
+                |v| format!("共 {}，暂不结算。", money(v)),
+            ),
+            sum.map_or_else(
+                || "Settlement is on hold.".into(),
+                |v| format!("A total of {} is on hold.", money(v)),
+            ),
+        )
+    } else {
+        (
+            format!("{n} 笔 Token 订单的卖家收益已冻结"),
+            format!("Seller earnings on {n} Token orders are on hold"),
+            sum.map_or_else(String::new, |v| format!("订单共 {}。", money(v))),
+            sum.map_or_else(String::new, |v| format!("The orders total {}.", money(v))),
+        )
+    };
+    if items.iter().all(|i| i["restrictionKind"] == "evidence") {
+        zh += "平台在核对这些订单。";
+        en += " We are reviewing these orders.";
+    } else {
+        zh += "请查看订单。";
+        en += " Check the orders for details.";
+    }
+    LocalizedCopy {
+        title_zh,
+        title_en,
+        zh: format!("{zh}\n{}", list(true)),
+        en: format!("{}\n{}", en.trim(), list(false)),
+    }
+}
+
 pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
     let entry = kind(event)?;
     let mut title = (entry.subject_zh, entry.subject_en);
     let seller = p["role"] == "provider";
     let reason = p["reason"].as_str().unwrap_or_default();
+    if let Some(items) = p["items"].as_array().filter(|v| v.len() >= 2) {
+        match event {
+            "share_daily_ended" | "share_daily_exit_available" => {
+                return Some(share_batch(event, items, reason, seller));
+            }
+            "token_restricted" => return Some(hold_batch(items, seller)),
+            _ => {}
+        }
+    }
     let (zh, en) = match event {
         "share_pool_reached" => {
             let (zh, en) = utc_before_han(&p["bindByMs"], external, false).unwrap_or_else(|| ("截止时间".into(), "the deadline".into()));
@@ -497,15 +736,7 @@ pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCo
                  "The seller declined renewal. Your first period starts and is charged as planned. It then ends and you will not be charged again.".into())
             }
         }
-        "share_daily_exit_available" => {
-            let (zh, en) = match reason {
-                "private_use" => ("卖家超出了整租账号的自查额度。", "The seller exceeded the account's self-check allowance."),
-                "downgraded" => ("整租账号的套餐降级了。", "The account was downgraded."),
-                _ => ("Share 长时间不可用。", "The Share was unavailable for an extended period."),
-            };
-            (format!("{zh}你可以继续使用，也可以提前退出，退回剩余天数的费用。"),
-             format!("{en} You can stay or leave now for a refund of the remaining days."))
-        }
+        "share_daily_exit_available" => exit_body(reason),
         "share_daily_self_use" => (
             "今天的 $5 自查额度快用完了。请停止使用整租账号，超额后买家可以退款退出。".into(),
             "Your $5 daily self-check allowance is nearly used up. Stop using the rented account today. If you go over, the buyer can leave with a refund.".into()),
@@ -538,12 +769,16 @@ pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCo
     })
 }
 
-fn token(event: &str, p: &Value, seller: bool) -> (String, String) {
-    let model = p["model"]
+fn model(p: &Value) -> &str {
+    p["model"]
         .as_str()
         .and_then(email::clean_text)
         .filter(|s| !s.contains('@'))
-        .unwrap_or("Token");
+        .unwrap_or("Token")
+}
+
+fn token(event: &str, p: &Value, seller: bool) -> (String, String) {
+    let model = model(p);
     let (zh, en) = match event {
         "token_restricted" => (
             "收益已冻结，暂不结算。请查看订单。",
