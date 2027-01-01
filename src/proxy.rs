@@ -14,6 +14,7 @@ mod repeated_wait;
 pub(crate) use refusals::Language;
 pub(crate) mod responses_trace;
 mod responses_ws;
+pub(crate) mod tool_refusal;
 pub(crate) use overflow::restarting;
 pub(crate) use responses_ws::requested as responses_upgrade;
 pub(crate) mod share_queue;
@@ -3300,7 +3301,15 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
     .await
     {
         Ok(identity) => identity,
-        Err(response) => return response,
+        Err(response) => {
+            // Authentication failed before the gateway's normal detection.
+            return tool_refusal::tag(
+                response,
+                request_display_agent(&state, &parts),
+                &method,
+                &path,
+            );
+        }
     };
 
     body_context.stage("unified_auth", None);
@@ -3350,6 +3359,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         });
     let routing_agent = crate::agent_detect::policy::routing_agent(mode, &detection);
 
+    let for_tool = |response| tool_refusal::tag(response, detection.agent, &method, &path);
     let observation_sequence = state.store.model_route_runtime.next_sequence();
 
     if let Some(list) = list {
@@ -3484,7 +3494,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
             StatusCode::BAD_REQUEST,
             crate::request_moderation::hook::BLOCKED_CODE,
         );
-        return blocked;
+        return for_tool(blocked);
     }
     let mut resolution = match state
         .store
@@ -3502,7 +3512,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         Ok(Some(resolution)) => resolution,
         Ok(None) => {
             record_rejection(StatusCode::NOT_FOUND, "user_model_route_not_configured");
-            return match model_route_not_configured(
+            let response = match model_route_not_configured(
                 &state,
                 &principal.user_id,
                 &principal.email,
@@ -3521,6 +3531,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
                 } => refusals::response(status.into_response(), &app_type, code, message, details),
                 error => error.into_response(),
             };
+            return for_tool(response);
         }
         Err(crate::error::AppError::Coded {
             status,
@@ -3537,7 +3548,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
                 details,
                 refusals::Cause::Access,
             );
-            return Box::pin(refusals::finish(&state, peer, response)).await;
+            return for_tool(Box::pin(refusals::finish(&state, peer, response)).await);
         }
         Err(error) => return error.into_response(),
     };
@@ -3576,7 +3587,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
             execution.observation(&resolution, sequence, "request", None),
         );
     }
-    match traffic {
+    for_tool(match traffic {
         Some(traffic) => {
             traffic.headers(crate::model_route_traffic::ModelRouteTrafficHeaders {
                 status_code: execution.response.status().as_u16(),
@@ -3588,7 +3599,7 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
             traffic.attach(execution.response)
         }
         None => execution.response,
-    }
+    })
 }
 
 #[derive(Default)]
@@ -6396,9 +6407,19 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     peer: SocketAddr,
     req: Request,
 ) -> Response {
-    let (mut parts, mut body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let display_agent = request_display_agent(&state, &parts);
-    long_answer::skip_freehand(&parts, display_agent);
+    proxy_request(state, peer, &mut parts, body, display_agent).await
+}
+
+async fn proxy_request(
+    state: ServerState,
+    peer: SocketAddr,
+    parts: &mut axum::http::request::Parts,
+    mut body: Body,
+    display_agent: Option<crate::agent_detect::AgentKey>,
+) -> Response {
+    long_answer::skip_freehand(parts, display_agent);
     let body_context = parts.extensions.get::<Arc<BodyContext>>().unwrap().clone();
     let model_route_dispatch = parts.extensions.get::<ModelRouteDispatch>().cloned();
     let method = parts.method.clone();
@@ -6467,7 +6488,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else {
         "user"
     };
-    let error_capture = StdMutex::new(ShareErrorCapture::request(&state, &parts, request_source));
+    let error_capture = StdMutex::new(ShareErrorCapture::request(&state, parts, request_source));
     let simple_response = |status: StatusCode, reason: &str| {
         error_capture
             .lock()
@@ -6582,7 +6603,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         }
         lookup = match recovery::lookup(
             &state,
-            &parts,
+            parts,
             &user_ip,
             &error_capture,
             (&lookup_host, subdomain),
@@ -6601,7 +6622,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             return overflow::offline(&path, false, "", None, StatusCode::SERVICE_UNAVAILABLE);
         }
         (_, Some(binding)) => {
-            return Box::pin(overflow::no_route(&state, &parts, body, &user_ip, binding)).await;
+            return Box::pin(overflow::no_route(&state, parts, body, &user_ip, binding)).await;
         }
         (RouteLookup::Reconnecting, None) => {
             warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
@@ -6613,7 +6634,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             warn!(method = %method, host = %host, path = %log_path(&path_and_query), client_ip = %user_ip,
                 "proxy request rejected: unregistered subdomain");
             let response = simple_response(StatusCode::NOT_FOUND, "unregistered-subdomain");
-            return refusals::unknown(&state.config, &parts, response);
+            return refusals::unknown(&state.config, parts, response);
         }
     };
     let physical_subdomain = route.subdomain.clone();
@@ -6627,7 +6648,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     // host and its rent- alias share the same installation ID.
     state.proxy.record_client_request(&route, request_source);
     if route.is_client_web() && alias.is_none() {
-        match client_lifecycle::binding(&state, &route, &parts).await {
+        match client_lifecycle::binding(&state, &route, parts).await {
             Ok(Some(response)) => return response,
             Err(e) => return e.into_response(),
             Ok(None) => {}
@@ -6690,7 +6711,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             return simple_response(StatusCode::NOT_FOUND, "non-api-path");
         }
         let message =
-            refusals::direct_share_unsupported_path(&state.config, &parts, &route.subdomain);
+            refusals::direct_share_unsupported_path(&state.config, parts, &route.subdomain);
         return unified_api_error_response(
             StatusCode::NOT_FOUND,
             "user_model_route_path_unsupported",
@@ -7103,7 +7124,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         let mut response = Box::pin(client_lifecycle::handle(
             &state,
             &route,
-            &parts,
+            parts,
             body,
             client_web_session,
             alias.is_some(),
@@ -7120,7 +7141,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         let mut response = match Box::pin(client_connection::handle(
             &state,
             &route,
-            &parts,
+            parts,
             body,
             client_web_session,
             alias.is_some(),
@@ -7163,7 +7184,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
 
     if let Some(id) = route.share_id()
         && parts.extensions.get::<ModelList>().is_none()
-        && let Some(list) = ModelList::request(&parts)
+        && let Some(list) = ModelList::request(parts)
     {
         if list.app.is_empty() {
             return model_list::invalid_app();
@@ -7210,7 +7231,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else if !skips_share_edge_auth && let Some(share_id) = route.share_id() {
         let (principal, scope, mode) = match authenticate_share(
             &state,
-            &parts,
+            parts,
             &mut body,
             &user_ip,
             (share_id, route.installation_id(), route.subdomain()),
@@ -7244,8 +7265,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         api_user_id = Some(principal.user_id);
     }
     if let Some(id) = route.share_id()
-        && let Err(response) =
-            check_share_policy(&state, &parts, id, &user_ip, &error_capture).await
+        && let Err(response) = check_share_policy(&state, parts, id, &user_ip, &error_capture).await
     {
         return response;
     }
@@ -7278,7 +7298,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     } else if !is_health_check_request
         && let (Some(user), Some(share)) = (api_user_id.as_deref(), route.share_id())
     {
-        match check_request_secrets(&state, &parts, &mut body, user, share).await {
+        match check_request_secrets(&state, parts, &mut body, user, share).await {
             Ok(exposure) => exposure,
             Err(response) => return response,
         }
@@ -7371,7 +7391,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     if route.is_share()
         && !is_health_check_request
         && let Some(share) = route.share_id()
-        && let Err(response) = check_model_block(&state, &parts, share, &mut body).await
+        && let Err(response) = check_model_block(&state, parts, share, &mut body).await
     {
         return response;
     }
@@ -7381,7 +7401,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             api_user_id.as_deref(),
             api_user_email.as_deref(),
         ) {
-        match overflow::quota(&state, &parts, (share, buyer, email), allow_overflow).await {
+        match overflow::quota(&state, parts, (share, buyer, email), allow_overflow).await {
             Ok(grant) => grant,
             Err(response) => return response,
         }
@@ -7402,7 +7422,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             Ok(raw) => raw,
             Err(error) => return body_context.error_response(&error, false),
         };
-        return overflow::defer(grant.clone(), &parts, raw, route.share_id().unwrap());
+        return overflow::defer(grant.clone(), parts, raw, route.share_id().unwrap());
     }
     if route.is_share()
         && method == axum::http::Method::POST
@@ -7463,11 +7483,11 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             if let Some(grant) = continuation
                 && overflow::refused(response.status(), response.headers())
             {
-                return overflow::defer(grant, &parts, Bytes::new(), route.share_id().unwrap());
+                return overflow::defer(grant, parts, Bytes::new(), route.share_id().unwrap());
             }
             return overflow::client(
                 &state,
-                &parts,
+                parts,
                 response,
                 (
                     route.share_id(),
@@ -7643,7 +7663,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             api_user_id.as_deref().unwrap(),
             email,
             grant,
-            &parts,
+            parts,
             &error_capture,
             &mut queued,
         )
@@ -7656,7 +7676,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             match share_queue::recheck(
                 &state,
                 &route,
-                &parts,
+                parts,
                 &body,
                 &user_ip,
                 &error_capture,
@@ -7741,7 +7761,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         None
     };
 
-    let text_stream = long_answer::stream(&parts).filter(|_| share_permit.is_some());
+    let text_stream = long_answer::stream(parts).filter(|_| share_permit.is_some());
     if text_stream.is_some()
         && let Some(permit) = &share_permit
     {
@@ -8015,7 +8035,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             )
             .map(|mut guard| {
                 guard.caller_email = api_user_email.clone();
-                guard.count_service = request_source == "user" && service_request(&parts);
+                guard.count_service = request_source == "user" && service_request(parts);
                 guard
             })
         } else {
@@ -8091,7 +8111,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     let long_wait = share_permit.is_some()
         && (persistent_candidate
             || slow_market
-            || long_answer::wait(&parts).is_some_and(long_answer::Wait::enabled));
+            || long_answer::wait(parts).is_some_and(long_answer::Wait::enabled));
     let mut header_timeout = model_route_header_timeout(
         &state.config.proxy_stream,
         long_wait,
@@ -8196,7 +8216,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     guard.terminal = Some("timeout");
                     guard.count_service = false;
                 }
-                return stream.exhausted(&parts);
+                return stream.exhausted(parts);
             }
         }
     }
@@ -8238,7 +8258,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 }
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let Some((request, id)) = retry
-                    .next(&state, &route, &parts, api_key_id.as_deref())
+                    .next(&state, &route, parts, api_key_id.as_deref())
                     .await
                 else {
                     break;
@@ -8325,7 +8345,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                     .metrics
                     .record_proxy_status(StatusCode::GATEWAY_TIMEOUT);
             }
-            if long_answer::user_text(&parts, peer)
+            if long_answer::user_text(parts, peer)
                 && let (Some(id), Some(buyer), Some(email)) = (
                     route.share_id(),
                     api_user_id.as_deref(),
@@ -8335,7 +8355,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 // The original reason was captured above for the seller.
                 response = refusals::tag(
                     response,
-                    &parts,
+                    parts,
                     (id, buyer, email),
                     refusals::Cause::Timeout(header_timeout),
                 );
@@ -8422,7 +8442,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 overflow::observe_offline(
                     &state,
                     share_llm_metrics_guard.as_mut(),
-                    &parts,
+                    parts,
                     share,
                     email,
                 );
@@ -8430,7 +8450,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
                 // this send error, before headers, may replay them.
                 let response = Box::pin(overflow::disconnected(
                     &state,
-                    &parts,
+                    parts,
                     Body::empty(),
                     (share, buyer, email),
                     allow_overflow,
@@ -8452,7 +8472,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
             {
                 response = refusals::tag(
                     response,
-                    &parts,
+                    parts,
                     (id, buyer, email),
                     refusals::Cause::Offline(false),
                 );
@@ -8487,7 +8507,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         if let Some(guard) = &mut recent_traffic_guard {
             guard.set_status(upstream_status);
         }
-        return overflow::defer(grant, &parts, raw, route.share_id().unwrap());
+        return overflow::defer(grant, parts, raw, route.share_id().unwrap());
     }
     let limit = response_headers
         .remove(crate::route_breaker::claude::HEADER)
@@ -8553,8 +8573,8 @@ pub(crate) async fn proxy_handler_inner_unboxed(
         }
     });
     let upstream_body = if status.is_success()
-        && let Some(wait) = long_answer::wait(&parts)
-        && (long_answer::committed(&parts) || wait.check_stream(&response_headers))
+        && let Some(wait) = long_answer::wait(parts)
+        && (long_answer::committed(parts) || wait.check_stream(&response_headers))
         && let Some(permit) = &share_permit
     {
         match long_answer::validated(
@@ -8893,7 +8913,7 @@ pub(crate) async fn proxy_handler_inner_unboxed(
     if request_source == "user" {
         return overflow::client(
             &state,
-            &parts,
+            parts,
             response,
             (
                 route.share_id(),

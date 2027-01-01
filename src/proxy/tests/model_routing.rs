@@ -26,6 +26,7 @@ mod restart;
 mod share_refusals;
 mod stream_answers;
 mod token_counts;
+mod tool_refusals;
 
 const CODEX_CATALOG_BODY: &str = r#"{"models":[{"slug":"account-only","vendor_extension":true}]}"#;
 
