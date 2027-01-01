@@ -1534,6 +1534,17 @@ pub struct GatewayRequestObservation {
     pub user_country_iso3: Option<String>,
 }
 
+impl GatewayRequestObservation {
+    pub(crate) fn measured_latency_ms(&self) -> Option<u64> {
+        let status = self.status.trim();
+        if missing_request_end(self.status_code, Some(status), &[Some(status)]) {
+            Some(0)
+        } else {
+            self.latency_ms
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRuntimeRefreshPayload {
@@ -2709,6 +2720,38 @@ pub struct ShareRequestLogEntry {
     pub is_health_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_terminal: Option<ShareServiceTerminal>,
+}
+
+impl ShareRequestLogEntry {
+    pub(crate) fn measured_latency_ms(&self) -> u64 {
+        let terminal = self.service_terminal.as_ref();
+        if missing_request_end(
+            Some(self.status_code),
+            terminal.and_then(|t| t.failure_kind.as_deref()),
+            &[
+                Some(&self.usage_state),
+                self.stream_status.as_deref(),
+                terminal.map(|t| t.outcome.as_str()),
+            ],
+        ) {
+            0
+        } else {
+            self.latency_ms
+        }
+    }
+}
+
+pub(crate) fn missing_request_end(
+    status: Option<u16>,
+    failure: Option<&str>,
+    states: &[Option<&str>],
+) -> bool {
+    failure.is_some_and(|s| s.eq_ignore_ascii_case("server_restarted"))
+        || (status == Some(0)
+            && states
+                .iter()
+                .flatten()
+                .any(|s| s.trim().eq_ignore_ascii_case("interrupted")))
 }
 
 fn default_request_kind() -> String {

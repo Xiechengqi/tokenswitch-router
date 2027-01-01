@@ -219,7 +219,10 @@ pub(super) fn top(items: &[LlmTopItem], by: &str, limit: usize) -> Vec<LlmTopIte
         }
         .then_with(|| a.key.cmp(&b.key))
     };
-    let mut rows: Vec<_> = items.iter().collect();
+    let mut rows: Vec<_> = items
+        .iter()
+        .filter(|row| by != "latency" || row.p95_latency_ms.is_some())
+        .collect();
     if rows.len() > limit {
         rows.select_nth_unstable_by(limit, compare);
         rows.truncate(limit);

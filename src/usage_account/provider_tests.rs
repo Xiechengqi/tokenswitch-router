@@ -554,8 +554,18 @@ async fn only_failed_provider_rows_project_failure_evidence() {
         LogScope::Global,
     ] {
         let sql = log_sql(scope);
-        for key in ["error_message", "stream_status", "service_terminal_json"] {
-            assert!(!sql.contains(key), "{key}");
+        assert!(!sql.contains("error_message"));
+        // Consumer queries may inspect the terminal only inside the numeric latency expression.
+        let projected = if matches!(scope, LogScope::Consumer | LogScope::Conversation) {
+            let (before, rest) = sql.split_once("l.client_family,").unwrap();
+            let (duration, after) = rest.split_once("END AS latency_ms,").unwrap();
+            assert!(duration.trim_start().starts_with("CASE"));
+            format!("{before}{after}")
+        } else {
+            sql
+        };
+        for key in ["stream_status", "service_terminal_json"] {
+            assert!(!projected.contains(key), "{key}");
         }
     }
     let store = provider_fixture().await;

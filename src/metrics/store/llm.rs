@@ -19,7 +19,11 @@ use group::{Group, ranking};
 pub(in crate::metrics) const COMPLETIONS: &str = concat!(
     "
     SELECT timestamp, actual_model, requested_model, share_id, subdomain, gateway_id,
-           service_time, service_reason, service_ok, coverage, limitation, latency_ms,
+           service_time, service_reason, service_ok, coverage, limitation,
+           CASE WHEN failure_code='server_restarted' OR stream_status='server_restarted'
+                  OR (http_status=0 AND (usage_state='interrupted' OR stream_status='interrupted'
+                      OR terminal_outcome='interrupted' OR error_kind='interrupted'))
+                THEN NULL WHEN latency_ms>0 THEN latency_ms END,
            CASE WHEN stream_started AND stream_completed AND ttft_ms>0 THEN ttft_ms END,
            total_tokens, input_tokens, output_tokens,
            CASE WHEN cache_usage_observed=1 THEN cache_read_tokens END, substituted,
