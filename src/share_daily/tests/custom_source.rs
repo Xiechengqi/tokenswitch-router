@@ -34,7 +34,7 @@ pub(super) fn relay(c: &Connection, share: &str) {
     report(c, share, typed, Some("codex.custom_http"));
 }
 
-fn verify(c: &Connection, share: &str, market: &str, until: i64) {
+pub(super) fn verify(c: &Connection, share: &str, market: &str, until: i64) {
     c.execute(
         "INSERT INTO token_market_verifications(share_id,installation,market,identity,owner,binding,models,
          explanation,private_note,actor,operation,created_ms,expires_ms)

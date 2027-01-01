@@ -100,6 +100,7 @@ import type {
   ClientTunnelSubdomainAvailability,
   ProviderContact,
   MarketProviderList,
+  MarketProviderOffers,
   MarketProviderDetail,
   MyMarketProvider,
   ShareMarketCatalog,
@@ -1924,6 +1925,12 @@ export async function cancelMarketAccessRequest(id: string, expectedRevision: nu
 export async function getMarketProviders(signal?: AbortSignal) {
   return parseJson<MarketProviderList>(
     await fetch("/v1/market-providers", { cache: "no-cache", signal }),
+  );
+}
+
+export async function getMarketProviderOffers(signal?: AbortSignal) {
+  return parseJson<MarketProviderOffers>(
+    await fetch("/v1/market-providers/offers", { cache: "no-cache", signal }),
   );
 }
 
