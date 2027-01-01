@@ -62,6 +62,10 @@ export function isNotificationUnread(item: UserNotification) {
   return item.readAt === null && item.ended !== true;
 }
 
+export function shouldLoadMoreForUnread(items: readonly UserNotification[], nextCursor: string | null, unread: number) {
+  return !!nextCursor && unread > 0 && !items.some(isNotificationUnread);
+}
+
 export function canMarkNotificationRead(item: UserNotification, pending: ReadonlySet<string>) {
   return isNotificationUnread(item) && !pending.has(item.id);
 }

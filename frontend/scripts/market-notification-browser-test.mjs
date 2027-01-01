@@ -315,6 +315,34 @@ try {
     assert.deepEqual(centerWrites, []);
     await inbox.unroute(feedRoute);
     await inbox.setViewportSize({ width: 375, height: 900 });
+
+    const oneUnread = inbox.getByRole("button", { name: "Notifications, 0 to do, 1 unread", exact: true });
+    for (const failSecondPage of [false, true]) {
+      const cursors = [];
+      await inbox.route(feedRoute, route => {
+        const cursor = new URL(route.request().url()).searchParams.get("cursor");
+        if (!cursor) return json(route, { items: [oldLease, oldQuota], unread: 1, readThrough: "v1.past", nextCursor: "tail" });
+        cursors.push(cursor);
+        if (failSecondPage) return json(route, { message: "Page failed" }, 500);
+        return json(route, { items: [older], unread: 1, readThrough: "v1.past", nextCursor: null });
+      });
+      await inbox.goto(`${base}/settings/`);
+      await oneUnread.waitFor();
+      assert.deepEqual(cursors, [], "a closed bell must not fetch the next page");
+      await oneUnread.click();
+      await fold.waitFor();
+      if (failSecondPage) {
+        await panel.getByRole("alert").filter({ hasText: "Notifications are temporarily unavailable" }).waitFor();
+        await inbox.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        assert.equal(await panel.getByRole("button", { name: "Load more", exact: true }).isEnabled(), true);
+      } else {
+        await panel.getByText("older-client", { exact: true }).waitFor();
+        assert.equal(await panel.getByRole("button", { name: "Mark as read", exact: true }).count(), 1);
+      }
+      assert.deepEqual(cursors, ["tail"]);
+      await inbox.unroute(feedRoute);
+    }
+    console.log("PASS the open bell finds unread notifications past a collapsed page and stops on a failed request");
   }
   await inbox.goto(`${base}/settings/`);
   const bell = () => inbox.getByRole("button", { name: /^Notifications, \d+ to do, \d+ unread$/ });

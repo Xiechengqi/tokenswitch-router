@@ -7,7 +7,7 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
 import { appendNotificationPage, canMarkNotificationRead, clientNotificationActions, getNotifications, groupNotifications, hasQuotaFit, isChannelNotice, isNotificationUnread, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareAccessActionKey, shareTrialAction,
-  notificationCountMismatch, pastNotificationSummary, reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
+  notificationCountMismatch, pastNotificationSummary, reconcileNotificationPage, shouldLoadMoreForUnread, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
 import { retiredAlertLabel } from "@/lib/alerting";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { alertCriteriaText, voucherAlertNotificationText } from "@/components/market/alerts/messages";
@@ -211,6 +211,12 @@ export function NotificationsBell() {
       }
     }
   };
+
+  // A whole page can collapse into one past group while every unread notification is on a later page.
+  React.useEffect(() => {
+    if (!open || loading || error || busyId || readsRef.current.pending.size) return;
+    if (cursor && shouldLoadMoreForUnread(items, cursor, unread)) void load({ cursor });
+  }, [open, loading, error, busyId, items, cursor, unread, load]);
 
   React.useEffect(() => {
     const list = listRef.current;

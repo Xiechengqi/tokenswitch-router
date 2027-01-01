@@ -4,7 +4,7 @@ import { messages } from "./i18n-all";
 import { notificationCenterMessagesEn, notificationCenterMessagesZh } from "./notification-center-messages";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { groupNotifications, pastNotificationSummary, appendNotificationPage, hasQuotaFit, isNotificationUnread, canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { groupNotifications, pastNotificationSummary, appendNotificationPage, hasQuotaFit, isNotificationUnread, canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, shouldLoadMoreForUnread, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
@@ -1340,6 +1340,15 @@ test("the bell only trusts a boolean ended flag and never counts or individually
   const ack = updateNotificationRead(page, "past", item.createdAt);
   assert.equal(ack.unread, 3);
   assert.equal(updateNotificationRead(ack, "past", null).unread, 3);
+});
+
+test("the bell pages past ended and read rows until the first effective unread notification", () => {
+  const past = ["a", "b"].map(id => ({ ...item, id, ended: true }));
+  assert.equal(shouldLoadMoreForUnread(past, "older", 1), true);
+  assert.equal(shouldLoadMoreForUnread([...past, item], "older", 2), false);
+  assert.equal(shouldLoadMoreForUnread(past, "older", 0), false);
+  assert.equal(shouldLoadMoreForUnread(past, null, 1), false);
+  assert.equal(shouldLoadMoreForUnread([{ ...item, readAt: item.createdAt }], "older", 1), true);
 });
 
 test("both forward pagination and overlapping receipts refresh ended without losing the older tail", () => {
