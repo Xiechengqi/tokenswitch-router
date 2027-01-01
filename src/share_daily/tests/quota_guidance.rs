@@ -399,7 +399,9 @@ fn hourly_models_follow_the_same_product_and_request_filter_as_plan_advice() {
     )
     .unwrap();
     let mut models = guidance::Capabilities::new();
-    let mut view = views::catalog_with_models(&c, None, 30, None, T, Some(&mut models)).unwrap();
+    let mut view = views::catalog_with_models(&c, None, 30, None, T, Some(&mut models))
+        .unwrap()
+        .view;
     guidance::attach(&mut view, prices, models);
     assert_eq!(
         view["items"][0]["hourlyModels"],

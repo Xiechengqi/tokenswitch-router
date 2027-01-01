@@ -55,6 +55,82 @@ fn only_keys(value: &Value, allowed: &[&str]) {
     }
 }
 
+pub(super) fn check_profile(profile: &Value) {
+    only_keys(profile, &["id", "displayName", "official", "rankPosition"]);
+    assert!(profile["id"].as_str().unwrap().starts_with("mp_"));
+    assert!(!profile["displayName"].as_str().unwrap().is_empty());
+    assert!(profile["official"].is_boolean());
+    if let Some(rank) = profile.get("rankPosition") {
+        assert!(rank.as_i64().unwrap() > 0);
+    }
+}
+
+async fn catalog(state: &crate::ServerState) -> Value {
+    routes::catalog_page(state, None, 30, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn cached_shop_follows_live_names_status_and_official_identity_without_republishing() {
+    let mut state = published().await;
+    let initial = catalog(&state).await;
+    let profile = &initial["items"][0]["sellerProfile"];
+    check_profile(profile);
+    assert!(profile.get("rankPosition").is_none());
+    let before = body(get(&state, "").await).await;
+    assert_eq!(before["providers"][0]["rankState"], "collecting");
+    assert_eq!(
+        profile["displayName"],
+        before["providers"][0]["displayName"]
+    );
+
+    // A stale numeric value must never turn a collecting entry into a rank.
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE market_provider_rank_entries SET rank_position=9;
+         UPDATE market_provider_profiles SET display_name='Maple', status='paused',
+         updated_at='2098-01-01T00:00:00Z' WHERE user_id='seller';",
+        )
+        .unwrap();
+    let after = body(get(&state, "").await).await;
+    assert_eq!(after["generation"]["id"], before["generation"]["id"]);
+    assert_eq!(after["providers"][0]["status"], "paused");
+    let renamed = catalog(&state).await;
+    assert_eq!(
+        renamed["items"][0]["sellerProfile"],
+        json!({"id":profile["id"],"displayName":"Maple","official":false})
+    );
+    assert_eq!(after["providers"][0]["displayName"], "Maple");
+
+    state.config.router_owner_email = Some(" SELLER@example.org ".into());
+    let official = catalog(&state).await;
+    let profile = &official["items"][0]["sellerProfile"];
+    assert_eq!(profile["official"], true);
+    assert_eq!(profile["displayName"], "Official Provider");
+    assert_eq!(
+        profile["displayName"],
+        body(get(&state, "").await).await["providers"][0]["displayName"]
+    );
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE market_provider_profiles SET status='identity_conflict' WHERE user_id='seller'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        catalog(&state).await["items"][0]
+            .get("sellerProfile")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn static_offers_route_matches_detail_and_shop_and_only_exposes_public_fields() {
     let state = published().await;
@@ -164,6 +240,25 @@ async fn retired_profiles_and_sellers_outside_the_generation_are_not_public() {
         body(get(&state, "/offers").await).await["offers"],
         json!({})
     );
+    for remove_profile in [false, true] {
+        if remove_profile {
+            state
+                .store
+                .conn
+                .lock()
+                .await
+                .execute_batch(
+                    "DELETE FROM market_provider_identity_events WHERE market_provider_id IN
+                    (SELECT id FROM market_provider_profiles WHERE user_id='bob');
+                 DELETE FROM market_provider_profiles WHERE user_id='bob';",
+                )
+                .unwrap();
+        }
+        let page = catalog(&state).await;
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.get("sellerProfile").is_none()));
+    }
 }
 
 #[tokio::test]
@@ -201,6 +296,7 @@ async fn failed_offers_do_not_poison_the_ranking_or_the_cache_and_closed_sales_a
 async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() {
     let state = published().await;
     let mut counts = Vec::new();
+    let mut catalog_counts = Vec::new();
     for size in [1, 10] {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         {
@@ -240,6 +336,8 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
                 )
                 .unwrap();
             }
+            c.execute("UPDATE market_provider_rank_entries SET rank_state='ranked',rank_position=1
+                WHERE market_provider_id IN (SELECT id FROM market_provider_profiles WHERE user_id='seller')", []).unwrap();
             c.query_log = Some(log.clone());
         }
         *state.store.market_provider_offers.lock().await = Default::default();
@@ -247,16 +345,77 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
         let page = body(first).await;
         assert_eq!(page, body(second).await);
         assert_eq!(page["offers"].as_object().unwrap().len(), size);
-        let sql = log.lock().unwrap();
-        assert_eq!(
-            sql.iter()
-                .filter(|q| q.contains("token_market_verifications"))
-                .count(),
-            1
+        {
+            let mut sql = log.lock().unwrap();
+            assert_eq!(
+                sql.iter()
+                    .filter(|q| q.contains("token_market_verifications"))
+                    .count(),
+                1
+            );
+            counts.push(sql.len());
+            sql.clear();
+        }
+        state.store.share_daily_catalog.lock().await.clear();
+        let shop = catalog(&state).await;
+        {
+            let sql = log.lock().unwrap();
+            assert_eq!(
+                sql.iter()
+                    .filter(|q| q.contains("market_provider_rank_entries"))
+                    .count(),
+                1
+            );
+            catalog_counts.push(sql.len());
+        }
+        let list = body(get(&state, "").await).await;
+        let items = shop["items"].as_array().unwrap();
+        assert_eq!(items.len(), size);
+        assert!(
+            items
+                .iter()
+                .any(|item| item["sellerProfile"]["rankPosition"] == 1)
         );
-        counts.push(sql.len());
+        for item in items {
+            let profile = &item["sellerProfile"];
+            check_profile(profile);
+            let id = profile["id"].as_str().unwrap();
+            let public = list["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap();
+            assert!(
+                page["offers"][id]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["id"] == item["id"])
+            );
+            for key in ["id", "displayName", "official", "rankPosition"] {
+                assert_eq!(profile[key], public[key], "{key}");
+            }
+            assert_eq!(
+                profile.get("rankPosition").is_some(),
+                public["rankState"] == "ranked"
+            );
+        }
+        let text = shop.to_string();
+        for private in [
+            "@",
+            "user_id",
+            "userId",
+            "\"seller\"",
+            "private-",
+            "client-a",
+            "installationId",
+        ] {
+            assert!(!text.contains(private), "{private}");
+        }
     }
     assert_eq!(counts[0], counts[1]);
+    assert_eq!(catalog_counts[0], catalog_counts[1]);
 }
 
 #[test]

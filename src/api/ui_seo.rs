@@ -1546,6 +1546,9 @@ mod tests {
             "closesMs":1_798_428_000_000_i64,"bindByMs":1_798_514_400_000_i64,
             "sellerEmail":"private@example.test","shareName":"private-share"});
         let title = "SuperGrok group, 95% off | TokenSwitch";
+        let original = share_document(path, query, &group);
+        group["sellerProfile"] = json!({"id":"mp_a","displayName":"Maple","official":false});
+        assert_eq!(share_document(path, query, &group), original);
         check_share_tags(
             &share_document(path, query, &group),
             title,
@@ -1579,6 +1582,9 @@ mod tests {
         let mut item = json!({"id":"o","subscriptionLevel":name,"rateMilli":22,"whole":false,
             "email":"private@example.test","shareName":"private-share"});
         let html = share_document(path, query, &item);
+        item["sellerProfile"] =
+            json!({"id":"mp_a","displayName":"Maple","official":false,"rankPosition":1});
+        assert_eq!(share_document(path, query, &item), html);
         check_share_tags(
             &html,
             &format!("{name}, 97.8% off | TokenSwitch"),
@@ -1692,6 +1698,12 @@ mod tests {
         blocked["blockedReason"] = json!("sold_out");
         blocked["subscriptionLevel"] = json!("Pro 20x");
         let out = render_daily_body(&json!({"dailyUsd":30,"items":[item, blocked]})).unwrap();
+        let mut named = item.clone();
+        named["sellerProfile"] = json!({"id":"mp_a","displayName":"Maple","official":false});
+        assert_eq!(
+            render_daily_body(&json!({"dailyUsd":30,"items":[named, blocked]})).unwrap(),
+            out
+        );
         assert!(out.contains("$30 a day, 30 days: $45.00") && out.contains("95% off"));
         assert!(out.contains("每天 $30，30 天 $45.00") && out.contains("0.5 折"));
         assert_eq!(out.matches("<article>").count(), 1);

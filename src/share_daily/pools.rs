@@ -862,6 +862,14 @@ pub(super) fn one(c: &Connection, viewer: &Buyer, id: &str) -> Result<Value> {
 
 /// What can be joined, then whatever the viewer has to do with.
 pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Value> {
+    Ok(list_page(c, viewer, ts)?.view)
+}
+
+pub(super) fn list_page(
+    c: &Connection,
+    viewer: Option<&Buyer>,
+    ts: i64,
+) -> Result<views::SellerPage> {
     let policy = policy(c)?;
     let me = viewer.map_or("", |viewer| viewer.id.as_str());
     let found = rows(
@@ -899,7 +907,7 @@ pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Va
             - item["availableDailyUsd"].as_i64().unwrap_or(0);
         std::cmp::Reverse(sold * 1000 / item["targetDailyUsd"].as_i64().unwrap_or(1).max(1))
     });
-    Ok(json!({
+    let view = json!({
         "policy": policy,
         "plans": PLANS,
         "maxCloseDays": MAX_CLOSE_DAYS,
@@ -909,5 +917,9 @@ pub(super) fn list(c: &Connection, viewer: Option<&Buyer>, ts: i64) -> Result<Va
             None => None,
         },
         "items": items,
-    }))
+    });
+    Ok(views::SellerPage {
+        view,
+        sellers: found.into_iter().map(|p| (p.id, p.seller)).collect(),
+    })
 }

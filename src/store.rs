@@ -1066,8 +1066,9 @@ fn build_dashboard_country_aggregation(
     (country_map_points, country_boards, country_counts)
 }
 
-type DailyCatalogEntry = Arc<tokio::sync::OnceCell<(StdInstant, serde_json::Value)>>;
-type DailyCatalog = HashMap<(i64, Option<String>), DailyCatalogEntry>;
+type DailyCatalogEntry<T = serde_json::Value> = Arc<tokio::sync::OnceCell<(StdInstant, T)>>;
+type DailyCatalog =
+    HashMap<(i64, Option<String>), DailyCatalogEntry<crate::share_daily::views::SellerPage>>;
 
 #[derive(Clone)]
 pub struct AppStore {

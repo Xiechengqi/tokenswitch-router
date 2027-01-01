@@ -230,14 +230,15 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
+const LATEST_PUBLISHED: &str = "FROM market_provider_rank_generations
+    WHERE state = 'published' ORDER BY published_at DESC, created_at DESC LIMIT 1";
+const PUBLIC_PROFILE: &str = "profile.status IN ('active', 'paused')";
+
 pub(crate) fn latest_generation_row(
     conn: &crate::db::Connection,
 ) -> Result<Option<(String, String, String)>, AppError> {
     conn.query_row(
-        "SELECT id, algorithm_version, published_at
-             FROM market_provider_rank_generations
-             WHERE state = 'published'
-             ORDER BY published_at DESC, created_at DESC LIMIT 1",
+        &format!("SELECT id, algorithm_version, published_at {LATEST_PUBLISHED}"),
         [],
         |row| {
             Ok((
@@ -304,6 +305,82 @@ pub(crate) fn public_provider_display_name(profile_id: &str, stored: &str) -> St
     crate::market_provider_identity::default_display_name(profile_id)
 }
 
+fn provider_name(
+    id: &str,
+    stored: &str,
+    email: &str,
+    official_email: Option<&str>,
+) -> (String, bool) {
+    if official_email == Some(email) {
+        ("Official Provider".into(), true)
+    } else {
+        (public_provider_display_name(id, stored), false)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SellerProfile {
+    id: String,
+    display_name: String,
+    official: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rank_position: Option<i64>,
+}
+
+/// Read after the page snapshot has closed. A failed optional read then
+/// rolls back on its own, without any more work on that transaction.
+pub(crate) async fn public_seller_profiles<'a>(
+    state: &ServerState,
+    sellers: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, SellerProfile> {
+    let sellers = sellers.into_iter().collect::<HashSet<_>>();
+    if sellers.is_empty() {
+        return HashMap::new();
+    }
+    let ids = json!(sellers).to_string();
+    let official_email = state
+        .config
+        .official_provider_email()
+        .map(|s| s.trim().to_ascii_lowercase());
+    state
+        .store
+        .read(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT profile.user_id, profile.id, profile.display_name, profile.canonical_email,
+                    CASE WHEN entry.rank_state = 'ranked' THEN entry.rank_position END
+             FROM market_provider_profiles profile
+             JOIN market_provider_rank_entries entry ON entry.market_provider_id = profile.id
+             WHERE entry.generation_id = (SELECT id {LATEST_PUBLISHED})
+               AND {PUBLIC_PROFILE} AND profile.user_id IN (SELECT value FROM json_each(?1))"
+            ))?;
+            let rows = stmt.query_map(params![ids], |row| {
+                let id = row.get::<_, String>(1)?;
+                let (display_name, official) = provider_name(
+                    &id,
+                    &row.get::<_, String>(2)?,
+                    &row.get::<_, String>(3)?,
+                    official_email.as_deref(),
+                );
+                Ok((
+                    row.get(0)?,
+                    SellerProfile {
+                        id,
+                        display_name,
+                        official,
+                        rank_position: row.get(4)?,
+                    },
+                ))
+            })?;
+            Ok(rows.collect::<crate::db::Result<_>>()?)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("public Share seller profiles unavailable");
+            HashMap::new()
+        })
+}
+
 fn internal_provider_views(
     conn: &crate::db::Connection,
     generation_id: &str,
@@ -311,7 +388,7 @@ fn internal_provider_views(
 ) -> Result<Vec<InternalProviderView>, AppError> {
     let official_email = official_email.map(|value| value.trim().to_ascii_lowercase());
     let rows = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT profile.id, profile.user_id, profile.canonical_email,
                     profile.display_name, profile.status, profile.created_at,
                     entry.rank_state, entry.rank_position, entry.score_bps,
@@ -335,10 +412,10 @@ fn internal_provider_views(
                   ORDER BY earlier.published_at DESC LIMIT 1
               )
              WHERE entry.generation_id = ?1
-               AND profile.status IN ('active', 'paused')
+               AND {PUBLIC_PROFILE}
              ORDER BY CASE WHEN entry.rank_state = 'ranked' THEN 0 ELSE 1 END,
-                      entry.rank_position, profile.id",
-        )
+                      entry.rank_position, profile.id"
+        ))
         .and_then(|mut statement| {
             statement
                 .query_map(params![generation_id], |row| {
@@ -375,16 +452,12 @@ fn internal_provider_views(
             ))
         })?;
         metrics.inventory.update_market_flags();
-        let official = official_email.as_deref() == Some(row.2.as_str());
-        let public_display_name = public_provider_display_name(&row.0, &row.3);
+        let (display_name, official) =
+            provider_name(&row.0, &row.3, &row.2, official_email.as_deref());
         providers.push(InternalProviderView {
             public: MarketProviderView {
                 id: row.0,
-                display_name: if official {
-                    "Official Provider".into()
-                } else {
-                    public_display_name
-                },
+                display_name,
                 official,
                 status: row.4,
                 rank_change: match (row.18, row.7) {
