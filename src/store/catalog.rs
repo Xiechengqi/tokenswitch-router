@@ -766,20 +766,32 @@ mod tests {
     }
     impl Catalogs {
         pub(crate) async fn seed_market_catalog(&self, id: &str, models: HashSet<String>) {
+            self.seed_app_catalog(id, "install", 1, "codex", models)
+                .await;
+        }
+        pub(crate) async fn seed_app_catalog(
+            &self,
+            id: &str,
+            installation: &str,
+            revision: i64,
+            app: &str,
+            models: HashSet<String>,
+        ) {
             let key = Key {
                 id: id.into(),
-                installation: "install".into(),
+                installation: installation.into(),
                 domain: "test".into(),
                 scope: "a".repeat(64),
-                revision: 1,
+                revision,
                 provider: "provider".into(),
-                app: "codex".into(),
+                app: app.into(),
                 version: None,
                 blocks: 0,
                 policy: "null".into(),
                 zen: false,
             };
-            self.observe(id, "install", Some(key.scope.clone())).await;
+            self.observe(id, installation, Some(key.scope.clone()))
+                .await;
             let handle = self.slot(&key, Read::Manual).unwrap();
             let value = Arc::new(Catalog {
                 no_thinking: Default::default(),

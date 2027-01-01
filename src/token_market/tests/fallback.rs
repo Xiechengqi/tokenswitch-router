@@ -311,7 +311,8 @@ async fn session_prefers_recent_fallback_until_idle_or_sold_out() {
         ("cold", Some("s"), MODEL),
     ] {
         if nonce == "cold" {
-            state.store.conn.lock().await.execute("UPDATE token_market_orders SET started_ms=started_ms-600001 WHERE requested_model IS NOT NULL",[]).unwrap();
+            state.store.conn.lock().await.execute_batch("DROP TRIGGER token_market_preserve_terms;
+                UPDATE token_market_orders SET started_ms=started_ms-600001 WHERE requested_model IS NOT NULL").unwrap();
         }
         let r = send(nonce, session).await;
         assert_eq!(r.status(), 200, "{nonce}");
@@ -560,6 +561,9 @@ fn cancelling_the_original_nonce_finds_the_active_fallback_or_stops_the_gap() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("idempotency-key", "nonce".parse().unwrap());
         let idem = hash(json!([key, "nonce"]).to_string());
+        // The fixture gives orders their own idem; real orders are created with it.
+        c.execute_batch("DROP TRIGGER token_market_preserve_terms")
+            .unwrap();
         let a = start_as(&c, &key, &terms(&c), &[offer("p", "s")], T).unwrap();
         c.execute(
             "UPDATE token_market_orders SET idem=?2 WHERE id=?1",

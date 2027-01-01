@@ -458,10 +458,10 @@ pub(super) async fn listed_api(buyer: &str, api: Api) -> (crate::ServerState, St
             "anthropic_messages",
         ),
         Api::Gemini => (
-            "muse_oauth",
-            "gemini.muse_oauth",
-            "oauth.muse_responses",
-            "open_ai_responses",
+            "gemini",
+            "gemini.google_api_key",
+            "http.gemini_native",
+            "gemini_native",
         ),
     };
     if api != Api::Responses {
@@ -495,6 +495,17 @@ pub(super) async fn listed_api(buyer: &str, api: Api) -> (crate::ServerState, St
         let mut provider = share.app_providers.codex.pop().unwrap();
         provider.app = api.app().into();
         provider.provider_type = Some(supplier.into());
+        if api == Api::Gemini {
+            provider.model_policy = Some(crate::models::ShareProviderModelPolicy::Passthrough {
+                request_filter: None,
+            });
+            let models = ["astra".to_owned()].into();
+            let seed = state
+                .store
+                .catalogs
+                .seed_app_catalog(id, "i", 0, api.app(), models);
+            seed.await;
+        }
         share.bindings.clear();
         share.bindings.insert(api.app().into(), provider.id.clone());
         match api {
@@ -513,6 +524,12 @@ pub(super) async fn listed_api(buyer: &str, api: Api) -> (crate::ServerState, St
             VALUES(?1,?1,'i',?1,'seller@example.org',?7,-1,1,0,0,'active',?2,'2099-01-01T00:00:00Z',?2,?1,16,?7='codex',?7='claude',?7='gemini',?3,?4,?5,?6)",
             params![id,at,encode(&share.app_providers).unwrap(),encode(&share.bindings).unwrap(),
                 encode(&share.user_grants).unwrap(),encode(&share.market_source).unwrap(),api.app()]).unwrap();
+        c.execute(
+            "INSERT INTO share_bindings(share_id,app_type,provider_id,gemini_profile_id,gemini_driver_id)
+             SELECT ?1,'gemini',?2,?3,?4 WHERE ?5='gemini'",
+            params![id, share.bindings[api.app()], profile, driver, api.app()],
+        )
+        .unwrap();
         let health = crate::store::request_health::evidence_scope_key(&c, id)
             .unwrap()
             .unwrap();
