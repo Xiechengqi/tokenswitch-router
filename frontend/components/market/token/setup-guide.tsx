@@ -158,8 +158,8 @@ export function SetupGuide({
           {!share && <CopyValue label={w("API 地址", "API address")} value={baseUrl} />}
           {!share && suppliedKey && <p className={muted}>
             {w(
-              "在 CC Switch 里看余额：用量查询选『通用模板』或『Sub2API』，地址和 Key 用上面这两个。",
-              "To check your balance in CC Switch, select “General Template” or “Sub2API” under Usage Query and use the API address and key above.",
+              "工具里有「用量查询」的话，选『通用模板』或『Sub2API』，填上面的地址和 Key，就能看到余额。",
+              "If your tool has a Usage Query, pick “General Template” or “Sub2API” and enter the API address and key above to see your balance.",
             )}
           </p>}
           {model && <CopyValue label={w("模型 ID", "Model ID")} value={model} disabled={share?.loading} />}

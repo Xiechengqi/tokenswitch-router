@@ -260,11 +260,11 @@ Key 列表只提供末六位。仅所属买家的有效 Router 登录会话可�
 
 ### 余额、用量和模型查询
 
-在 CC Switch 的「用量查询」中选择「通用模板」或「Sub2API」，填入接入引导中的 API 地址和 Key。下表的 GET 接口都在 `token.<Router 域名>`，使用与推理相同的请求头凭据。以 `/v1/` 开头的路径也可省略 `/v1`。
+在工具的「用量查询」中选择「通用模板」或「Sub2API」，填入接入引导中的 API 地址和 Key。下表的 GET 接口都在 `token.<Router 域名>`，使用与推理相同的请求头凭据。以 `/v1/` 开头的路径也可省略 `/v1`。
 
 | GET 路径 | 返回内容 |
 | --- | --- |
-| `/v1/user/balance` | CC Switch 通用模板的 `balance` 和 DeepSeek 格式的 `balance_infos` |
+| `/v1/user/balance` | 「通用模板」用的 `balance` 和 DeepSeek 格式的 `balance_infos` |
 | `/v1/usage` | Sub2API 格式的 `remaining`，设了上限的 Key 另有 `quota`，包含设置的上限、已用和剩余 |
 | `/v1/dashboard/billing/subscription` | OpenAI 旧版订阅格式，三个限额字段都是总额。`access_until` 为到期时间戳（秒），永不过期时为 0 |
 | `/v1/dashboard/billing/usage` | `total_usage` 为已用美分，忽略 `start_date` 和 `end_date` |
