@@ -4038,13 +4038,14 @@ fn model_route_request_streams(path: &str, body: &[u8]) -> bool {
 
 /// The order a request walks the queue in. A client session that already
 /// has a target goes there first. A new session on a `balanced` route starts
-/// at the usable target with the fewest live sessions. Everything else keeps
-/// the saved order, which stays the failover order behind the first pick.
-fn model_route_queue_order(
+/// at the usable target with the fewest live sessions. Only `expiring`
+/// reorders the entire failover queue.
+async fn model_route_queue_order(
     state: &ServerState,
     resolution: &UserModelRouteResolution,
     target_scope: &str,
     session: Option<crate::route_affinity::SessionKey>,
+    new_turn: Option<(&str, &str)>,
     candidates: &[&RouteCandidate],
 ) -> (VecDeque<usize>, Option<usize>) {
     let mut order: VecDeque<usize> = (0..candidates.len()).collect();
@@ -4064,6 +4065,39 @@ fn model_route_queue_order(
         .and_then(|session| affinity.sticky_target(&resolution.route_id, session))
         .and_then(|target| candidates.iter().position(|c| c.target_share_id == target))
         .filter(|index| usable(*index));
+    if resolution.strategy == crate::models::ModelRouteStrategy::Expiring
+        && sticky.is_none()
+        && candidates.len() >= 2
+        && let Some((app, model)) = new_turn
+        && let Some(scores) = state
+            .store
+            .model_route_runtime
+            .expiry
+            .scores(&state.store, resolution, app)
+            .await
+    {
+        let live = state.proxy.routes.read().await;
+        order.make_contiguous().sort_by_cached_key(|&index| {
+            let id = &candidates[index].target_share_id;
+            let domain = &candidates[index].subdomain;
+            if usable(index)
+                && live.get(domain).is_some_and(|slot| slot.active.is_some())
+                && !state.store.is_requested_model_blocked(id, app, model)
+            {
+                (
+                    false,
+                    scores
+                        .get(id)
+                        // A Share that always serves one model spends that model's quota.
+                        .map(|s| s.get(candidates[index].fixed_model.as_deref().unwrap_or(model)))
+                        .unwrap_or_default()
+                        .key(),
+                )
+            } else {
+                (true, Default::default())
+            }
+        });
+    }
     let first = sticky.or_else(|| {
         if resolution.strategy != crate::models::ModelRouteStrategy::Balanced {
             return None;
@@ -4158,9 +4192,16 @@ async fn execute_resolved_model_route(
         &parts.headers,
         &body_bytes,
     );
-    let (mut queue, mut sticky) =
-        model_route_queue_order(state, resolution, &target_scope, session, &candidates);
     let socket_turn = parts.extensions.get::<responses_ws::Turn>();
+    let (mut queue, mut sticky) = model_route_queue_order(
+        state,
+        resolution,
+        &target_scope,
+        session,
+        (!socket_turn.is_some_and(|t| t.parent)).then_some((app_type, requested_model)),
+        &candidates,
+    )
+    .await;
     // An opaque parent belongs to one physical upstream. Session affinity is
     // only a preference and may change on breaker, rebalance or lease rotation.
     if let Some(turn) = socket_turn.filter(|t| t.parent) {

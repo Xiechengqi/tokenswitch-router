@@ -204,3 +204,12 @@ test("known account downtime preserves the buyer's own exhausted quota priority"
   assert.equal(subscriptionQuota(s, 0), "exhausted");
   assert.equal(subscriptionQuota({ ...s, overflow: { revision: 1, accountUnavailable: false } }, 0), "normal");
 });
+
+test("joining an expiring wildcard preserves the strategy and appends only in saved order", () => {
+  const p = profile([{ ...route("a", ["b"]), strategy: "expiring" }]);
+  p.eligibleShares[2].appCapabilities = [{ app: "codex", expiries: { "*": { known: true, rank: -1 } } }];
+  const plan = appendToGateway(p, "codex", ["c"]);
+  assert.equal(plan.input?.routes[0].strategy, "expiring");
+  assert.deepEqual(modelRouteTargets(plan.input?.routes[0]), ["a", "b", "c"]);
+  assert.deepEqual(queueRows(p, plan, [], 0, 1_000_000).map(row => row.id), ["c", "a", "b"]);
+});

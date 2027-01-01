@@ -44,7 +44,12 @@ export const CLIENT_LIST_TABS = [
 export type ClientListTab = (typeof CLIENT_LIST_TABS)[number];
 /** The effective strategy; a missing value is the saved order. */
 export function modelRouteStrategy(route?: Pick<UserModelRouteInput, "strategy"> | null): ModelRouteStrategy {
-  return route?.strategy === "balanced" ? "balanced" : "priority";
+  return route?.strategy === "balanced" || route?.strategy === "expiring" ? route.strategy : "priority";
+}
+
+export function routeStrategyFields(route: UserModelRouteInput) {
+  const strategy = modelRouteStrategy(route);
+  return strategy === "priority" ? {} : { strategy };
 }
 export type DraftModelRoute = UserModelRouteInput & { clientId: string };
 
@@ -425,7 +430,7 @@ export function canonicalModelRoutes(
       requestedModel: route.requestedModel.trim(),
       targetShareId: route.targetShareId.trim(),
       candidates: (route.candidates || []).map((candidate) => candidate.trim()).filter(Boolean),
-      ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
+      ...routeStrategyFields(route),
     }))
     .sort((left, right) => {
       if (left.appType !== right.appType) {
@@ -568,7 +573,7 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
   const setTargets = (route: DraftModelRoute, ids: string[]) => {
     const updated: DraftModelRoute = { ...route, targetShareId: ids[0] || "", candidates: ids.slice(1) };
     // A single target has nothing to balance; drop the hidden setting.
-    if (ids.length < 2) delete updated.strategy;
+    if (ids.length < 2 && updated.strategy !== "expiring") delete updated.strategy;
     return !ids.length && isWildcardModel(route.requestedModel)
       ? routes.filter(item => item.clientId !== route.clientId)
       : routes.map(item => item.clientId === route.clientId ? updated : item);
@@ -592,12 +597,12 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
       const current = routes.find(route => route.clientId === change.clientId);
       if (modelRouteStrategy(change.before) === "balanced" && modelRouteTargets(current).length < 2) return unchanged("restore_conflict");
       next = routes.map(route => route.clientId !== change.clientId ? route
-        : { ...route, strategy: modelRouteStrategy(change.before) === "balanced" ? "balanced" : undefined });
+        : { ...route, strategy: routeStrategyFields(change.before!).strategy });
     } else next = routes.map(route => {
       if (route.clientId !== change.clientId) return route;
       if (change.kind === "model") return { ...route, appType: change.before!.appType, requestedModel: change.before!.requestedModel };
       const restored: DraftModelRoute = { ...route, targetShareId: change.before!.targetShareId, candidates: [...(change.before!.candidates || [])] };
-      if (modelRouteTargets(restored).length < 2) delete restored.strategy;
+      if (modelRouteTargets(restored).length < 2 && restored.strategy !== "expiring") delete restored.strategy;
       return restored;
     });
   } else if (command.kind === "add_exact") {
@@ -622,7 +627,7 @@ export function applyModelRouteCommand(routes: DraftModelRoute[], command: Model
       case "set_model": next = routes.map(route => route === previous ? { ...route, requestedModel: command.value } : route); break;
       case "set_targets": next = setTargets(previous, command.shareIds); break;
       case "set_strategy": {
-        if (ids.length < 2 && command.strategy === "balanced") return unchanged();
+        if (ids.length < 2 && command.strategy !== "priority") return unchanged();
         next = routes.map(route => route === previous ? { ...route, strategy: command.strategy } : route); break;
       }
       case "append_targets": {
@@ -956,7 +961,7 @@ export function draftAgentLayers(profile: Pick<UserModelRoutingResponse, "agentL
       routes: (saved.routes || []).map(route => ({
         clientId: route.id, appType: route.appType, requestedModel: route.requestedModel,
         targetShareId: route.targetShareId, candidates: route.candidates || [],
-        ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
+        ...routeStrategyFields(route),
       })),
     };
   });

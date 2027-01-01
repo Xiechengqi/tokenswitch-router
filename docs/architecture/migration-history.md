@@ -370,3 +370,4 @@ separate and is not versioned here.
 | 0238 | `0238_token_market_conversations.sql` | Group past Token Market orders by buyer, UTC day and Key. Index conversation totals and their orders. / 旧订单按买家、UTC 日和 Key 归组，生成对话汇总，给对话列表和订单明细加索引。 |
 | 0239 | `0239_token_market_hot_queries.sql` | Verify each Token order by journal and index recent attempts, daily totals and Share metadata. / Token 订单按凭证自查，为近期尝试、日汇总和 Share 元数据加索引。 |
 | 0240 | `0240_share_daily_answers.sql` | Keep distinct upstream model reports for 30 days with per-Share, buyer and time indexes. / 保存付费 Share 请求中判定不同的上游自报模型，按请求去重，保留 30 天，按 Share、买家和时间索引。 |
+| 0241 | `0241_model_route_expiring.sql` | Add `user_model_routes.expiring_first` with a default of 0. Store `expiring` as `priority` with the flag set so older Routers use saved order. / 新增到期优先标记，沿用原策略约束和手排顺序，旧规则不变。 |

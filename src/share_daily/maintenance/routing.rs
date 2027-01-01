@@ -53,6 +53,10 @@ impl Snapshot {
             .filter(|w| (w.start..w.end).contains(&ts))
     }
 
+    pub(crate) fn holds_share(&self, share: &str, ts: i64) -> bool {
+        self.window(share, ts).is_some()
+    }
+
     /// Stable partition after normal affinity and balancing. The maintained
     /// target is still present if the alternate fails or is not usable.
     pub(crate) fn defer<'a>(
@@ -68,7 +72,7 @@ impl Snapshot {
         let original = order[0];
         order
             .make_contiguous()
-            .sort_by_key(|i| self.window(share(*i), ts).is_some());
+            .sort_by_key(|i| self.holds_share(share(*i), ts));
         if order[0] == original {
             return None;
         }
