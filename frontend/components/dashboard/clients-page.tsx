@@ -5,6 +5,7 @@ import { markets, publicPages } from "@/lib/public-pages";
 import { PublicIntro } from "@/components/layout/public-intro";
 import { MarketGuide } from "@/components/market/guide/market-guide";
 import { useSearchParams } from "next/navigation";
+import { useEffect, useRef } from "react";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
@@ -14,16 +15,27 @@ import { ClientBoard } from "@/components/dashboard/client-board";
 import { HomeMap } from "@/components/dashboard/home-map";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { shareMarketHref } from "@/lib/dashboard-nav";
+import { shareLimitsId, shareMarketHref } from "@/lib/dashboard-nav";
 
 export function ClientsPage() {
   const { data, error, loading, refreshing, refresh } = useDashboardData();
   const { t, locale } = useLocaleText();
-  const { session, pendingEmail } = useAuth();
+  const { session, pendingEmail, loading: authLoading } = useAuth();
   const { target } = useDashboardFocus();
-  const mine = useSearchParams().get("tab") === "mine";
+  const params = useSearchParams();
+  const mine = params.get("tab") === "mine";
   const initialLoading = loading && !data && !error;
   const pendingClients = session?.authenticated ? data?.pendingClients : undefined;
+
+  const promptedLimitsId = useRef<string | null>(null);
+  useEffect(() => {
+    if (authLoading || session?.authenticated) return;
+    // ClientBoard consumes limits in the live URL after sign-in.
+    const id = shareLimitsId(window.location.search);
+    if (!id || promptedLimitsId.current === id) return;
+    promptedLimitsId.current = id;
+    window.dispatchEvent(new Event("router-open-login"));
+  }, [authLoading, session?.authenticated, params]);
 
   return (
     <ClientShareMarketProvider onChanged={refresh}>
