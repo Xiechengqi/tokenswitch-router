@@ -1,9 +1,11 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, type AppLocale } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
 import { chatSystemEventText } from "./chat-system-event";
 import { nextChatCursor, sortRooms } from "./client-chat-helpers";
+import { chatScrollTop } from "./client-chat-room-panel";
 
 function notice(locale: AppLocale, changes?: unknown, subdomain = "coding--sample") {
   return chatSystemEventText({
@@ -68,4 +70,38 @@ test("rooms sort by unread count, then newest visible message, with missing time
     { ...room, id: "most-unread", unreadCount: 2, lastMessageAt: "2026-01-01T00:00:00Z" },
   ]);
   assert.deepEqual(rooms.map((item) => item.id), ["most-unread", "unread", "recent", "older", "empty"]);
+});
+
+test("opening a room and sending target the bottom of the committed list", () => {
+  const pending = { kind: "bottom", roomId: "a", signal: null } as const;
+  const scroll = { scrollHeight: 3000, clientHeight: 430, scrollTop: 0 };
+  assert.equal(chatScrollTop({ ...pending, focus: true }, "a", scroll), 2570);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollHeight: 3100 }), 2670);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollHeight: 430 }), 0);
+});
+
+test("incoming messages follow only readers within 80px of the previous bottom", () => {
+  const pending = { kind: "follow", roomId: "a", signal: null, previousHeight: 1000 } as const;
+  const scroll = { scrollHeight: 1600, clientHeight: 400, scrollTop: 600 };
+  assert.equal(chatScrollTop(pending, "a", scroll), 1200);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollTop: 521 }), 1200);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollTop: 520 }), null);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollTop: 0 }), null);
+});
+
+test("prepending preserves the reading position even if the browser already anchored it", () => {
+  const pending = { kind: "prepend", roomId: "a", signal: null, previousHeight: 1000, previousTop: 30 } as const;
+  const scroll = { scrollHeight: 1600, clientHeight: 400, scrollTop: 30 };
+  assert.equal(chatScrollTop(pending, "a", scroll), 630);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollTop: 630 }), 630);
+  assert.equal(chatScrollTop(pending, "a", { ...scroll, scrollHeight: 960 }), 0);
+});
+
+test("a room switch or an aborted request discards pending scroll and focus", () => {
+  const controller = new AbortController();
+  const pending = { kind: "bottom", roomId: "a", signal: controller.signal, focus: true } as const;
+  const scroll = { scrollHeight: 1200, clientHeight: 400, scrollTop: 0 };
+  assert.equal(chatScrollTop(pending, "b", scroll), null);
+  controller.abort();
+  assert.equal(chatScrollTop(pending, "a", scroll), null);
 });
