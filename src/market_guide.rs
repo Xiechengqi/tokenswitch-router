@@ -78,12 +78,16 @@ struct ShareGuide {
     offers: usize,
     from30: Option<i64>,
     steady30: Option<bool>,
+    items: Vec<Value>,
     families: BTreeMap<String, BTreeMap<i64, Option<SharePrice>>>,
 }
 
 impl ShareGuide {
     fn json(&self) -> Value {
-        json!({"open": self.open, "offers": self.offers, "from30": self.from30, "steady30": self.steady30})
+        json!({
+            "open": self.open, "offers": self.offers, "from30": self.from30,
+            "steady30": self.steady30, "items": self.items,
+        })
     }
 }
 
@@ -109,14 +113,22 @@ async fn token_part(state: &ServerState) -> Result<TokenGuide, AppError> {
 async fn share_part(state: &ServerState) -> Result<ShareGuide, AppError> {
     let ts = Utc::now().timestamp_millis();
     let mut catalogs = BTreeMap::new();
+    let mut shares = BTreeMap::new();
     for daily in DAILY_TIERS {
         let catalog = {
             let c = state.store.conn.lock().await;
+            if daily == 30 {
+                shares = crate::share_daily::views::offer_shares(&c)?;
+            }
             crate::share_daily::views::catalog(&c, None, daily, None, ts)?
         };
         catalogs.insert(daily, catalog);
     }
-    Ok(share_guide_from_catalogs(&catalogs))
+    let mut guide = share_guide_from_catalogs(&catalogs);
+    if let Some(catalog) = catalogs.get(&30) {
+        guide.items = share_cards(catalog, &shares);
+    }
+    Ok(guide)
 }
 
 async fn client_part(state: &ServerState) -> Result<ClientGuide, AppError> {
@@ -264,6 +276,28 @@ fn share_tier(catalog: &Value) -> ShareTier {
             .map(|(family, items)| (family, lowest(&items)))
             .collect(),
     }
+}
+
+/// What each Share's card on the home page quotes: its smallest order,
+/// independent of the $30 floor.
+fn share_cards(catalog: &Value, shares: &BTreeMap<String, String>) -> Vec<Value> {
+    if catalog["policy"]["salesEnabled"] != true {
+        return Vec::new();
+    }
+    let items = catalog["items"].as_array().into_iter().flatten();
+    items.filter_map(|item| share_card(item, shares)).collect()
+}
+
+fn share_card(item: &Value, shares: &BTreeMap<String, String>) -> Option<Value> {
+    let id = item["id"].as_str()?;
+    let amounts = crate::share_daily::views::catalog_choices(item)?;
+    let daily = *amounts.last()?;
+    let cents = crate::share_daily::monthly_price_cents(daily, item["rateMilli"].as_i64()?);
+    Some(json!({
+        "shareId": shares.get(id)?, "offerId": id,
+        "dailyUsd": daily, "monthlyCents": cents, "more": amounts.len() > 1,
+        "whole": item["whole"], "trial": item["trial"],
+    }))
 }
 
 fn share_guide_from_catalogs(catalogs: &BTreeMap<i64, Value>) -> ShareGuide {
@@ -475,6 +509,87 @@ mod tests {
 
     fn share_catalog(open: bool, items: Vec<Value>) -> Value {
         json!({"policy": {"salesEnabled": open}, "items": items})
+    }
+
+    fn daily_item(min: i64, left: i64, blocked: Option<&str>) -> Value {
+        json!({
+            "id": "offer-a", "whole": false, "trial": true,
+            "minDailyUsd": min, "availableDailyUsd": left, "blockedReason": blocked,
+            "rateMilli": 28, "monthlyUnits": "217728000", "steady": true,
+            "providerIdentity": {"category": "openai"},
+        })
+    }
+
+    fn cards(catalog: &Value) -> Vec<Value> {
+        let shares = ["a", "b", "c"].map(|n| (format!("offer-{n}"), format!("share-{n}")));
+        share_cards(catalog, &shares.into())
+    }
+
+    #[test]
+    fn share_cards_use_the_smallest_order_even_when_thirty_is_refused() {
+        for (min, left, reason, daily, more, cents) in [
+            (30, 40, Some("remainder"), 40, false, 3360),
+            (20, 125, None, 20, true, 1680),
+            (15, 15, Some("not_enough"), 15, false, 1260),
+            (40, 100, Some("below_minimum"), 40, true, 3360),
+            (30, 30, None, 30, false, 2520),
+        ] {
+            let catalog = share_catalog(true, vec![daily_item(min, left, reason)]);
+            assert_eq!(
+                Value::from(cards(&catalog)),
+                json!([{
+                    "shareId": "share-a", "offerId": "offer-a", "dailyUsd": daily,
+                    "monthlyCents": cents, "more": more, "whole": false, "trial": true,
+                }]),
+                "min {min}, left {left}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_cards_skip_closed_sales_and_every_non_amount_refusal() {
+        let blocked = [
+            "sold_out",
+            "buyers_full",
+            "not_for_you",
+            "maintenance",
+            "quota_blocked",
+            "unknown",
+        ]
+        .map(|reason| daily_item(20, 125, Some(reason)));
+        for catalog in [
+            share_catalog(true, blocked.into()),
+            share_catalog(false, vec![daily_item(20, 125, None)]),
+        ] {
+            assert!(cards(&catalog).is_empty());
+        }
+    }
+
+    #[test]
+    fn share_cards_match_catalog_units_and_skip_offers_without_a_share() {
+        let whole = json!({
+            "id": "offer-b", "whole": true, "trial": false,
+            "totalDailyUsd": 10, "rateMilli": 150, "monthlyUnits": "388800000",
+            "blockedReason": null,
+        });
+        let regular = daily_item(30, 90, None);
+        let mut other = daily_item(30, 40, Some("remainder"));
+        other["id"] = json!("offer-c");
+        let mut unknown = regular.clone();
+        unknown["id"] = json!("offer-gone");
+        let catalog = share_catalog(true, vec![regular.clone(), whole.clone(), other, unknown]);
+        let items = cards(&catalog);
+        assert_eq!(items.len(), 3);
+        for (card, catalog) in items.iter().zip([regular, whole]) {
+            assert_eq!(card["monthlyCents"], monthly_price_cents(&catalog).unwrap());
+        }
+        assert_eq!(
+            items[1],
+            json!({
+                "shareId": "share-b", "offerId": "offer-b", "dailyUsd": 10,
+                "monthlyCents": 4500, "more": false, "whole": true, "trial": false,
+            })
+        );
     }
 
     #[test]

@@ -133,6 +133,32 @@ fn nearest(o: &Offer, policy: &Policy, left: i64, wanted: i64) -> Option<i64> {
         .min_by_key(|daily| ((daily - wanted).abs(), *daily))
 }
 
+/// Which Share each offer on sale belongs to. The shop's own answer names a
+/// Share without its ID, so only the home page's cards are matched with this.
+pub(crate) fn offer_shares(c: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(active(c, &policy(c)?)?
+        .into_iter()
+        .map(|o| (o.id, o.share))
+        .collect())
+}
+
+/// A different amount can resolve only a refusal about the requested quota.
+pub(crate) fn catalog_choices(item: &Value) -> Option<Vec<i64>> {
+    if !matches!(
+        item["blockedReason"].as_str(),
+        None | Some("below_minimum" | "not_enough" | "remainder")
+    ) {
+        return None;
+    }
+    if item["whole"] == true {
+        return Some(vec![item["totalDailyUsd"].as_i64()?]);
+    }
+    Some(orders::choices(
+        item["minDailyUsd"].as_i64()?,
+        item["availableDailyUsd"].as_i64()?,
+    ))
+}
+
 fn blocked_reason(
     ready: Result<()>,
     o: &Offer,
