@@ -1059,6 +1059,8 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
         WHERE (excluded.share_id IS NULL OR llm_request_metrics.share_id IS NULL OR llm_request_metrics.share_id=excluded.share_id)
           AND (excluded.gateway_id IS NULL OR llm_request_metrics.gateway_id IS NULL OR llm_request_metrics.gateway_id=excluded.gateway_id)")
     });
+    // The outbox can still contain observations serialized before the fix.
+    let (latency, ended_at) = metric.timing();
     let rank = metric.evidence_rank();
     let quality = match metric.usage_state.as_deref() {
         Some("observed") if !metric.evidence.usage_estimated && metric.total_tokens.is_some() => 3,
@@ -1083,7 +1085,7 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
             metric.status,
             metric.error_kind,
             metric.http_status.map(i64::from),
-            metric.latency_ms.map(|v| v.min(i64::MAX as u64) as i64),
+            latency.map(|v| v.min(i64::MAX as u64) as i64),
             metric.ttft_ms.map(|v| v.min(i64::MAX as u64) as i64),
             i64::from(metric.stream_started as u8),
             i64::from(metric.stream_completed as u8),
@@ -1100,7 +1102,7 @@ fn insert_llm_request_metric(conn: &Connection, metric: &LlmRequestMetric) -> Re
             metric.evidence.outcome,
             metric.evidence.failure_reason(),
             metric.evidence.proxy_cause,
-            metric.evidence.ended_at,
+            ended_at,
             rank,
             metric.evidence.usage_estimated,
             metric.evidence.cache_usage_observed,
@@ -2705,6 +2707,89 @@ mod tests {
                 .expect("read merged classification");
             assert_eq!(stored, "concurrency_limited");
         }
+    }
+
+    #[test]
+    fn restart_does_not_change_latency_samples_or_move_completions() {
+        let conn = test_connection();
+        init_metrics_db(&conn).unwrap();
+        let snapshot = || load_llm_snapshot(&conn, 80_000, 80_000).unwrap();
+        let mut m = llm_metric("long", "");
+        m.http_status = Some(200);
+        m.status = "success".into();
+        m.usage_state = Some("observed".into());
+        m.latency_ms = Some(7_200_000);
+        m.gateway_id = Some("gw".into());
+        m.actual_model = Some("model".into());
+        insert_llm_request_metric(&conn, &m).unwrap();
+        assert_eq!(snapshot().p95_latency_ms, Some(7_200_000));
+
+        m.status = "error".into();
+        m.http_status = Some(0);
+        m.error_kind = Some("interrupted".into());
+        m.usage_state = Some("interrupted".into());
+        m.latency_ms = Some(77_484_756);
+        for id in ["old", "queued", "new", "explicit"] {
+            m.request_id = Some(id.into());
+            if id == "new" {
+                m.latency_ms = Some(0);
+            }
+            if id == "explicit" {
+                m.http_status = Some(502);
+                m.latency_ms = Some(77_484_756);
+                m.evidence.failure_kind = Some("server_restarted".into());
+                m.evidence.ended_at = Some(79_000);
+            }
+            insert_llm_request_metric(&conn, &m).unwrap();
+        }
+        // A pre-fix row without failure details. Keep the original service_time expression.
+        conn.execute(
+            "UPDATE llm_request_metrics SET latency_ms=77484756, service_ended_at=NULL
+                      WHERE request_id='old'",
+            [],
+        )
+        .unwrap();
+        let s = snapshot();
+        assert_eq!(s.p95_latency_ms, Some(7_200_000));
+        assert_eq!(
+            (s.service.succeeded, s.service.unknown, s.service.failed),
+            (1, 3, 1)
+        );
+        assert_eq!(s.service.last_failure_at, Some(79_000));
+        assert_eq!(s.tps_sample_count, 0);
+        for by in ["model", "share", "gateway"] {
+            let top = load_llm_top(&conn, 0, 80_000, by, 10).unwrap();
+            assert_eq!(top[0].requests, 5);
+            assert_eq!(top[0].p95_latency_ms, Some(7_200_000));
+        }
+        let late = load_llm_snapshot(&conn, 1, 78_385).unwrap();
+        assert_eq!(late.service.unknown, 2);
+        assert_eq!(late.p95_latency_ms, None);
+        assert!(
+            load_llm_top(&conn, 78_384, 78_385, "latency", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let stored = |id| {
+            conn.query_row(
+                "SELECT latency_ms FROM llm_request_metrics WHERE request_id=?1",
+                [id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+            .unwrap_or(0)
+        };
+        assert_eq!(stored("old"), 77_484_756);
+        assert_eq!(stored("queued"), 0);
+        assert_eq!(stored("explicit"), 0);
+        // Legacy gateways used the status string as the failure code.
+        conn.execute(
+            "UPDATE llm_request_metrics SET stream_status='server_restarted',latency_ms=77484756
+                      WHERE request_id='explicit'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(snapshot().p95_latency_ms, Some(7_200_000));
     }
 
     #[test]

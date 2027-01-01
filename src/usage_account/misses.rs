@@ -115,6 +115,9 @@ pub(super) fn missed(p: &Request, c: &Request) -> Option<(u64, u64)> {
     }
     let gap = match (p.started_at_ms, c.started_at_ms) {
         (Some(start), Some(next)) => {
+            if p.latency_ms == 0 {
+                return None;
+            }
             let end = start.checked_add(i64::try_from(p.latency_ms).ok()?)?;
             if end >= next {
                 return None;
@@ -173,6 +176,8 @@ mod tests {
         assert_eq!(missed(&p, &c), None);
         c.started_at_ms = Some(104_000);
         assert_eq!(missed(&p, &c), Some((40000, 1)));
+        p.latency_ms = 0;
+        assert_eq!(missed(&p, &c), None);
     }
 
     #[test]

@@ -145,7 +145,7 @@ function compactTickerTokens(value: number) {
 
 function formatTickerLatency(value?: number) {
   const ms = Number(value || 0);
-  if (!Number.isFinite(ms) || ms < 0) return "-";
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   const seconds = ms / 1000;
   const text = seconds >= 10 ? seconds.toFixed(1) : seconds.toFixed(2);

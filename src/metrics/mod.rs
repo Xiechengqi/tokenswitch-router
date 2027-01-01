@@ -1108,6 +1108,7 @@ pub(crate) fn gateway_metric(
         reasoning_tokens: None,
         estimated_cost_usd: None,
     }
+    .with_measured_latency()
 }
 pub(crate) fn share_metric(
     log: &ShareRequestLogEntry,
@@ -1166,7 +1167,7 @@ pub(crate) fn share_metric(
     // Older clients can report a measured total without any breakdown.
     let total_only = parts == 0 && log.quota_tokens.unwrap_or_default() > 0;
     let breakdown = observed && !total_only;
-    Some(LlmRequestMetric {
+    let metric = LlmRequestMetric {
         evidence: models::ServiceEvidence {
             usage_estimated: estimated,
             cache_usage_observed: breakdown && log.cache_usage_observed,
@@ -1219,7 +1220,8 @@ pub(crate) fn share_metric(
             .then_some(log.cache_creation_tokens as u64),
         reasoning_tokens: None,
         estimated_cost_usd: None,
-    })
+    };
+    Some(metric.with_measured_latency())
 }
 
 #[derive(Debug)]

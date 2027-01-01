@@ -16754,7 +16754,7 @@ impl AppStore {
                     log.status,
                     log.status_code.map(i64::from),
                     log.error_message,
-                    log.latency_ms.map(|value| value as i64),
+                    log.measured_latency_ms().map(|value| value as i64),
                     i64::from(log.input_tokens),
                     i64::from(log.output_tokens),
                     i64::from(log.cache_read_tokens),
@@ -20898,7 +20898,7 @@ pub(crate) fn upsert_share_request_log_tx(
             log.stream_status,
             log.usage_revision as i64,
             i64::from(log.status_code),
-            log.latency_ms as i64,
+            log.measured_latency_ms() as i64,
             log.first_token_ms.map(|v| v as i64),
             i64::from(log.input_tokens),
             i64::from(log.output_tokens),
@@ -29196,6 +29196,13 @@ fn list_recent_share_request_logs(
 }
 
 fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<ShareRequestLogEntry> {
+    let mut log = raw_share_request_log_row(row)?;
+    log.latency_ms = log.measured_latency_ms();
+    Ok(log)
+}
+
+// Projection also needs the original service-time fallback for legacy rows.
+fn raw_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<ShareRequestLogEntry> {
     Ok(ShareRequestLogEntry {
         reported_model: None,
         started_at_ms: row.get(46)?,
@@ -43396,6 +43403,56 @@ pub(crate) mod tests {
         assert_eq!(ids(" Me@Example.com ", 10), ["mine-new", "mine-old"]);
         assert_eq!(ids("me@example.com", 1), ["mine-new"]);
         assert!(ids("nobody@example.com", 10).is_empty());
+    }
+
+    #[test]
+    fn share_and_gateway_latency_ignore_restarts_but_keep_real_interruptions() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut log = test_share_request_log_entry("req_restart", "share-restart", 100);
+        log.status_code = 0;
+        log.usage_state = "interrupted".into();
+        log.latency_ms = 77_484_756;
+        log.first_token_ms = Some(42);
+        let metric = |l: &ShareRequestLogEntry| crate::metrics::share_metric(l, None).unwrap();
+        assert_eq!(metric(&log).latency_ms.unwrap_or_default(), 0);
+        upsert_share_request_log_tx(&conn, "inst", log.clone()).unwrap();
+        let stored = || {
+            conn.query_row("SELECT latency_ms FROM share_request_logs", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(stored(), 0);
+        conn.execute("UPDATE share_request_logs SET latency_ms=77484756", [])
+            .unwrap();
+        let rows = list_global_recent_share_request_logs(&conn, 10).unwrap();
+        assert_eq!(rows[0].latency_ms, 0);
+        assert_eq!(rows[0].first_token_ms, Some(42));
+        assert_eq!(stored(), 77_484_756);
+        log.status_code = 499;
+        log.latency_ms = 321;
+        assert_eq!(metric(&log).latency_ms, Some(321));
+        log.service_terminal = Some(crate::models::ShareServiceTerminal {
+            outcome: "interrupted".into(),
+            failure_kind: Some("server_restarted".into()),
+            completed_at_ms: 80_000_000,
+        });
+        log.usage_revision += 1;
+        upsert_share_request_log_tx(&conn, "inst", log.clone()).unwrap();
+        assert_eq!(stored(), 0);
+        assert_eq!(metric(&log).evidence.ended_at, Some(80_000));
+        assert_eq!(metric(&log).latency_ms.unwrap_or_default(), 0);
+
+        let mut gateway = test_gateway_request_observation("req_gateway", "interrupted", 1);
+        let project =
+            |g: &GatewayRequestObservation| crate::metrics::gateway_metric("gw", g, "").latency_ms;
+        assert_eq!(project(&gateway), Some(100));
+        gateway.status_code = Some(0);
+        assert_eq!(project(&gateway).unwrap_or_default(), 0);
+        gateway.status_code = Some(200);
+        gateway.status = "server_restarted".into();
+        assert_eq!(project(&gateway).unwrap_or_default(), 0);
     }
 
     #[test]
