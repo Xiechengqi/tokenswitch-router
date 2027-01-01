@@ -14,6 +14,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ShareCard } from "@/components/dashboard/share-card";
+import { MarketShareCard } from "@/components/dashboard/share-market/market-share-card";
 import { SubscriptionBudgetsPanel } from "@/components/settings/subscription-budgets-panel";
 const M = 1e6, now = Math.floor(Date.now() / 1000);
 const use = (planLabel, cycle, used, extra = {}) => ({ apps: ["codex"], providerType: "codex_oauth", planLabel, asOf: now,
@@ -34,10 +35,20 @@ const cards = [
   share("two", [use("ChatGPT Plus", 100, [100, 280]), { ...use("Claude Max 20x", 2000, [0, 0]), providerType: "claude_oauth" }]),
   share("visitor", undefined),
 ];
+const listing = { shareId: "seller", shareName: "My Share", subdomain: "seller-sub", shareOnline: true, isOwner: true,
+  status: "active", shareStatus: "active", supportedApps: [], appCapabilities: [], seats: [],
+  performance: { ttftSampleCount: 0, tpsSampleCount: 0 }, subscriptionUsage: cards[0].subscriptionUsage };
+const onOpen = () => { window.opened = true; };
 const page = location.pathname === "/settings"
   ? <div style={{ padding: 16, maxWidth: 1100, margin: "0 auto" }}><SubscriptionBudgetsPanel /></div>
+  : location.pathname === "/market"
+  ? <div className="grid gap-3 p-4 md:grid-cols-3">
+      <MarketShareCard workspace="listing" listing={listing} onOpen={onOpen} />
+      <MarketShareCard workspace="listing" listing={{ ...listing, shareId: "visitor", subscriptionUsage: undefined }} onOpen={onOpen} />
+      <MarketShareCard workspace="catalog" listing={listing} onOpen={onOpen} />
+    </div>
   : <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4" style={{ padding: 16 }}>
-      {cards.map(card => <ShareCard key={card.shareId} standalone share={card} onOpen={() => { window.opened = true; }} onEdit={() => {}} onConnect={() => {}} />)}</div>;
+      {cards.map(card => <ShareCard key={card.shareId} standalone share={card} onOpen={onOpen} onEdit={() => {}} onConnect={() => {}} />)}</div>;
 createRoot(document.getElementById("root")).render(<React.StrictMode><LocaleProvider>{page}</LocaleProvider></React.StrictMode>);
 `;
 const bundle = await build({
@@ -93,7 +104,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
 try {
   for (const [locale, width] of [["en-US", 1280], ["zh-CN", 1280], ["zh-CN", 375], ["en-US", 375]]) {
-    const context = await browser.newContext({ locale, viewport: { width, height: 900 } });
+    const context = await browser.newContext({ locale, viewport: { width, height: 900 }, hasTouch: width === 375 });
     context.setDefaultTimeout(5000);
     const page = await context.newPage();
     const errors = []; page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
@@ -161,6 +172,28 @@ try {
     await close();
     assert.equal(await page.evaluate(() => window.opened), undefined, "the dialog must not open the Share drawer");
     if (shots) assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no sideways scroll");
+
+    await page.goto(base + "/market");
+    const title = zh ? "订阅用量" : "Subscription use";
+    const subscriptionButton = (id) => page.locator("#share-market-" + id).getByRole("button", { name: title });
+    const trigger = subscriptionButton("listing-seller");
+    await trigger.waitFor();
+    assert.match(await trigger.innerText(), zh ? /近 7 天 32%/ : /Last 7 days 32%/);
+    assert.equal(await page.locator("[data-subscription-usage]").count(), 0);
+    assert.equal(await page.getByRole("meter").count(), 0);
+    assert.equal(await subscriptionButton("listing-visitor").count(), 0);
+    assert.equal(await subscriptionButton("catalog-seller").count(), 0);
+    if (width === 375) await trigger.tap(); else await trigger.click();
+    await dialog.getByRole("heading", { name: title + " · seller-sub" }).waitFor();
+    assert.equal(await meters.count(), 2);
+    await dialog.getByText(zh ? /经此 Share 的请求/ : /What requests through this Share/).click();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    await trigger.press("Enter");
+    await dialog.waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => window.opened), undefined, "subscription details must not open the listing");
 
     api.canEdit = true; api.conflict = false; api.edits.length = 0;
     delete api.tiers[1].budget;

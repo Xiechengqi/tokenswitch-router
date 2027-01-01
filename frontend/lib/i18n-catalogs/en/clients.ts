@@ -1156,7 +1156,6 @@ export default {
  "dashboard.subscription.atLeast": "at least {amount}",
  "dashboard.subscription.basis": "What requests through this Share cost at list prices, counting every user. Use outside this Router is not included.",
  "dashboard.subscription.budget": "The Router owner values {plan} at {amount} per {days} days. Both bars use that rate and the current plan.",
- "dashboard.subscription.more": "About subscription use",
  "dashboard.subscription.noBudget": "The Router owner has not set a value for {plan} yet, so there is no total to compare with.",
  "dashboard.subscription.noPlan": "The Client has not reported a plan, so there is no total to compare with.",
  "dashboard.subscription.of": "{used} of {total}, {percent}",

@@ -2805,7 +2805,6 @@ export type MessageKey =
   | "dashboard.subscription.atLeast"
   | "dashboard.subscription.basis"
   | "dashboard.subscription.budget"
-  | "dashboard.subscription.more"
   | "dashboard.subscription.noBudget"
   | "dashboard.subscription.noPlan"
   | "dashboard.subscription.of"

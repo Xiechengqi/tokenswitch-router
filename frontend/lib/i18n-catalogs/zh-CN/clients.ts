@@ -1156,7 +1156,6 @@ export default {
  "dashboard.subscription.atLeast": "至少 {amount}",
  "dashboard.subscription.basis": "经此 Share 的请求按官方定价折算的美元金额，包含所有用户。在本 Router 之外的使用不计入。",
  "dashboard.subscription.budget": "Router 所有者设定 {plan} 每 {days} 天值 {amount}。两个进度条都按这个比例和当前等级计算。",
- "dashboard.subscription.more": "订阅用量说明",
  "dashboard.subscription.noBudget": "Router 所有者还没有设置 {plan} 的额度，暂时没有可对比的总量。",
  "dashboard.subscription.noPlan": "Client 没有上报订阅等级，暂时没有可对比的总量。",
  "dashboard.subscription.of": "{used}，共 {total}，{percent}",

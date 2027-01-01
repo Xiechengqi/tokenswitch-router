@@ -417,7 +417,6 @@ export const ShareCard = React.memo(function ShareCard({
                     value={`${compactTokens(tokensUsed)} / ${isUnlimited(tokenLimit) ? t("common.unlimited") : compactTokens(tokenLimit)}`}
                   />
                   <SubscriptionUsageMeters
-                    detailed
                     usage={share.subscriptionUsage}
                     className="border-t border-slate-200 pt-4"
                   />

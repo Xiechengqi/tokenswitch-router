@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  budgetInput, budgetOver, compactUsd, exactUsd, median, meterShape, parseBudgetUsd, percentText, visibleUsage,
+  budgetInput, budgetOver, compactUsd, exactUsd, median, meterShape, parseBudgetUsd, percentText, subscriptionUsageSummary, visibleUsage,
   type SubscriptionUsage,
 } from "./subscription-usage";
 
@@ -44,10 +44,37 @@ test("budget input is dollars and cents, or empty", () => {
   assert.equal(median([1, 3]), 2);
 });
 
+function usage(usedMicros: number, budgetMicros?: number, partial = false): SubscriptionUsage {
+  return {
+    apps: ["codex"], providerType: "codex_oauth", asOf: 0, windows: [{ days: 7, usedMicros, budgetMicros, partial }],
+  };
+}
+
 test("an idle account without a total takes no space", () => {
-  const usage = (usedMicros: number, budgetMicros?: number): SubscriptionUsage => ({
-    apps: ["codex"], providerType: "codex_oauth", asOf: 0, windows: [{ days: 7, usedMicros, budgetMicros }],
-  });
   assert.equal(visibleUsage(undefined).length, 0);
   assert.equal(visibleUsage([usage(0), usage(5), usage(0, 10)]).length, 2);
+  assert.equal(subscriptionUsageSummary(undefined), undefined);
+  assert.equal(subscriptionUsageSummary([]), undefined);
+  assert.equal(subscriptionUsageSummary([usage(0)]), undefined);
+});
+
+test("the summary uses the seven-day window or labels the first window with its actual length", () => {
+  const account = usage(32, 100);
+  account.windows.unshift({ days: 30, usedMicros: 88.5 * USD });
+  assert.deepEqual(subscriptionUsageSummary([account]), { days: 7, value: "32%", over: false });
+  account.windows.pop();
+  assert.deepEqual(subscriptionUsageSummary([account], "en"), { days: 30, value: "$88.50", over: false });
+});
+
+test("the summary marks minimum amounts and percentages and keeps overruns", () => {
+  assert.deepEqual(subscriptionUsageSummary([usage(88.5 * USD, undefined, true)], "zh-CN"),
+    { days: 7, value: "≥$88.50", over: false });
+  assert.deepEqual(subscriptionUsageSummary([usage(231, 100, true)]), { days: 7, value: "≥231%", over: true });
+  assert.deepEqual(subscriptionUsageSummary([usage(100, 100)]), { days: 7, value: "100%", over: false });
+});
+
+test("the summary prefers the highest percentage, then the largest amount if no totals exist", () => {
+  assert.equal(subscriptionUsageSummary([usage(80, 200), usage(7, 10)])?.value, "70%");
+  assert.equal(subscriptionUsageSummary([usage(0, 100), usage(88.5 * USD)])?.value, "0%");
+  assert.equal(subscriptionUsageSummary([usage(USD), usage(88.5 * USD)], "en")?.value, "$88.50");
 });

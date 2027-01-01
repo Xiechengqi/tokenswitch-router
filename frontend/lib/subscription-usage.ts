@@ -83,6 +83,18 @@ export function visibleUsage(usage?: SubscriptionUsage[]) {
     item.windows.some((window) => window.budgetMicros != null || window.usedMicros > 0 || window.partial));
 }
 
+/** Prefer the highest share of a known total. Without totals, compare amounts. */
+export function subscriptionUsageSummary(usage?: SubscriptionUsage[], locale?: string) {
+  const windows = visibleUsage(usage).map(({ windows }) => windows.find(w => w.days === 7) ?? windows[0]);
+  if (!windows.length) return;
+  const budgeted = windows.filter(w => w.budgetMicros);
+  const score = (w: SubscriptionWindow) => w.budgetMicros ? w.usedMicros / w.budgetMicros : w.usedMicros;
+  const { days, usedMicros, budgetMicros, partial } = (budgeted.length ? budgeted : windows)
+    .reduce((a, b) => score(a) >= score(b) ? a : b);
+  const value = budgetMicros ? percentText(usedMicros, budgetMicros) : compactUsd(usedMicros, locale);
+  return { days, value: (partial ? "≥" : "") + value, over: !!budgetMicros && usedMicros > budgetMicros };
+}
+
 /** Whole micros, `undefined` for an empty field, `null` when it is no amount. */
 export function parseBudgetUsd(text: string): number | null | undefined {
   const value = text.trim().replace(/^\$/, "").replaceAll(",", "");

@@ -6,6 +6,7 @@ import { ShareAvailabilityMetric } from "@/components/dashboard/share-availabili
 import * as React from "react";
 import { ShareTerminationRowAction } from "@/components/market/share-termination-dialog";
 import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { ShareMetricDialog } from "@/components/dashboard/share-metric-dialog";
 import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
 import { MarketProviderLogos } from "@/components/dashboard/share-market/market-share-identity";
 import { ShareCardLinkButton } from "../share-card-link-button";
@@ -16,6 +17,7 @@ import { VerifiedClientsLine } from "./verified-clients";
 import type { ShareMarketListing, ShareMarketSeat } from "@/lib/types";
 import { formatTokenMillions } from "@/lib/token-units";
 import { formatUsdLimit } from "@/lib/share-value-quota";
+import { subscriptionUsageSummary } from "@/lib/subscription-usage";
 import { modelHealthState } from "@/lib/share-health";
 import { cn } from "@/lib/utils";
 import {
@@ -295,6 +297,7 @@ export function MarketShareCard({
     passthrough: t("shareMarket.modelPassthrough"),
   });
   const subdomain = listing.subdomain?.trim() || listing.shareName;
+  const usage = workspace === "listing" ? subscriptionUsageSummary(listing.subscriptionUsage, locale) : undefined;
   const counts = listingOccupancyCounts(listing);
   const price = listingPriceSummary(listing, locale, t("shareMarket.free"), t("market.day"), t("market.month"));
   const priceLabel = price.isFrom
@@ -389,7 +392,22 @@ export function MarketShareCard({
             />
           </dl>
         </div>
-        {workspace === "listing" ? <SubscriptionUsageMeters usage={listing.subscriptionUsage} className="mt-2" /> : null}
+        {usage ? (
+          <div className="mt-2">
+            <ShareMetricDialog
+              label={t("dashboard.subscription.title")}
+              value={
+                <span className={cn("whitespace-nowrap", usage.over && "text-amber-700")}>
+                  {t("dashboard.subscription.window", { days: usage.days })} {usage.value}
+                </span>
+              }
+              openLabel={t("dashboard.usageOpen")}
+              heading={`${t("dashboard.subscription.title")} · ${subdomain}`}
+            >
+              <SubscriptionUsageMeters usage={listing.subscriptionUsage} />
+            </ShareMetricDialog>
+          </div>
+        ) : null}
         <VerifiedClientsLine apps={listing.appCapabilities} className="mt-2" />
       </div>
       <div className="grid min-w-0 content-start">

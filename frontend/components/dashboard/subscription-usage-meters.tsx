@@ -1,6 +1,5 @@
 "use client";
 
-import { InfoHint } from "@/components/common/info-hint";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
   compactUsd, exactUsd, meterShape, percentText, subscriptionProviderName, visibleUsage,
@@ -59,24 +58,23 @@ function Meter({ window }: { window: SubscriptionWindow }) {
 }
 
 /** What the subscriptions behind a Share ran in the last 7 and 30 days. */
-export function SubscriptionUsageMeters({ usage, className, detailed = false }: {
+export function SubscriptionUsageMeters({ usage, className }: {
   usage?: SubscriptionUsage[];
   className?: string;
-  /** In a dialog: name every plan and write the notes out instead of behind an ⓘ. */
-  detailed?: boolean;
 }) {
   const { locale, t } = useLocaleText();
   const accounts = visibleUsage(usage);
   if (!accounts.length) return null;
   return (
-    <div className={cn("grid min-w-0", detailed ? "gap-4 text-sm" : "gap-2.5 pb-1 text-[11px]", className)} data-subscription-usage>
+    <div className={cn("grid min-w-0 gap-4 text-sm", className)} data-subscription-usage>
       {accounts.map((account, index) => {
         const plan = account.planLabel ?? subscriptionProviderName(account.providerType);
+        const title = `${t("dashboard.subscription.title")} · ${plan}`;
         const unpriced = account.unpricedModels ?? [];
         const partial = account.windows.some((window) => window.partial);
         const since = account.windows.find((window) => window.since)?.since;
         const notes = (
-          <span className={cn("grid gap-1.5 text-left", detailed && "text-xs leading-relaxed text-muted-foreground")}>
+          <span className="grid gap-1.5 text-left text-xs leading-relaxed text-muted-foreground">
             <span>{t("dashboard.subscription.basis")}</span>
             <span>
               {account.cycleMicros != null && account.cycleDays != null
@@ -92,16 +90,10 @@ export function SubscriptionUsageMeters({ usage, className, detailed = false }: 
           </span>
         );
         return (
-          <section key={index} className="grid min-w-0 gap-1.5" aria-label={`${t("dashboard.subscription.title")} · ${plan}`}>
-            <div className="flex min-w-0 items-center gap-0.5">
-              {/* The card's account panel names the plan already; two accounts need telling apart. */}
-              <span className="min-w-0 truncate font-medium text-slate-700" title={plan}>
-                {detailed ? `${t("dashboard.subscription.title")} · ${plan}` : accounts.length > 1 ? plan : t("dashboard.subscription.title")}
-              </span>
-              {detailed ? null : <InfoHint label={t("dashboard.subscription.more")}>{notes}</InfoHint>}
-            </div>
+          <section key={index} className="grid min-w-0 gap-1.5" aria-label={title}>
+            <span className="min-w-0 truncate font-medium text-slate-700" title={plan}>{title}</span>
             {account.windows.map((window) => <Meter key={window.days} window={window} />)}
-            {detailed ? notes : null}
+            {notes}
           </section>
         );
       })}
