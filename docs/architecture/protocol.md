@@ -1589,6 +1589,7 @@ Share 卡片与「连接」中的 `gatewayCooldowns[]` 只显示当前登录用�
 - 收到 2xx 后，`rejected` 表示回答里报错、请求被拒绝，只算请求失败。`too_long` 表示回答达到时长上限而中断，算请求和 Share 失败。两者都不增加或清除「没答完」记录。
 - `client_left` 表示工具先断开，包括等待响应头时。断开本身不算请求失败或卖家故障，不计入成功率分母。前面已失败的尝试仍保留原结果。答完或无法判定是否答完时省略 `answerEnd`。`incomplete`、`interrupted`、`cancelled` 等流结束信号不生成该字段。缺少该字段时，页面沿用阶段和状态码判断。
 - 落点包括 `targetShareId`、`position`、`continuedSearch`。路径 `attempts` 最多 20 项。排队等空位时不显示当前 Share。实际发出后，`phase` 仍为 `routing`，路径保留前面的尝试，末项为正在等待的 Share，`outcome` 为 `waiting`。收到最终响应后用完整路径替换。
+- `attempts[].answerModel` 仅在转发时该 Share 为当前接口设置的固定模型与请求模型去掉首尾空白后不同时记录，旧记录缺少此字段时不按当前设置推断。
 - 等响应头时工具断开，`phase` 变为 `interrupted`，`answerEnd` 为 `client_left`。末项改为 `outcome: "response"`，省略 `statusCode`，`durationMs` 从发给该 Share 算到断开。等待和断开是同一次转发，不增加该 Share 的失败数。非流式、Gemini 和很快停止的请求也这样显示。
 - `attempts[].reason` 可选。Router 等待响应头超时为 `no_response`，保留 `statusCode: 504`，计入该 Share 的失败数。请求页按这一步的 `durationMs` 显示等待秒数。非流式请求和缩短等待的尝试也标明原因，Client 或上游返回的 504 不标记。
 - `quota` 表示额度用完（403），`tools` 表示不提供请求里的内置工具，`rejected` 表示上游拒绝了请求本身，`own_limit` 表示用户同时发出的请求已达上限。这四种尝试和状态码为 400、413、422 的尝试均不计入 Share 失败数。原因不明时省略 `reason`，旧记录仍可按状态码判断。

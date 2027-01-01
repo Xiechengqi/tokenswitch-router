@@ -12,11 +12,9 @@ import {
   DEFAULT_MODEL_ROUTING_LAYER, buildUnifiedModelCurl, isWildcardModel, modelRoutingErrorMessageKey, type ModelRoutingLayer,
 } from "@/lib/model-routing";
 import { ModelRoutingTestSession } from "@/lib/model-routing-test-session";
-import { attemptReason } from "@/lib/model-routing-view";
 import type { AgentKey, ModelRoutingApp, ModelRoutingResolveResponse, UserModelRoutingResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { ResolveResult } from "./model-hub-destination";
-import { RoutingShareSummary } from "./model-hub-share-summary";
+import { ResolveResult, TestAttempts } from "./model-hub-destination";
 import { ModelHubLayerLogo, modelHubLayerName } from "./model-hub-tool-list";
 
 type Translate = ReturnType<typeof useLocaleText>["t"];
@@ -127,14 +125,7 @@ export function ModelHubTestDrawer({ open, onOpenChange, actorKey, app, protocol
               {t("gateway.test.usedRules", { layer: modelHubLayerName(result.matchedLayer === "agent" && result.agentKey ? result.agentKey : DEFAULT_MODEL_ROUTING_LAYER, t) })}
             </p> : null}
             {result.bodyState && result.bodyState !== "complete" ? <p className="text-xs text-amber-700">{t(`modelHub.test.body.${result.bodyState}`)}</p> : null}
-            {result.attempts?.length ? <ol className="grid gap-1.5" aria-label={t("gateway.why.tried")}>{result.attempts.map((attempt, index, attempts) => {
-              const share = shareById(attempt.targetShareId);
-              return <li key={index} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 [overflow-wrap:anywhere]">
-                <RoutingShareSummary share={share} shareId={attempt.targetShareId} app={result.appType} locale={locale} t={t} />
-                {attempt.statusCode ? <span className="text-xs text-slate-500">HTTP {attempt.statusCode}</span> : null}
-                <span className="col-span-full min-w-0 text-xs text-slate-500">{attemptReason(attempt, index === attempts.length - 1, share, t)}</span>
-              </li>;
-            })}</ol> : null}
+            {result.attempts?.length ? <TestAttempts attempts={result.attempts} app={result.appType} shareById={shareById} locale={locale} t={t} /> : null}
             {result.response ? <details className="min-w-0"><summary className={summaryClass}>{t("modelHub.test.response")}</summary>
               <pre className={preClass}>{result.response.bodyText}</pre></details> : null}
           </div> : null}

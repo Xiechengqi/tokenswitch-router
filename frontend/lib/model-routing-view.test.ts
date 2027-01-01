@@ -4,7 +4,7 @@ import { interpolate, type MessageKey, type MessageValues } from "./i18n";
 import { messages } from "./i18n-all";
 import { hrefWithConsumedModelRouteDeepLink, moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
-  attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
+  attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, mixedAnswerModels, protocolOutlet, quotaMeters, requestHadFailure, requestTool, routeTargetViews,
   gatewayDeepLink, gatewayToolList, moveGatewayTool, requestRuleAction, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
@@ -245,6 +245,24 @@ test("a fixed-model Share is named only when it differs from the asked model", (
   assert.equal(fixedAnswerModel(fixed, "codex", "gpt"), "up");
   assert.equal(fixedAnswerModel(fixed, "codex", "up "), null);
   assert.equal(fixedAnswerModel(share("b"), "codex", "gpt"), null);
+});
+
+test("draft model counts ignore unavailable Shares, include offline ones and break ties in queue order", () => {
+  const saved = profile([
+    share("a", left(50, " X ")), share("b"), share("c", { ...left(50, "Y"), isOnline: false }),
+    share("d", left(50, "X")), share("e", left(50, "Z")), share("f", left(50, "Y")),
+    share("other", { ...left(50, "private"), apps: ["claude"] }),
+  ]);
+  const mix = (model: string, [primary, ...backups]: string[]) => mixedAnswerModels(
+    routeTargetViews(saved, rule("r", model, primary, backups)), "codex", model,
+  );
+  const ids = ["a", "b", "c", "d", "e", "f", "gone", "other"];
+  assert.deepEqual(mix("*", ids), { models: [["X", 2], ["Y", 2], [null, 1]], total: 4 });
+  assert.deepEqual(mix(" X ", ids), { models: [[null, 3], ["Y", 2], ["Z", 1]], total: 3 });
+  assert.deepEqual(mix("*", ["c", "a", "b"]), { models: [["Y", 1], ["X", 1], [null, 1]], total: 3 });
+  assert.equal(mix("*", ["a", "d", "gone", "other"]), null);
+  assert.equal(mix("X", ["a", "b"]), null);
+  assert.equal(mix("*", ["gone"]), null);
 });
 
 test("copying rules drops Shares the viewer lost and rules left without any", () => {

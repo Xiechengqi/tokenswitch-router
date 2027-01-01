@@ -8,7 +8,7 @@ import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { DEFAULT_MODEL_ROUTING_LAYER, MAX_MODEL_ROUTE_TARGETS, modelRouteStrategy, type DraftModelRoute, type ModelRoutingLayer } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { isAnswerDeferred, shareDisplayName, type ProtocolOutlet, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
+import { isAnswerDeferred, mixedAnswerModels, shareDisplayName, type ProtocolOutlet, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
 import type { ModelRouteStrategy } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import type { ModelRoutingController } from "./model-hub-controller";
@@ -66,6 +66,7 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
   const noteId = React.useId();
   const section = React.useRef<HTMLElement>(null);
   const model = route.requestedModel.trim();
+  const mix = open && mixedAnswerModels(targets, route.appType, model);
   const name = fallback ? t("gateway.rule.others") : model || t("gateway.rule.newExact");
   const strategy = modelRouteStrategy(route);
   const balanced = strategy === "balanced";
@@ -132,6 +133,13 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
           </div> : null}
           <p id={noteId} role="status" className="text-xs text-amber-700 empty:hidden">{modelProblem}</p>
         </div>}
+        {mix ? <p className="min-w-0 text-xs leading-5 text-slate-500 [overflow-wrap:anywhere]">
+          {t("gateway.queue.mixedModels", {
+            models: mix.models.map(([name, count]) => t(count === 1 ? "gateway.queue.modelSingle" : "gateway.queue.modelCount",
+              { model: name ?? t("gateway.queue.requestedModel"), count })).join(locale === "zh-CN" ? "、" : ", "),
+            total: mix.total > mix.models.length ? t("gateway.queue.modelTotal", { count: mix.total }) : "",
+          })}
+        </p> : null}
         {targets.length ? <ModelHubShareQueue routeKey={route.clientId} label={t("gateway.queue.label", { rule: name })} targets={targets} app={route.appType}
           model={model} strategy={strategy} readOnly={readOnly} disabled={disabled} keepLast={fallback} traffic={traffic} answering={answering}
           onAction={onAction} onEmptied={() => section.current?.querySelector<HTMLElement>("[data-model-route-add]")?.focus()} locale={locale} t={t} />

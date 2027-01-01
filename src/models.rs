@@ -673,6 +673,8 @@ pub enum ModelRouteBodyState {
 #[serde(rename_all = "camelCase")]
 pub struct ModelRouteAttempt {
     pub target_share_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_model: Option<String>,
     pub position: usize,
     pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]

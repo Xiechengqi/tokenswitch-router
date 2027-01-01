@@ -71,8 +71,8 @@ use crate::recent_traffic::RecentTraffic;
 use crate::router_log::log_path;
 use crate::store::{
     AppStore, IMAGE_GENERATION_REQUEST_LOG_RETAIN_PER_SHARE, NewImageGenerationRequestLog,
-    NewShareRequestErrorSnapshot, ShareForTest, UserApiTokenPrincipal, UserModelRouteResolution,
-    image_result_path, truncate_error_snapshot_body,
+    NewShareRequestErrorSnapshot, RouteCandidate, ShareForTest, UserApiTokenPrincipal,
+    UserModelRouteResolution, image_result_path, truncate_error_snapshot_body,
 };
 
 const TUNNEL_BODY_HEADER: &str = "x-tokenswitch-internal-tunnel-body";
@@ -4046,17 +4046,12 @@ async fn model_route_queue_order(
     target_scope: &str,
     session: Option<crate::route_affinity::SessionKey>,
     new_turn: Option<(&str, &str)>,
-    candidates: &[(
-        String,
-        String,
-        usize,
-        Option<crate::store::ModelRoutePrimaryUnavailable>,
-    )],
+    candidates: &[&RouteCandidate],
 ) -> (VecDeque<usize>, Option<usize>) {
     let mut order: VecDeque<usize> = (0..candidates.len()).collect();
     let usable = |index: usize| {
-        let (target, ..) = &candidates[index];
-        candidates[index].3.is_none()
+        let target = &candidates[index].target_share_id;
+        candidates[index].unavailable.is_none()
             && !state.store.route_breakers.rejects(target_scope, target)
             && !state
                 .store
@@ -4068,7 +4063,7 @@ async fn model_route_queue_order(
     // placed again as if new, and may then probe like any other request.
     let sticky = session
         .and_then(|session| affinity.sticky_target(&resolution.route_id, session))
-        .and_then(|target| candidates.iter().position(|(id, ..)| *id == target))
+        .and_then(|target| candidates.iter().position(|c| c.target_share_id == target))
         .filter(|index| usable(*index));
     if resolution.strategy == crate::models::ModelRouteStrategy::Expiring
         && sticky.is_none()
@@ -4083,7 +4078,8 @@ async fn model_route_queue_order(
     {
         let live = state.proxy.routes.read().await;
         order.make_contiguous().sort_by_cached_key(|&index| {
-            let (id, domain, ..) = &candidates[index];
+            let id = &candidates[index].target_share_id;
+            let domain = &candidates[index].subdomain;
             if usable(index)
                 && live.get(domain).is_some_and(|slot| slot.active.is_some())
                 && !state.store.is_requested_model_blocked(id, app, model)
@@ -4092,7 +4088,8 @@ async fn model_route_queue_order(
                     false,
                     scores
                         .get(id)
-                        .map(|s| s.get(model))
+                        // A Share that always serves one model spends that model's quota.
+                        .map(|s| s.get(candidates[index].fixed_model.as_deref().unwrap_or(model)))
                         .unwrap_or_default()
                         .key(),
                 )
@@ -4122,7 +4119,10 @@ async fn model_route_queue_order(
             .enumerate()
             .min_by_key(|(position, index)| {
                 (
-                    counts.get(&candidates[**index].0).copied().unwrap_or(0),
+                    counts
+                        .get(&candidates[**index].target_share_id)
+                        .copied()
+                        .unwrap_or(0),
                     (position + n - turn % n) % n,
                 )
             })
@@ -4157,27 +4157,22 @@ async fn execute_resolved_model_route(
 ) -> ResolvedModelRouteExecution {
     use crate::route_breaker::{BreakerOutcome, ScopedPermit};
     use crate::store::ModelRoutePrimaryUnavailable;
-    let candidates: Vec<_> = std::iter::once((
-        resolution.target_share_id.clone(),
-        resolution.subdomain.clone(),
-        0,
-        resolution.primary_unavailable,
-    ))
-    .chain(resolution.candidates.iter().map(|candidate| {
-        (
-            candidate.target_share_id.clone(),
-            candidate.subdomain.clone(),
-            candidate.priority,
-            candidate.unavailable,
-        )
-    }))
-    .filter(|(id, ..)| {
-        parts
-            .extensions
-            .get::<UnifiedIdentity>()
-            .is_none_or(|v| v.actor.allows(id))
-    })
-    .collect();
+    let primary = RouteCandidate {
+        target_share_id: resolution.target_share_id.clone(),
+        subdomain: resolution.subdomain.clone(),
+        fixed_model: resolution.fixed_model.clone(),
+        priority: 0,
+        unavailable: resolution.primary_unavailable,
+    };
+    let candidates: Vec<_> = std::iter::once(&primary)
+        .chain(&resolution.candidates)
+        .filter(|candidate| {
+            parts
+                .extensions
+                .get::<UnifiedIdentity>()
+                .is_none_or(|v| v.actor.allows(&candidate.target_share_id))
+        })
+        .collect();
     if candidates.is_empty() {
         return ResolvedModelRouteExecution {
             response: KeyError::ShareRestricted.response(
@@ -4211,13 +4206,13 @@ async fn execute_resolved_model_route(
     // only a preference and may change on breaker, rebalance or lease rotation.
     if let Some(turn) = socket_turn.filter(|t| t.parent) {
         if let Some(target) = turn.pinned() {
-            queue.retain(|&i| candidates[i].0 == target);
+            queue.retain(|&i| candidates[i].target_share_id == target);
         } else {
             queue.truncate(1);
         }
     }
     let runtime = &state.store.model_route_runtime;
-    let share = |i: usize| candidates[i].0.as_str();
+    let share = |i: usize| candidates[i].target_share_id.as_str();
     let exhausted = runtime
         .quotas
         .deferred(
@@ -4299,14 +4294,15 @@ async fn execute_resolved_model_route(
     use overloaded::Capacity::{MayQueue, RequireFreeSlot};
     let has_backup = async |queue: &VecDeque<usize>, capacity| {
         let backups = queue.iter().filter_map(|&i| {
-            let (id, domain, _, unavailable) = &candidates[i];
-            (unavailable.is_none()
+            let candidate = candidates[i];
+            let id = &candidate.target_share_id;
+            (candidate.unavailable.is_none()
                 && !exhausted.contains(id.as_str())
                 && !cooldown(id).is_some_and(|c| c.rejecting)
                 && !state
                     .store
                     .is_requested_model_blocked(id, app_type, requested_model))
-            .then_some((id.as_str(), domain.as_str()))
+            .then_some((id.as_str(), candidate.subdomain.as_str()))
         });
         overloaded::has_backup(
             state,
@@ -4388,7 +4384,13 @@ async fn execute_resolved_model_route(
         let Some(index) = queue.pop_front() else {
             break;
         };
-        let (target_share_id, subdomain, priority, unavailable) = &candidates[index];
+        let RouteCandidate {
+            target_share_id,
+            subdomain,
+            priority,
+            unavailable,
+            fixed_model,
+        } = candidates[index];
         let same_share = overload.is_some();
         if same_share {
             let pinned = session.and_then(|key| {
@@ -4430,6 +4432,7 @@ async fn execute_resolved_model_route(
         let started = tokio::time::Instant::now();
         let mut attempt = crate::models::ModelRouteAttempt {
             target_share_id: target_share_id.clone(),
+            answer_model: None,
             position: *priority,
             outcome: "response",
             reason: None,
@@ -4613,9 +4616,15 @@ async fn execute_resolved_model_route(
                 .await;
             continue;
         }
+        attempt.answer_model = fixed_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && *model != requested_model.trim())
+            .map(str::to_owned);
         let attempt_resolution = UserModelRouteResolution {
             target_share_id: target_share_id.clone(),
             subdomain: subdomain.clone(),
+            fixed_model: fixed_model.clone(),
             primary_unavailable: None,
             candidates: Vec::new(),
             ..resolution.clone()
@@ -4671,6 +4680,9 @@ async fn execute_resolved_model_route(
         .await;
         let answered = tokio::time::Instant::now();
         let sent = dispatched.started.get().map(|&(sent, _)| sent);
+        // Waiting is published only on dispatch. Keep the final trace free of
+        // model names for local refusals and skips before the upstream call.
+        let answer_model = attempt.answer_model.take();
         // Some pre-upstream refusals skip the normal forwarded counter.
         sent_to_client |= sent.is_some();
         let waited = dispatched.wait.get().copied().unwrap_or_default();
@@ -4848,6 +4860,9 @@ async fn execute_resolved_model_route(
             None
         };
         attempt.reason = attempt.reason.or(refusal);
+        if did_forward {
+            attempt.answer_model = answer_model;
+        }
         trace.push(attempt);
         let retry_after = retry_after_duration(response.headers());
         // Beyond capacity refusals, only an explicit HTTP model or history
@@ -4987,7 +5002,7 @@ async fn execute_resolved_model_route(
             && (status.is_success() || status.is_redirection())
         {
             maintenance.redirected(
-                &candidates[original].0,
+                &candidates[original].target_share_id,
                 target_share_id,
                 &resolution.user_id,
                 dispatch_ms,
@@ -5094,9 +5109,13 @@ async fn execute_resolved_model_route(
             .iter()
             .filter(|a| matches!(a.outcome, "offline" | "breaker_open"))
         {
-            let Some((id, subdomain, _, _)) = candidates
+            let Some(RouteCandidate {
+                target_share_id: id,
+                subdomain,
+                ..
+            }) = candidates
                 .iter()
-                .find(|(id, ..)| *id == attempt.target_share_id)
+                .find(|candidate| candidate.target_share_id == attempt.target_share_id)
             else {
                 continue;
             };
