@@ -307,8 +307,10 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
   if (eventKind === "topup_reversed" && !payload.titleZh) return null;
   const overflowLimit = (eventKind === "token_key_limit_low" || eventKind === "token_key_limit_used")
     && typeof payload.subscriptionId === "string" && payload.subscriptionId;
+  const presence = (eventKind === "client_offline" || eventKind === "client_recovered")
+    && typeof payload.summaryEn === "string" && typeof payload.summaryZh === "string";
   // A renewal asked for before the custom source check ran out names its deadline.
-  if (category !== "system" && !overflowLimit && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
+  if (category !== "system" && !presence && !overflowLimit && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
     && !(eventKind === "voucher_seller_changed" && typeof payload.rate === "string")
     && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",

@@ -394,7 +394,7 @@ impl StreamTiming {
         }
     }
     fn report(&self, phase: &'static str) {
-        tracing::info!(ingress_id=%self.ingress_id, request_id=%self.request_id,phase,elapsed_us=self.started.elapsed().as_micros() as u64,"Responses ingress timing");
+        tracing::debug!(ingress_id=%self.ingress_id, request_id=%self.request_id,phase,elapsed_us=self.started.elapsed().as_micros() as u64,"Responses ingress timing");
     }
 }
 
@@ -461,7 +461,7 @@ impl BodyContext {
 
     pub(super) fn stage(&self, phase: &'static str, request: Option<&str>) {
         if self.endpoint == "responses" {
-            tracing::info!(ingress_id = %self.request_id, request_id = request, phase,
+            tracing::debug!(ingress_id = %self.request_id, request_id = request, phase,
                 elapsed_us = self.started.elapsed().as_micros() as u64, "Responses ingress timing");
         }
     }

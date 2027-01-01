@@ -989,6 +989,98 @@ fn alert_since(facts: &serde_json::Value) -> Option<String> {
     Some(since.format("%Y-%m-%d %H:%M UTC").to_string())
 }
 
+fn append_share_impact(copy: &mut AlertCopy, impact: &serde_json::Value) {
+    let [Some(total), Some(accepting), Some(listed), Some(rented)] =
+        ["total", "accepting", "listed", "rented"].map(|k| impact[k].as_u64())
+    else {
+        return;
+    };
+    if total == 0 {
+        copy.summary_zh.push_str("上面没有 Share，不影响买家。");
+        copy.summary_en
+            .push_str(" This Client has no Shares. No buyers are affected.");
+        return;
+    }
+    let plural = if total == 1 { "" } else { "s" };
+    copy.summary_zh
+        .push_str(&format!("上面有 {total} 份 Share"));
+    copy.summary_en
+        .push_str(&format!(" This Client has {total} Share{plural}."));
+    let mut zh = Vec::new();
+    let mut en = Vec::new();
+    for (n, cn, verb) in [
+        (accepting, "接单", "accepting requests"),
+        (listed, "挂售", "listed"),
+        (rented, "出租", "rented"),
+    ] {
+        if n > 0 {
+            zh.push(format!("{n} 份正在{cn}"));
+            let be = if n == 1 { "is" } else { "are" };
+            en.push(format!("{n} {be} {verb}"));
+        }
+    }
+    if zh.is_empty() {
+        copy.summary_zh.push_str("，都没有在接单、挂售或出租。");
+        copy.summary_en.push_str(if total == 1 {
+            " It is not accepting requests, listed or rented."
+        } else {
+            " None are accepting requests, listed or rented."
+        });
+    } else {
+        copy.summary_zh.push_str(&format!("：{}。", zh.join("，")));
+        copy.summary_en.push_str(&format!(" {}.", en.join(". ")));
+    }
+}
+
+fn client_presence_copy(copy: &mut AlertCopy, facts: &serde_json::Value) {
+    let client = alert_name(&facts["clientLabel"])
+        .map_or_else(|| "Client".into(), |name| format!("Client {name}"));
+    let count = facts["outageCount"].as_u64().unwrap_or(0);
+    match facts["presenceEvent"].as_str() {
+        Some("again") => {
+            copy.title_zh = "Client 又掉线了".into();
+            copy.title_en = "Client offline again".into();
+            copy.summary_zh = format!("{client} 又掉线了：恢复后不到 1 小时，这是第 2 次。");
+            copy.summary_en = format!(
+                "{client} went offline for the second time, less than an hour after reconnecting."
+            );
+        }
+        Some("long") => {
+            copy.title_zh = "Client 已连续离线 30 分钟".into();
+            copy.title_en = "Client offline for 30 minutes".into();
+            copy.summary_zh = format!("{client} 已连续离线 30 分钟。");
+            copy.summary_en = format!("{client} has been offline for 30 minutes.");
+        }
+        Some("update" | "watching") if count >= 2 => {
+            if facts["presenceEvent"] == "watching" {
+                copy.title_zh = "Client 已连回，还在观察".into();
+                copy.title_en = "Client back online under observation".into();
+                copy.summary_zh = format!("{client} 已连回，还在观察。这段时间掉线 {count} 次。");
+                copy.summary_en =
+                    format!("{client} is back online after {count} outages. Monitoring continues.");
+                copy.action_zh = None;
+                copy.action_en = None;
+            } else {
+                copy.summary_zh = format!("{client} 目前离线。这段时间掉线 {count} 次。");
+                copy.summary_en = format!("{client} is offline. There have been {count} outages.");
+            }
+        }
+        Some("stable") if count >= 2 => {
+            copy.title_zh = "Client 已稳定在线".into();
+            copy.title_en = "Client connection stable".into();
+            let minutes = facts["offlineSecs"].as_u64().unwrap_or(0) / 60;
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            copy.summary_zh =
+                format!("{client} 已稳定在线 1 小时。这段时间掉线 {count} 次，共 {minutes} 分钟。");
+            copy.summary_en = format!(
+                "{client} has been online for 1 hour. The {count} outages lasted {minutes} {unit} in total."
+            );
+        }
+        _ => {}
+    }
+    append_share_impact(copy, &facts["impact"]);
+}
+
 fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value) -> AlertCopy {
     let resolved = state == "resolved";
     // Resume and silence-expiry notifications can also carry the current evaluation.
@@ -1270,6 +1362,12 @@ fn alert_summary(kind: &str, title: &str, state: &str, facts: &serde_json::Value
             copy.summary_en.push_str(&format!(" ID {id}."));
         }
     }
+    if matches!(kind, "client_offline" | "client_recovered") {
+        client_presence_copy(&mut copy, facts);
+        if facts["presenceEvent"] == "stable" {
+            return copy;
+        }
+    }
     // A marketplace dispute can quote arbitrary buyer text in `reason`.
     if state == "reminder"
         && let Some(secs) = facts["durationSecs"].as_u64()
@@ -1425,7 +1523,8 @@ impl ComposedNotice {
             summary_en,
             action_zh,
             action_en,
-            facts: if registered.map_or(kind, |e| e.kind).starts_with("market_")
+            facts: if (kind == "client_offline" && facts["presenceEvent"].is_string())
+                || registered.map_or(kind, |e| e.kind).starts_with("market_")
                 || matches!(
                     kind,
                     "llm_target_failing"
@@ -1533,7 +1632,10 @@ impl ComposedNotice {
         if let Some(action) = &self.action_zh {
             lines.push(format!("建议：{action}"));
         }
-        if self.kind == crate::database_watch::KIND {
+        if matches!(
+            self.kind.as_str(),
+            crate::database_watch::KIND | "client_offline"
+        ) {
             lines.push(self.summary_en.clone());
             lines.extend(self.action_en.iter().cloned());
         }

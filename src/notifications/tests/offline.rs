@@ -1404,3 +1404,5 @@ async fn new_owner_between_validation_and_charge_gets_one_rebuilt_delivery() {
     f.sent(662).await;
     assert_eq!(f.count("SELECT COUNT(*) FROM notification_deliveries WHERE recipient='other@example.com' AND status='sent'").await,1);
 }
+
+mod flapping;

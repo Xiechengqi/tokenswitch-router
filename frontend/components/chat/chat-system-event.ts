@@ -96,6 +96,7 @@ const DETAIL_LABELS: Record<string, MessageKey> = {
  */
 const DETAIL_FIELDS_BY_EVENT: Record<string, readonly string[]> = {
   client_offline: ["lastHeartbeatAt", "confirmedOfflineAt"],
+  client_recovered: [],
   client_provisioned: [
     "providerEmail",
     "hostname",
@@ -609,7 +610,12 @@ export function chatSystemEventText(message: StructuredChatMessage, t: TFn, loca
       return t("chat.event.clientProvisioned", {
         client: payloadString(payload, "clientLabel"),
       });
+    case "client_recovered":
     case "client_offline":
+      if (typeof payload.summaryZh === "string") {
+        return locale.startsWith("zh") ? payload.summaryZh : payloadString(payload, "summary", message.body);
+      }
+      if (message.eventType === "client_recovered") return message.body;
       return t("chat.event.clientOffline", {
         client: payloadString(payload, "clientLabel"),
         time: payloadTime(payload, "lastHeartbeatAt", locale),
