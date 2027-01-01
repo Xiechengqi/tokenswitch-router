@@ -951,7 +951,7 @@ function emptyAgentLayer(agentKey: AgentKey): DraftAgentLayer {
 
 /** Saved layers as drafts, always in AGENT_KEYS order; null when the Router has
  * no layer support. A missing or unknown entry is an empty layer. */
-export function draftAgentLayers(profile: Pick<UserModelRoutingResponse, "agentLayers">): DraftAgentLayer[] | null {
+export function draftAgentLayers(profile: { agentLayers?: AgentLayerLike<UserModelRouteInput & { id: string }>[] }): DraftAgentLayer[] | null {
   if (!profile.agentLayers) return null;
   return supportedAgentKeys(profile.agentLayers).map(agentKey => {
     const saved = profile.agentLayers!.find(layer => layer.agentKey === agentKey);

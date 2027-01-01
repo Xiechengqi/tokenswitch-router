@@ -239,7 +239,7 @@ export default {
  "walletError.FINANCIAL_DEVICE_MISMATCH": "请在此设备上重新登录后再试。",
  "walletError.FINANCIAL_DEVICE_PROOF_REQUIRED": "请在此设备上重新登录后再试。",
  "walletError.FINANCIAL_PASSWORD_INVALID": "密码不正确，请重试。",
- "walletError.FINANCIAL_PASSWORD_REQUIRED": "请先设置登录密码，转账时需要用它确认。",
+ "walletError.FINANCIAL_PASSWORD_REQUIRED": "这个操作要用登录密码确认，请先设置登录密码。",
  "walletError.FINANCIAL_REQUEST_REPLAY": "请求已失效，请重试。",
  "walletError.FINANCIAL_SIGNATURE_EXPIRED": "请求已失效，请重试。",
  "walletError.FINANCIAL_SIGNATURE_INVALID": "请求已失效，请重试。",

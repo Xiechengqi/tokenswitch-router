@@ -31,16 +31,17 @@ const [ShareRentalAuditPanel] = lazyModule<React.ComponentProps<typeof AuditPane
   async () => (await import("./rental-audit-panel")).ShareRentalAuditPanel,
 );
 
-export function ShareMarketWorkspace() {
+export function ShareMarketWorkspace({ seatsRetired }: { seatsRetired: boolean }) {
   const { session, loading } = useAuth();
   const loginContext = useLoginContextKey();
   const { remembered, remember, hydrated } = useMarketTabPreference("share");
   const authed = !!session?.authenticated;
   const actor = JSON.stringify([authed, session?.user?.id ?? session?.user?.email, loginContext]);
-  if (loading || !hydrated) return <main className="mx-auto w-full max-w-7xl px-1"><PublicIntro path="/share-market/" /><MarketLoading /></main>;
+  if (loading || !hydrated) return <main className="mx-auto w-full max-w-7xl px-1"><PublicIntro path="/share-market/" hideDescription={seatsRetired} /><MarketLoading /></main>;
   return (
     <ShareMarketView
       key={actor}
+      seatsRetired={seatsRetired}
       actor={actor}
       authed={authed}
       canAudit={authed && session?.canAuditClientMarket === true}
@@ -60,7 +61,8 @@ function MarketLoading() {
   );
 }
 
-function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
+function ShareMarketView({ actor, authed, canAudit, remembered, remember, seatsRetired }: {
+  seatsRetired: boolean;
   actor: string;
   authed: boolean;
   canAudit: boolean;
@@ -242,7 +244,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
 
   return (
     <main className="mx-auto grid w-full max-w-7xl gap-5 px-1 pb-10">
-      <PublicIntro path="/share-market/" />
+      <PublicIntro path="/share-market/" hideDescription={seatsRetired} />
       {items.length > 1 && (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <SegmentedControl value={workspace} onChange={setWorkspace} ariaLabel={t("shareMarket.workspace.label")} size="sm" items={items} />
@@ -287,6 +289,7 @@ function ShareMarketView({ actor, authed, canAudit, remembered, remember }: {
       {workspace === "selling" && <MaintenancePanel />}
       {workspace === "selling" ? (
         <ShareMarketOwnerWorkspace
+          seatsRetired={seatsRetired}
           listings={ownedListings ?? []}
           loading={!ownedListings && !error}
           focusedShareId={focus}

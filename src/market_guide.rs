@@ -12,7 +12,11 @@ const GUIDE_TTL: Duration = Duration::from_secs(30);
 const DAILY_TIERS: [i64; 4] = [15, 30, 60, 120];
 
 pub(crate) fn router() -> Router<ServerState> {
-    Router::new().route("/v1/market-guide", get(guide))
+    // Other sites, such as tokenswitch.org, read what is in stock from the browser.
+    Router::new().route(
+        "/v1/market-guide",
+        get(guide).layer(crate::api::public_cors_layer()),
+    )
 }
 
 async fn guide(State(state): State<ServerState>) -> Json<Value> {

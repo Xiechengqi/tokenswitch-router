@@ -80,6 +80,31 @@
 
 任一市场目录读取失败时，对应顶层 `token`、`share` 或 `client` 为 `null` 并记录一条 warn，其他部分照常返回；接口本身不因局部目录失败变成 500。`families` 只列 Token 与 Share 至少各有一个可买价格的产品；任一市场关闭时 `families` 为空。
 
+`GET /v1/market-guide` 允许跨域读取，官网等页面可以直接显示各站库存。
+
+### 其他站在售概况
+
+公开的 `GET /v1/market-network` 返回最近一轮完成时间 `checkedAt`（Unix 秒，首次完成前为 `null`）和 `sites`。例如：
+
+```json
+{
+  "checkedAt": 1800000000,
+  "sites": [{
+    "name": "singapore",
+    "origin": "https://sgptokenswitch.cc",
+    "token": {"models": 2, "lowestPpm": 100000},
+    "share": null,
+    "client": {"available": 5, "fromCents": 0}
+  }]
+}
+```
+
+每个市场只保留数量和起价，沿用本站向导的单位。每日额度使用 `offers` 和 `from30`。有货但对方没给起价时，起价为 `null`，页面只写数量。未开放、无货或数值无效时该项为 `null`，三项都为空的站点省略。名称和地址均来自本站[节点目录](../architecture/protocol.md#14-router-节点发现)，每次返回都校验站点仍在目录中、未过期且身份一致。
+
+只有访问此接口才会触发刷新，五分钟内合并为一轮。最多取 16 站，官方站优先，其余按网址排序，并发上限 8。通过发现客户端读取对端的 `/v1/market-guide`，单站最多 128 KiB。首次最多等四秒并返回已有结果，后续刷新期间先返回旧值。读取失败时沿用该站上次成功数据至多十五分钟，退出目录立即隐藏。
+
+每日额度、Token 和 Client 的完整目录为空时，只列对应市场。Token 未启用或暂停时也显示。首页向导在三个市场都确认无货时，每站只显示数量最多的一项。按数量降序取前三站，链接在新标签页直接打开对应市场。各站账号、余额和密钥独立。
+
 ## 口径
 
 - Token：复用 `token_market::control::cached_catalog`。`open = enabled && open`；可用行是 `available > 0`。市场关闭时 `models = 0`、`lowestPpm = null`，并且内部产品最低价也不保留。开放时 `models` 按完整模型名去重，`lowestPpm` 是可用行最低 `coefficientPpm`。带 `burnMilli`（报的用量偏高）的行不参与，全部偏高时才按[实际价格](../architecture/token-market.md#实际价格)取最低的一行。全站和每个产品分别判断，返回的都是标价。一次性试用不改变目录标价或月花费估算。

@@ -1,10 +1,10 @@
 use super::worker::{Observation, add_candidate, apply};
 use super::*;
 
-const TIME: i64 = 1_800_000_000;
+pub(super) const TIME: i64 = 1_800_000_000;
 const CHALLENGE: &str = "47a26be87128418cabc9eb2e94263076";
 
-fn node(host: &str) -> Arc<Federation> {
+pub(super) fn node(host: &str) -> Arc<Federation> {
     let mut config = Config::from_env();
     config.tunnel_domain = host.into();
     config.use_localhost = false;
@@ -25,7 +25,7 @@ fn proof(f: &Federation, time: i64) -> Proof {
     )
 }
 
-fn verify(receiver: &Federation, remote: &Federation, source: &str, time: i64) {
+pub(super) fn verify(receiver: &Federation, remote: &Federation, source: &str, time: i64) {
     assert_eq!(
         remote.mode(&remote.disk.read().unwrap().owner),
         Mode::Public
@@ -142,6 +142,103 @@ fn challenge_binds_ready_origin_and_key_rotation() {
         .push(Rotation::issue(&b.origin, &old, &new, 2));
     verify(&a, &b, "seed", TIME + 2);
     assert!(a.disk.read().unwrap().peers[&b.origin].active(&b.origin, TIME + 2));
+    assert_eq!(a.disk.read().unwrap().peers[&b.origin].conflict_since, 0);
+}
+
+#[test]
+fn official_recovery_needs_a_successful_probe_after_72_hours_and_rechecks_before_listing() {
+    let local = node("community.example.org");
+    let old = node("ustokenswitch.cc");
+    let new = node("ustokenswitch.cc");
+    let origin = &new.origin;
+    let due = TIME + RECOVERY_DELAY;
+    verify(&local, &old, "seed", TIME - 1);
+    verify(&local, &new, "seed", TIME);
+    verify(&local, &new, "seed", due - 1);
+    {
+        let mut disk = local.disk.write().unwrap();
+        assert_eq!(disk.peers[origin].auto_recover_at(origin), Some(due));
+        apply(
+            &mut disk,
+            origin,
+            Observation::Unavailable("connection"),
+            due,
+        );
+        assert_eq!(disk.peers[origin].conflict_since, TIME);
+        assert_eq!(disk.owner.revision, 1);
+    }
+    verify(&local, &new, "seed", due + 1);
+    {
+        let disk = local.disk.read().unwrap();
+        let p = &disk.peers[origin];
+        assert_eq!(p.public_key, Some(proof(&new, due).public_key));
+        assert_eq!(p.conflict_since, 0);
+        assert!(p.conflicting_key.is_none() && p.probe_due(due + 1));
+        assert!(!p.active(origin, due + 1));
+        assert_eq!(disk.owner.revision, 2);
+    }
+    verify(&local, &new, "seed", due + 2);
+    assert!(local.disk.read().unwrap().peers[origin].active(origin, due + 2));
+}
+
+#[test]
+fn different_keys_restart_recovery_and_the_old_key_cancels_it() {
+    let local = node("community.example.org");
+    let old = node("freetokenswitch.cc");
+    let new = node("freetokenswitch.cc");
+    let third = node("freetokenswitch.cc");
+    let origin = &old.origin;
+    verify(&local, &old, "announce", TIME - 1);
+    verify(&local, &new, "announce", TIME);
+    verify(&local, &third, "announce", TIME + 1);
+    verify(&local, &third, "announce", TIME + RECOVERY_DELAY);
+    assert_eq!(
+        local.disk.read().unwrap().peers[origin].conflict_since,
+        TIME + 1
+    );
+    verify(&local, &old, "announce", TIME + RECOVERY_DELAY + 1);
+    let disk = local.disk.read().unwrap();
+    assert_eq!(disk.peers[origin].conflict_since, 0);
+    assert!(disk.peers[origin].active(origin, TIME + RECOVERY_DELAY + 1));
+}
+
+#[test]
+fn community_blocked_and_already_bound_keys_never_recover_automatically() {
+    let local = node("local.example.org");
+    for host in [
+        "community.example.org",
+        "ustokenswitch.cc",
+        "sgptokenswitch.cc",
+    ] {
+        let old = node(host);
+        let new = node(host);
+        let origin = &old.origin;
+        verify(&local, &old, "announce", TIME - 1);
+        verify(&local, &new, "announce", TIME);
+        if host == "ustokenswitch.cc" {
+            local
+                .disk
+                .write()
+                .unwrap()
+                .owner
+                .settings
+                .blocked_origins
+                .push(origin.clone());
+        } else if host == "sgptokenswitch.cc" {
+            let bound = node("bound.example.org");
+            bound.disk.write().unwrap().owner.secret = new.disk.read().unwrap().owner.secret;
+            verify(&local, &bound, "announce", TIME + 1);
+        }
+        verify(&local, &new, "announce", TIME + RECOVERY_DELAY);
+        let disk = local.disk.read().unwrap();
+        let p = &disk.peers[origin];
+        assert_eq!(p.public_key, Some(proof(&old, TIME).public_key));
+        assert_eq!(p.conflicting_key, Some(proof(&new, TIME).public_key));
+        if host == "ustokenswitch.cc" {
+            assert_eq!(p.last_attempt, TIME);
+        }
+        assert_eq!(disk.owner.revision, 1);
+    }
 }
 
 #[test]
@@ -226,7 +323,9 @@ fn opening_old_cache_retires_static_origins_and_preserves_identity_evidence() {
     unpinned.last_verified = time;
     old.peers.insert(free.into(), unpinned.clone());
     old.peers.insert(extra.into(), unpinned.clone());
-    let conflicting_key = protocol::public_key(&SigningKey::generate(&mut OsRng));
+    let hongkong = node("hktokenswitch.cc");
+    let conflicting_key = proof(&hongkong, time).public_key;
+    unpinned.public_key = Some(protocol::public_key(&SigningKey::generate(&mut OsRng)));
     unpinned.conflicting_key = Some(conflicting_key.clone());
     old.peers.insert(hk.into(), unpinned);
     old.peers
@@ -245,6 +344,15 @@ fn opening_old_cache_retires_static_origins_and_preserves_identity_evidence() {
     );
     assert!(old.accept_exit(&exit, time));
     storage::save(&original.path, previous_revision, &old).unwrap();
+    let file = original
+        .path
+        .with_file_name(format!("peers-{}.json", old.owner.revision));
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for peer in saved["peers"].as_object_mut().unwrap().values_mut() {
+        peer.as_object_mut().unwrap().remove("conflict_since");
+    }
+    std::fs::write(file, serde_json::to_vec(&saved).unwrap()).unwrap();
     let identity = std::fs::read(&original.path).unwrap();
     drop(original);
 
@@ -272,12 +380,18 @@ fn opening_old_cache_retires_static_origins_and_preserves_identity_evidence() {
         Some(&conflicting_key)
     );
     assert!(!saved.peers[hk].probe_due(time + RETAIN));
+    assert_eq!(saved.peers[hk].conflict_since, 0);
 
     let mut d = restored.disk.write().unwrap();
     add_candidate(&mut d, hk, "announce", &restored.origin, time);
     assert!(d.peers[hk].probe_due(time));
     assert_eq!(d.peers[hk].conflicting_key.as_ref(), Some(&conflicting_key));
     drop(d);
+    verify(&restored, &hongkong, "announce", time + 1);
+    assert_eq!(
+        restored.disk.read().unwrap().peers[hk].conflict_since,
+        time + 1
+    );
     verify(&restored, &japan, "announce", time);
     assert!(!restored.disk.read().unwrap().peers[&japan.origin].active(&japan.origin, time));
     japan.disk.write().unwrap().owner.revision = 3;

@@ -26,9 +26,11 @@ import {
   providerMarketFilter,
   providerResults,
   providerSort,
+  providerSupplySummary,
   rankProgress,
   rowQuality,
   shareSupplyGroups,
+  showExploration,
   sortedDailySupply,
   standingDowntime,
   tokenSupplyDetail,
@@ -348,6 +350,56 @@ const offer: MarketProviderDailySupply = {
   uptimeMilli: null,
   steady: true,
 };
+
+test("retired seats are a separate last item for both snapshots and live offers", () => {
+  const base = {
+    ...provider("seller").inventory, activeShareCount: 1, availableShareSeats: 1, hasShareMarket: true,
+    dailyShareCount: 2, dailyAvailableCount: 2, hasTokenMarket: true, tokenShareCount: 3, hasClientMarket: true, idleHostTotal: 1,
+  };
+  const items = [offer, { ...offer, available: false }];
+  for (const inventory of [base, { ...base, seatsRetired: false }]) {
+    assert.equal(availableShares(inventory), 3);
+    assert.equal(availableShares(inventory, items), 2);
+    const summary = providerSupplySummary(inventory, items, zh, (cn) => cn);
+    assert.deepEqual(summary.map((row) => row.key), ["share", "token", "client"]);
+    assert.equal(summary[0].label, "Share · 2 个可买");
+  }
+  const inventory = { ...base, seatsRetired: true };
+  assert.equal(availableShares(inventory), 2);
+  assert.equal(availableShares(inventory, items), 1);
+  const summary = providerSupplySummary(inventory, items, zh, (cn) => cn);
+  assert.deepEqual(summary.map((row) => row.key), ["share", "token", "client", "seats"]);
+  assert.equal(summary[0].label, "Share · 1 个可买");
+  assert.equal(summary.at(-1)?.label, "旧车位 · 1 个空闲");
+  assert.equal(providerSupplySummary(inventory, undefined, en, (_, us) => us).at(-1)?.label, "Old seats · 1 free");
+  assert.equal(providerSupplySummary({ ...inventory, availableShareSeats: 0 }, items, zh, (cn) => cn).length, 3);
+});
+
+test("only old seats remain visible in All without qualifying for Share or an exploration badge", () => {
+  const base = { ...provider("base").inventory, activeShareCount: 1, availableShareSeats: 1, hasShareMarket: true };
+  const seller = (changes: Partial<typeof base> & { seatsRetired?: boolean }) =>
+    provider("seller", { exploration: true, inventory: { ...base, ...changes } });
+  for (const old of [seller({}), seller({ seatsRetired: false })]) {
+    assert.equal(showExploration(old), true);
+    assert.deepEqual(filterMarketProviders([old], { market: "share", availableOnly: true }), [old]);
+  }
+  const seats = seller({ seatsRetired: true });
+  assert.deepEqual(providerSupplySummary(seats.inventory, [], zh, (cn) => cn).map((row) => row.key), ["seats"]);
+  assert.deepEqual(filterMarketProviders([seats], {}), [seats]);
+  assert.deepEqual(filterMarketProviders([seats], { market: "share" }), []);
+  assert.equal(hasAvailableSupply(seats), false);
+  assert.equal(showExploration(seats), false);
+  const soldOut = seller({ seatsRetired: true, dailyShareCount: 1, hasTokenMarket: true, tokenShareCount: 2, tokenReadyCount: 0 });
+  assert.equal(showExploration(soldOut), false);
+  assert.deepEqual(filterMarketProviders([soldOut], { market: "share" }), [soldOut]);
+  assert.deepEqual(filterMarketProviders([soldOut], { market: "share", availableOnly: true }), []);
+  assert.equal(showExploration(seats, [offer]), true);
+  const daily = seller({ seatsRetired: true, dailyShareCount: 1, dailyAvailableCount: 1 });
+  assert.equal(showExploration(daily), true);
+  assert.equal(showExploration(daily, []), false);
+  assert.equal(showExploration(seller({ seatsRetired: true, hasTokenMarket: true, tokenShareCount: 1 })), true);
+  assert.equal(showExploration(seller({ seatsRetired: true, hasClientMarket: true, idleHostTotal: 1 })), true);
+});
 
 test("the shop's interruption tag follows the server flag and displays both languages", () => {
   const tag = (steady: boolean, w: Words) => renderToStaticMarkup(createElement(InterruptionTag, { steady, w }));

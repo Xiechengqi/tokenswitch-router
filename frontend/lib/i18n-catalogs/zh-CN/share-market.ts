@@ -264,6 +264,7 @@ export default {
  "shareMarket.catalog.coverageInsufficient": "观测覆盖仍不足（已观测 {count} 分钟）",
  "shareMarket.catalog.details": "详情",
  "shareMarket.catalog.empty": "没有符合当前搜索的 Share。",
+ "shareMarket.catalog.none": "现在没有在售的 Share。",
  "shareMarket.catalog.enabledApps": "包含的已启用 App",
  "shareMarket.catalog.familyCountHint": "{family}：{count} 个 Share",
  "shareMarket.catalog.familyFilter": "按供应商类型筛选",

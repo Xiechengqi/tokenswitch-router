@@ -1243,11 +1243,19 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 
 「先用快到期的」按新会话的顺序显示队列，仍可增删 Share，关闭拖动和点名次置顶。切回「按顺序」时恢复手排顺序。通配规则先展示账号额度，转发时结合实际请求模型选择额度池。预览使用当前账号可见性判断。Owner、已生效的 ShareTo 或租客、已登录的免费 Share 用户可见明细。账号不可见时仅返回相对排位和有无到期信息，同时省略原始 `quota`。购买者自己的 `myQuota` 独立展示。
 
+保存过规则后，可在「测试」旁打开「改动记录」，只恢复当前工具或默认规则，也可选择全部工具，核对草稿差异并点击保存后生效。
+
 Agent 层按协议选择「沿用默认规则」或「单独设置」，切到单独设置时复制当前默认规则作为起点（不带入已失去权限的 Share），切回即删除本层该协议的规则；沿用时只读显示默认规则。页面显示的「现在走哪个 Share」由已配置队列、在线状态、`routeCooldowns[]` 和 `myQuota` 在浏览器内推算，不发起请求。离线和熔断原因优先显示。队列里没有可用目标时，页面会说明仍会试哪份 Share。它必须在线、额度未用完，且只因规则失败或账号登录失败而冷却。额度用完的 Share 不标为当前使用，扩容链接打开本人订阅。推荐队列按个人额度和官方窗口中最低的剩余比例比较，用完的排最后。规则变更留在草稿中，显式保存后生效，保存前可逐条撤销；可配置有权限但离线的 Share，不按健康颜色自动重排。后台只在页面可见时每 15 秒刷新授权元数据，焦点恢复和路由测试完成也触发刷新；它不重新取 API Key、不覆盖未保存草稿。远端 revision 变动时阻止旧草稿保存并要求显式重新加载；切换账号或权限失效立即清空该会话缓存。页面只展示 Router 的识别结果（见 9.6），不提供任何手动声明 Agent 的入口，接入说明一律使用标准入口。
 
 `PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。每条 route 可选 `strategy: "priority" | "balanced" | "expiring"`，缺省为 `priority`（回包同样省略缺省值）。迁移 0241 保留 0175 的 `strategy` 约束，`expiring` 写为 `priority` 加 `expiring_first=1`。旧规则默认值为 0，回退到旧版时到期策略按手排顺序执行。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
 
 **Agent 层**——`PUT` body 可选携带 `agentLayers: [{agentKey, routes}]`。携带时整体替换全部 Agent 层（每个 `agentKey` 至多出现一次，未出现的 Agent 视为无规则；层对象带其他字段（如旧版的 `enabled`、`strict`）返回 400），与默认层在同一事务内保存；不携带时只替换默认层，Agent 层的规则、route ID 与熔断状态原样保留。每层规则沿用默认层的键、校验和 `*` 语义，每层最多 100 条，所有层合计最多 500 条。未知或重复的 `agentKey` 返回 `400 model_routing_agent_invalid` `{agentKey}`，超过上限返回 `400 model_routing_layer_limit` `{agentKey, limit}`（合计超限时 `agentKey` 为 null）。审计快照在存在 Agent 层时记录 `{routes, agentLayers}`，否则仍是旧的 routes 数组。
+
+**规则改动记录** 使用 `GET /v1/me/model-routing/history`。只接受 Router 用户 Session，管理员也只能读取本人最近 100 份快照。未登录或使用普通 API Key 返回 401。唯一可选参数 `before` 为正整数版本号，只取更早的记录，非法、重复或未知参数返回 400。响应带 `Cache-Control: no-store`。
+
+响应为 `{versions: [{revision, createdAt, routes, agentLayers}], next}`，按 `revision` 倒序返回保存后的完整规则。`routes` 和 `agentLayers` 沿用 PUT 的输入格式，只含 Share 编号，不含 Share 名称或用户邮箱。旧数组快照视为默认规则，`agentLayers` 为空数组。损坏的快照会跳过。每页最多 100 份，快照合计约 2 MiB，单份超限也会返回一份。还有更早的记录时，`next` 为本页最后一个版本号，下一页传 `before=<next>`，否则为 `null`。
+
+恢复前须保存或撤销未保存的改动。页面从当前 `eligibleShares` 取名称，按接口过滤失效目标，允许保留同一条规则中已有的目标，但失效的备选不能升为首选。整条队列都无法恢复时保留该规则的现状。保存仍用当前 `expectedRevision` 提交 PUT。
 
 `POST /v1/me/model-routing/resolve` 是只读演练：body `{agentKey?, appType, model}`，按 9.2 的同一套分层规则返回 `{agentKey, appType, model, revision, strict, matched, matchedLayer, inherited, routeId, ruleModel, matchedWildcard, candidates[], error}`，`strict` 为 true 表示该 Agent 层在此协议下有自己的规则、不使用默认层。`candidates[]` 给出每个目标的 `position` 与 `status`（`eligible` / `last_resort` / `offline` / `circuit_open` / `missing` / `app_unavailable` / `unauthorized`）；未命中时 `error` 为对应 9.3 错误（如 `user_model_route_not_configured`）。预览同时检查账号级与规则级熔断。仍在冷却或探测已被占用时一般返回 `circuit_open`。队列没有 `eligible` 时，只因规则级 `failure` 或账号级 `unauthorized` 而被跳过的在线目标返回 `last_resort`，试算标题显示其中第一份。任一级限流或离线都不适用。它不转发、不登记最近结果、不领取半开探测，也不触发 fail-closed 错误。`POST /v1/me/model-routing/test` 可选携带 `agentKey`，测试该 Agent 请求实际命中的规则，响应附 `agentKey`、`matchedLayer`、`inherited`。
 
@@ -2039,12 +2047,14 @@ v14 由 `shareGrantCapabilitiesV1` 协商。Server 对具名授权保存批准�
 | 路径 | 用途 |
 | --- | --- |
 | `GET /v1/federation/directory` | 供页脚和官网读取的本地快照。顶层含 `version`、`generatedAt` 和 `regions`。每项含 `peerId`、`origin`、`name`、`official`、`isSelf`、`listed`、`validUntil`。时间为 Unix 秒。本站始终有一行供页脚定位，公开消费者只使用 `listed` 且未到期的记录。 |
+| `GET /v1/market-guide` | 公开的本站市场向导，按游客可见的库存和价格汇总。 |
+| `GET /v1/market-network` | 公开的[其他站在售概况](../market/market-guide.md#其他站在售概况)，只读取有效目录中的其他站。关闭发现或本站公网地址未验证时返回空列表。 |
 | `GET /v1/healthz` | 新版始终返回 `federationVersion: 1`，包括关闭参与和数据库降级时。浏览器读不到旧版跨域 404 时，可用原有健康响应结构识别旧版默认种子。 |
 | `GET /v1/federation/self.json?challenge=…` | 公开加入的 Router 对 32 个十六进制字符的随机挑战签名。`ready` 使用本机数据库健康快照。返回 410 表示本站未公开参与，503 表示本机公网地址尚未通过检查。 |
 | `GET /v1/federation/peers.json` | 返回 `origins` 和 `withdrawals`，两者各最多 16 项。地址来自最近直接验证的公开邻居，混合新节点和随机样本。 |
 | `POST /v1/federation/announce` | `{"kind":"join","origin":"https://example.org"}` 只进入有界候选队列。`{"kind":"leave","withdrawal":{…}}` 携带本人签名的退出声明。返回 202 表示已接收。 |
 | `GET /v1/regions` | 为旧消费者返回 `{name,url}` 数组，包含本站和动态目录中已验证可用的官方站点。官方项保留原有的简称、域名格式和相对顺序。社区站点的完整目录使用 `/v1/federation/directory`。 |
-| `GET /v1/admin/federation` | 管理员可查看本站策略、种子、身份指纹和各节点的来源、状态、错误及探测时间。 |
+| `GET /v1/admin/federation` | 管理员可查看本站策略、种子、身份指纹和各节点的来源、状态、错误及探测时间。节点的 `autoRecoverAt` 是预计可自动确认新身份的 Unix 秒，无预计时间时为 `null`。 |
 | `PUT /v1/admin/federation`、`POST /v1/admin/federation/identity` | Owner 可用 `expectedRevision` 更新策略，或执行 `rotate`、`accept`。确认冲突还需指定域名和当前冲突指纹。 |
 
 **身份。** 发现使用独立 Ed25519 密钥。公钥和签名采用小写十六进制，`peerId` 为 32 字节原始公钥的 SHA-256 小写十六进制摘要。规范地址为无路径的 HTTPS origin，使用 443 端口。签名输入是依次列出下列字段的紧凑 UTF-8 JSON 数组。接收方校验签名、规范地址、版本、回访挑战和时间。在签名时间上允许 90 秒时差。
@@ -2058,6 +2068,8 @@ v14 由 `shareGrantCapabilitiesV1` 协商。Server 对具名授权保存批准�
 **发现和摘除。** 初始候选来自两个默认种子和 Owner 配置的额外种子，后续候选来自加入公告或已验证邻居的推荐。各站直接回访并验证随机挑战。新旧版本混用期间，默认种子的身份端点返回 404 且本机从未固定其公钥时，可用旧版 `/v1/healthz` 确认可用性，供导航使用。交换邻居地址需要签名身份。官方域名标记用于命名和排序。
 
 后台约每分钟验证活跃节点并交换少量地址。单次失败会复查，连续三次失败或最近一次成功满五分钟即从可选列表隐藏。返回有效签名且服务降级时立即隐藏。失败探测逐步退避到约一小时。普通失联节点（包括官方域名）七天后清理。默认种子和 Owner 当前配置的额外种子持续重试。最近 1024 个退役身份保留域名绑定和序号供再次入网校验，身份冲突保留到复核。第三方推荐不延长有效期。各 Router 根据自己的观测判定离线。新环境在全部种子失效时可填写一个已知成员地址入网。
+
+**身份冲突。** 缺少有效轮换证明时，首次观察到新公钥的时间存入 `conflict_since`。升级前的冲突从下一次成功回访开始计时。新公钥再变时重新计时，原公钥重现或冲突解除时清零。中间回访失败不重置计时。只有内置官方域名在满 72 小时后再次通过同一新公钥的签名回访，且该公钥未绑定其他地址时，才自动执行 Owner 确认流程。确认后仍需重新探测通过才会列入目录。社区站点需要 Owner 手工确认，屏蔽期间不确认。
 
 **访问范围。** 发现端点由 Router 主域名提供。出站客户端只连接当前 DNS 解析中已验证的公网地址，保留原域名的 TLS 校验，禁用代理和重定向。后台限制并行数、请求时间和应答大小，公告按来源及全局限流。目录最多保留 128 项，为默认种子和 Owner 配置的额外种子预留容量。社区目录提供导航，安装脚本来源由官网自行维护。官网只汇总可用官方站点的用量和地图数据。
 

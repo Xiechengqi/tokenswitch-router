@@ -119,7 +119,7 @@ export default {
  "account.listings.clientSection": "Client rentals",
  "account.listings.hint": "What you sell on the three markets, and who is buying now.",
  "account.listings.history": "History",
- "account.listings.legacySection": "Legacy seats",
+ "account.listings.legacySection": "Old seats",
  "account.listings.manage": "Manage",
  "account.listings.sell": "List now",
  "account.listings.shareSection": "Share daily quota",

@@ -36,8 +36,11 @@ const ranges = ["15m", "24h", "7d"] as const;
 const rangeKeys: Record<RequestFilters["range"], MessageKey> = {
   "15m": "gateway.requests.live", "24h": "gateway.requests.day", "7d": "gateway.requests.week",
 };
-const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
+export const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
   on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
+export const gatewayHistoryDate = (locale: AppLocale) => new Intl.DateTimeFormat(locale, {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
 const action = cn("h-9 shrink-0 pointer-coarse:h-11", focusRing);
 const toolOf = (event: ModelRouteTrafficEvent) => requestTool(event) || "unknown";
 const hasHistory = (mode: Props["history"]) => mode === "on" || mode === "failing";
@@ -143,9 +146,7 @@ function RequestList(props: ViewProps & { total: number }) {
   const now = useNow(visible.some(event => !trafficEnded(event)));
   const { protocolLabel, ruleAction, onOpenRule } = props;
   const context: RequestContext = { protocolLabel, ruleAction, onOpenRule, t, byId: new Map(shares.map(share => [share.shareId, share])) };
-  const date = React.useMemo(() => new Intl.DateTimeFormat(locale, {
-    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-  }), [locale]);
+  const date = React.useMemo(() => gatewayHistoryDate(locale), [locale]);
   const captureTime = captureUntil && Number.isFinite(Date.parse(captureUntil))
     ? new Date(captureUntil).toLocaleString(locale, { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : captureUntil;
   const enabled = hasHistory(history);

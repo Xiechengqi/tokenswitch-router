@@ -12,7 +12,7 @@ import { isSeatLink } from "@/components/market/daily/route";
 import { DailyMarket } from "@/components/market/daily/workspace";
 import { useLoginContextKey } from "@/lib/use-login-context";
 
-const [ShareMarketWorkspace] = lazyModule<object>(
+const [ShareMarketWorkspace] = lazyModule<{ seatsRetired: boolean }>(
   async () => (await import("./share-market/share-market-workspace")).ShareMarketWorkspace,
   { fallback: <PageSkeleton />, regions: ["market", "share-market", "clients", "client-market", "account", "providers", "other"] },
 );
@@ -37,19 +37,23 @@ export function ShareMarketPage() {
       {selling ? (
         <div className="mx-auto mb-4 w-full max-w-7xl px-1">
           <Alert status="default">
-            {w("这里只保留还没到期的旧车位。", "Only seats that are still running are kept here.")}{" "}
-            <a className="font-medium underline" href="/share-market/">{w("去新的 Share 市场", "Go to the Share Market")}</a>
+            <p>
+              {w("这里是旧车位，不再新增。空闲的还能租，按原来的规则用到结束。", "These are the old seats. No new ones are added. Free seats can still be rented under their old rules.")}{" "}
+              <a className="font-medium underline" href="/share-market/">{w("去新的 Share 市场", "Go to the Share Market")}</a>
+            </p>
           </Alert>
         </div>
       ) : owner && catalog.data ? (
         <div className="mx-auto mb-4 w-full max-w-7xl px-1">
           <Alert status="default">
-            {w("按每日额度购买的新 Share 市场已就绪，还没有开启。", "The new market for daily quota is ready but not switched on.")}{" "}
-            <a className="font-medium underline" href="/share-market/?view=manage">{w("查看并开启", "Review and switch on")}</a>
+            <p>
+              {w("按每日额度购买的新 Share 市场已就绪，还没有开启。", "The new market for daily quota is ready but not switched on.")}{" "}
+              <a className="font-medium underline" href="/share-market/?view=manage">{w("查看并开启", "Review and switch on")}</a>
+            </p>
           </Alert>
         </div>
       ) : null}
-      <ShareMarketWorkspace />
+      <ShareMarketWorkspace seatsRetired={selling || (!catalog.data && catalog.loading)} />
     </>
   );
 }

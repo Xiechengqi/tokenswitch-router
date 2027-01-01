@@ -8,10 +8,10 @@
  * silently skipping confirmation.
  */
 
-export type FinancialConfirmRisk = "confirm" | "immediate";
+import type { FinancialActionKey } from "@/lib/financial-actions";
 
 export type FinancialPasswordRequest = {
-  risk: FinancialConfirmRisk;
+  action: FinancialActionKey;
   /** Localized error from the previous attempt, e.g. a wrong password. */
   error?: string;
 };

@@ -1,5 +1,27 @@
+import { isSeatIdle } from "@/components/dashboard/share-market/seat-availability";
+import { isTerminalSubscription } from "@/components/dashboard/share-market/subscription-utils";
+import type { ShareMarketListing } from "@/lib/types";
 import { sellingAttention } from "./messages";
 import { percent, planName, type Offer, type Words } from "./model";
+
+export function oldSeatRows(listings: Pick<ShareMarketListing, "id" | "shareId" | "shareName" | "subdomain" | "status" | "seats">[]) {
+  return listings.flatMap((listing) => {
+    const { id, shareId, status, seats } = listing;
+    let free = 0, rented = 0;
+    for (const seat of seats) {
+      if (seat.readOnly || seat.status === "retired") continue;
+      // The daily market also waits for grants and revocations to finish.
+      const occupied = seat.subscription
+        ? !isTerminalSubscription(seat.subscription.status)
+        : ["reserved", "occupied", "revoking"].includes(seat.status);
+      if (occupied) rented++;
+      else if (status === "active" && isSeatIdle(seat)) free++;
+    }
+    if (status !== "active" && (status !== "closed" || !rented)) return [];
+    const shareName = listing.subdomain?.trim() || listing.shareName;
+    return [{ id, shareId, shareName, free, rented, canSwitch: status === "active" && !rented }];
+  });
+}
 
 export function relistHint(offers: Offer[], shareId: string, w: Words) {
   // me/offers returns closed listings newest first, including those with no buyers.

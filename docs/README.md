@@ -64,7 +64,7 @@
 | [token-balance-notifications.md](market/token-balance-notifications.md) | 权威 | Token Market 余额与 API Key 额度预警、停止通知、402 恢复指引 |
 | [provider-ranking.md](market/provider-ranking.md) | 权威 | 供应商排行与在线探测 |
 | [market-alerts.md](market/market-alerts.md) | 权威 | 三个市场的到货提醒：条件、防抖扫描、一次性通知、匿名需求汇总与 API |
-| [market-guide.md](market/market-guide.md) | 权威 | 首页市场导购、Token/Share 划算对比与公开只读 `/v1/market-guide` 接口 |
+| [market-guide.md](market/market-guide.md) | 权威 | 首页市场导购、Token/Share 划算对比与公开只读 `/v1/market-guide`、`/v1/market-network` 接口 |
 
 ## 平台钱包 `docs/wallet/`
 

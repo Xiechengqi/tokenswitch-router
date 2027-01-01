@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 
 pub fn router() -> Router<ServerState> {
     Router::new()
+        .route("/v1/market-network", get(market::network))
         .route(
             "/v1/federation/directory",
             get(directory).layer(crate::api::public_cors_layer()),
@@ -196,8 +197,17 @@ fn status(f: &Federation) -> Value {
         } else {
             p.next_probe
         };
+        let auto_recover_at = p.auto_recover_at(origin).filter(|_| {
+            state == "conflict"
+                && !p.is_from_static_list()
+                && !p
+                    .conflicting_key
+                    .as_deref()
+                    .is_some_and(|key| d.key_bound_elsewhere(origin, key))
+        });
         observations.push(json!({ "origin":origin, "source":p.source, "status":state, "lastVerified":p.last_verified,
             "lastAttempt":p.last_attempt, "nextProbe":next_probe, "error":p.error,
+            "autoRecoverAt":auto_recover_at,
             "pinnedId":p.public_key.as_deref().map(protocol::peer_id),
             "conflictingId":p.conflicting_key.as_deref().map(protocol::peer_id) }));
     }
@@ -346,28 +356,7 @@ async fn identity_action(
                 expected_peer_id,
             } => {
                 check_revision(&d.owner, expected_revision)?;
-                let key = d
-                    .peers
-                    .get(&origin)
-                    .and_then(|p| p.conflicting_key.as_ref())
-                    .filter(|k| protocol::peer_id(k) == expected_peer_id)
-                    .ok_or_else(|| AppError::Conflict("identity conflict changed; reload".into()))?
-                    .clone();
-                if d.key_bound_elsewhere(&origin, &key) {
-                    return Err(AppError::Conflict(
-                        "identity already belongs to another origin".into(),
-                    ));
-                }
-                let p = d.peers.get_mut(&origin).unwrap();
-                p.public_key = Some(key);
-                p.conflicting_key = None;
-                p.revision = 0;
-                p.withdrawal = None;
-                if p.is_from_static_list() {
-                    p.source = "operator".into();
-                }
-                p.require_new_probe(now());
-                d.owner.revision += 1;
+                d.accept_conflict(&origin, &expected_peer_id, now())?;
             }
         }
         Ok(true)

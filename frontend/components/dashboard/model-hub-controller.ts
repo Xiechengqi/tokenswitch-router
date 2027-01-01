@@ -31,6 +31,7 @@ export type ModelRoutingController = {
   discardChanges: () => Promise<boolean>;
   /** Restores the saved routing in every layer. */
   revert: () => Promise<boolean>;
+  restoreDraft: ModelRoutingSession["restoreDraft"];
   refresh: () => Promise<void>;
   /** Resolves to whether the Router accepted the draft. */
   save: () => Promise<boolean>;
@@ -162,6 +163,7 @@ export function useModelRoutingController(active: boolean, viewerKey: string): M
     load: async () => { await session.load(); },
     discardChanges: () => session.load(true),
     revert: session.revert,
+    restoreDraft: session.restoreDraft,
     refresh: session.refresh,
     save: session.save,
     addExactRoute, addRouteForShare, setPassthroughTargets, removeRoute, replaceProtocol,
