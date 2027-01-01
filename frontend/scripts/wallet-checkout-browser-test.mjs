@@ -317,7 +317,7 @@ try {
     }) });
   });
   await page.context().route("**/v1/market-provider-finance/me", async (route) => {
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ isProvider: false, hasFinanceActivity: false, showStartSelling: true, next: null, canPublishPaidOffers: false, automaticCredit: true,
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ isProvider: false, hasFinanceActivity: false, showStartSelling: true, next: null, upcoming: [], canPublishPaidOffers: false, automaticCredit: true,
       summary: { grossEarnedUnits: "0", commissionUnits: "0", netEarnedUnits: "0", pendingUnits: "0", readyUnits: "0", restrictedUnits: "0", creditedUnits: "0" } }) });
   });
   await page.context().route("**/v1/market-provider-finance/days", async (route) => {
@@ -746,7 +746,13 @@ try {
   let credited = false;
   let retiredWrites = 0;
   const net = "777600000";
-  const unlockAt = "2026-01-09T00:00:00Z";
+  const now = Date.now();
+  const utcDay = offset => new Date(now + offset * 86_400_000).toISOString().slice(0, 10);
+  const creditDay = utcDay(7);
+  const unlockAt = `${creditDay}T00:00:00Z`;
+  const shortDate = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", timeZone: "UTC" });
+  const creditDate = shortDate.format(new Date(unlockAt));
+  let upcoming = [{ date: creditDay, amountUnits: net }];
   const totals = () => ({ pendingUnits: credited ? "0" : net, creditedUnits: credited ? net : "0", restrictedUnits: "0" });
   for (const suffix of ["wallet-conversion-quotes", "wallet-conversions", "withdrawals", "destination"]) {
     await page.context().route("**/v1/market-provider-finance/" + suffix, async (route) => {
@@ -757,7 +763,8 @@ try {
   await page.context().route("**/v1/market-provider-finance/me", async (route) => {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({
       isProvider: false, hasFinanceActivity: true, showStartSelling: false, canPublishPaidOffers: false, automaticCredit: true,
-      next: credited ? null : { at: unlockAt, amountUnits: net },
+      next: credited ? null : { at: unlockAt, amountUnits: upcoming[0].amountUnits },
+      upcoming: credited ? [] : upcoming,
       summary: { grossEarnedUnits: "864000000", commissionUnits: "86400000", netEarnedUnits: net, readyUnits: "0", ...totals() },
     }) });
   });
@@ -765,11 +772,11 @@ try {
     await route.fulfill({ contentType: "application/json", body: "[]" });
   });
   await page.context().route("**/v1/market-provider-finance/days", async (route) => {
+    const settlement = { ...totals(), unlockAt: credited ? null : unlockAt, arrivals: credited ? [] : upcoming };
     await route.fulfill({ json: [{
-      day: "2026-01-01", netUnits: net, shareUnits: net, clientUnits: "0", tokenUnits: "0", ...totals(),
-      unlockAt: credited ? null : unlockAt,
+      day: utcDay(-1), netUnits: net, shareUnits: net, clientUnits: "0", tokenUnits: "0", ...settlement,
       items: [{ market: "share", sourceId: "share-a", label: "Blue", kind: "share_daily", count: 1,
-        grossUnits: "864000000", refundedUnits: "0", commissionUnits: "86400000", netUnits: net, state: credited ? "credited" : "pending" }],
+        grossUnits: "864000000", refundedUnits: "0", commissionUnits: "86400000", netUnits: net, ...settlement, state: credited ? "credited" : "pending" }],
     }] });
   });
   // The Provider center opens on Rented out; income is its own tab.
@@ -778,19 +785,26 @@ try {
   const earningsPanel = page.getByRole("region", { name: "Provider earnings", exact: true });
   assert.equal(await earningsPanel.getByRole("region", { name: "Client rental terminations", exact: true }).count(), 0, "income is separate from rental actions");
   assert.equal(await earningsPanel.getByRole("alert").count(), 0);
-  await earningsPanel.getByText(/Your next credit of \$90.00 arrives on Jan 9/).waitFor();
+  await earningsPanel.getByText(`Your next credit of $90.00 arrives on ${creditDate}.`).waitFor();
   const earningSummary = earningsPanel.locator("summary").filter({ hasText: "Share $90.00" });
   assert.equal(await earningSummary.locator("..").getAttribute("open"), null);
   await earningSummary.click();
   const incomeRow = earningsPanel.getByRole("listitem").filter({ hasText: "Blue" });
   await incomeRow.getByText("Gross $100.00 − refunds $0.00 − platform fee $10.00 = $90.00").waitFor();
-  await incomeRow.getByText("Pending", { exact: true }).waitFor();
+  await incomeRow.getByText(`Arrives ${creditDate}`, { exact: true }).waitFor();
   assert.equal(await earningsPanel.getByRole("button", { name: /withdraw|move to balance/i }).count(), 0);
   await earningsPanel.getByRole("link", { name: "View balance", exact: true }).waitFor();
   assert.equal(await earningsPanel.getByRole("link").count(), 1, "wallet is the sole income shortcut");
+  upcoming = [{ date: creditDay, amountUnits: "518400000" }, { date: utcDay(8), amountUnits: "259200000" }];
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const credits = earningsPanel.getByRole("region", { name: "Upcoming credits", exact: true });
+  await credits.waitFor();
+  assert.deepEqual(await credits.locator("dl > div").evaluateAll(rows => rows.map(row => Array.from(row.children, cell => cell.textContent))),
+    [[creditDate, "$60.00"], [shortDate.format(new Date(upcoming[1].date)), "$30.00"]]);
   for (const width of [320, 390, 768, 1360]) {
     await page.setViewportSize({ width, height: 900 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "Provider income page overflows at " + width);
+    assert.ok(await credits.evaluate(el => el.scrollWidth <= el.clientWidth), "Upcoming credits overflow at " + width);
     const rows = await earningSummary.evaluate(el => getComputedStyle(el).gridTemplateRows.split(" ").length);
     assert.equal(rows, width < 640 ? 2 : 1);
   }

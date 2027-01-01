@@ -1,11 +1,13 @@
 import { DAY, remaining } from "../components/market/daily/model";
 import { messages, type MessageKey } from "./i18n";
 import { sellerClaimHref } from "./market-todos";
-import type { MarketProviderFinance, MarketProviderHold, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
+import type { MarketProviderArrival, MarketProviderFinance, MarketProviderHold, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
 import { roundWalletUnits } from "./market-wallet-money";
 
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
+type IncomeRow = MarketProviderIncomeDay | MarketProviderIncomeDayItem;
 const markets = { share: "Share", client: "Client", token: "Token" };
+const utcDay = (at: string | number) => new Date(at).toISOString().slice(0, 10);
 
 /** A poll replaces the newest days without dropping pages the seller already opened. */
 export function mergeIncomeDays(previous: MarketProviderIncomeDay[], fresh: MarketProviderIncomeDay[]) {
@@ -14,26 +16,89 @@ export function mergeIncomeDays(previous: MarketProviderIncomeDay[], fresh: Mark
   return [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day));
 }
 
-export function incomeText(locale: string, t: Translate) {
+export function incomeText(locale: string, t: Translate, now: number) {
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
   const short = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", timeZone: "UTC" });
+  const today = utcDay(now);
 
-  function state(row: MarketProviderIncomeDay | MarketProviderIncomeDayItem) {
+  function groupArrivals(arrivals: MarketProviderArrival[] = []) {
+    let processing = 0n;
+    const scheduled: MarketProviderArrival[] = [];
+    for (const arrival of arrivals) {
+      if (arrival.date < today) processing += BigInt(arrival.amountUnits);
+      else scheduled.push(arrival);
+    }
+    return { processing, scheduled };
+  }
+
+  function creditDate(day: string | null) {
+    if (day === null || day < today) return t("earningSettlement.processing");
+    return day === today ? t("earningSettlement.today") : short.format(new Date(day));
+  }
+
+  function schedule(next: MarketProviderFinance["next"], upcoming?: MarketProviderArrival[]) {
+    const { processing, scheduled } = groupArrivals(upcoming);
+    const rows = processing ? [{ date: null, amountUnits: String(processing) }, ...scheduled] : scheduled;
+    const help = t("earningSettlement.help");
+    const single = rows[0] ?? (next && { date: utcDay(next.at), amountUnits: next.amountUnits });
+    if (rows.length > 1 || !single) return { rows, text: help };
+    const { date: day, amountUnits } = single;
+    const key = day === null || day < today ? "earningSettlement.nextProcessing" : day === today ? "earningSettlement.nextToday" : "earningSettlement.next";
+    const credit = t(key, { amount: roundWalletUnits(amountUnits, 2), date: creditDate(day) });
+    return { rows: [], amountUnits, text: credit + (locale === "zh-CN" ? "" : " ") + help };
+  }
+
+  // Older responses only report the pending amount and earliest timestamp.
+  function legacyPendingText(row: IncomeRow, held: bigint) {
+    if (!row.unlockAt) return t("earningSettlement.pending");
+    const day = utcDay(row.unlockAt);
+    if (day < today) return t(held ? "earningSettlement.restProcessing" : "earningSettlement.processing");
+    if (day === today) return t("earningSettlement.arrivesToday");
+    const date = creditDate(day);
+    if (held && held + BigInt(row.pendingUnits) < BigInt(row.netUnits)) {
+      return t("marketProviderFinance.pendingArrives", { amount: roundWalletUnits(row.pendingUnits, 2), date });
+    }
+    return t(held ? "marketProviderFinance.restArrives" : "marketProviderFinance.arrives", { date });
+  }
+
+  function scheduledText(batches: MarketProviderArrival[], rest: boolean) {
+    const first = batches[0].date;
+    const start = creditDate(first);
+    if (batches.length === 1) {
+      if (first === today) return t(rest ? "earningSettlement.restToday" : "earningSettlement.arrivesToday");
+      return t(rest ? "earningSettlement.remaining" : "marketProviderFinance.arrives", { date: start });
+    }
+    const end = creditDate(batches[batches.length - 1].date);
+    if (batches.length === 2 && !rest) {
+      return t("earningSettlement.twoDates", {
+        start, end,
+        first: roundWalletUnits(batches[0].amountUnits, 2), second: roundWalletUnits(batches[1].amountUnits, 2),
+      });
+    }
+    return t(rest ? "earningSettlement.restBatches" : "earningSettlement.batches", { start, end, count: batches.length });
+  }
+
+  function state(row: IncomeRow) {
     const held = BigInt(row.restrictedUnits);
     const pending = BigInt(row.pendingUnits);
-    const at = row.unlockAt && short.format(new Date(row.unlockAt));
-    if (held > 0n) {
-      if (held === BigInt(row.netUnits)) return { tone: "warning", text: t("earningSettlement.restricted") } as const;
-      const amount = t("marketProviderFinance.partFrozen", { amount: roundWalletUnits(row.restrictedUnits, 2) });
-      const rest = pending === 0n ? t("marketProviderFinance.restCredited")
-        : !at ? t("earningSettlement.pending")
-        : held + pending === BigInt(row.netUnits) ? t("marketProviderFinance.restArrives", { date: at })
-        : t("marketProviderFinance.pendingArrives", { amount: roundWalletUnits(row.pendingUnits, 2), date: at });
-      return { tone: "warning", text: `${amount} · ${rest}` } as const;
-    }
-    if (pending > 0n) {
-      const text = at ? t("marketProviderFinance.arrives", { date: at }) : t("earningSettlement.pending");
-      return { tone: "neutral", text } as const;
+    if (held > 0n && held === BigInt(row.netUnits)) return { tone: "warning", text: t("earningSettlement.restricted") } as const;
+    if (held > 0n || pending > 0n) {
+      const parts = [];
+      const creditedUnits = row.arrivals ? row.creditedUnits ?? "0" : "0";
+      const credited = BigInt(creditedUnits) > 0n;
+      if (held) parts.push(t("marketProviderFinance.partFrozen", { amount: roundWalletUnits(row.restrictedUnits, 2) }));
+      if (credited) parts.push(t("earningSettlement.partCredited", { amount: roundWalletUnits(creditedUnits, 2) }));
+      if (pending && row.arrivals?.length) {
+        const { processing, scheduled } = groupArrivals(row.arrivals);
+        if (processing) {
+          parts.push(scheduled.length
+            ? t("earningSettlement.partProcessing", { amount: roundWalletUnits(String(processing), 2) })
+            : t(parts.length ? "earningSettlement.restProcessing" : "earningSettlement.processing"));
+        }
+        if (scheduled.length) parts.push(scheduledText(scheduled, parts.length > 0));
+      } else if (pending) parts.push(legacyPendingText(row, held));
+      else if (!credited) parts.push(t("marketProviderFinance.restCredited"));
+      return { tone: held ? "warning" : "neutral", text: parts.join(" · ") } as const;
     }
     if ("items" in row ? row.items.length && row.items.every(item => item.state === "refunded") : row.state === "refunded") {
       return { tone: "neutral", text: t("earningSettlement.refunded") } as const;
@@ -72,15 +137,14 @@ export function incomeText(locale: string, t: Translate) {
 
   return {
     state,
+    creditDate,
+    schedule,
     holds(holds: MarketProviderHold[], now: number) {
       const due = (h: MarketProviderHold) => h.stage === "seller" ? h.deadlineMs ?? Infinity : Infinity;
       return [...holds].sort((a, b) => due(a) - due(b)).map(h => ({ ...h, ...holdText(h, now) }));
     },
-    next(next: MarketProviderFinance["next"]) {
-      const help = t("earningSettlement.help");
-      if (!next) return help;
-      const credit = t("earningSettlement.next", { amount: roundWalletUnits(next.amountUnits, 2), date: short.format(new Date(next.at)) });
-      return credit + (locale === "zh-CN" ? "" : " ") + help;
+    next(next: MarketProviderFinance["next"], upcoming?: MarketProviderFinance["upcoming"]) {
+      return schedule(next, upcoming).text;
     },
     day(day: MarketProviderIncomeDay) {
       const parts = (["share", "client", "token"] as const)

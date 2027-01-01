@@ -9,10 +9,11 @@ use axum::{
 use chrono::{DateTime, Datelike, Days, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 use crate::{
     ServerState,
-    db::{Connection, OptionalExtension, params},
+    db::{Connection, params},
     error::AppError,
     market_wallet::serialize_units,
     market_wallet_policy::db_error,
@@ -96,6 +97,21 @@ struct NextPayout {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Arrival {
+    date: String,
+    #[serde(serialize_with = "serialize_units")]
+    amount_units: i64,
+}
+
+fn arrivals(totals: BTreeMap<String, i64>) -> Vec<Arrival> {
+    totals
+        .into_iter()
+        .map(|(date, amount_units)| Arrival { date, amount_units })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct FinanceResponse {
     is_provider: bool,
     can_publish_paid_offers: bool,
@@ -104,28 +120,65 @@ struct FinanceResponse {
     automatic_credit: bool,
     summary: Summary,
     next: Option<NextPayout>,
+    upcoming: Vec<Arrival>,
 }
 
-fn next_payout_tx(conn: &Connection, user: &str) -> Result<Option<NextPayout>, AppError> {
-    conn.query_row(
-        &format!("SELECT min(unlock_at),sum(amount) FROM (
-            SELECT unlock_at,net_amount_units-reversed_units-converted_units-paid_units-held_units AS amount
-            FROM market_provider_income_view WHERE provider_user_id=?1 AND disputed=0
+// Both the full schedule and the paged breakdown use the same pending amounts
+// and unlock timestamps. Client covers are already credited and only need a line.
+const INCOME: &str = "token AS NOT MATERIALIZED (
+            SELECT date(settlement_day*86400,'unixepoch') AS day,*
+            FROM token_market_daily
+            WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
+        ), income AS NOT MATERIALIZED (
+            SELECT date(fulfilled_at,CASE WHEN income_kind='share_daily' THEN '-1 day' ELSE '+0 days' END) AS day,
+                   source_kind AS market,source_id,income_kind AS kind,1 AS n,
+                   amount_units AS gross,reversed_units+commission_reversed_units AS refunded,
+                   commission_units-commission_reversed_units AS fee,converted_units+paid_units AS credited,
+                   CASE WHEN disputed=0 THEN net_amount_units-reversed_units-converted_units-paid_units-held_units ELSE 0 END AS pending,
+                   CASE WHEN disputed=0 THEN held_units ELSE net_amount_units-reversed_units-converted_units-paid_units END AS restricted,
+                   unlock_at
+            FROM market_provider_service_income WHERE provider_user_id=?1
             UNION ALL
-            SELECT strftime('%Y-%m-%dT%H:%M:%fZ',d.unlock_ms/1000.0,'unixepoch'),
-                   d.fee_units-d.refund_units-d.commission_units
-            FROM share_daily_settlements d JOIN share_daily_lots l ON l.id=d.lot_id
-            WHERE l.provider_user_id=?1 AND d.payout='pending'
-            UNION ALL SELECT unlock_at,pending FROM ({})
+            SELECT x.day,'share',s.share_id,'platform_cover',1,x.amount,0,0,x.credited,x.pending,x.restricted,x.unlock_at
+            FROM covers x JOIN share_daily_subscriptions s ON s.id=x.subscription_id
             UNION ALL
-            SELECT strftime('%Y-%m-%dT00:00:00Z',settlement_day*86400+?2/1000,'unixepoch'),pending
-            FROM token_market_daily WHERE audience='seller' AND subject=?1 AND pending>0
-        ) WHERE amount>0 GROUP BY date(unlock_at) ORDER BY date(unlock_at) LIMIT 1", covers::INCOME),
-        params![user, MATURITY_MS],
-        |r| Ok(NextPayout { at: r.get(0)?, amount_units: r.get(1)? }),
-    )
-    .optional()
-    .map_err(db_error("read next earning payout"))
+            SELECT day,'token',share_id,'token_order',requests,gross,0,fee,credited,pending,disputed,
+                   strftime('%Y-%m-%dT00:00:00Z',settlement_day*86400+?2/1000,'unixepoch')
+            FROM token
+        )";
+
+fn upcoming_tx(
+    conn: &Connection,
+    user: &str,
+) -> Result<(Option<NextPayout>, Vec<Arrival>), AppError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "WITH covers AS ({}), {INCOME}
+         SELECT date(unlock_at),sum(pending),min(unlock_at) FROM income
+         WHERE pending>0 GROUP BY date(unlock_at) ORDER BY date(unlock_at)",
+            covers::INCOME
+        ))
+        .map_err(db_error("prepare upcoming earnings"))?;
+    let mut next = None;
+    let upcoming = stmt
+        .query_map(params![user, MATURITY_MS], |r| {
+            let arrival = Arrival {
+                date: r.get(0)?,
+                amount_units: r.get(1)?,
+            };
+            if next.is_none() {
+                // Preserve the original timestamp, including its offset and precision.
+                next = Some(NextPayout {
+                    at: r.get(2)?,
+                    amount_units: arrival.amount_units,
+                });
+            }
+            Ok(arrival)
+        })
+        .map_err(db_error("query upcoming earnings"))?
+        .collect::<crate::db::Result<_>>()
+        .map_err(db_error("read upcoming earnings"))?;
+    Ok((next, upcoming))
 }
 
 // Like ordinary Client rent, group by the end of the service interval and
@@ -203,6 +256,7 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
         )",
         params![user], |r| r.get(0),
     ).map_err(db_error("check seller listings"))?;
+    let (next, upcoming) = upcoming_tx(conn, user)?;
     Ok(FinanceResponse {
         is_provider: can_manage_earnings_tx(conn, user)?,
         can_publish_paid_offers: require_paid_offer_setup_tx(conn, user).is_ok(),
@@ -218,7 +272,8 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
             restricted_units: restricted + market_frozen,
             credited_units: summary.converted_units + credited,
         },
-        next: next_payout_tx(conn, user)?,
+        next,
+        upcoming,
     })
 }
 
@@ -257,6 +312,9 @@ struct IncomeDayItem {
     restricted_units: i64,
     #[serde(serialize_with = "serialize_units")]
     pending_units: i64,
+    #[serde(serialize_with = "serialize_units")]
+    credited_units: i64,
+    arrivals: Vec<Arrival>,
     unlock_at: Option<String>,
     state: &'static str,
 }
@@ -279,6 +337,7 @@ struct IncomeDay {
     pending_units: i64,
     #[serde(serialize_with = "serialize_units")]
     restricted_units: i64,
+    arrivals: Vec<Arrival>,
     unlock_at: Option<String>,
     items: Vec<IncomeDayItem>,
 }
@@ -300,11 +359,8 @@ fn income_days_tx(
     // Pick the page before grouping or resolving display names. Token counters
     // already exclude refunds. Keep settlement_day independent of order start time.
     let mut stmt = conn.prepare(
-        &format!("WITH covers AS ({} AND ?4), client_covers AS ({CLIENT_COVERS} AND ?4), token AS NOT MATERIALIZED (
-            SELECT date(settlement_day*86400,'unixepoch') AS day,*
-            FROM token_market_daily
-            WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
-        ), page_days AS MATERIALIZED (
+        &format!("WITH covers AS ({} AND ?4), client_covers AS ({CLIENT_COVERS} AND ?4), {INCOME},
+        page_days AS MATERIALIZED (
             SELECT day FROM (
                 SELECT date(fulfilled_at) AS day FROM market_provider_income_view WHERE provider_user_id=?1
                 UNION ALL
@@ -314,45 +370,36 @@ fn income_days_tx(
                 UNION ALL SELECT day FROM covers
                 UNION ALL SELECT day FROM client_covers
                 UNION ALL SELECT day FROM token
-            ) WHERE day<coalesce(?2,'9999-12-31') GROUP BY day ORDER BY day DESC LIMIT 30
-        ), income AS (
-            SELECT date(fulfilled_at,CASE WHEN income_kind='share_daily' THEN '-1 day' ELSE '+0 days' END) AS day,
-                   source_kind AS market,source_id,income_kind AS kind,1 AS n,
-                   amount_units AS gross,reversed_units+commission_reversed_units AS refunded,
-                   commission_units-commission_reversed_units AS fee,converted_units+paid_units AS credited,
-                   CASE WHEN disputed=0 THEN net_amount_units-reversed_units-converted_units-paid_units-held_units ELSE 0 END AS pending,
-                   CASE WHEN disputed=0 THEN held_units ELSE net_amount_units-reversed_units-converted_units-paid_units END AS restricted,
-                   unlock_at
-            FROM market_provider_service_income WHERE provider_user_id=?1 AND day IN (SELECT day FROM page_days)
-            UNION ALL
-            SELECT x.day,'share',s.share_id,'platform_cover',1,x.amount,0,0,x.credited,x.pending,x.restricted,x.unlock_at
-            FROM covers x JOIN share_daily_subscriptions s ON s.id=x.subscription_id
-            WHERE x.day IN (SELECT day FROM page_days)
+            ) WHERE day<coalesce(?3,'9999-12-31') GROUP BY day ORDER BY day DESC LIMIT 30
+        ), page AS (
+            SELECT * FROM income WHERE day IN (SELECT day FROM page_days)
             UNION ALL
             SELECT day,'client',source_id,'platform_cover',1,amount,0,0,amount,0,0,NULL
             FROM client_covers WHERE day IN (SELECT day FROM page_days)
-            UNION ALL
-            SELECT day,'token',share_id,'token_order',requests,
-                   gross,0,fee,credited,pending,disputed,
-                   strftime('%Y-%m-%dT00:00:00Z',settlement_day*86400+?3/1000,'unixepoch')
-            FROM token WHERE day IN (SELECT day FROM page_days)
+        ), batches AS (
+            SELECT day,market,source_id,kind,sum(n) AS n,sum(gross) AS gross,sum(refunded) AS refunded,
+                   sum(fee) AS fee,sum(credited) AS credited,
+                   sum(pending) AS pending,sum(restricted) AS restricted,
+                   min(CASE WHEN pending>0 THEN unlock_at END) AS unlock_at,
+                   CASE WHEN pending>0 THEN date(unlock_at) END AS credit_day
+            FROM page GROUP BY day,market,source_id,kind,credit_day
         ), grouped AS (
             SELECT day,market,source_id,kind,sum(n) AS n,sum(gross) AS gross,sum(refunded) AS refunded,
                    sum(fee) AS fee,sum(gross-refunded-fee) AS net,sum(credited) AS credited,
-                   sum(pending) AS pending,sum(restricted) AS restricted,
-                   min(CASE WHEN pending>0 THEN unlock_at END) AS unlock_at
-            FROM income GROUP BY day,market,source_id,kind
+                   sum(pending) AS pending,sum(restricted) AS restricted,min(unlock_at) AS unlock_at,
+                   json_group_object(credit_day,pending) FILTER (WHERE pending>0) AS arrivals
+            FROM batches GROUP BY day,market,source_id,kind
         )
         SELECT day,coalesce(market,''),source_id,kind,n,gross,refunded,fee,net,credited,pending,restricted,unlock_at,
                CASE WHEN market='client' THEN (
                    SELECT coalesce(host_label,alias) FROM online_client_leases
                    WHERE seller_id=?1 AND installation_id=source_id ORDER BY created_at DESC LIMIT 1
-               ) ELSE coalesce(nullif(s.subdomain,''),nullif(s.share_name,'')) END
+               ) ELSE coalesce(nullif(s.subdomain,''),nullif(s.share_name,'')) END,arrivals
         FROM grouped LEFT JOIN shares s ON market IN ('share','token') AND s.share_id=source_id
         ORDER BY day DESC,net DESC,market,kind,source_id", covers::INCOME),
     ).map_err(db_error("prepare income days"))?;
     let rows = stmt
-        .query_map(params![user, before, MATURITY_MS, include_covers], |r| {
+        .query_map(params![user, MATURITY_MS, before, include_covers], |r| {
             let gross = r.get(5)?;
             let refunded = r.get(6)?;
             let pending: i64 = r.get(10)?;
@@ -368,6 +415,16 @@ fn income_days_tx(
                 net_units: r.get(8)?,
                 restricted_units: restricted,
                 pending_units: pending,
+                credited_units: r.get(9)?,
+                arrivals: arrivals(serde_json::from_str(&r.get::<_, String>(14)?).map_err(
+                    |e| {
+                        crate::db::Error::FromSqlConversionFailure(
+                            14,
+                            crate::db::types::Type::Text,
+                            Box::new(e),
+                        )
+                    },
+                )?),
                 unlock_at: r.get(12)?,
                 label: r.get(13)?,
                 state: if restricted > 0 {
@@ -380,12 +437,12 @@ fn income_days_tx(
                     "credited"
                 },
             };
-            Ok((r.get::<_, String>(0)?, item, r.get::<_, i64>(9)?))
+            Ok((r.get::<_, String>(0)?, item))
         })
         .map_err(db_error("query income days"))?;
     let mut days: Vec<IncomeDay> = Vec::new();
     for row in rows {
-        let (date, item, credited) = row.map_err(db_error("read income days"))?;
+        let (date, item) = row.map_err(db_error("read income days"))?;
         if days.last().is_none_or(|day| day.day != date) {
             days.push(IncomeDay {
                 day: date,
@@ -400,13 +457,20 @@ fn income_days_tx(
             "token" => day.token_units += item.net_units,
             _ => {}
         }
-        day.credited_units += credited;
+        day.credited_units += item.credited_units;
         day.pending_units += item.pending_units;
         day.restricted_units += item.restricted_units;
         if item.unlock_at.is_some() && (day.unlock_at.is_none() || item.unlock_at < day.unlock_at) {
             day.unlock_at.clone_from(&item.unlock_at);
         }
         day.items.push(item);
+    }
+    for day in &mut days {
+        let mut totals = BTreeMap::new();
+        for a in day.items.iter().flat_map(|item| &item.arrivals) {
+            *totals.entry(a.date.clone()).or_default() += a.amount_units;
+        }
+        day.arrivals = arrivals(totals);
     }
     Ok(days)
 }
@@ -803,6 +867,134 @@ mod tests {
         }
     }
 
+    fn assert_schedule(finance: &FinanceResponse, days: &[IncomeDay]) {
+        let mut all = BTreeMap::<&str, i64>::new();
+        for day in days {
+            let mut by_date = BTreeMap::<&str, i64>::new();
+            for item in &day.items {
+                let mut pending = 0;
+                for a in &item.arrivals {
+                    assert!(a.amount_units > 0);
+                    pending += a.amount_units;
+                    *by_date.entry(&a.date).or_default() += a.amount_units;
+                }
+                assert_eq!(pending, item.pending_units);
+                assert_eq!(
+                    item.credited_units + pending + item.restricted_units,
+                    item.net_units
+                );
+            }
+            assert!(
+                day.arrivals
+                    .iter()
+                    .map(|a| (a.date.as_str(), a.amount_units))
+                    .eq(by_date)
+            );
+            let pending: i64 = day.arrivals.iter().map(|a| a.amount_units).sum();
+            assert_eq!(pending, day.pending_units);
+            assert_eq!(
+                day.credited_units + pending + day.restricted_units,
+                day.net_units
+            );
+            for a in &day.arrivals {
+                *all.entry(&a.date).or_default() += a.amount_units;
+            }
+        }
+        assert!(
+            finance
+                .upcoming
+                .iter()
+                .map(|a| (a.date.as_str(), a.amount_units))
+                .eq(all)
+        );
+        assert_eq!(
+            finance.upcoming.iter().map(|a| a.amount_units).sum::<i64>(),
+            finance.summary.pending_units
+        );
+        assert_eq!(
+            finance.next.as_ref().map(|n| (&n.at[..10], n.amount_units)),
+            finance
+                .upcoming
+                .first()
+                .map(|a| (a.date.as_str(), a.amount_units))
+        );
+    }
+
+    #[test]
+    fn one_source_splits_pending_by_utc_date_and_keeps_partial_credits_and_holds_separate() {
+        let c = crate::test_support::database().unwrap();
+        for (lot, payout) in [
+            ("early", "pending"),
+            ("same", "pending"),
+            ("later", "pending"),
+            ("paid", "credited"),
+            ("held", "disputed"),
+        ] {
+            seed_daily(&c, "seller", "a", lot, 20_000, payout, 0);
+        }
+        c.execute(
+            "UPDATE share_daily_settlements SET unlock_ms=unlock_ms+
+            CASE lot_id WHEN 'later' THEN 86400000 WHEN 'same' THEN 5000 ELSE 123 END",
+            [],
+        )
+        .unwrap();
+        let days = days_tx(&c, "seller", None).unwrap();
+        let f = finance_tx(&c, "seller").unwrap();
+        assert_schedule(&f, &days);
+        assert_eq!((days.len(), days[0].items.len()), (1, 1));
+        let item = &days[0].items[0];
+        assert_eq!(
+            (item.count, item.credited_units, item.restricted_units),
+            (5, 388_800, 388_800)
+        );
+        assert_eq!(json!(item)["creditedUnits"], "388800");
+        assert_eq!(
+            json!(item.arrivals),
+            json!([
+                {"date": day_text(20_008), "amountUnits": "777600"},
+                {"date": day_text(20_009), "amountUnits": "388800"}
+            ])
+        );
+        let at = format!("{}T00:00:00.123Z", day_text(20_008));
+        assert_eq!(item.unlock_at.as_deref(), Some(at.as_str()));
+        assert_eq!(days[0].unlock_at, item.unlock_at);
+        assert_eq!(f.next.unwrap().at, at);
+    }
+
+    #[test]
+    fn legacy_rent_schedules_only_the_unheld_uncredited_remainder() {
+        let c = crate::test_support::database().unwrap();
+        let at = "2024-10-01T00:00:00Z";
+        crate::market_wallet::credit_verified_topup_tx(&c, "buyer", "rent", 100, "rent", at)
+            .unwrap();
+        crate::market_finance::record_metered_delivery_tx(
+            &c,
+            "share",
+            "old",
+            "slice",
+            "buyer",
+            "seller",
+            at,
+            "2024-10-01T00:00:01Z",
+            86_400,
+            at,
+        )
+        .unwrap();
+        c.execute("UPDATE market_provider_earning_lots SET unlocked_units=50000,held_units=20000,converted_units=10000", []).unwrap();
+        let days = days_tx(&c, "seller", None).unwrap();
+        let f = finance_tx(&c, "seller").unwrap();
+        assert_schedule(&f, &days);
+        assert_eq!(
+            (days[0].credited_units, days[0].restricted_units),
+            (10_000, 20_000)
+        );
+        assert_eq!(
+            json!(f.upcoming),
+            json!([{"date":"2024-10-08","amountUnits":"56400"}])
+        );
+        assert_eq!(f.next.unwrap().at, "2024-10-08T00:00:01+00:00");
+    }
+
     #[test]
     fn weekly_window_starts_monday_at_six_utc_and_ends_after_wednesday() {
         let start = NaiveDate::from_ymd_opt(2026, 12, 21);
@@ -850,6 +1042,14 @@ mod tests {
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!((n, seller.as_str()), (1, "seller"));
         let p: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            p,
+            json!({
+                "netUnits":"828720", "shareUnits":"738720", "clientUnits":"0", "tokenUnits":"90000",
+                "previousUnits":"90000", "creditedUnits":"388800", "pendingUnits":"439920",
+                "unlockAt":"2026-12-30T00:00:00Z", "bestLabel":"studio-pro", "bestUnits":"738720"
+            })
+        );
         let days = days_tx(&c, &seller, Some(&day_text(day + 7))).unwrap();
         let week = &days[..3];
         for (key, sum) in [
@@ -1054,8 +1254,14 @@ mod tests {
             (f.summary.credited_units, f.summary.pending_units),
             (net, net)
         );
-        assert_eq!(f.next.unwrap().amount_units, net);
         let days = days_tx(&c, "seller", None).unwrap();
+        assert_schedule(&f, &days);
+        assert_eq!(f.next.unwrap().amount_units, net);
+        assert_eq!(
+            json!(days[2].items[0].arrivals),
+            json!([{"date":day_text(20_008),"amountUnits":"388800"}])
+        );
+        assert!(days[1].arrivals.is_empty());
         assert_eq!(days[0].net_units, 0);
         assert_eq!(days[1].credited_units, net);
         assert_eq!(days[1].items.len(), 2);
@@ -1100,6 +1306,10 @@ mod tests {
         .unwrap();
         hold_contract_earnings_tx(&c, "old", "service_missing", at).unwrap();
         hold_contract_earnings_tx(&c, "old", "manual", end).unwrap();
+
+        let f = finance_tx(&c, "seller").unwrap();
+        assert_schedule(&f, &days_tx(&c, "seller", None).unwrap());
+        assert!(f.upcoming.is_empty() && f.next.is_none());
 
         let holds = checked_holds(&c, "seller");
         assert_eq!(holds.len(), 7);
@@ -1233,6 +1443,11 @@ mod tests {
         assert_eq!(partial.state, "restricted");
         assert_eq!(partial.restricted_units, 90_000);
         assert_eq!(partial.pending_units, 90_000);
+        assert_eq!(partial.credited_units, 90_000);
+        assert_eq!(
+            json!(partial.arrivals),
+            json!([{"date":day_text(20_008),"amountUnits":"90000"}])
+        );
         assert_eq!(partial.unlock_at, day.unlock_at);
         assert_eq!(
             partial.restricted_units + partial.pending_units + day.credited_units,
@@ -1250,6 +1465,7 @@ mod tests {
             direct
         );
         let next = finance.next.unwrap();
+        assert_eq!(next.at, format!("{}T00:00:00Z", day_text(20_008)));
         assert_eq!(next.amount_units, direct.2);
         assert_eq!(day.unlock_at.as_deref(), Some(next.at.as_str()));
         assert!(
@@ -1259,7 +1475,7 @@ mod tests {
         seed_daily(&c, "seller", "a", "same-day", 20_000, "pending", 0);
         seed_daily(&c, "seller", "a", "later", 20_001, "pending", 0);
         assert_eq!(
-            next_payout_tx(&c, "seller").unwrap().unwrap().amount_units,
+            finance_tx(&c, "seller").unwrap().next.unwrap().amount_units,
             direct.2 + DAILY_FEE - 43_200
         );
     }
@@ -1305,7 +1521,7 @@ mod tests {
              VALUES('share-a','pool','client','Blue','codex',-1,0,0,'active','t','2099-01-01T00:00:00Z','t')",[],
         ).unwrap();
 
-        let first = days_tx(&conn, "seller", None).unwrap();
+        let mut first = days_tx(&conn, "seller", None).unwrap();
         assert_eq!(first.len(), 30);
         let latest = &first[0];
         assert_eq!(latest.day, day_text(20_030));
@@ -1313,6 +1529,17 @@ mod tests {
         assert_eq!(latest.share_units, (DAILY_FEE - 43_200) * 3 - 38_880);
         assert_eq!(latest.token_units, 90_000);
         assert_eq!(latest.net_units, latest.share_units + latest.token_units);
+        assert_eq!(
+            json!(latest.arrivals),
+            json!([
+                {"date":day_text(20_037),"amountUnits":"90000"},
+                {"date":day_text(20_038),"amountUnits":latest.share_units.to_string()}
+            ])
+        );
+        assert_eq!(
+            latest.unlock_at,
+            Some(format!("{}T00:00:00Z", day_text(20_037)))
+        );
         let item = &latest.items[0];
         assert_eq!(item.label.as_deref(), Some("Blue"));
         assert_eq!(
@@ -1331,5 +1558,14 @@ mod tests {
         let second = days_tx(&conn, "seller", Some(&first.last().unwrap().day)).unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].day, day_text(20_000));
+        let f = finance_tx(&conn, "seller").unwrap();
+        assert_eq!(f.upcoming.len(), 31);
+        assert_eq!(f.upcoming[29].amount_units, 388_800 + 90_000);
+        assert_eq!(
+            f.next.as_ref().unwrap().at,
+            format!("{}T00:00:00.000Z", day_text(20_008))
+        );
+        first.extend(second);
+        assert_schedule(&f, &first);
     }
 }
