@@ -367,6 +367,9 @@ fn is_remote_unavailable(error: &libsql::Error) -> bool {
 pub struct Connection {
     pub(crate) local_path: Option<Arc<Path>>,
     page: Option<Arc<Mutex<page::Page>>>,
+    // Shared by the reader, its transaction, page and statements. A caller
+    // may translate or swallow a driver error before returning from read().
+    reader_failed: Option<Arc<AtomicBool>>,
     inner: libsql::Connection,
     database: Arc<libsql::Database>,
     mode: ConnectionMode,
@@ -455,6 +458,7 @@ impl Connection {
         let connection = Self {
             local_path,
             page: None,
+            reader_failed: None,
             inner,
             database,
             mode,
@@ -507,6 +511,8 @@ impl Connection {
         let inner = database_runtime().run(self.mode, async move { Ok(database.connect()?) })?;
         let reader = Self {
             inner,
+            page: None,
+            reader_failed: Some(Arc::default()),
             ..self.clone()
         };
         if self.mode == ConnectionMode::Local {
@@ -515,6 +521,25 @@ impl Connection {
             reader.pragma_update(None, "busy_timeout", 5_000_i64)?;
         }
         Ok(reader)
+    }
+
+    pub(crate) fn same_database(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.database, &other.database)
+    }
+
+    pub(crate) fn reusable_reader(&mut self) -> bool {
+        // A clone or statement that escaped the closure still owns the handle.
+        self.reader_failed
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .is_some_and(|failed| !*failed.get_mut())
+            && self.is_autocommit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reader_log(&mut self, source: Option<&Self>) {
+        self.query_log = source.and_then(|c| c.query_log.clone());
+        self.log_writes = source.is_some_and(|c| c.log_writes);
     }
 
     pub fn sync_handle(&self) -> DatabaseSyncHandle {
@@ -659,18 +684,9 @@ impl Connection {
         });
         let transaction = self.track_remote_operation(transaction)?;
         let transaction_connection = Connection {
-            local_path: self.local_path.clone(),
             page: None,
             inner: transaction.deref().clone(),
-            database: self.database.clone(),
-            mode: self.mode,
-            health: self.health.clone(),
-            #[cfg(test)]
-            test_directory: self.test_directory.clone(),
-            #[cfg(test)]
-            query_log: self.query_log.clone(),
-            #[cfg(test)]
-            log_writes: self.log_writes,
+            ..self.clone()
         };
         Ok(Transaction {
             inner: Some(transaction),
@@ -722,9 +738,18 @@ impl Connection {
         self.execute_batch(&format!("PRAGMA {pragma} = {literal}"))
     }
 
+    fn track_reader_result<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err()
+            && let Some(failed) = &self.reader_failed
+        {
+            failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
     fn track_remote_operation<T>(&self, result: Result<T>) -> Result<T> {
         if self.mode == ConnectionMode::Local {
-            return result;
+            return self.track_reader_result(result);
         }
         let result = result.map_err(|error| classify_error(self.mode, error));
         match &result {
@@ -737,7 +762,7 @@ impl Connection {
 
     fn track_remote_query<T>(&self, result: Result<T>) -> Result<T> {
         if self.mode == ConnectionMode::Local {
-            return result;
+            return self.track_reader_result(result);
         }
         let result = result.map_err(|error| classify_error(self.mode, error));
         if let Err(error) = &result
@@ -761,21 +786,11 @@ impl Transaction<'_> {
             .inner
             .take()
             .ok_or_else(|| Error::Runtime("transaction already completed".into()))?;
-        let mode = self.connection.mode;
-        let health = self.connection.health.clone();
-        let result = database_runtime().run(mode, async move {
+        let result = database_runtime().run(self.connection.mode, async move {
             transaction.commit().await?;
             Ok(())
         });
-        let result = result.map_err(|error| classify_error(mode, error));
-        if mode == ConnectionMode::TursoReplica {
-            match &result {
-                Ok(_) => health.record_success(),
-                Err(error) if error.is_unavailable() => health.record_failure(error),
-                Err(_) => {}
-            }
-        }
-        result
+        self.connection.track_remote_operation(result)
     }
 }
 
@@ -792,10 +807,11 @@ impl Drop for Transaction<'_> {
         let Some(transaction) = self.inner.take() else {
             return;
         };
-        let _ = database_runtime().run(self.connection.mode, async move {
+        let result = database_runtime().run(self.connection.mode, async move {
             transaction.rollback().await?;
             Ok(())
         });
+        let _ = self.connection.track_reader_result(result);
     }
 }
 

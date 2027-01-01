@@ -1922,8 +1922,8 @@ impl AppStore {
             if send.is_closed() {
                 return;
             }
-            let c = reader.as_ref().or(main.as_deref()).unwrap();
-            let _ = send.send((|| {
+            let c = reader.as_deref().or(main.as_deref()).unwrap();
+            let result = (|| {
                 // Remote replicas keep the existing primary connection semantics.
                 if !c.is_local() {
                     return read(&c.page());
@@ -1932,7 +1932,10 @@ impl AppStore {
                 let value = read(&tx.page())?;
                 tx.commit()?;
                 Ok(value)
-            })());
+            })();
+            // Make the handle available before the caller can start its next read.
+            drop(reader);
+            let _ = send.send(result);
         });
         receive
             .await
