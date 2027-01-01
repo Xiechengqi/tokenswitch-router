@@ -20,7 +20,7 @@ import {
 } from "@/components/dashboard/provider-rank-parts";
 import { clientReclaimText, formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/components/dashboard/providers-page-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { forcedRefundText } from "@/components/market/daily/model";
+import { forcedRefundText, rankComparison } from "@/components/market/daily/model";
 import { ApiError, getMyMarketProvider, updateMyMarketProviderDisplayName } from "@/lib/api";
 import { clientMarketAddHostHref, clientMarketMineHref, DASHBOARD_TOKEN_MARKET_PATH, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
 import type { MyMarketProvider } from "@/lib/types";
@@ -161,17 +161,21 @@ export function ProviderStandingCard() {
           {saved ? <p role="status" className="text-xs text-emerald-700">{t("providerStanding.name.saved")}</p> : null}
         </div>
         {standing ? (
-          <div className="flex items-center gap-4">
+          <div className="flex min-w-0 flex-wrap items-center gap-4">
             {ranked ? (
               <span className="text-right">
                 <span className="block text-[11px] text-muted-foreground">{t("providers.score")}</span>
                 <strong className="block font-mono text-lg font-semibold tabular-nums">{formatBasisPointScore(standing.scoreBps, locale)}</strong>
               </span>
             ) : null}
-            <RankMark provider={standing} />
+            <RankMark provider={standing} rankedCount={generation?.rankedCount} showTotal />
           </div>
         ) : null}
       </div>
+
+      {ranked && rankComparison(generation?.rankedCount).single ? (
+        <p className="text-xs leading-5 text-muted-foreground">{t("providerStanding.onlyRanked")}</p>
+      ) : null}
 
       {editing ? (
         <form className="grid gap-2" onSubmit={(event) => void save(event)}>

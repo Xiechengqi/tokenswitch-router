@@ -41,7 +41,17 @@ export type SellerProfile = {
   displayName: string;
   official: boolean;
   rankPosition?: number;
+  rankedCount?: number;
 };
+
+/** Only the published count can tell us whether a position has a comparison. */
+export function rankComparison(rankedCount?: number) {
+  return {
+    single: rankedCount === 1,
+    total: rankedCount != null && rankedCount >= 2 ? rankedCount : undefined,
+  };
+}
+
 export type SellerRecord = {
   sellingDays: number | null;
   deliveredDays: number;
