@@ -23,6 +23,15 @@ export type GuideShareOffer = {
   trial: boolean;
 };
 
+export type GuidePlan = {
+  provider: string;
+  plan: string;
+  label: string;
+  dailyUsd: number;
+  shareRateMilli: number | null;
+  tokenRatePpm: number | null;
+};
+
 type GuideApp = "claude" | "codex" | "gemini";
 
 export type MarketGuideResponse = {
@@ -34,6 +43,7 @@ export type MarketGuideResponse = {
   } | null;
   client: { available: number; fromCents: number | null; approval: boolean } | null;
   families: MarketGuideFamily[];
+  plans?: GuidePlan[];
 };
 
 export function marketStock(guide?: MarketGuideResponse) {
