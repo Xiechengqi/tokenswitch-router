@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api";
 import { modelName } from "@/components/market/token/model-groups";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import type { CustomSource } from "@/lib/types";
-import { interpolate, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
+import { interpolate, messages, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { formatUnitsCentsDown, formatUnitsCentsUp, walletTopupHref } from "@/lib/market-wallet-money";
 import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
@@ -580,6 +580,8 @@ export function explain(reason: unknown, w: Words): string {
   const { details = {}, code } = reason;
   const dollars = (key: string) => "$" + String(details[key] ?? "");
   switch (code) {
+    case "MARKET_RENTALS_PAUSED":
+      return messages[w("zh-CN", "en") as AppLocale]["market.rentalsPaused"];
     case "DAILY_SALES_DISABLED":
       return w("销售还没有开启", "Sales are not open yet");
     case "DAILY_PERIOD_INVALID":

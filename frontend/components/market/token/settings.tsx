@@ -9,6 +9,7 @@ import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
 import { SuggestDialog } from "./suggest-dialog";
 import { priceBadge, priceError, type DiscountDraft } from "./pricing";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiRules, BadDiscount, Discount, Own } from "./settings-parts";
 import { CUSTOM, DEFAULT_PPM, sameOffer, withApis } from "./settings-edit";
 import {
@@ -64,6 +65,7 @@ export function TokenMarketSettings({
   setDraft: (draft?: SettingsDraft) => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const saveBar = useBarHeight("--page-header-h");
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
@@ -220,7 +222,7 @@ export function TokenMarketSettings({
                 }
                 hint={
                   data.enabled && !data.open
-                    ? w("全站资金暂停或市场邮箱冲突", "Router finance is paused, or the market email is taken")
+                    ? t("market.token.emailTaken")
                     : !stored.enabled && !canOpen
                       ? draft?.products.length
                         ? w("先保存修改", "Save your changes first")
@@ -602,6 +604,7 @@ function SaveDialog({
 }) {
   const w = useWords();
   const { run, busy, error } = useAction();
+  const { t } = useLocaleText();
   const [rights, setRights] = React.useState(false);
   const [acceptPause, setAcceptPause] = React.useState(false);
   const sellerNotice = draft && sellerImpactText(w, sellerImpact);
@@ -662,6 +665,7 @@ function SaveDialog({
         <ChangeList changes={changes} verifications={draft.verifications ?? []} />
       ) : (
         <p>
+          {!enabled && <>{t("market.token.stopRequests")}{" "}</>}
           {enabled
             ? w("买家可以立即下单，原有挂售会重新检查资格。", "Buyers can order at once. Listings are checked again.")
             : w(

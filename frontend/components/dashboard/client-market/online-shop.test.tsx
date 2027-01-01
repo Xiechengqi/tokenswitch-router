@@ -285,7 +285,10 @@ test("Client remembers the market tab and gives explicit catalog links precedenc
   assert.match(market, /useMarketTabPreference\("client"\)/);
   assert.match(market, /explicitDestination\s*\? clientMarketWorkspaceFromQuery/);
   assert.match(market, /"provider", "focus"/);
-  assert.match(market, /if \(view !== "catalog" && !showInventory\) return/);
+  // Even the seller guide with no inventory needs the pause notice.
+  assert.match(market, /if \(view !== "catalog" && view !== "selling"\) return/);
+  assert.match(market, /if \(!showInventory\) \{[\s\S]*?getOnlineListings[\s\S]*?setRentalsPaused\(page\.rentalsPaused\)/);
+  assert.match(market, /setRentalsPaused\(owned\.rentalsPaused\)/);
 });
 
 test("the listing picker shows each Client in two lines: flag, name and state; then IP and facts", () => {
@@ -334,4 +337,14 @@ test("a lost checkout race closes back to the refreshed shop and says nothing wa
   assert.match(checkout, /toast\.warning\(t\("lease\.gone"\)\)/);
   assert.match(checkout, /reset\(\);\s+toast\.warning/);
   assert.match(market, /onOfferChanged: reload/);
+});
+
+test("a rental pause is a definite refusal and never a reason to requote", () => {
+  const error = new ApiError(409, "changed", "MARKET_RENTALS_PAUSED");
+  for (const m of [messages["zh-CN"], messages.en]) {
+    assert.equal(onlineMarketError(error, key => m[key]), m["market.rentalsPaused"]);
+  }
+  const checkout = readFileSync(new URL("./client-checkout.tsx", import.meta.url), "utf8");
+  assert.match(checkout, /cause.code === "MARKET_RENTALS_PAUSED"[\s\S]*?return;[\s\S]*?cause.status === 409/);
+  assert.match(checkout, /isDisabled=\{locked \|\| !canConfirm \|\| rentalsPaused\}/);
 });

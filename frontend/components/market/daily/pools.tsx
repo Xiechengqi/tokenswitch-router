@@ -12,7 +12,7 @@ import type { AppLocale } from "@/lib/i18n";
 import type { PublicProviderIdentity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Balance, FOOTER, TopUp, usePayment, useQuote } from "./checkout";
-import { Block, card, choice, chosen, daily, Discount, Facts, label, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { Block, DailyBuyer, card, choice, chosen, daily, Discount, Facts, label, other, Points, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { BuyerAccess } from "./access";
 import { shareReason } from "./messages";
 import { booked, charge, choices, cost, dayFee, family, HOUR, joined, missingQuota, money, nearest, nextReset, poolDeadline, poolFull, poolMinimum, poolSections, remaining, type Candidate, type Item, type Offered, type Plan, type Policy, type Pool, type Pools } from "./model";
@@ -56,6 +56,7 @@ type Props = {
 };
 
 export function Groups({ data, loading, error, wanted, tool, shop, linkedPool, dialog, open: setDialog, changed, openMine, openSelling }: Props) {
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const w = useWords();
   const clock = useClock();
   const joining = dialog !== "start" ? dialog : undefined;
@@ -75,7 +76,7 @@ export function Groups({ data, loading, error, wanted, tool, shop, linkedPool, d
     ["open", w("可以参加", "Open to join"), open],
   ] as const;
   const creator = (
-    <Button size="sm" variant={data?.items.length ? "outline" : "primary"} className="h-9 shrink-0" isDisabled={!data || !!blocked} onPress={() => setDialog("start")}>
+    <Button size="sm" variant={data?.items.length ? "outline" : "primary"} className="h-9 shrink-0" isDisabled={rentalsPaused || !data || !!blocked} onPress={() => setDialog("start")}>
       <Plus aria-hidden className="size-4" />
       {w("发起拼团", "Start a group")}
     </Button>
@@ -150,6 +151,7 @@ function Record({ pool }: { pool: Pool }) {
 }
 
 function Group({ pool, wanted, tool, deadline, fresh, join, bind, changed }: { pool: Pool; wanted: number; tool: string; deadline: string; fresh: boolean; join: () => void; bind: () => void; changed: () => void }) {
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const w = useWords();
   const { locale } = useLocaleText();
   const now = useNow();
@@ -233,7 +235,7 @@ function Group({ pool, wanted, tool, deadline, fresh, join, bind, changed }: { p
           ) : full ? (
             <span className={sub}>{full === "buyers_full" ? w(`已满 ${pool.maxBuyers} 人`, `Full with ${pool.maxBuyers} buyers`) : w("已订满", "Fully reserved")}</span>
           ) : (
-            <Button size="sm" variant="primary" className="h-9 px-4" isDisabled={left <= 0} onPress={join}>{w("参团", "Join")}</Button>
+            <Button size="sm" variant="primary" className="h-9 px-4" isDisabled={rentalsPaused || left <= 0} onPress={join}>{w("参团", "Join")}</Button>
           )}
         </div>
       </div>
@@ -381,6 +383,7 @@ function Join({ pool, wanted, tool, hours, close, done }: { pool: Pool; wanted: 
 }
 
 function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: () => void; done: (id: string) => void }) {
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const w = useWords();
   const { locale } = useLocaleText();
   const task = useTask();
@@ -410,7 +413,7 @@ function Start({ data, shop, close, done }: { data: Pools; shop: Item[]; close: 
       footer={
         <>
           <Button variant="ghost" className={FOOTER} onPress={close}>{w("取消", "Cancel")}</Button>
-          <Button variant="primary" className={FOOTER} isDisabled={task.busy || rate.rate === null || min < least} onPress={() => void go()}>
+          <Button variant="primary" className={FOOTER} isDisabled={rentalsPaused || task.busy || rate.rate === null || min < least} onPress={() => void go()}>
             {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}
             {w("发起", "Start")}
           </Button>

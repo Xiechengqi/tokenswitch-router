@@ -1,15 +1,17 @@
 import "@/lib/heroui-test-stub";
-import "@/lib/i18n-all";
+import { messages } from "@/lib/i18n-all";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createElement } from "react";
+import { createElement, type ContextType, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AuthProvider } from "@/components/auth/auth-provider";
 import { ClientChatProvider } from "@/components/chat/client-chat";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { Adjust } from "./adjust";
 import { DailyBuyer } from "./common";
 import { DAY, HOUR, subscriptionDetailPath, type Claim, type Subscription } from "./model";
 import { Subscriptions } from "./subscriptions";
+import { RentalPauseNotice } from "./workspace";
 
 const now = Date.now();
 const paid: Subscription = {
@@ -28,16 +30,40 @@ const claim: Claim = { id: "issue", day: Math.floor(now / DAY) - 1, openedMs: no
   response: "manual", resolution: null, resolvedMs: null, note: null };
 const resolved: Claim = { ...claim, response: "refund", resolution: "refund", resolvedMs: now, facts: { amountUnits: "8640000" } };
 
+function renderBuyer(children: ReactNode, value: ContextType<typeof DailyBuyer>) {
+  const buyer = createElement(DailyBuyer.Provider, { value }, children);
+  const auth = createElement(AuthProvider, { children: createElement(ClientChatProvider, { children: buyer }) });
+  return renderToStaticMarkup(createElement(LocaleProvider, { children: auth }));
+}
+
 function cards(items: Subscription[], focus?: string, autoAdjust?: string) {
   const noop = () => {};
   const list = createElement(Subscriptions, { loading: false, offers: [], changed: noop, open: noop, shop: noop, buy: noop, focus, autoAdjust });
-  const buyer = createElement(DailyBuyer.Provider, { value: { items } }, list);
-  const auth = createElement(AuthProvider, { children: createElement(ClientChatProvider, { children: buyer }) });
-  const html = renderToStaticMarkup(createElement(LocaleProvider, { children: auth }));
+  const html = renderBuyer(list, { items });
   const articles = html.match(/<article\b[\s\S]*?<\/article>/g);
   assert.ok(articles);
   return articles;
 }
+
+test("My subscriptions explains a rental pause only when the list has entries", () => {
+  const notice = createElement(RentalPauseNotice, { view: "mine" });
+  const paused = { rentalsPaused: true };
+  assert.equal(renderBuyer(notice, paused), "");
+  assert.equal(renderBuyer(notice, { ...paused, items: [] }), "");
+  assert.ok(renderBuyer(notice, { ...paused, items: [paid] }).includes(messages.en["market.rentalsPaused"]));
+  assert.equal(renderBuyer(notice, { rentalsPaused: false, items: [paid] }), "");
+});
+
+test("the quota dialog explains a rental pause in place of the seller's remaining quota", () => {
+  const sub = { ...paid, expansion: { availableDailyUsd: 45, rateMilli: 100, days: 29 } };
+  const dialog = createElement(Adjust, { sub, close: () => {}, done: () => {} });
+  const paused = renderBuyer(dialog, { rentalsPaused: true });
+  assert.ok(paused.includes(messages.en["market.rentalsPaused"]));
+  assert.doesNotMatch(paused, /The seller has/);
+  const open = renderBuyer(dialog, { rentalsPaused: false });
+  assert.match(open, /The seller has \$45 a day left\./);
+  assert.ok(!open.includes(messages.en["market.rentalsPaused"]));
+});
 
 function checkToggle(html: string, expanded: boolean) {
   const toggle = html.match(/<button\b[^>]*aria-controls="([^"]+)"[^>]*>[^<]*/);

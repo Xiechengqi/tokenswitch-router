@@ -198,7 +198,7 @@ pub(super) fn quote(
     next_day: bool,
     ts: i64,
 ) -> Result<Quote> {
-    let policy = require_sales(c)?;
+    let policy = require_new_rental(c)?;
     let o = offer(c, offer_id)?;
     if !o.accepts_days(days) {
         return Err(invalid_days());
@@ -227,7 +227,7 @@ pub(super) fn expansion_quote(
     to_daily: i64,
     ts: i64,
 ) -> Result<Quote> {
-    let policy = require_sales(c)?;
+    let policy = require_new_rental(c)?;
     let s = owned(c, buyer, subscription)?;
     let o = offer(c, &s.offer)?;
     let days = expandable(c, &s, &o, ts)?;
@@ -691,7 +691,7 @@ pub(super) fn purchase(
     if let Some(found) = repeated(c, &buyer.id, key, quote_id)? {
         return Ok(found);
     }
-    let policy = require_sales(c)?;
+    let policy = require_new_rental(c)?;
     let (q, o) = saved_quote(c, &buyer.id, quote_id, ts)?;
     if q.kind != "base" {
         return Err(stale());
@@ -814,7 +814,7 @@ pub(super) fn expand(
     if let Some(found) = repeated(c, &buyer.id, key, quote_id)? {
         return Ok(found);
     }
-    require_sales(c)?;
+    require_new_rental(c)?;
     let (q, o) = saved_quote(c, &buyer.id, quote_id, ts)?;
     let s = owned(c, buyer, subscription)?;
     if q.kind != "expand"
@@ -1092,11 +1092,11 @@ pub(super) fn fail(c: &Connection, s: &Sub, lot: &Lot, reason: &str, ts: i64) ->
 }
 
 pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> Result<String> {
-    require_sales(c)?;
     let o = offer(c, offer_id)?;
     if let Some(s) = live(c, &buyer.id, &o.share, "trial")? {
         return Ok(s.id);
     }
+    require_new_rental(c)?;
     if live(c, &buyer.id, &o.share, "paid")?.is_some() {
         return Err(conflict(
             "DAILY_ALREADY_SUBSCRIBED",

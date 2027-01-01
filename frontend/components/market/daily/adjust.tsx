@@ -8,7 +8,7 @@ import { Dialog } from "@/components/market/token/common";
 import { clearBalanceErrand } from "@/lib/balance-errand";
 import { cn } from "@/lib/utils";
 import { Balance, TermPicker, TopUp, usePayment, useQuote } from "./checkout";
-import { choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, useClock, useTask, useWords } from "./common";
+import { DailyBuyer, choice, chosen, daily, discountText, FixedModel, label, other, Stepper, sub, useClock, useTask, useWords } from "./common";
 import { charge, cost, money, planName, shortDays, STEP, used, type Subscription, type Term } from "./model";
 
 /** One control for three things: up grows now, down shrinks the next period,
@@ -20,7 +20,8 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
   const [value, setValue] = React.useState(suggested ?? s.nextDailyUsd);
   const task = useTask();
   const current = s.currentDailyUsd;
-  const room = s.expansion?.availableDailyUsd ?? 0;
+  const { rentalsPaused } = React.useContext(DailyBuyer);
+  const room = rentalsPaused ? 0 : s.expansion?.availableDailyUsd ?? 0;
   const options = [0];
   for (let amount = s.nextMinDailyUsd; amount <= current + room; amount += STEP) options.push(amount);
   const grows = value > current;
@@ -82,7 +83,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
       : value === 0
         ? [w(`${clock.at(end)} 到期后结束`, `It ends ${clock.at(end)}`), w("在那之前照常使用，不再扣款。到期前随时可以改回来。", "It works as usual until then and nothing more is charged. You can change your mind until it ends.")]
         : [w(`${clock.at(end)} 起生效`, `It starts ${clock.at(end)}`), null];
-  const quick = [current, ...(room >= current && current ? [current * 2] : [])];
+  const quick = [current, ...((s.expansion?.availableDailyUsd ?? 0) >= current && current ? [current * 2] : [])];
   return (
     <Dialog
       title={title}
@@ -104,7 +105,7 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
         <div className="flex flex-wrap items-center gap-2">
           <Stepper id="daily-adjust" name={w("新的每日额度，美元", "New daily quota in dollars")} value={value} options={options} onChange={setValue} />
           {quick.map((amount, index) => (
-            <button key={amount} type="button" aria-pressed={value === amount} className={cn(choice, value === amount ? chosen : other)} onClick={() => setValue(amount)}>
+            <button key={amount} type="button" disabled={rentalsPaused && amount > current} aria-pressed={value === amount} className={cn(choice, value === amount ? chosen : other, "disabled:opacity-50")} onClick={() => setValue(amount)}>
               ${amount} {index ? w("翻倍", "double") : w("现在", "now")}
             </button>
           ))}
@@ -113,8 +114,8 @@ export function Adjust({ sub: s, close, done, suggested }: { sub: Subscription; 
           </button>
         </div>
         <p className={sub}>
-          {s.expansion
-            ? w(`车主还剩 $${room}/天 可以加。`, `The seller has $${room} a day left.`)
+          {rentalsPaused ? t("market.rentalsPaused")
+            : s.expansion ? w(`车主还剩 $${room}/天 可以加。`, `The seller has $${room} a day left.`)
             : s.status !== "active" ? w("续订完成后才能加额度。", "You can add quota once the renewal is done.")
             : w("车主暂停了销售，现在只能缩小或取消。", "The seller has paused sales: you can only shrink or cancel.")}
         </p>

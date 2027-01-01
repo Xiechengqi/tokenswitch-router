@@ -21,7 +21,7 @@ import { percent, planName, STEP, type Hourly, type Item, type Offered, type Pol
 export { discountText, useWords };
 export { InterruptionTag, Tag };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
-export const DailyBuyer = React.createContext<{ items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
+export const DailyBuyer = React.createContext<{ rentalsPaused?: boolean; items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {

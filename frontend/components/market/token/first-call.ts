@@ -1,5 +1,12 @@
 import type { KeyInfo, Model, Spend, Words } from "./common";
+import { messages, type AppLocale } from "@/lib/i18n";
 import { hasTrial } from "./spend-copy";
+
+export function pauseText(w: Words, reason: unknown) {
+  const locale = w("zh-CN", "en") as AppLocale;
+  if (reason === "market_closed") return messages[locale]["market.token.closed"];
+  if (reason === "token_market_buyer_paused") return messages[locale]["market.token.buyerPaused"];
+}
 
 export type Step = "key" | "funds" | "connect";
 export type Progress = { done: Step[]; current: Step; /** The key to connect a tool with. */ key?: KeyInfo };

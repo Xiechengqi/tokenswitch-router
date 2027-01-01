@@ -15,6 +15,7 @@ const UNSUPPORTED: &str = "The Token Market does not support this endpoint.";
 const KEY_LIMIT: &str = "The request would exceed your daily pay-as-you-go limit.";
 const BALANCE: &str = "Your wallet balance is too low.";
 const NO_MODEL: &str = "This model is not sold on the Token Market for this API.";
+const CANNOT_ACCEPT: &str = "The Token Market cannot accept this request.";
 const NO_SUPPLIER: &str = "No Token Market supplier is available.";
 const SUPPLIER_SCOPE: &str = "The suppliers this key allows have no seller right now.";
 const INACTIVE: &str = "Automatic pay-as-you-go is no longer active.";
@@ -598,15 +599,21 @@ fn reason(error: &AppError) -> &'static str {
         Some("token_market_balance_low") => BALANCE,
         Some("token_market_balance_busy") => RESERVED,
         Some("model_not_found" | "api_not_supported") => NO_MODEL,
-        Some("model_temporarily_unavailable") if matches!(error, AppError::Coded { details, .. } if details["reason"] == "supplier_scope") => {
-            SUPPLIER_SCOPE
-        }
-        Some("model_temporarily_unavailable" | "market_busy") => NO_SUPPLIER,
+        Some("model_temporarily_unavailable") => match error {
+            AppError::Coded { details, .. } if details["reason"] == "supplier_scope" => {
+                SUPPLIER_SCOPE
+            }
+            AppError::Coded { details, .. } if details["reason"] == "market_closed" => {
+                CANNOT_ACCEPT
+            }
+            _ => NO_SUPPLIER,
+        },
+        Some("market_busy") => NO_SUPPLIER,
         _ => match error {
             AppError::NotFound(_) => UNSUPPORTED,
             AppError::Unauthorized(_) => INACTIVE,
             AppError::RateLimited { .. } => RESERVED,
-            _ => "The Token Market cannot accept this request.",
+            _ => CANNOT_ACCEPT,
         },
     }
 }
@@ -756,6 +763,12 @@ mod tests {
         assert_eq!(
             chinese_reason(why),
             "按量续用没有接上：所用 Key 允许的供应商现在没有卖家"
+        );
+        let closed = reason(&refusal("market_closed"));
+        assert_eq!(closed, "The Token Market cannot accept this request.");
+        assert_eq!(
+            chinese_reason(closed),
+            "按量续用没有接上：Token 市场暂时不能接这次请求"
         );
         for other in ["busy", "no_supply", "seller_failed"] {
             assert_eq!(reason(&refusal(other)), NO_SUPPLIER);

@@ -1954,8 +1954,7 @@ async fn update(
         }
         if config.enabled && (!config.rights_confirmed || !network.open(c, &state.store)?) {
             return Err(AppError::Conflict(
-                "market identity conflict, financial pause or supply permission not confirmed"
-                    .into(),
+                "market identity conflict or supply permission not confirmed".into(),
             ));
         }
         c.execute("DELETE FROM token_market_suppliers", [])?;

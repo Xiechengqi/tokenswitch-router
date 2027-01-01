@@ -577,6 +577,7 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     assert!(get(T).is_none());
     assert_eq!(total(&c, "SELECT count(*) FROM token_market_keys"), 0);
     set(Some(5), true, 0).unwrap();
+    pause_rentals(&c);
     let grant = get(T).unwrap();
     assert!(!grant.exhausted);
     let first = offline().unwrap();
@@ -619,6 +620,12 @@ fn overflow_requires_consent_and_a_live_paid_subscription_for_this_buyer() {
     assert!(get(midnight - 1).unwrap().exhausted);
     assert!(!get(midnight).unwrap().exhausted);
     assert!(grant.verify(&c, midnight).is_err());
+    assert_eq!(
+        code(orders::expansion_quote(&c, &who, &id, 60, T)),
+        "MARKET_RENTALS_PAUSED"
+    );
+    c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+        .unwrap();
     let quote = orders::expansion_quote(&c, &who, &id, 60, T).unwrap();
     orders::expand(&c, &who, &id, &quote.id, "key-grow-overflow", None, T).unwrap();
     client(&c, true, T);
@@ -1189,6 +1196,7 @@ fn a_statement_is_accepted_once_and_only_for_a_known_finished_day() {
 fn renewal_takes_the_next_month_without_touching_the_access() {
     let (c, offer) = market();
     let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    pause_rentals(&c);
     c.execute("UPDATE share_daily_policy SET sales_enabled=0", [])
         .unwrap();
     pass(&c, T + 26 * DAY_MS);
@@ -2415,6 +2423,90 @@ fn pool_state(c: &Connection, id: &str) -> (String, Option<String>) {
     .unwrap()
 }
 
+fn pause_rentals(c: &Connection) {
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+}
+
+#[test]
+fn rental_pause_blocks_only_new_orders_before_touching_money() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let q = orders::quote(&c, &ann, &offer, 30, 30, false, T).unwrap();
+    let purchase = || orders::purchase(&c, &ann, &q.id, "paid-before", T);
+    let id = purchase().unwrap();
+    client(&c, true, T);
+    let grow = orders::expansion_quote(&c, &ann, &id, 60, T).unwrap();
+    let expand = |key| orders::expand(&c, &ann, &id, &grow.id, key, None, T);
+    assert_eq!(expand("grow-before").unwrap(), id);
+    client(&c, true, T);
+    let bob = buyer("bob");
+    let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+    let replay = || pools::join(&c, &ann, &pool, 30, "join-before", T);
+    replay().unwrap();
+    let trial = || orders::trial(&c, &bob, &offer, T);
+    let trial_id = trial().unwrap();
+    let before = (wallet_of(&c, "ann"), wallet_of(&c, "bob"));
+    pause_rentals(&c);
+    assert_eq!(purchase().unwrap(), id);
+    assert_eq!(expand("grow-before").unwrap(), id);
+    assert_eq!(trial().unwrap(), trial_id);
+    replay().unwrap();
+    let other = another(&c, T);
+    offers::set_status(&c, "seller", &other, "paused", T).unwrap();
+    offers::set_status(&c, "seller", &other, "active", T).unwrap();
+    for error in [
+        code(orders::quote(&c, &ann, &other, 30, 30, false, T)),
+        code(orders::purchase(&c, &ann, &q.id, "new-purchase", T)),
+        code(orders::expansion_quote(&c, &ann, &id, 90, T)),
+        code(expand("new-expansion")),
+        code(orders::trial(&c, &ann, &other, T)),
+        code(pools::create(&c, &seller(), &group(), T)),
+        code(pools::quote(&c, &bob, &pool, 30, T)),
+        code(join(&c, "bob", &pool, 30, T)),
+    ] {
+        assert_eq!(error, "MARKET_RENTALS_PAUSED");
+    }
+    assert_eq!((wallet_of(&c, "ann"), wallet_of(&c, "bob")), before);
+    assert!(policy(&c).unwrap().sales_enabled);
+    sound(&c);
+}
+
+#[test]
+fn rental_pause_blocks_switch_but_keeps_the_separate_exit_and_refund() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let start = day_of(T) * DAY_MS;
+    let old = subscribed(&c, &ann, &offer, 30, start);
+    let broken = start + 5 * DAY_MS;
+    pass(&c, broken);
+    down(&c, broken, None);
+    let better = another(&c, broken);
+    let at = broken + 48 * HOUR_MS;
+    alive(&c, at);
+    let quote = || switch::quote(&c, &ann, &old, &better, 30, None, at);
+    let asked = quote().unwrap();
+    let before = wallet_of(&c, "ann");
+    pause_rentals(&c);
+    assert_eq!(code(quote()), "MARKET_RENTALS_PAUSED");
+    assert_eq!(
+        code(atomic(&c, |c| switch::order(
+            c,
+            &ann,
+            &old,
+            &asked.quote.id,
+            "new-switch",
+            at
+        ))),
+        "MARKET_RENTALS_PAUSED"
+    );
+    assert_eq!(status(&c, &old), "active");
+    assert_eq!(wallet_of(&c, "ann"), before);
+    atomic(&c, |c| settle::exit(c, &ann, &old, at)).unwrap();
+    assert_eq!(wallet_of(&c, "ann"), (before.0 + MONTH / 30 * 23, 0));
+    sound(&c);
+}
+
 #[test]
 fn reviews_still_block_purchases_expansions_and_group_joins() {
     for (reason, who) in [
@@ -2520,6 +2612,7 @@ fn a_reached_group_becomes_ordinary_subscriptions_that_start_at_the_next_reset()
     );
     join(&c, "bob", &id, 60, T).unwrap();
     assert_eq!(pool_state(&c, &id).0, "reached");
+    pause_rentals(&c);
     for user in ["ann", "bob", "seller"] {
         assert_eq!(note_count(&c, user, "share_pool_reached"), 1);
     }

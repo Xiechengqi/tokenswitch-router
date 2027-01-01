@@ -517,7 +517,10 @@ pub(super) fn catalog_with_models(
             ),
         )
     });
-    Ok(json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}))
+    Ok(
+        json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items,
+        "rentalsPaused": crate::market_payments::rentals_paused_tx(c)?}),
+    )
 }
 
 fn summary(

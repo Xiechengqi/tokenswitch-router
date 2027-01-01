@@ -203,8 +203,12 @@ pub(crate) fn policy(c: &Connection) -> Result<Policy> {
     )?)
 }
 
-/// New money only. Settlement, refunds and renewals of running subscriptions
-/// never look at the switch.
+/// Only new rentals and groups. Sellers can still list and deliver paid orders.
+fn require_new_rental(c: &Connection) -> Result<Policy> {
+    crate::market_payments::require_new_wallet_orders_open_tx(c)?;
+    require_sales(c)
+}
+
 fn require_sales(c: &Connection) -> Result<Policy> {
     let policy = policy(c)?;
     if !policy.sales_enabled {

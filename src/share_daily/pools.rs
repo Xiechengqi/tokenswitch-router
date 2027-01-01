@@ -258,7 +258,7 @@ pub(super) fn create(
     input: &Input,
     ts: i64,
 ) -> Result<String> {
-    let policy = require_sales(c)?;
+    let policy = require_new_rental(c)?;
     let plan = plan(&input.plan)?;
     let terms = &input.terms;
     if terms.whole {
@@ -341,7 +341,7 @@ pub(super) fn create(
 
 /// Everything that must hold for this buyer to reserve this amount.
 fn admit(c: &Connection, p: &Pool, buyer: &Buyer, daily: i64, ts: i64) -> Result<()> {
-    let policy = require_sales(c)?;
+    let policy = require_new_rental(c)?;
     let open = match p.status.as_str() {
         "open" => p.closes > ts,
         "reached" => p.bind_by.is_some_and(|by| by > ts),

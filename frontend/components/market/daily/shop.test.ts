@@ -224,3 +224,12 @@ test("mobile stats join only available figures in both languages", () => {
     assert.equal(stats({ whole: true, uptimeMilli: null, speed: null }), "");
   }
 });
+
+test("a rental pause keeps offers and details visible but disables buying and trials", () => {
+  const render = (rentalsPaused: boolean) => renderShop([offer], { data: { policy, items: [offer], rentalsPaused } });
+  const paused = render(true);
+  assert.match(paused, /Sunny/);
+  assert.match(paused, /<button[^>]*disabled[^>]*>Buy<\/button>/);
+  assert.match(paused, /<button[^>]*disabled[^>]*>Try /);
+  assert.doesNotMatch(render(false), /<button[^>]*disabled[^>]*>(Buy|Try)/);
+});

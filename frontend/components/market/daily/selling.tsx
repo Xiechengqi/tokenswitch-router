@@ -24,7 +24,7 @@ import { Dialog, Empty, field, heading, useData, type Supply } from "@/component
 import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
-import { Block, card, choice, chosen, daily, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
+import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { filterSelling, hasRefunds, listingExpanded, listingSales, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
@@ -210,6 +210,7 @@ function SellerFixedModel({ model }: { model: string | null }) {
 export function Selling({ authed, shop, focus, buyer, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; buyer?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
   const w = useWords();
   const { t, locale } = useLocaleText();
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const alertNames = React.useMemo(() => ({
     providerName: (key: string) => familyKeyName(key, providerCategoryKeyLabel(key, locale)),
   }), [locale]);
@@ -378,7 +379,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
       {shares.data ? (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-slate-200 pt-4 text-xs leading-5 text-slate-600">
           {w("还没有账号？可以先发起拼团，凑够买家再去买。", "No account yet? Start a group and buy one once enough buyers have joined.")}
-          <Button size="sm" variant="outline" className="h-9" onPress={startGroup}>{w("发起拼团", "Start a group")}</Button>
+          <Button size="sm" variant="outline" className="h-9" isDisabled={rentalsPaused} onPress={startGroup}>{w("发起拼团", "Start a group")}</Button>
         </p>
       ) : null}
       {legacy}

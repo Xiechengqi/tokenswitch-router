@@ -515,11 +515,11 @@ export function Shop({
                         {accountAction(item) ?? (
                           <>
                             {item.trial && (
-                              <Button size="sm" variant="ghost" className={cn(ACTION, "px-2")} onPress={() => tryOut(item)}>
+                              <Button size="sm" variant="ghost" className={cn(ACTION, "px-2")} isDisabled={data?.rentalsPaused} onPress={() => tryOut(item)}>
                                 {w("试用", "Try")} ${data!.policy.trialUsdMicros / 1_000_000}
                               </Button>
                             )}
-                            <Button size="sm" variant="primary" className={cn(ACTION, "px-4")} onPress={() => buy(item)}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
+                            <Button size="sm" variant="primary" className={cn(ACTION, "px-4")} isDisabled={data?.rentalsPaused} onPress={() => buy(item)}>{whole ? w("整租", "Rent") : w("购买", "Buy")}</Button>
                           </>
                         )}
                       </div>

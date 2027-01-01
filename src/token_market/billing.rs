@@ -257,15 +257,18 @@ pub(super) fn replay_tx(
 
 /// Recheck operator switches on every dispatch. Reconciliation must not
 /// interrupt paid API calls. Trials and payouts have their own checks.
-pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
-    let open: bool = c.query_row(
-        "SELECT s.enabled AND NOT f.new_orders_paused AND NOT EXISTS(
+pub(super) fn buyer_open_tx(c: &Connection, buyer: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT s.enabled AND NOT EXISTS(
         SELECT 1 FROM token_market_blocks WHERE kind='buyer' AND subject=?1)
-        FROM token_market_settings s, market_finance_control f WHERE s.id=1 AND f.id=1",
+        FROM token_market_settings s WHERE s.id=1",
         params![buyer],
         |r| r.get(0),
-    )?;
-    if !open {
+    )?)
+}
+
+pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {
+    if !buyer_open_tx(c, buyer)? {
         return Err(inactive());
     }
     Ok(())
