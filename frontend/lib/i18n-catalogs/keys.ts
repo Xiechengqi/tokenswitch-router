@@ -3354,6 +3354,8 @@ export type MessageKey =
   | "federation.community"
   | "federation.confirmAccept"
   | "federation.confirmRotate"
+  | "federation.conflictAuto"
+  | "federation.conflictManual"
   | "federation.extra"
   | "federation.identity"
   | "federation.isolated"

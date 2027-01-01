@@ -1,12 +1,27 @@
 "use client";
 
 import * as React from "react";
+import { moneyCents } from "../daily/model";
 import type { Words } from "../token/common";
 import { priceBadge } from "../token/pricing";
 import type { MarketGuideResponse } from "./compare";
 
+export type NetworkSite = {
+  name: string;
+  origin: string;
+  token: { models: number; lowestPpm: number | null } | null;
+  share: { offers: number; from30: number | null } | null;
+  client: { available: number; fromCents: number | null } | null;
+};
+
+type Stock = MarketGuideResponse | NetworkSite;
+
 export function useMarketGuide(keepLast = true) {
-  const [state, setState] = React.useState<{ data?: MarketGuideResponse; settled: boolean; failed?: boolean }>({ settled: false });
+  return useMarketData<MarketGuideResponse>("/v1/market-guide", keepLast);
+}
+
+export function useMarketData<T>(path: string, keepLast: boolean) {
+  const [state, setState] = React.useState<{ data?: T; settled: boolean; failed?: boolean }>({ settled: false });
   React.useEffect(() => {
     let active = true;
     let running = false;
@@ -16,9 +31,9 @@ export function useMarketGuide(keepLast = true) {
       running = true;
       controller = new AbortController();
       try {
-        const response = await fetch("/v1/market-guide", { cache: "no-store", signal: controller.signal });
+        const response = await fetch(path, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = (await response.json()) as MarketGuideResponse;
+        const data = (await response.json()) as T;
         if (active) setState({ data, settled: true });
       } catch {
         // The home guide keeps its last good numbers. Live alternatives must be current.
@@ -39,18 +54,42 @@ export function useMarketGuide(keepLast = true) {
       document.removeEventListener("visibilitychange", refresh);
       controller?.abort();
     };
-  }, [keepLast]);
+  }, [path, keepLast]);
   return state;
 }
 
-export function tokenStat(guide: MarketGuideResponse | undefined, w: Words, where: "home" | "share" = "home") {
+export function tokenStat(guide: Stock | undefined, w: Words, where: "home" | "share" | "network" = "home") {
   const token = guide?.token;
-  if (!token?.open) return "";
+  if (!token || ("open" in token && !token.open)) return "";
   if (!(token.models > 0)) return where === "share" ? "" : w("暂时没货，可设提醒", "Out of stock; you can set an alert");
   const count = w(`${token.models} 个模型可用`, token.models === 1 ? "1 model available" : `${token.models} models available`);
   if (token.lowestPpm == null) return count;
   const price = priceBadge(token.lowestPpm, w);
   const discount = token.lowestPpm < 1_000_000;
   const from = w(price + "起", (discount ? "up to " : "from ") + price);
+  if (where === "network") return `${count} · ${from}`;
   return where === "share" ? `${count} · ${discount ? w("最低 ", "") : ""}${from}` : `${from} · ${count}`;
+}
+
+export function shareStat(guide: Stock | undefined, w: Words, where: "home" | "network" = "home") {
+  const share = guide?.share;
+  if (!share || ("open" in share && !share.open)) return "";
+  if (share.offers <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
+  const count = w(`${share.offers} 个可买`, share.offers === 1 ? "1 available" : `${share.offers} available`);
+  if (share.from30 == null) return where === "network" ? count : "";
+  const price = w(`每天 $30 额度，30 天 ${moneyCents(share.from30)} 起`, `$30 a day, 30 days from ${moneyCents(share.from30)}`);
+  return where === "network" ? `${count} · ${price}` : `${price} · ${count}`;
+}
+
+export function clientStat(guide: Stock | undefined, w: Words, where: "home" | "network" = "home") {
+  const client = guide?.client;
+  if (!client) return "";
+  if (client.available <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
+  const count = w(`${client.available} 台可租`, client.available === 1 ? "1 machine rentable" : `${client.available} machines rentable`);
+  if (client.fromCents == null) return where === "network" ? count : "";
+  const approval = "approval" in client && client.approval ? w(" · 需卖家批准", " · seller approval needed") : "";
+  const price = client.fromCents === 0
+    ? where === "network" ? w("免费", "Free") : w("有免费的", "Some are free")
+    : w(`${moneyCents(client.fromCents)}/月起`, `from ${moneyCents(client.fromCents)}/month`);
+  return where === "network" ? `${count} · ${price}` : `${price} · ${count}${approval}`;
 }

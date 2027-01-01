@@ -1,6 +1,7 @@
 //! Public Router directory. Operator policy, identity pins and probe observations
 //! are local to this Router and never share the business database connection.
 mod api;
+mod market;
 mod protocol;
 mod storage;
 #[cfg(test)]
@@ -29,7 +30,7 @@ use std::sync::{
 };
 
 pub const SEEDS: [&str; 2] = ["https://sgptokenswitch.cc", "https://ustokenswitch.cc"];
-// Local branding and display order for origins that have already been discovered.
+// Local branding, display order and eligibility for delayed identity recovery.
 const OFFICIAL_SITES: [(&str, &str); 5] = [
     ("https://freetokenswitch.cc", "free"),
     ("https://jptokenswitch.cc", "japan"),
@@ -38,6 +39,7 @@ const OFFICIAL_SITES: [(&str, &str); 5] = [
     ("https://ustokenswitch.cc", "usa"),
 ];
 const TTL: i64 = 300;
+const RECOVERY_DELAY: i64 = 72 * 3600;
 const RETAIN: i64 = 7 * 86400;
 const MAX_PEERS: usize = 128;
 const MAX_RETIRED: usize = 1024;
@@ -98,6 +100,8 @@ struct Peer {
     public_key: Option<String>,
     revision: u64,
     conflicting_key: Option<String>,
+    #[serde(default)]
+    conflict_since: i64,
     withdrawal: Option<Withdrawal>,
     error: Option<String>,
 }
@@ -116,6 +120,7 @@ impl Peer {
             public_key: None,
             revision: 0,
             conflicting_key: None,
+            conflict_since: 0,
             withdrawal: None,
             error: None,
         }
@@ -132,6 +137,18 @@ impl Peer {
 
     fn is_from_static_list(&self) -> bool {
         self.source == "legacy"
+    }
+
+    fn auto_recover_at(&self, origin: &str) -> Option<i64> {
+        (self.conflict_since > 0
+            && self.conflicting_key.is_some()
+            && official_name(origin).is_some())
+        .then(|| self.conflict_since.saturating_add(RECOVERY_DELAY))
+    }
+
+    fn clear_conflict(&mut self) {
+        self.conflicting_key = None;
+        self.conflict_since = 0;
     }
 
     fn active(&self, origin: &str, time: i64) -> bool {
@@ -228,6 +245,45 @@ impl Disk {
                 .any(|(o, p)| o != origin && p.public_key == key)
     }
 
+    fn accept_conflict(
+        &mut self,
+        origin: &str,
+        expected_peer_id: &str,
+        time: i64,
+    ) -> Result<(), AppError> {
+        let key = self
+            .peers
+            .get(origin)
+            .and_then(|p| p.conflicting_key.as_deref())
+            .filter(|k| protocol::peer_id(k) == expected_peer_id)
+            .ok_or_else(|| AppError::Conflict("identity conflict changed; reload".into()))?;
+        if self
+            .owner
+            .settings
+            .blocked_origins
+            .iter()
+            .any(|o| o == origin)
+        {
+            return Err(AppError::Conflict("origin is blocked".into()));
+        }
+        if self.key_bound_elsewhere(origin, key) {
+            return Err(AppError::Conflict(
+                "identity already belongs to another origin".into(),
+            ));
+        }
+        let p = self.peers.get_mut(origin).unwrap();
+        p.public_key = p.conflicting_key.take();
+        p.conflict_since = 0;
+        p.revision = 0;
+        p.withdrawal = None;
+        if p.is_from_static_list() {
+            p.source = "operator".into();
+        }
+        p.require_new_probe(time);
+        self.owner.revision += 1;
+        Ok(())
+    }
+
     fn expects_exit(&self, exit: &Withdrawal) -> bool {
         let pin = if let Some(p) = self.peers.get(&exit.origin) {
             p.public_key.as_ref().map(|k| (k, p.revision))
@@ -244,6 +300,7 @@ impl Disk {
             return false;
         }
         if let Some(p) = self.peers.get_mut(&exit.origin) {
+            p.clear_conflict();
             p.revision = exit.revision;
             p.withdrawal = Some(exit.clone());
             p.ready = false;
@@ -276,6 +333,7 @@ pub struct Federation {
     disk: RwLock<Disk>,
     writer: Mutex<()>,
     admission: Mutex<Admission>,
+    market: Mutex<market::Cache>,
     wake: tokio::sync::Notify,
     load_error: Option<String>,
 }
@@ -363,6 +421,7 @@ impl Federation {
             disk: RwLock::new(disk),
             writer: Mutex::new(()),
             admission: Mutex::new(Admission::default()),
+            market: Mutex::default(),
             wake: Default::default(),
             load_error,
         })

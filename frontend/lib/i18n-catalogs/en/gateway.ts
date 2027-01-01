@@ -32,6 +32,8 @@ export default {
  "federation.blocked": "Blocked origins (one per line)",
  "federation.confirmAccept": "Trust the displayed fingerprint for this domain?",
  "federation.confirmRotate": "Rotate the discovery key for this Router?",
+ "federation.conflictAuto": "The site changed its identity. It should return automatically on {date}. You can also confirm it now.",
+ "federation.conflictManual": "The site changed its identity. Please confirm it.",
  "federation.extra": "Additional bootstrap addresses (one per line)",
  "federation.identity": "Discovery fingerprint",
  "federation.isolated": "This Router cannot currently verify any peer. See its local probe results below.",
