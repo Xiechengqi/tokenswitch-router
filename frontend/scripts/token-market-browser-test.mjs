@@ -767,6 +767,7 @@ try {
   assert.deepEqual(created.rules, {
     label: "Laptop",
     allowWebSearch: true,
+    fallbackModel: null,
     scope: { codex_oauth: ["gpt-6.1-other"] },
     maxCoefficientPpm: 100_000,
     limitUnits: 86_400_000,
@@ -1319,6 +1320,7 @@ try {
     rules: {
       label: "CI",
       allowWebSearch: true,
+      fallbackModel: null,
       scope: { codex_oauth: ["fixture"], openrouter: ["fixture"] },
       maxCoefficientPpm: 100_000,
       limitUnits: 86_400_000,

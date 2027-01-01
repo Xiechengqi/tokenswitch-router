@@ -88,6 +88,12 @@ export function useHomeMapCollapsed() {
   return React.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 
+export function HomeMapPlaceholder() {
+  const collapsed = useHomeMapCollapsed();
+  const height = collapsed == null ? "h-11 sm:h-[420px]" : collapsed ? "h-11" : "h-[420px]";
+  return <div aria-hidden="true" className={height + " rounded-xl border border-slate-200 bg-white"} />;
+}
+
 /** The live map, or a one-line summary with a button to bring the map back. */
 export function HomeMap({ data }: { data: DashboardResponse | null }) {
   const { t } = useLocaleText();
