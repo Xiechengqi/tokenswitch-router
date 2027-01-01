@@ -52,8 +52,15 @@
 - 每个 UTC 日分别汇总 Token 用量、退款和收入。`detail.requests` 是各组不同订单的数量。
   一笔订单的两次扣款合并计算金额，请求数只加一。
 - Share 每日额度付款逐笔显示，`detail.dailyUsd` 取当次购买的额度。整租不显示计价用的名义额度。
-  收入和退款分别按 UTC 日和 Share ID 汇总。同一 Share 涉及多个买家时卖家仍只见一行收入。
-  合并行的 `detail.day` 为实际入账的 UTC 日期。
+  卖家收入按入账日和 Share 汇总。多个买家的付款和平台补款合为一行。
+- `detail.day` 是 UTC 入账日。账单按入账日排序、分页和归月。
+  中断和申诉另给 `detail.serviceDay`，即服务日。两个日期都用 `YYYY-MM-DD`。
+- 中断退款（`share_down_refund`）按入账日和服务日汇总。补结两个服务日就显示两行。
+  只有一份 Share 时显示名称，点开进入本人的订阅。`detail.downSeconds` 取各额度批次最长的中断秒数。
+  多份时用 `detail.shares` 显示按 `share_id` 去重的份数。`title` 和 `targetId` 为空。点开「我的订阅」可逐份查看每日明细。
+- 没用的天数退款（`share_unused_refund`）按入账日和 Share 汇总。`detail.days` 统计不同服务日的个数。
+- 申诉退款（`share_claim_refund`）在同一入账日按 Share 和服务日汇总。申诉与中断分行显示。
+  找不到结算记录时仍显示「Share 退款」（`share_refund`）。管理员原始流水始终逐笔显示。
 - 首次请求省略 `cursor`。续页传上页最早处理的日期（`YYYY-MM-DD`），只查更早的日期。
   旧流水 ID 和非法日期返回 400。跳过无流水的日期，累计至少 50 条或处理完 31 个有流水的日期即返回。
   每天完整返回。即使一页只有预留、结果为空，也要沿非空游标继续读取，直到 `nextCursor` 为空。
@@ -76,8 +83,11 @@
 | 同上 | `expand` | Share 扩容 / Share quota increase |
 | 同上 | 整租首期、续期 | Share 整租、整租续订 / Whole Share rental, renewal |
 | 同上 | 拼团首期、续期 | Share 拼团、拼团续订 / Share group purchase, renewal |
-| `share_daily_day` | `credit` | Share 收入 / Share earnings |
-| 同上 | `refund`、`claim` | Share 退款 / Share refund |
+| `share_daily_day` | `credit`、`platform_cover` | Share 收入 / Share earnings |
+| 同上 | `refund`，结算的 `service_seconds > 0` | Share 中断退款 / Share downtime refund |
+| 同上 | `refund`，结算的 `service_seconds = 0` | Share 没用的天数退款 / Refund for unused Share days |
+| 同上 | `claim`，有结算记录 | Share 申诉退款 / Share claim refund |
+| 同上 | `refund`、`claim`，缺少结算记录 | Share 退款 / Share refund |
 | `share_addon` | `capture`、`refund` | Share 加量包、加量包退款 / Share add-on, refund |
 | `share_termination` | `return_unused:*`、`return_compensation:*` | Share 车位退款 / Share seat refund |
 | `client_termination` | 上述两种退回及 `return_disputed:*` | Client 退款 / Client refund |
@@ -118,10 +128,12 @@
 - 转账及退回、旧版余额交易按方向计入转入和转出。其他转入还包括兑换卡密和未分类入账。其他转出还包括制卡、充值退款、原路退款和未分类出账。
   `voucherUnits` 等于兑换减制卡，`otherUnits` 等于未分类入账减出账。接口另给出分项，净额和分项只加一次。
 - 金额使用整数单位字符串。`items` 按净额降序，同一份 Share 订阅或 Client 租用合并付款和退款。Share 显示子域名。Token 按本人 Key 和模型分组，撤销后保留名称或尾号。
+  月账单仍按订阅汇总三种退款。只有退款的每日额度订阅仍标为「Share 退款」。
   订单只提供归属信息，扣款、补扣和退款均取自账本。每把 Key 最多列出净额最高的 5 个模型，其余合并为 `model: null`。
 - `count` 统计净变动非零的流水笔数。一次请求的扣款和补扣各算一笔。CSV 也按此口径逐笔导出，不按日合并，不加合计行。预留和释放在可用、冻结两个账户间相互抵消。
 
 CSV 采用带 BOM 的 UTF-8，时间为 UTC，写成 `2026-12-28 21:46:05`，支持 `locale=zh-CN` 或 `en`。文本列防电子表格公式注入，不导出邮箱、对方身份或密钥。
+CSV 保留八列。每日额度退款的「类型」列按上表区分中断、没用的天数和申诉。每笔的时间仍为入账时间，金额和流水号不变。
 金额列为带正负号的美元数。1 美元等于 8,640,000 单位，部分单位换算为美元后是循环小数。导出保留 15 位小数，用十进制求和后乘以 8,640,000 并四舍五入到整数，即为月末与月初的余额差。
 每月最多导出 10 万笔，超限在响应正文开始前返回 400 和 `WALLET_CSV_LIMIT`。
 月查询和导出使用独立读连接。导出固定开始时的分录上界，按时间和流水号每批读取 512 笔，等待下载时不持有读事务。

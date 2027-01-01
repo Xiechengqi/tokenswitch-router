@@ -16,6 +16,7 @@ import { ClientShareMarketProvider } from "./client-share-market";
 import { ClientBoard } from "@/components/dashboard/client-board";
 import { personalClients } from "./board-share-view";
 import { HomeMap } from "@/components/dashboard/home-map";
+import { SetupCheck } from "./setup-check";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { shareLimitsId } from "@/lib/dashboard-nav";
@@ -86,6 +87,7 @@ export function ClientsPage() {
   return (
     <ClientShareMarketProvider onChanged={refresh}>
       <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing || initialLoading}>
+        {!authLoading && <SetupCheck home session={session} />}
         <HomeStart key={actor} actor={actor} userId={userId} signedIn={signedIn} intro={pendingEmail === null}
           guide={guide} info={info} publish={publish} trials={trials} showPlan={showPlan} />
         {initialLoading ? (

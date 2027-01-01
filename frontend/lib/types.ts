@@ -1,4 +1,5 @@
 import type { SellerRecord } from "@/components/market/daily/model";
+import type { SellerRentalRecord } from "@/lib/online-client-market";
 import type { ShareOperation, ShareCapabilityPolicy, CapabilityConsent } from "@/lib/share-capabilities";
 import type { MessageKey } from "@/lib/i18n";
 export type AuthUser = {
@@ -3640,6 +3641,7 @@ export type MarketProvider = {
     fulfillmentSuccesses: number;
     fulfillmentTotal: number;
     forcedRefunds?: number;
+    clientReclaims?: Pick<SellerRentalRecord, "reclaimed" | "rentals">;
   };
   performance: {
     averageTtftMs?: number;
@@ -3685,6 +3687,7 @@ export type MarketProviderOffers = {
 
 export type MarketProviderDetail = MarketProvider & {
   sellerRecord?: SellerRecord;
+  clientRecord?: SellerRentalRecord;
   dailySupply: MarketProviderDailySupply[];
   shareSupply: Array<{
     listingId: string;

@@ -18,6 +18,7 @@ use crate::alerting::models::{AlertCondition, AlertConditions};
 use crate::config::Config;
 
 pub(crate) mod peers;
+pub(crate) mod setup;
 pub(crate) const KIND: &str = "router_entry_unreachable";
 pub(crate) const PEER_KIND: &str = "router_peer_down";
 const HEADER: &str = "x-tokenswitch-entry-probe";
@@ -197,6 +198,7 @@ pub(crate) struct EntryHealth {
     entries: Mutex<[Entry; 3]>,
     path: PathBuf,
     pending: Pending,
+    setup: setup::Checks,
 }
 
 impl EntryHealth {
@@ -215,6 +217,7 @@ impl EntryHealth {
             ]),
             path,
             pending: Pending::default(),
+            setup: setup::Checks::new(config),
         }))
     }
 
@@ -278,6 +281,7 @@ impl EntryHealth {
         web: String,
         api: String,
         mut local: SocketAddr,
+        store: crate::store::AppStore,
     ) -> anyhow::Result<()> {
         if local.ip().is_unspecified() {
             local.set_ip(match local.ip() {
@@ -286,12 +290,17 @@ impl EntryHealth {
             });
         }
         let local = format!("http://{local}{PATH}");
-        sleep(Duration::from_secs(30)).await;
-        tokio::join!(self.watch(WEB, web, &local), self.watch(API, api, &local));
+        tokio::join!(
+            async {
+                sleep(Duration::from_secs(30)).await;
+                tokio::join!(self.watch(WEB, &web, &local), self.watch(API, &api, &local));
+            },
+            self.watch_setup(&store, &web, &api, &local)
+        );
         Ok(())
     }
 
-    async fn watch(&self, index: usize, origin: String, local: &str) {
+    async fn watch(&self, index: usize, origin: &str, local: &str) {
         let url = format!("{origin}{PATH}");
         let mut confirming = false;
         loop {

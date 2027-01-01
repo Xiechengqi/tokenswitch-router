@@ -31,6 +31,7 @@ import { Discount, InterruptionTag, discountText, useWords } from "@/components/
 import { field } from "@/components/market/token/common";
 import { forcedRefundText, money, percent } from "@/components/market/daily/model";
 import { SellerHistory } from "@/components/market/daily/seller-record";
+import { ClientSellerRecord } from "@/components/dashboard/client-market/seller-record-block";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { InfoHint } from "@/components/common/info-hint";
 import { SegmentedControl } from "@/components/common/segmented-control";
@@ -58,6 +59,7 @@ import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   actorBoundValue,
   canReuseProviderOffers,
+  clientReclaimText,
   dailySupplyHref,
   dailySupplySoldOut,
   dailySupplySummary,
@@ -65,6 +67,7 @@ import {
   formatBasisPointScore,
   isFormallyRanked,
   PROVIDER_OFFERS_MAX_AGE_MS,
+  providerClientRecord,
   providerLoadError,
   providerMarketFilter,
   providerResults,
@@ -212,6 +215,7 @@ function ProviderRankRow({
   const ranked = isFormallyRanked(provider);
   const quality = rowQuality(provider, locale);
   const refunds = forcedRefundText(provider.quality.forcedRefunds, t);
+  const reclaims = clientReclaimText(provider.quality.clientReclaims, t);
   return (
     <button
       type="button"
@@ -248,6 +252,7 @@ function ProviderRankRow({
             }) : <RankProgressChips provider={provider} generation={generation} />}
           </span>
           {refunds ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{refunds}</span> : null}
+          {reclaims ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{reclaims}</span> : null}
           <SupplySummary provider={provider} items={items} />
         </span>
         {ranked ? (
@@ -624,6 +629,7 @@ function ProviderDetailDialog({
                       );
                     })}
                   </ul>
+                  <ClientSellerRecord inline record={providerClientRecord(detail)} />
                 </SupplyBlock>
               </div>
             ) : null}

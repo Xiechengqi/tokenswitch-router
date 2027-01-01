@@ -6,16 +6,21 @@ import type { SellerRentalRecord } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
 import { reclaimText, recordRows } from "./seller-record";
 
-export function ClientSellerRecord({ record }: { record?: SellerRentalRecord }) {
+export function ClientSellerRecord({ record, inline = false }: { record?: SellerRentalRecord; inline?: boolean }) {
   const { locale, t } = useLocaleText();
   if (!record) return null;
+  const empty = record.rentals ? null : <p className="text-sm text-slate-900">{reclaimText(record, t)}</p>;
+  if (inline && empty) return empty;
+  const highlight = inline && record.frequentReclaims ? t("clientMarket.record.reclaimed") : null;
   return (
-    <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-3 wrap-anywhere">
+    <section className={cn("grid min-w-0 gap-2 wrap-anywhere", !inline && "rounded-lg border border-slate-300 bg-slate-50 px-3 py-3")}>
       <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3">
         <h4 className={label}>{t("clientMarket.record.title")}</h4>
         {record.rentals ? <span className={sub}>{t("clientMarket.record.scope")}</span> : null}
       </div>
-      {record.rentals ? <Facts rows={recordRows(record, locale, t)} /> : <p className="text-sm text-slate-900">{reclaimText(record, t)}</p>}
+      {empty ?? <Facts rows={recordRows(record, locale, t).map(([name, value]) => [
+        name, name === highlight ? <span className="text-amber-800">{value}</span> : value,
+      ])} />}
       <p className={sub}>{t("clientMarket.record.note")}</p>
     </section>
   );

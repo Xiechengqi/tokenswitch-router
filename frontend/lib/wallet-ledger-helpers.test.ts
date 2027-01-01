@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { messages } from "./i18n-all";
+import { interpolate, messages, type AppLocale } from "./i18n-all";
 import { financeHoldKey, isOpenTopup, isUncreatedTopup, unitsToDollarInput, upcomingStatus } from "./wallet-view";
 import type { MarketWalletTopup, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import {
-  ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger, shortfallAfter,
+  ledgerAmount, ledgerCategory, ledgerEntryKey, ledgerFilters, ledgerHref, ledgerTime, refreshLedger, shareRefundSubtitle, shortfallAfter,
   type LedgerFilter,
 } from "./wallet-ledger";
 import { walletMessagesEn, walletMessagesZh } from "./wallet-messages";
@@ -96,6 +96,9 @@ test("each bill has buyer-facing English and Chinese names, a filter and a desti
     ["share_group", "share", daily],
     ["share_group_renewal", "share", daily],
     ["share_refund", "share", daily],
+    ["share_down_refund", "share", daily],
+    ["share_unused_refund", "share", daily],
+    ["share_claim_refund", "share", daily],
     ["share_income", "share", "/share-market/?view=selling"],
     ["share_seat", "share", seat],
     ["share_seat_renewal", "share", seat],
@@ -152,6 +155,49 @@ test("each bill has buyer-facing English and Chinese names, a filter and a desti
   assert.equal(walletMessagesEn[ledgerEntryKey("future_kind")], "Wallet adjustment");
   assert.equal(walletMessagesZh[ledgerEntryKey("future_kind")], "钱包调整");
   assert.equal(ledgerHref({ kind: "future_kind", market: null, targetId: "https://example.org" }), null);
+});
+
+test("daily Share refunds name the cause in both catalogs and open the buyer's subscriptions", () => {
+  for (const [kind, en, zh] of [
+    ["share_down_refund", "Share downtime refund", "Share 中断退款"],
+    ["share_unused_refund", "Refund for unused Share days", "Share 没用的天数退款"],
+    ["share_claim_refund", "Share claim refund", "Share 申诉退款"],
+  ]) {
+    const key = ledgerEntryKey(kind);
+    assert.equal(walletMessagesEn[key], en);
+    assert.equal(walletMessagesZh[key], zh);
+    assert.equal(messages.en[key], en);
+    assert.equal(messages["zh-CN"][key], zh);
+    assert.equal(ledgerCategory({ kind, market: null }), "share");
+  }
+  assert.equal(ledgerHref({ kind: "share_down_refund", targetId: null }), "/share-market/?view=mine");
+});
+
+test("Share refund subtitles distinguish service and posting days and omit missing parts", () => {
+  const subtitle = (locale: AppLocale, kind: string, title: string | null, detail: MarketWalletTransaction["detail"]) =>
+    shareRefundSubtitle({ kind, title, detail }, locale, (key, values) => interpolate(messages[locale][key], values));
+  const day = "2027-01-01";
+  const serviceDay = "2026-12-31";
+  const single = { day, serviceDay, downSeconds: 45 };
+  const many = { day, serviceDay, shares: 5 };
+  const unused = { day: "2026-12-28", days: 17 };
+  const claim = { day: "2026-12-30", serviceDay: "2026-12-27" };
+  assert.equal(subtitle("zh-CN", "share_down_refund", "grok-heavy--dailynode", single), "grok-heavy--dailynode · 12月31日中断 45 秒 · 1月1日退回");
+  assert.equal(subtitle("en", "share_down_refund", "grok-heavy--dailynode", single), "grok-heavy--dailynode · Down 45 sec on Dec 31 · Refunded Jan 1");
+  assert.equal(subtitle("zh-CN", "share_down_refund", null, many), "5 份 Share · 12月31日有中断 · 1月1日退回");
+  assert.equal(subtitle("en", "share_down_refund", null, many), "5 Shares · Downtime on Dec 31 · Refunded Jan 1");
+  assert.equal(subtitle("zh-CN", "share_unused_refund", "claude-five--dailynode", unused), "claude-five--dailynode · 17 天没用 · 12月28日退回");
+  assert.equal(subtitle("en", "share_unused_refund", "claude-five--dailynode", unused), "claude-five--dailynode · 17 unused days · Refunded Dec 28");
+  assert.equal(subtitle("zh-CN", "share_claim_refund", "claude-five--dailynode", claim), "claude-five--dailynode · 12月27日的申诉 · 12月30日退回");
+  assert.equal(subtitle("en", "share_claim_refund", "claude-five--dailynode", claim), "claude-five--dailynode · Claim for Dec 27 · Refunded Dec 30");
+  assert.equal(subtitle("en", "share_unused_refund", null, { days: 1 }), "1 unused day");
+  assert.equal(subtitle("zh-CN", "share_down_refund", null, { serviceDay }), "12月31日有中断");
+  assert.equal(subtitle("zh-CN", "share_down_refund", null, { downSeconds: 65 }), "1 分钟 5 秒");
+  assert.equal(subtitle("en", "share_down_refund", "studio", { serviceDay, downSeconds: -1 }), "studio · Downtime on Dec 31");
+  assert.equal(subtitle("en", "share_unused_refund", "studio", { days: -1, day: "invalid" }), "studio");
+  assert.equal(subtitle("en", "share_claim_refund", null, { day }), "Refunded Jan 1");
+  assert.equal(subtitle("zh-CN", "share_refund", "studio", { day }), null);
+  assert.equal(subtitle("en", "share_income", null, { day }), null);
 });
 
 test("amounts show direction, rounded cents and a precise hover value, including tiny charges", () => {

@@ -18,11 +18,11 @@ import {
   RankProgressChips,
   useProviderName,
 } from "@/components/dashboard/provider-rank-parts";
-import { formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/components/dashboard/providers-page-utils";
+import { clientReclaimText, formatBasisPointScore, isFormallyRanked, standingDowntime } from "@/components/dashboard/providers-page-utils";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { forcedRefundText } from "@/components/market/daily/model";
 import { ApiError, getMyMarketProvider, updateMyMarketProviderDisplayName } from "@/lib/api";
-import { clientMarketAddHostHref, DASHBOARD_TOKEN_MARKET_PATH, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
+import { clientMarketAddHostHref, clientMarketMineHref, DASHBOARD_TOKEN_MARKET_PATH, providerRankingHref, shareMarketHref } from "@/lib/dashboard-nav";
 import type { MyMarketProvider } from "@/lib/types";
 
 const NAME_ERROR_CODES = [
@@ -107,6 +107,7 @@ export function ProviderStandingCard() {
   const standing = view.standing;
   const downtime = standingDowntime(view, t);
   const refunds = forcedRefundText(standing?.quality.forcedRefunds, t, "providerStanding");
+  const reclaims = clientReclaimText(standing?.quality.clientReclaims, t, "providerStanding");
   const generation = view.generation;
   const ranked = standing ? isFormallyRanked(standing) : false;
   const limits = { min: view.displayNameMinChars, max: view.displayNameMaxChars };
@@ -215,7 +216,7 @@ export function ProviderStandingCard() {
         </div>
       ) : null}
 
-      {downtime || refunds ? (
+      {downtime || refunds || reclaims ? (
         <div className="grid min-w-0 gap-1.5 rounded-lg bg-amber-50 px-3 py-2.5 text-sm leading-6 text-amber-950 [overflow-wrap:anywhere]">
           {downtime ? (
             <>
@@ -229,6 +230,7 @@ export function ProviderStandingCard() {
             </>
           ) : null}
           {refunds ? <p className="tabular-nums">{refunds}</p> : null}
+          {reclaims ? <p className="tabular-nums">{reclaims}</p> : null}
         </div>
       ) : null}
 
@@ -237,6 +239,12 @@ export function ProviderStandingCard() {
           {downtime || refunds ? (
             <Link href={shareMarketHref({ workspace: "selling" })} className={standingLink}>
               {t("providerStanding.viewListings")}
+              <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+            </Link>
+          ) : null}
+          {reclaims ? (
+            <Link href={clientMarketMineHref()} className={standingLink}>
+              {t("providerStanding.viewClientListings")}
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
             </Link>
           ) : null}
