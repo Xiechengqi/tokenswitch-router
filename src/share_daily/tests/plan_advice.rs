@@ -255,3 +255,32 @@ fn a_share_with_a_usage_finding_is_never_suggested() {
     test_finding(&c, "share", "seller", SHARE, "m", Some(1.2));
     assert!(advice(&c).is_null());
 }
+
+#[test]
+fn the_rental_switch_removes_advice_without_consuming_the_original_balance_notice() {
+    let (c, _) = shop();
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    for ago in 1..=10 {
+        order(&c, "ann", ago, "gpt-6.3-astra", 3.0);
+    }
+    let saved = json!({"planAdvice": advice(&c)});
+    let checked = || {
+        let mut p = saved.clone();
+        crate::market_notifications::recheck_advice(&c, "ann", "token_balance_low", &mut p, T);
+        p["planAdvice"].clone()
+    };
+    assert!(checked().is_object());
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    assert!(checked().is_null());
+    c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+        .unwrap();
+    assert_eq!(checked(), saved["planAdvice"]);
+    c.execute(
+        "ALTER TABLE share_daily_offers RENAME TO missing_offers",
+        [],
+    )
+    .unwrap();
+    assert!(checked().is_null());
+}

@@ -117,14 +117,18 @@ pub(super) fn refusal(
     }
 }
 
-/// Whether this buyer can start a subscription of this size right now.
-pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
-    let subscribed = c.batch_scalar::<bool>(
+pub(super) fn subscribed(c: &Connection, buyer: &str, id: &str) -> Result<bool> {
+    Ok(c.batch_scalar::<bool>(
         By::Offer,
         "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o USING(share_id)
          WHERE o.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.status!='ended')",
         params![id, buyer],
-    )?;
+    )?)
+}
+
+/// Whether this buyer can start a subscription of this size right now.
+pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
+    let subscribed = subscribed(c, buyer, id)?;
     let (o, policy) = (offer(c, id)?, policy(c)?);
     let parts = sold_parts(c, &o.share)?;
     let left = o.total - parts.iter().sum::<i64>();
@@ -234,13 +238,16 @@ pub(crate) fn starting_prices(
 ) -> Result<std::collections::BTreeMap<String, StartingPrice>> {
     let policy = policy(c)?;
     let mut prices = std::collections::BTreeMap::new();
-    for o in active(c, &policy)? {
+    let offers = active(c, &policy)?;
+    prepare_offers(c, &offers);
+    for o in offers {
         // One available offer answers the market-wide question. Other
         // offers only need a readiness check for their own former callers.
         if !prices.is_empty() && !requested.contains(o.share.as_str()) {
             continue;
         }
-        let left = o.total - sold(c, &o.share)?;
+        let parts = sold_parts(c, &o.share)?;
+        let left = o.total - parts.iter().sum::<i64>();
         let Some(min) = nearest(&o, &policy, left, 0) else {
             continue;
         };
@@ -249,7 +256,7 @@ pub(crate) fn starting_prices(
             &o,
             &policy,
             left,
-            buyers(c, &o.share)?,
+            parts.len() as i64,
             min,
         )?
         .is_none()

@@ -45,6 +45,7 @@ pub(crate) mod outage;
 pub(crate) mod outage_notices;
 pub(crate) mod plan_advice;
 mod pools;
+pub(crate) use pools::can_join;
 mod record;
 mod refund_notices;
 mod renewal;
@@ -389,8 +390,9 @@ fn sub_row(r: &Row<'_>) -> crate::db::Result<Sub> {
 }
 
 fn sub(c: &Connection, id: &str) -> Result<Sub> {
-    c.query_row(
-        &format!("SELECT {SUB} FROM share_daily_subscriptions WHERE id=?1"),
+    c.batch_row(
+        By::Subscription,
+        &format!("SELECT {SUB},id FROM share_daily_subscriptions WHERE id IN (SELECT value FROM json_each(?1))"),
         params![id],
         sub_row,
     )

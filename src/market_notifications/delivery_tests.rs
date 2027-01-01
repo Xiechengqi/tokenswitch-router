@@ -1419,7 +1419,7 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
         let item = item(
             kind,
             json!({
-                "share":"demo-share","subscriptionId":"sds_1","role":"buyer",
+                "share":"demo-share","subscriptionId":"sds_1","role":"buyer","canAdd":true,
                 "day":20818,"dailyUsd":30,"usedPicos":"24000000000000","resetsAtMs":1792972800000i64,
             }),
         );
@@ -3520,4 +3520,71 @@ fn idle_warning_opens_my_client_without_starting_an_export() {
     let (_, _, text) = render_email(&i, "https://router.example");
     assert!(text.contains("scope=mine") && text.contains("recordId=lease%3Aabc"));
     assert!(text.contains("继续保留") && !text.contains("leaseAction=backup"));
+}
+
+#[test]
+fn buyer_pauses_retire_pending_token_notices_but_never_filter_official_prices() {
+    for pause in [
+        "UPDATE token_market_settings SET enabled=0",
+        "INSERT INTO token_market_blocks VALUES('buyer','user','private owner note')",
+    ] {
+        let c = db();
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        c.execute(pause, []).unwrap();
+        for event in [
+            "token_key_limit_low",
+            "token_key_limit_used",
+            "token_price_blocked",
+            "token_price_up",
+            "token_balance_low",
+            "token_balance_out",
+        ] {
+            let i = item(event, json!({"keyId":"k"}));
+            assert_eq!(
+                policy::token_open(&c, "user", event, &i.payload),
+                Some(false)
+            );
+            assert!(!notice_current_tx(&c, &i, AT).unwrap());
+            assert_eq!(
+                delivery::skip_obsolete_tx(&c, &i, AT, true).unwrap(),
+                Some("superseded")
+            );
+        }
+        assert_eq!(
+            policy::token_open(&c, "user", "token_price_up", &json!({"official":{}})),
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn paused_trials_keep_the_receipt_and_offer_only_a_market_link() {
+    let c = db();
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    let mut n = item(
+        "share_daily_ended",
+        json!({"trial":true,"role":"buyer","reason":"trial_over",
+        "offerId":"old","minDailyUsd":15,"startingPriceCents":1800,"canRetry":true}),
+    );
+    recheck_advice(&c, "user", &n.event_kind, &mut n.payload, 0);
+    assert!(n.payload.get("offerId").is_none() && n.payload.get("canRetry").is_none());
+    let host = "https://router.example";
+    assert_eq!(
+        email::destination(&n, host).unwrap(),
+        format!("{host}/share-market/")
+    );
+    let copy = localized_copy(&n.event_kind, &n.payload).unwrap();
+    for output in [render_email(&n, host).2, render(&n, host).1] {
+        assert!(output.contains(&copy.zh) && output.contains(&copy.en));
+        assert!(
+            output.contains("现在暂停了新的租用。")
+                && output.contains("New rentals are paused right now.")
+        );
+        assert!(output.contains("打开 Share 市场 / Open Share market"));
+        assert!(
+            !output.contains("offer=") && !output.contains("$18") && !output.contains("try again")
+        );
+    }
 }

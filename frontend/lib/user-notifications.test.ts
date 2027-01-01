@@ -679,7 +679,7 @@ test("notification links use existing local routes and cannot follow payload URL
     "/share-market/?view=mine&daily=s%2F1");
   for (const eventKind of ["share_daily_quota_low", "share_daily_quota_used"]) {
     const quota = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1" };
-    assert.equal(notificationHref({ ...quota, payload: { role: "buyer" } }), "/share-market/?view=mine&daily=sds_1&adjust=1");
+    assert.equal(notificationHref({ ...quota, payload: { role: "buyer", canAdd: true } }), "/share-market/?view=mine&daily=sds_1&adjust=1");
     assert.equal(notificationHref({ ...quota, payload: { role: "buyer", overflowLimitUsd: 5 } }), "/share-market/?view=mine&daily=sds_1");
   }
   assert.equal(notificationHref({ ...item, eventKind: "share_pool_reached", objectKind: "share_pool", objectId: "sdg_1" }), "/share-market/?view=pools");
@@ -1448,4 +1448,67 @@ test("a credited delivery changes only the buyer's bell notice", () => {
   assert.deepEqual(voucherOrderNotice(p, "en"), { title: "Your vouchers were added to your balance", summary: "2 × $10 vouchers" });
   assert.equal(voucherOrderNotice({ ...p, role: "seller" }, "en")?.title, "You delivered the vouchers");
   assert.equal(voucherOrderNotice({ ...p, creditedMinor: 0 }, "zh-CN")?.title, "卡密已到，去兑换");
+});
+
+test("quota actions require a verified expansion and the bell uses both Router summaries", () => {
+  const href = "/share-market/?view=mine&daily=sds_1";
+  for (const eventKind of ["share_daily_quota_low", "share_daily_quota_used"]) {
+    const quota = { ...item, eventKind, objectKind: "share_daily", objectId: "sds_1" };
+    for (const facts of [{}, { canAdd: false }, { canAdd: true }, { canAdd: true, overflowLimitUsd: 5 }, { canAdd: false, overflowLimitUsd: 0 }]) {
+      const payload = { ...facts, role: "buyer", titleZh: "额度", title: "Quota", summaryZh: "额度提醒。", summaryEn: "Quota notice." };
+      const row = { ...quota, payload };
+      assert.equal(localizedNotice(row, "zh-CN")?.summary, payload.summaryZh);
+      assert.equal(localizedNotice(row, "en")?.summary, payload.summaryEn);
+      assert.equal(notificationHref(row), facts.canAdd && !facts.overflowLimitUsd ? href + "&adjust=1" : href);
+      assert.equal(notificationHref({ ...row, ended: true }), href);
+    }
+  }
+});
+
+test("a paused or unknown rental switch only removes shopping actions for renters", () => {
+  for (const eventKind of ["client_lease_expiring", "client_price_increase", "client_lease_changed",
+    "client_lease_exit_free", "client_termination_settled"]) {
+    const base = { ...item, eventKind, objectKind: "client_lease" };
+    const actions = (rentalsPaused: boolean | null) => clientLeaseActions({ ...base,
+      payload: { role: "buyer", leaseId: "lease", term: "monthly", rentalsPaused } })!;
+    const all = actions(false);
+    assert.equal(all.at(-1)?.href, "/client-market/?view=catalog&scope=all");
+    for (const pause of [true, null]) {
+      assert.deepEqual(actions(pause), all.slice(0, -1));
+      assert.ok(actions(pause).length);
+    }
+  }
+});
+
+test("paused trials and changed approval stock keep the market and original target links", () => {
+  const trial = { ...item, objectKind: "share_daily", eventKind: "share_daily_ended",
+    payload: { trial: true, rentalsPaused: true, minDailyUsd: 15, offerId: "gone" } };
+  assert.deepEqual(shareTrialAction(trial), { href: "/share-market/", zh: "打开 Share 市场", en: "Open Share market" });
+  assert.equal(notificationHref(trial), "/share-market/");
+  for (const canRent of [true, false, null]) {
+    const payload = { canRent, opened: true, targetKind: "share_daily_pool", targetId: "group", productKind: "share",
+      titleZh: "租用申请已批准", title: "Market access approved", summaryZh: "卖家已开放租用。", summaryEn: "The seller has opened rentals." };
+    const row = { ...item, objectKind: "market_access_request", eventKind: "market_access_approved", payload };
+    assert.equal(localizedNotice(row, "zh-CN")?.summary, payload.summaryZh);
+    assert.equal(localizedNotice(row, "en")?.summary, payload.summaryEn);
+    assert.equal(notificationHref(row), "/share-market/?view=pools&pool=group");
+  }
+});
+
+test("a rental pause hides an earlier free listing's trial and opens the market", () => {
+  const row = { ...item, eventKind: "share_free_listed", objectKind: "share_access",
+    payload: { rentalsPaused: true, shares: [{ id: "a", name: "alpha", trial: true, offerId: "sdo_a", dailyUnits: "12960000" }] } };
+  assert.equal(localizedNotice(row, "zh-CN")?.summary, "现在暂停了新的租用。");
+  assert.equal(localizedNotice(row, "en")?.summary, "New rentals are paused right now.");
+  assert.equal(notificationHref(row), "/share-market/");
+});
+
+test("unverified Token market actions have view links only", () => {
+  const payload = { tokenActions: false, availableUnits: "0" };
+  for (const objectKind of ["token_price", "token_key"]) {
+    const row = { ...item, objectKind, eventKind: objectKind === "token_key" ? "token_key_limit_used" : "token_price_blocked", payload };
+    assert.equal(notificationHref(row), "/token-market/?view=keys");
+    assert.equal(notificationHref({ ...row, payload: { ...payload, subscriptionId: "sds_1" } }), "/share-market/?view=mine&daily=sds_1");
+  }
+  assert.equal(notificationHref({ ...item, objectKind: "token_balance", eventKind: "token_balance_low", payload }), "/account/wallet/");
 });

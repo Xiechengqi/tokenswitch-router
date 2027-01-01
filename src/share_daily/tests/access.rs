@@ -291,3 +291,31 @@ fn approval_is_not_required_to_expand_and_renew_an_existing_subscription() {
     let renewed = sub(&c, &id).unwrap();
     assert_eq!((renewed.status.as_str(), renewed.seq), ("active", 2));
 }
+
+#[test]
+fn approved_targets_follow_order_admission_without_creating_an_order() {
+    let (c, offer) = market();
+    let pool = pools::create(&c, &seller(), &group(), T).unwrap();
+    let available = |kind, id: &str, now| {
+        approved_rental_tx(&c, "ann", &json!({"targetKind":kind,"targetId":id}), now)
+    };
+    assert_eq!(available(OFFER_KIND, &offer, T), Some(true));
+    assert_eq!(available(POOL_KIND, &pool, T), Some(true));
+    assert_eq!(available(POOL_KIND, &pool, T + 3 * DAY_MS), Some(false));
+    assert_eq!(available(TARGET_SHARE_SEAT, "legacy", T), None);
+    assert_eq!(available("unknown", &offer, T), None);
+    assert_eq!(available(OFFER_KIND, "missing", T), None);
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
+    for (kind, id) in [
+        (POOL_KIND, pool.as_str()),
+        (OFFER_KIND, offer.as_str()),
+        (TARGET_CLIENT_HOST, "client-a"),
+    ] {
+        assert_eq!(available(kind, id, T), Some(false));
+    }
+    c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+        .unwrap();
+    subscribed(&c, &buyer("bob"), &offer, 300, T);
+    assert_eq!(available(OFFER_KIND, &offer, T), Some(false));
+}

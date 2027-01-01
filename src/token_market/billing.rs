@@ -273,7 +273,7 @@ pub(crate) fn buyer_pause_tx(c: &Connection, buyer: &str) -> Result<Option<&'sta
 }
 
 /// Reconciliation must not interrupt paid API calls. Trials and payouts have their own checks.
-pub(super) fn buyer_open_tx(c: &Connection, buyer: &str) -> Result<bool> {
+pub(crate) fn buyer_open_tx(c: &Connection, buyer: &str) -> Result<bool> {
     Ok(buyer_pause_tx(c, buyer)?.is_none())
 }
 

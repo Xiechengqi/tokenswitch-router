@@ -1924,6 +1924,81 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
     })
 }
 
+/// Refresh suggestions on the response or channel copy only. Each lookup is
+/// optional: a failed read must never turn the notice into a failed delivery.
+pub(crate) fn recheck_advice(c: &Connection, user: &str, event: &str, p: &mut Value, ts: i64) {
+    if !p.is_object() {
+        return;
+    }
+    if policy::token_open(c, user, event, p) != Some(true) {
+        p["tokenActions"] = json!(false);
+        if let Some(fields) = p.as_object_mut() {
+            fields.remove("planAdvice");
+        }
+        return;
+    }
+    if p.get("planAdvice").is_some()
+        && (!p["planAdvice"]["offerId"].is_string()
+            || crate::share_daily::plan_advice::recheck(c, user, p, ts).is_err())
+    {
+        p["planAdvice"].take();
+    }
+    match event {
+        "share_daily_quota_low" | "share_daily_quota_used" => {
+            crate::share_daily::orders::quota_advice(c, user, p, ts);
+        }
+        "share_daily_ended" if p["trial"] == true => {
+            p["rentalsPaused"] = json!(crate::market_payments::rentals_paused_tx(c).ok());
+            crate::share_daily::orders::trial_advice(c, user, p, ts);
+        }
+        "client_lease_expiring"
+        | "client_lease_exit_free"
+        | "client_lease_changed"
+        | "client_price_increase"
+        | "client_termination_settled"
+            if p["role"] != "provider" =>
+        {
+            p["rentalsPaused"] = json!(crate::market_payments::rentals_paused_tx(c).ok());
+        }
+        "market_access_approved" => {
+            p["canRent"] = json!(crate::market_access::approved_rental_tx(c, user, p, ts));
+        }
+        // Delivery has already filtered and rebuilt the group in free::current_tx.
+        "share_free_listed" if c.is_page() => {
+            let paused = crate::market_payments::rentals_paused_tx(c).ok();
+            p["rentalsPaused"] = json!(paused);
+            if paused != Some(false)
+                && let Some(shares) = p["shares"].as_array_mut()
+            {
+                for share in shares.iter_mut().filter(|s| s.is_object()) {
+                    share["trial"] = json!(false);
+                }
+            }
+        }
+        "share_free_ended" if c.is_page() => {
+            let available = c
+                .page_value("free_share_market_available", || {
+                    Ok::<_, AppError>(
+                        !crate::market_payments::rentals_paused_tx(c)?
+                            && !crate::share_daily::views::starting_prices(
+                                c,
+                                ts,
+                                &Default::default(),
+                            )?
+                            .is_empty(),
+                    )
+                })
+                .unwrap_or(false);
+            if let Some(shares) = p["shares"].as_array_mut() {
+                for share in shares.iter_mut().filter(|s| s.is_object()) {
+                    share["marketAvailable"] = json!(available);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     copy_for(event, p, false)
 }
@@ -2105,6 +2180,15 @@ fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy_for(event, p, external)
         }
+        "token_key_limit_low" | "token_key_limit_used" if p["tokenActions"] == false => {
+            let entry = kind(event)?;
+            let (zh, en) = if event == "token_key_limit_low" {
+                ("已用到额度的 80% 或以上。", "At least 80% of the limit has been used.")
+            } else {
+                ("额度已用完。", "The limit has been reached.")
+            };
+            Some(LocalizedCopy { title_zh: entry.subject_zh.into(), title_en: entry.subject_en.into(), zh: zh.into(), en: en.into() })
+        }
         "token_key_limit_low" | "token_key_limit_used" if email::field(p, "subscriptionId").is_some() => {
             Some(market_copy::overflow_limit(event, p))
         }
@@ -2152,25 +2236,23 @@ fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
             })
         }
         "share_daily_changed" => Some(renewal::changed(p)),
-        "share_daily_quota_low" | "share_daily_quota_used" => {
-            let limit = p.get("overflowLimitUsd")?.as_i64().filter(|n| *n > 0)?;
-            let used = event == "share_daily_quota_used";
+        "market_access_approved" => {
             let entry = kind(event)?;
+            let (zh, en) = market_copy::approval(p);
             Some(LocalizedCopy {
                 title_zh: entry.subject_zh.into(),
                 title_en: entry.subject_en.into(),
-                zh: if used {
-                    format!("已自动按量继续，今天最多 ${limit}。")
-                } else {
-                    format!("额度用完后将自动按量继续，今天最多 ${limit}。")
-                },
-                en: if used {
-                    format!("Pay-as-you-go started automatically, up to ${limit} today.")
-                } else {
-                    format!(
-                        "When your quota runs out, pay-as-you-go will start automatically, up to ${limit} today."
-                    )
-                },
+                zh: zh.into(),
+                en: en.into(),
+            })
+        }
+        "share_daily_quota_low" | "share_daily_quota_used" => {
+            let entry = kind(event)?;
+            let (zh, en) = market_copy::quota_body(event == "share_daily_quota_used", p);
+            Some(LocalizedCopy {
+                title_zh: entry.subject_zh.into(),
+                title_en: entry.subject_en.into(),
+                zh, en,
             })
         }
         "market_sold" | "seller_income_week" => Some(seller::copy(event, p, external)),
@@ -2227,7 +2309,8 @@ fn overflow_link(item: &Claimed, link: &str) -> Option<String> {
     if item.event_kind != "share_daily_quota_used" || item.payload["overflowLimitUsd"] != 0 {
         return None;
     }
-    Some(format!("{}adjust=overflow", link.strip_suffix("adjust=1")?))
+    let base = link.strip_suffix("&adjust=1").unwrap_or(link);
+    Some(format!("{base}&adjust=overflow"))
 }
 
 fn daily_action(item: &Claimed) -> Option<&'static str> {

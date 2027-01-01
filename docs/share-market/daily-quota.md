@@ -631,7 +631,7 @@ Token 买家用得多时，包月往往更便宜。`GET /v1/token-market/me/plan
 金额字段是钱包单位字符串：`tokenUnits` 是这些天的实付，`monthlyTokenUnits`、`monthlyPlanUnits`、`monthlyExtraUnits`、`savingUnits` 都折算成 30 天。`overDays` 是会超出额度的天数，`uncoveredModels` 是包月里没有的模型。
 
 - 「用量与账单」在统计上方显示一条建议，按钮打开 `/share-market/?offer=<offerId>&dailyUsd=<dailyUsd>`。「不用」按产品隐藏 30 天，只存在浏览器里。
-- `token_balance_low`、`token_balance_out` 通知带上同一份建议 `planAdvice`，多一句话和一个链接，主按钮仍是充值。投递和站内读取前重新核对：这份额度买不到了，或买家已经订阅，就去掉这句话，通知照常发送。
+- `token_balance_low`、`token_balance_out` 通知带上同一份建议 `planAdvice`，多一句话和一个链接，主按钮仍是充值。每次投递和打开铃铛时重新核对，新租用暂停、额度不可买、买家已订阅或无法核实时省略包月建议，余额通知照常处理。
 
 ## 测试
 

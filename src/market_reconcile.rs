@@ -319,7 +319,7 @@ fn scope_checks(scope: FinanceScope<'_>) -> (String, Option<&str>) {
 
 fn scope_blocked_tx(conn: &Connection, scope: FinanceScope<'_>) -> Result<bool, AppError> {
     let (sql, subject) = scope_checks(scope);
-    conn.query_row(&format!("SELECT {sql}"), params![subject], |r| r.get(0))
+    conn.cached_row(&format!("SELECT {sql}"), params![subject], |r| r.get(0))
         .map_err(db_error("check scoped finance hold"))
 }
 
@@ -336,7 +336,7 @@ pub(crate) fn ensure_finance_scopes_safe_tx(
     scopes: &[FinanceScope<'_>],
 ) -> Result<(), AppError> {
     let global: bool = conn
-        .query_row(
+        .cached_row(
             &format!("SELECT EXISTS({})", global_cases_sql()),
             [],
             |row| row.get(0),

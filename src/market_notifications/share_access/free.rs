@@ -144,12 +144,14 @@ struct Change {
 }
 
 fn changes_tx(c: &Connection, now: i64, scope: Scope<'_>) -> Result<Vec<Change>, AppError> {
+    let scanning = matches!(scope, Scope::Scan);
     let callers = callers_tx(c, now, scope)?;
     if callers.is_empty() {
         return Ok(Vec::new());
     }
     let requested = callers.iter().map(|a| a.id.as_str()).collect();
     let prices = views::starting_prices(c, now, &requested)?;
+    let paused = crate::market_payments::rentals_paused_tx(c).ok();
     let mut changes = Vec::new();
     for Caller {
         buyer,
@@ -162,6 +164,10 @@ fn changes_tx(c: &Connection, now: i64, scope: Scope<'_>) -> Result<Vec<Change>,
             continue;
         }
         let (kind, share) = if let Some(price) = prices.get(&id) {
+            // A pause is not a withdrawal. Do not turn a listing into an ending.
+            if paused == Some(true) || (scanning && paused.is_none()) {
+                continue;
+            }
             let Some(trial) = price.for_new_buyer(c, &buyer, now)? else {
                 continue;
             };
@@ -170,12 +176,12 @@ fn changes_tx(c: &Connection, now: i64, scope: Scope<'_>) -> Result<Vec<Change>,
             }
             (
                 LISTED,
-                json!({"id":id,"name":name,"offerId":price.id,"dailyUnits":price.daily_units,"trial":trial}),
+                json!({"id":id,"name":name,"offerId":price.id,"dailyUnits":price.daily_units,"trial":trial && paused == Some(false)}),
             )
         } else if last >= (now - 14 * DAY) / 1000 {
             (
                 ENDED,
-                json!({"id":id,"name":name,"marketAvailable":!prices.is_empty()}),
+                json!({"id":id,"name":name,"marketAvailable":paused == Some(false) && !prices.is_empty()}),
             )
         } else {
             continue;

@@ -520,3 +520,13 @@ fn unknown_grants_on_a_shared_account_cannot_open_a_second_sale_or_break_the_cat
         assert!(rows.iter().find(|v| v["shareName"] == SHARE).unwrap()["blockedReason"].is_null());
     }
 }
+
+#[test]
+fn a_whole_share_is_no_longer_available_to_an_approved_buyer_after_purchase() {
+    let (c, id) = account();
+    let p = json!({"targetKind":"share_daily_offer","targetId":id,"whole":true});
+    let check = || crate::market_access::approved_rental_tx(&c, "bob", &p, T);
+    assert_eq!(check(), Some(true));
+    subscribed(&c, &buyer("ann"), &id, 10, T);
+    assert_eq!(check(), Some(false));
+}

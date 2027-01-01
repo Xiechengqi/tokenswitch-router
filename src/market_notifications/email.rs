@@ -418,6 +418,9 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     if item.event_kind.starts_with("token_balance_") {
         url.set_path("/account/wallet/");
+        if item.payload["tokenActions"] == false {
+            return Some(url.into());
+        }
         let available = field(&item.payload, "availableUnits")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
@@ -440,13 +443,17 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             url.set_path("/share-market/");
             url.query_pairs_mut()
                 .append_pair("view", "mine")
-                .append_pair("daily", sub)
-                .append_pair("adjust", "overflow");
+                .append_pair("daily", sub);
+            if item.payload["tokenActions"] != false {
+                url.query_pairs_mut().append_pair("adjust", "overflow");
+            }
             return Some(url.to_string());
         }
         url.set_path("/token-market/");
         url.query_pairs_mut().append_pair("view", "keys");
-        if let Some(id) = field(&item.payload, "keyId") {
+        if item.payload["tokenActions"] != false
+            && let Some(id) = field(&item.payload, "keyId")
+        {
             url.query_pairs_mut().append_pair("edit", id);
             if price {
                 url.query_pairs_mut().append_pair("focus", "price");
@@ -596,9 +603,10 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             } else if matches!(
                 item.event_kind.as_str(),
                 "share_daily_quota_low" | "share_daily_quota_used"
-            ) && !item.payload["overflowLimitUsd"]
-                .as_i64()
-                .is_some_and(|n| n > 0)
+            ) && item.payload["canAdd"] == true
+                && !item.payload["overflowLimitUsd"]
+                    .as_i64()
+                    .is_some_and(|n| n > 0)
             {
                 url.query_pairs_mut().append_pair("adjust", "1");
             }

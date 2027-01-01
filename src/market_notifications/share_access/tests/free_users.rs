@@ -538,3 +538,72 @@ fn a_released_seat_is_history_even_without_the_client_grant() {
         'guest','guest@example.test','released','{}',1,'a','a')").unwrap();
     assert_eq!(count_tx(&c, "alpha", NOW).unwrap(), 0);
 }
+
+#[test]
+fn a_rental_pause_neither_consumes_the_listing_nor_creates_a_false_ending() {
+    let (c, _) = listed();
+    let mut m = Watch::default();
+    let pause = |on: bool| {
+        c.execute(
+            "UPDATE market_finance_control SET new_orders_paused=?1",
+            params![on],
+        )
+        .unwrap()
+    };
+    pause(true);
+    shop(&mut m, &c, T);
+    shop(&mut m, &c, T + HOUR);
+    assert_eq!((count(&c, LISTED), count(&c, ENDED)), (0, 0));
+    pause(false);
+    shop(&mut m, &c, T + 2 * HOUR);
+    shop(&mut m, &c, T + 3 * HOUR);
+    let n = claim(&c, T + 3 * HOUR);
+    assert_eq!(n.event_kind, LISTED);
+    pause(true);
+    supersede(&c, &n, T + 3 * HOUR);
+    assert_eq!(count(&c, LISTED), 0);
+    shop(&mut m, &c, T + 4 * HOUR);
+    pause(false);
+    for h in 5..=7 {
+        shop(&mut m, &c, T + h * HOUR);
+    }
+    assert_eq!((count(&c, LISTED), count(&c, ENDED)), (1, 0));
+}
+
+#[test]
+fn a_rental_pause_hides_the_market_for_every_share_in_an_ending() {
+    let (c, _) = market();
+    c.execute("UPDATE market_notification_outbox SET status='sent'", [])
+        .unwrap();
+    for id in ["alpha", "beta"] {
+        put(&c, id, &grant(T), T);
+        c.execute(
+            "UPDATE shares SET user_grants_json='{}' WHERE share_id=?1",
+            params![id],
+        )
+        .unwrap();
+        requests(&c, id, ANN, T, 3);
+    }
+    let mut m = Watch::default();
+    shop(&mut m, &c, T);
+    shop(&mut m, &c, T + HOUR);
+    let n = claim(&c, T + HOUR);
+    assert_eq!(n.event_kind, ENDED);
+    let time = at(T + HOUR).to_rfc3339();
+    for paused in [true, false] {
+        c.execute(
+            "UPDATE market_finance_control SET new_orders_paused=?1",
+            params![paused],
+        )
+        .unwrap();
+        let mut bell = n.payload.clone();
+        crate::market_notifications::recheck_advice(&c.page(), "ann", ENDED, &mut bell, T + HOUR);
+        let outgoing = current_tx(&c, &n, &time).unwrap().unwrap();
+        for p in [bell, outgoing] {
+            let shares = p["shares"].as_array().unwrap();
+            assert_eq!(shares.len(), 2);
+            assert!(shares.iter().all(|s| s["marketAvailable"] == !paused));
+        }
+    }
+    assert_eq!(n.payload["shares"][0]["marketAvailable"], true);
+}

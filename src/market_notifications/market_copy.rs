@@ -142,20 +142,42 @@ fn counterparty_email(event: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+pub(super) fn approval(p: &Value) -> (&'static str, &'static str) {
+    match (p["opened"] == true, p["canRent"].as_bool()) {
+        (true, Some(true)) => (
+            "卖家已开放租用，无需再申请。现在可以下单并预付租金。",
+            "The seller has opened rentals to everyone. You can rent now and pay up front.",
+        ),
+        (true, Some(false)) => (
+            "卖家已开放租用，但这个商品现在租不了。",
+            "The seller has opened rentals to everyone, but this listing can't be rented right now.",
+        ),
+        (true, None) => (
+            "卖家已开放租用，无需再申请。",
+            "The seller has opened rentals to everyone. You no longer need to apply.",
+        ),
+        (false, Some(true)) => (
+            "卖家已同意你的申请。现在可以下单并预付租金。",
+            "The seller approved your request. You can rent now and pay up front.",
+        ),
+        (false, Some(false)) => (
+            "卖家已同意你的申请，但这个商品现在租不了。",
+            "The seller approved your request, but this listing can't be rented right now.",
+        ),
+        (false, None) => ("卖家已同意你的申请。", "The seller approved your request."),
+    }
+}
+
 fn access(n: &mut Notice, event: &str, p: &Value) {
     match event {
         "market_access_requested" => n.body(
             "买家申请租用。请查看申请，批准后买家才能付款。",
             "A buyer has asked to rent from you. Review the request. They can pay only after you approve.",
         ),
-        "market_access_approved" if p["opened"] == true => n.body(
-            "卖家已开放租用，无需再申请。现在可以下单并预付租金。",
-            "The seller has opened rentals to everyone. You can rent now and pay up front.",
-        ),
-        "market_access_approved" => n.body(
-            "卖家已同意你的申请。现在可以下单并预付租金。",
-            "The seller approved your request. You can rent now and pay up front.",
-        ),
+        "market_access_approved" => {
+            let (zh, en) = approval(p);
+            n.body(zh, en);
+        }
         _ => n.body("卖家没有同意你的申请，未扣款。可以看看其他商品。",
             "The seller declined your request. You were not charged. You can choose another listing."),
     }
@@ -475,17 +497,62 @@ fn termination(n: &mut Notice, item: &Claimed) -> &'static str {
     "查看退租记录 / View termination"
 }
 
+pub(super) fn quota_body(used: bool, p: &Value) -> (String, String) {
+    if let Some(limit) = p["overflowLimitUsd"].as_i64().filter(|n| *n > 0) {
+        return if used {
+            (
+                format!("已自动按量继续，今天最多 ${limit}。"),
+                format!("Pay-as-you-go started automatically, up to ${limit} today."),
+            )
+        } else {
+            (
+                format!("额度用完后将自动按量继续，今天最多 ${limit}。"),
+                format!(
+                    "When your quota runs out, pay-as-you-go will start automatically, up to ${limit} today."
+                ),
+            )
+        };
+    }
+    let (mut zh, mut en) = if used {
+        (
+            "今日额度已用完，新请求会被拒绝直到重置。".to_owned(),
+            "Today's quota is used up. New requests are refused until the reset.".to_owned(),
+        )
+    } else {
+        (
+            "今天的额度已用到 80% 或以上，用完后新请求会被拒绝。".to_owned(),
+            "You have used at least 80% of today's quota. New requests will stop when it runs out."
+                .to_owned(),
+        )
+    };
+    match p["canAdd"].as_bool() {
+        Some(true) => {
+            zh += "打开订阅可加额度，付款确认后马上生效。";
+            en += " Add quota in your subscription and it takes effect as soon as you pay.";
+        }
+        Some(false) => {
+            zh += "这份订阅现在不能加额度。";
+            en += " You can't add quota to this subscription right now.";
+        }
+        None => {}
+    }
+    if used && p["overflowLimitUsd"] == 0 {
+        if p["canAdd"] == true {
+            zh += "也";
+            en += " You can also pay as you go in the Token Market.";
+        } else {
+            en += " You can pay as you go in the Token Market.";
+        }
+        zh += "可以到 Token 市场按量付费。";
+    }
+    (zh, en)
+}
+
 fn quota(n: &mut Notice, item: &Claimed) {
     let p = &item.payload;
     let overflow = p["overflowLimitUsd"].as_i64().is_some_and(|v| v > 0);
     if let Some(copy) = super::localized_copy(&item.event_kind, p) {
         n.localized(copy);
-    } else if item.event_kind == "share_daily_quota_used" {
-        n.body("今日额度已用完，新请求会被拒绝直到重置。打开订阅可加额度，付款确认后马上生效。也可以到 Token 市场按量付费。",
-            "Today's quota is used up. New requests are refused until the reset. Add quota in your subscription to resume as soon as you pay, or pay as you go in the Token Market.");
-    } else {
-        n.body("今天的额度已用到 80% 或以上，用完后新请求会被拒绝。打开订阅可加额度，付款确认后马上生效。",
-            "You have used at least 80% of today's quota. New requests will stop when it runs out. Add quota in your subscription and it takes effect as soon as you pay.");
     }
     n.row("名称 / Share", display(p, "share"));
     n.row(
@@ -509,7 +576,16 @@ fn quota(n: &mut Notice, item: &Claimed) {
 }
 
 fn balance(n: &mut Notice, event: &str, p: &Value) {
-    if event == "token_balance_low" {
+    if p["tokenActions"] == false {
+        if event == "token_balance_low" {
+            n.body(
+                "余额按最近用量撑不到一天。",
+                "At your highest recent daily use, your balance may run out within a day.",
+            );
+        } else {
+            n.body("余额不足 $0.10。", "Your balance is below $0.10.");
+        }
+    } else if event == "token_balance_low" {
         n.body("余额按最近用量撑不到一天。用完后新请求会被拒绝。请及时充值。",
             "At your highest recent daily use, your balance may run out within a day; new requests are refused when it is gone. Top up to keep going.");
     } else {
@@ -596,7 +672,11 @@ pub(super) fn overflow_limit(event: &str, p: &Value) -> LocalizedCopy {
 fn key_limit(n: &mut Notice, event: &str, p: &Value) -> &'static str {
     let (reset_label, action) = if let Some(copy) = super::copy_for(event, p, true) {
         n.localized(copy);
-        n.row("名称 / Share", overflow_share(p));
+        if email::field(p, "subscriptionId").is_some() {
+            n.row("名称 / Share", overflow_share(p));
+        } else {
+            n.row("密钥名称 / API key", display(p, "label"));
+        }
         ("上限重置 / Limit resets", "调整上限 / Change limit")
     } else {
         if event == "token_key_limit_low" {
@@ -1294,6 +1374,9 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             },
             recorded,
         );
+    }
+    if p["tokenActions"] == false {
+        n.cta = "查看 / View";
     }
     n.url = email::destination(item, dashboard);
     if let Some(url) = n.url.as_deref() {
