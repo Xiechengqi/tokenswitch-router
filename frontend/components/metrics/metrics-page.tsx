@@ -67,6 +67,7 @@ import {
 import { ClockOffsetChart, type ChartState, HeldRepliesNote, ResourceTrendChart } from "./metrics-charts";
 import { CountersTable, MetricEventsList, ModelSubstitutionPanel, SharePerformanceTable, TopConsumersTable } from "./metrics-tables";
 import { AlertsTab, ClientsTab } from "./metrics-client-alerts";
+import { MetricsUsers } from "./metrics-users";
 import { RefusalsTable } from "./refusals-table";
 import { UnservedTable } from "./unserved-table";
 import { StoppedTasks } from "./stopped-tasks";
@@ -74,7 +75,7 @@ import { DatabaseHealth, DatabaseLockDetails, OtherRouters, PublicEntries } from
 import { AlertStatus, NeedsAttention } from "./incident-summary";
 import { replaceCurrentSearch } from "@/lib/url-search";
 
-type MetricsTab = "overview" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
+type MetricsTab = "overview" | "users" | "host" | "router" | "clients" | "llm" | "alerts" | "events";
 
 const RANGES = ["15m", "1h", "6h", "24h", "7d"];
 
@@ -93,6 +94,7 @@ function defaultStepLabel(range: string): string {
 
 const TAB_LABELS: Record<MetricsTab, MessageKey> = {
   overview: "metrics.tab.overview",
+  users: "metrics.tab.users",
   host: "metrics.tab.host",
   router: "metrics.tab.router",
   clients: "metrics.tab.clients",
@@ -138,6 +140,8 @@ export function MetricsPage() {
   }, []);
   const [range, setRange] = React.useState("1h");
   const [autoRefresh, setAutoRefresh] = React.useState(true);
+  const usersTab = activeTab === "users";
+  const [usersReload, reloadUsers] = React.useReducer((n) => n + 1, 0);
   const [snapshot, setSnapshot] = React.useState<MetricsSnapshot | null>(null);
   const [systemSeries, setSeries] = React.useState<MetricsSeriesResponse | null>(null);
   const [hostInfo, setHostInfo] = React.useState<HostMetricsInfo | null>(null);
@@ -284,12 +288,17 @@ export function MetricsPage() {
     setReading(null);
     setRefusals(null);
     panelTimes.current.clear();
+    if (usersTab) {
+      setBusy("");
+      setError("");
+      return;
+    }
     initialLoad.current = load().catch(console.error);
     return () => { ++latestLoad.current; ++latestRange.current; };
-  }, [load]);
+  }, [load, usersTab]);
 
   React.useEffect(() => {
-    if (!autoRefresh || !isAdmin) return;
+    if (!autoRefresh || !isAdmin || activeTab === "users") return;
     let cancelled = false;
     const schedule = (refresh: () => Promise<void>, delay: number, waitForRange: boolean) => {
       let timer = 0;
@@ -360,11 +369,11 @@ export function MetricsPage() {
       <section className="flex min-w-0 flex-wrap items-start justify-between gap-2 sm:gap-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <AlertStatus status={headerStatus} snapshot={snapshot} t={t}>
+            {!usersTab && <AlertStatus status={headerStatus} snapshot={snapshot} t={t}>
               <StatusChip status={headerStatus} />
-            </AlertStatus>
+            </AlertStatus>}
             <h1 className="font-display text-3xl">{t("metrics.title")}</h1>
-            {chartState === "disabled" ? (
+            {usersTab ? null : chartState === "disabled" ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-700">
                 {t("metrics.chart.disabled")}
               </span>
@@ -374,16 +383,18 @@ export function MetricsPage() {
               </span>
             ) : null}
           </div>
-          <p className={`mt-2 text-sm text-muted-foreground ${activeTab === "alerts" ? "max-sm:hidden" : ""}`}>{t("metrics.subtitle")}</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {t("metrics.lastSample")} · {lastSample}
-            <span className="ml-2 font-mono text-[11px] uppercase text-muted-foreground">
-              {range} · {defaultStepLabel(range)}
-            </span>
-          </p>
+          {!usersTab && <>
+            <p className={`mt-2 text-sm text-muted-foreground ${activeTab === "alerts" ? "max-sm:hidden" : ""}`}>{t("metrics.subtitle")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {t("metrics.lastSample")} · {lastSample}
+              <span className="ml-2 font-mono text-[11px] uppercase text-muted-foreground">
+                {range} · {defaultStepLabel(range)}
+              </span>
+            </p>
+          </>}
         </div>
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-          <div className="flex max-w-full flex-wrap rounded-xl border bg-card p-1">
+          {!usersTab && <div className="flex max-w-full flex-wrap rounded-xl border bg-card p-1">
             {RANGES.map((item) => (
               <button
                 key={item}
@@ -393,10 +404,10 @@ export function MetricsPage() {
                 {item}
               </button>
             ))}
-          </div>
+          </div>}
           {autoRefresh && interval > 5_000 ? (
             <span className="text-xs text-muted-foreground">
-              {t(range === "7d" ? "metrics.refreshMinute" : "metrics.refreshThirtySeconds")}
+              {t(interval === 60_000 ? "metrics.refreshMinute" : "metrics.refreshThirtySeconds")}
             </span>
           ) : null}
           <div className="flex h-9 items-center gap-2 rounded-xl border bg-card px-3 text-xs text-muted-foreground">
@@ -405,18 +416,18 @@ export function MetricsPage() {
             </Switch>
             {t("metrics.autoRefresh")}
           </div>
-          <Button variant="outline" className="h-9" onClick={() => load()} isDisabled={!!busy}>
+          <Button variant="outline" className="h-9" onClick={() => usersTab ? reloadUsers() : load()} isDisabled={!!busy}>
             {busy === "load" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
             {t("common.reload")}
           </Button>
-          <Button variant="ghost" className="h-9 !text-red-600 hover:!bg-red-50" onClick={() => setClearOpen(true)} isDisabled={!!busy}>
+          {!usersTab && <Button variant="ghost" className="h-9 !text-red-600 hover:!bg-red-50" onClick={() => setClearOpen(true)} isDisabled={!!busy}>
             <Trash2 className="h-4 w-4" />
             {t("metrics.clear")}
-          </Button>
+          </Button>}
         </div>
       </section>
 
-      {snapshot?.unavailable?.length ? (
+      {!usersTab && snapshot?.unavailable?.length ? (
         <Alert status="warning">
           {t("metrics.sourcesUnavailable")} · {snapshot.unavailable.map((key) => sourceLabels[key] ?? key).join(", ")}
           {activeTab === "overview" && snapshot.unavailable.includes("llm") ? " · " + unavailableText(snapshot.llm?.windowEnd) : null}
@@ -440,7 +451,9 @@ export function MetricsPage() {
         ))}
       </nav>
 
-      {showSkeleton ? (
+      {usersTab ? (
+        <MetricsUsers autoRefresh={autoRefresh} reload={usersReload} />
+      ) : showSkeleton ? (
         <MetricsSkeleton />
       ) : (
         <>
