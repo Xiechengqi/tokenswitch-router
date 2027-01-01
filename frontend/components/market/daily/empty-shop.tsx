@@ -6,6 +6,7 @@ import type { PublicProviderIdentity } from "@/lib/types";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn } from "@/lib/utils";
 import { tokenStat, useMarketGuide } from "../guide/use-market-guide";
+import { MarketNetwork } from "../guide/market-network";
 import { heading } from "../token/common";
 import { card, choice, chosen, label, other, sub, useWords } from "./common";
 import { shareAlertText, type shareAlertCriteria } from "./shop-summary";
@@ -74,6 +75,7 @@ export function EmptyShop({
             </button>}
           </div>
         ) : null}
+        <MarketNetwork market="share" />
         <div className="grid min-w-0 gap-2 border-t border-slate-200 pt-3">
           <h4 className={label}>{w("有货时通知我", "Notify me when available")}</h4>
           <div role="group" aria-label={w("供应商", "Provider")} className={row}>

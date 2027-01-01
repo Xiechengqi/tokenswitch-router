@@ -9,11 +9,12 @@ import { guideCollapsed } from "@/components/dashboard/home-mine-preview";
 import { choice, chosen, other, Tag } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
-import { tokenStat, useMarketGuide } from "./use-market-guide";
+import { clientStat, shareStat, tokenStat, useMarketGuide } from "./use-market-guide";
+import { emptyGuide, MarketNetwork } from "./market-network";
 import type { GuideTrials } from "./trials";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
 import { cn } from "@/lib/utils";
-import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily, type MarketGuideResponse } from "./compare";
+import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily } from "./compare";
 
 const STORAGE_KEY = "tokenswitch.market-guide.collapsed";
 const PRODUCT_ORDER = ["openai", "anthropic", "google", "xai"] as const;
@@ -42,30 +43,6 @@ function writeCollapsed(collapsed: boolean) {
   } catch {
     // The choice is only a convenience.
   }
-}
-
-function shareStat(guide: MarketGuideResponse | undefined, w: Words) {
-  const share = guide?.share;
-  if (!share || !share.open) return "";
-  if (share.offers <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
-  if (share.from30 == null) return "";
-  return w(
-    `每天 $30 额度，30 天 ${moneyCents(share.from30)} 起 · ${share.offers} 个可买`,
-    `$30 a day, 30 days from ${moneyCents(share.from30)} · ${share.offers === 1 ? "1 available" : `${share.offers} available`}`,
-  );
-}
-
-function clientStat(guide: MarketGuideResponse | undefined, w: Words) {
-  const client = guide?.client;
-  if (!client) return "";
-  if (client.available <= 0) return w("暂时没货，可设提醒", "Out of stock; you can set an alert");
-  if (client.fromCents == null) return "";
-  const approval = client.approval ? w(" · 需卖家批准", " · seller approval needed") : "";
-  const free = client.fromCents === 0;
-  return w(
-    `${free ? "有免费的" : `${moneyCents(client.fromCents)}/月起`} · ${client.available} 台可租${approval}`,
-    `${free ? "Some are free" : `from ${moneyCents(client.fromCents)}/month`} · ${client.available === 1 ? "1 machine rentable" : `${client.available} machines rentable`}${approval}`,
-  );
 }
 
 function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: number) => void; w: Words }) {
@@ -133,7 +110,7 @@ function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide({ data: guide, settled, hasMine, spare, trials }: ReturnType<typeof useMarketGuide> & {
+export function MarketGuide({ data: guide, settled, failed, hasMine, spare, trials }: ReturnType<typeof useMarketGuide> & {
   hasMine: boolean; spare?: SpareSum; trials?: GuideTrials;
 }) {
   const { t } = useLocaleText();
@@ -291,6 +268,8 @@ export function MarketGuide({ data: guide, settled, hasMine, spare, trials }: Re
             </Link>
           ))}
         </div>
+
+        {settled && !failed && emptyGuide(guide) && <MarketNetwork />}
 
         <SellLinks cards={cards} spare={hasMine ? undefined : spare} />
 

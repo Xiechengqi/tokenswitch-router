@@ -32,6 +32,8 @@ export default {
  "federation.blocked": "已屏蔽地址（每行一个）",
  "federation.confirmAccept": "确认该域名使用此指纹？",
  "federation.confirmRotate": "确认轮换本站的发现密钥？",
+ "federation.conflictAuto": "换了身份，预计 {date} 自动恢复，也可以现在确认",
+ "federation.conflictManual": "换了身份，需要你确认",
  "federation.extra": "额外种子地址（每行一个）",
  "federation.identity": "发现身份指纹",
  "federation.isolated": "本站目前无法验证任何对端。请查看下方本机探测结果。",

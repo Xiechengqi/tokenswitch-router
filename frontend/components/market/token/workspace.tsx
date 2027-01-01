@@ -7,6 +7,7 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { MarketHeader, marketPage } from "@/components/market/market-header";
 import { AccountNotice } from "../account-notice";
+import { emptyTokenMarket, MarketNetwork } from "../guide/market-network";
 import { signInTarget } from "../personal-link";
 import { FinanceHoldNotice, useMarketWalletBalance } from "@/components/market/market-wallet-balance-provider";
 import { publicPages } from "@/lib/public-pages";
@@ -233,6 +234,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
             <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess}
               create={first && (() => select(idOf(first)))} />
           ) : null}
+          {emptyTokenMarket(catalog) && <MarketNetwork market="token" />}
           <Models
             data={catalog.data}
             addModels={owner ? () => changeView("suggest") : undefined}
