@@ -563,7 +563,10 @@ fn summary(
 ) -> Result<Value> {
     let o = offer(c, &s.offer)?;
     let outage = outage::current(c, &s.share)?;
-    let shown = shown(c, &s.share, ts)?;
+    let mut shown = shown(c, &s.share, ts)?;
+    if shown.name.is_none() && matches!(s.status.as_str(), "closing" | "ended") {
+        shown.name = subscription_name(c, &s.id, None)?;
+    }
     let today = day_of(ts);
     let used = match week {
         Some(week) => (!s.whole).then(|| week.today()),
@@ -1413,6 +1416,12 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
             tracing::warn!(%error, "could not load recent departures for listings");
         })
         .ok();
+    if let Some(list) = &departed {
+        c.page_keys(
+            By::Subscription,
+            list.values().filter_map(|(_, ids)| ids[0].as_str()),
+        );
+    }
     let items = offers
         .iter()
         .map(|o| {
@@ -1434,6 +1443,9 @@ pub(super) fn selling(c: &Connection, seller: &str, ts: i64) -> Result<Value> {
             item["subscriptionIds"] = live.into_iter().map(|(_,id,_)| Value::String(id)).collect();
             if let Some(list) = &mut departed {
                 let (count, ids) = list.remove(&o.id).unwrap_or_else(|| (0, json!([])));
+                if item["shareName"].is_null() && let Some(id) = ids[0].as_str() {
+                    item["shareName"] = subscription_name(c, id, None)?.into();
+                }
                 item["departed30d"] = json!(count);
                 item["departedIds"] = ids;
             }
@@ -1602,6 +1614,11 @@ pub(super) fn selling_detail(c: &Connection, o: &Offer, ts: i64) -> Result<Value
     let mut view = selling_offer(c, o, ts)?;
     match departed_detail(c, o, ts) {
         Ok((items, total)) => {
+            if view["shareName"].is_null()
+                && let Some(id) = items.first().and_then(|s| s["id"].as_str())
+            {
+                view["shareName"] = subscription_name(c, id, None)?.into();
+            }
             view["departed"] = items.into();
             view["departedTotal"] = json!(total);
         }
@@ -1658,7 +1675,7 @@ pub(super) fn selling_offer(c: &Connection, o: &Offer, ts: i64) -> Result<Value>
 pub(super) fn admin(c: &Connection) -> Result<Value> {
     let mut claims = rows(
         c,
-        "SELECT k.id,k.day,k.reason,k.opened_ms,k.resolution,k.note,k.resolved_ms,k.subscription_id,coalesce(h.subdomain,'Share'),
+        "SELECT k.id,k.day,k.reason,k.opened_ms,k.resolution,k.note,k.resolved_ms,k.subscription_id,h.subdomain,
             (SELECT SUM(fee_units-refund_units) FROM share_daily_settlements d WHERE d.subscription_id=s.id AND d.day=k.day)
          FROM share_daily_claims k JOIN share_daily_subscriptions s ON s.id=k.subscription_id
          LEFT JOIN shares h ON h.share_id=s.share_id
@@ -1669,12 +1686,21 @@ pub(super) fn admin(c: &Connection) -> Result<Value> {
         |r| {
             let mut view = claim_row(r)?;
             view["subscriptionId"] = json!(r.get::<_, String>(7)?);
-            view["share"] = json!(r.get::<_, String>(8)?);
+            view["share"] = json!(r.get::<_, Option<String>>(8)?);
             view["disputableUnits"] = json!(number(r.get(9)?));
             Ok(view)
         },
     )?;
+    c.page_keys(
+        By::Subscription,
+        claims.iter().filter_map(|k| k["subscriptionId"].as_str()),
+    );
     for claim in &mut claims {
+        if claim["share"].is_null()
+            && let Some(id) = claim["subscriptionId"].as_str()
+        {
+            claim["share"] = notice_label(subscription_name(c, id, None)?).into();
+        }
         attach_claim(c, claim)?;
     }
     let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };

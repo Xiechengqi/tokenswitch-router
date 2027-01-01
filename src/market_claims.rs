@@ -186,7 +186,8 @@ impl Market {
             Share => {
                 let (sub,name,day):(String,Option<String>,i64)=c.query_row("SELECT k.subscription_id,h.subdomain,k.day FROM share_daily_claims k
                     JOIN share_daily_subscriptions s ON s.id=k.subscription_id LEFT JOIN shares h ON h.share_id=s.share_id WHERE k.id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                data["share"] = json!(name);
+                let name = crate::share_daily::subscription_name(c, &sub, name)?;
+                data["share"] = json!(crate::share_daily::notice_label(name));
                 data["day"] = json!(day);
                 data["subscriptionId"] = json!(sub);
                 ("share_daily_claim", "share_daily", sub)

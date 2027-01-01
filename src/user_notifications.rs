@@ -399,6 +399,7 @@ fn visible_page_tx(
          FROM page LEFT JOIN share_daily_subscriptions s
            ON s.id=page.object_id AND s.kind='paid' AND page.object_kind='share_daily'
            AND page.event_kind IN ('share_daily_sold','share_daily_started','share_daily_ended','share_daily_claim')
+           AND CASE WHEN json_valid(page.payload_json) THEN json_type(page.payload_json,'$.items') IS NULL END
          ORDER BY page.sort_at DESC, page.id DESC", PAGE_SIZE + 1
     ))).map_err(db_error("prepare notification center"))?;
     let mut items = statement
@@ -416,6 +417,8 @@ fn visible_page_tx(
                     .ok()
                     .filter(Value::is_object)
                     .unwrap_or_else(|| json!({}));
+                let event_kind: String = row.get(2)?;
+                crate::market_notifications::strip_group_keys(&event_kind, &mut payload);
                 // Only enrich the bell response. Delivery always reads the original outbox.
                 if let Some(share) = row.get::<_, Option<String>>(8)?
                     && payload.is_object()
@@ -434,7 +437,7 @@ fn visible_page_tx(
                 Ok(NotificationView {
                     id: row.get(0)?,
                     category: row.get(1)?,
-                    event_kind: row.get(2)?,
+                    event_kind,
                     object_kind: row.get(3)?,
                     object_id: row.get(4)?,
                     payload,

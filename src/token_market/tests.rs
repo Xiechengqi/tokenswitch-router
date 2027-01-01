@@ -3776,6 +3776,65 @@ fn strict_billed_receipt_and_price_must_both_verify_before_payout() {
 }
 
 #[test]
+fn a_failed_notification_merge_still_freezes_the_order_and_queues_both_sides() {
+    let c = memory(500);
+    let a = strict_attempt(&c);
+    seal(&c, &a);
+    evidence::settle(&c, &a.order, T + 3000).unwrap();
+    let (_, paid, fee) = billed(&c, &a.order);
+    crate::market_notifications::enqueue_user_notification_tx(
+        &c,
+        "provider",
+        "s",
+        "token_restricted",
+        "token_order",
+        "earlier",
+        "earlier",
+        json!({"orderId":"earlier","role":"provider","model":MODEL,"amountUnits":"123"}),
+        &time(T + 3000).unwrap(),
+    )
+    .unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER fail_append BEFORE UPDATE OF payload_json ON market_notification_outbox
+        WHEN OLD.event_kind='token_restricted'
+        BEGIN SELECT RAISE(ABORT,'cannot merge'); END",
+    )
+    .unwrap();
+    atomic(&c, |c| {
+        review::restrict(c, &a.order, "owner", "risk", "check the receipt", T + 5000)
+    })
+    .unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT payout FROM token_market_orders WHERE id=?1",
+            params![a.order],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "disputed"
+    );
+    for (user, role) in [("b", "buyer"), ("s", "provider")] {
+        let raw: String = c
+            .query_row(
+                "SELECT payload_json FROM market_notification_outbox
+            WHERE recipient_user_id=?1 AND event_kind='token_restricted' AND object_id=?2",
+                params![user, a.order],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(payload["role"], role);
+        assert_eq!(payload["restrictionKind"], "risk");
+        assert_eq!(payload["amountUnits"], paid.to_string());
+        if role == "provider" {
+            assert_eq!(payload["earningUnits"], (paid - fee).to_string());
+        } else {
+            assert!(payload.get("earningUnits").is_none());
+        }
+    }
+}
+
+#[test]
 fn the_daily_chart_shows_each_side_its_own_money_for_thirty_days() {
     let c = memory(500);
     let a = strict_attempt(&c);

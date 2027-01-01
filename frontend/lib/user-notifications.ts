@@ -476,6 +476,15 @@ export function shareTrialAction({ eventKind, objectKind, payload }: UserNotific
   return { href: `/share-market/?${params}`, zh: "查看并购买", en: "View and buy" };
 }
 
+export function groupedMarketAction({ eventKind, payload, ended }: UserNotification) {
+  if (ended || !Array.isArray(payload.items)) return null;
+  if (eventKind === "token_restricted") return { zh: "查看订单", en: "View orders" };
+  if (eventKind !== "share_daily_ended" && eventKind !== "share_daily_exit_available") return null;
+  return payload.role === "provider"
+    ? { zh: "查看挂售", en: "View listings" }
+    : { zh: "查看订阅", en: "View subscriptions" };
+}
+
 export function shareAccessActionKey(item: UserNotification): MessageKey {
   if (item.objectKind !== "share_access") return "notificationCenter.view";
   if (ownShareLimit(item)) return "notificationCenter.access.adjust";
@@ -572,7 +581,12 @@ export function notificationHref(item: UserNotification): string {
   }
   if (item.objectKind === "token_order") {
     const view = item.payload.role === "provider" ? "selling" : "usage";
+    if (item.eventKind === "token_restricted" && Array.isArray(item.payload.items)) return `/token-market/?view=${view}`;
     return `/token-market/?view=${view}&order=${encodeURIComponent(item.objectId)}`;
+  }
+  // A removed listing without a paid subscriber may be the first item.
+  if (item.eventKind === "share_daily_ended" && item.objectKind === "token_listing" && Array.isArray(item.payload.items)) {
+    return shareDailyHref("selling");
   }
   if (item.objectKind === "share_daily") {
     const trial = shareTrialAction(item);
@@ -585,7 +599,9 @@ export function notificationHref(item: UserNotification): string {
     const { shareId } = item.payload;
     if (item.payload.role === "provider" && typeof shareId === "string" && shareId &&
         ["share_daily_sold", "share_daily_ended", "share_daily_claim"].includes(item.eventKind)) {
-      return shareMarketHref({ workspace: "selling", shareId }) + `&buyer=${encodeURIComponent(item.objectId)}`;
+      const listing = shareMarketHref({ workspace: "selling", shareId });
+      if (item.eventKind === "share_daily_ended" && item.payload.reason === "client_gone" && !item.payload.subscriptionId) return listing;
+      return listing + `&buyer=${encodeURIComponent(item.objectId)}`;
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
     if (item.ended) return href;

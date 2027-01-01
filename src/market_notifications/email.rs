@@ -106,24 +106,27 @@ pub(super) fn picos_usd(raw: &str) -> Option<String> {
     Some(format!("USD {}.{:02}", cents / 100, cents % 100))
 }
 
+pub(super) fn unit_amount(n: i128) -> String {
+    let sign = if n < 0 { "-" } else { "" };
+    let n = n.abs();
+    let dollars = n / 8_640_000;
+    let remainder = n % 8_640_000;
+    let micros = remainder * 1_000_000 / 8_640_000;
+    if dollars == 0 && remainder > 0 && micros == 0 {
+        return format!("{sign}<USD 0.000001");
+    }
+    let fraction = format!("{micros:06}");
+    let fraction = fraction.trim_end_matches('0');
+    format!("{sign}USD {dollars}.{:0<2}", fraction)
+}
+
 pub(super) fn amount(payload: &Value) -> Option<String> {
     if let Some(n) = payload
         .get("amountUnits")
         .and_then(Value::as_str)
         .and_then(|v| v.parse::<i64>().ok())
     {
-        let n = i128::from(n);
-        let sign = if n < 0 { "-" } else { "" };
-        let n = n.abs();
-        let dollars = n / 8_640_000;
-        let remainder = n % 8_640_000;
-        let micros = remainder * 1_000_000 / 8_640_000;
-        if dollars == 0 && remainder > 0 && micros == 0 {
-            return Some(format!("{sign}<USD 0.000001"));
-        }
-        let fraction = format!("{micros:06}");
-        let fraction = fraction.trim_end_matches('0');
-        return Some(format!("{sign}USD {dollars}.{:0<2}", fraction));
+        return Some(unit_amount(i128::from(n)));
     }
     payload
         .get("amountMinor")
@@ -358,6 +361,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     ) {
         url.set_path("/token-market/");
         url.set_query(Some("view=selling"));
+        return Some(url.to_string());
+    }
+    if item.event_kind == "share_daily_ended" && item.payload["items"].is_array() {
+        url.set_path("/share-market/");
+        url.set_query(Some(if item.payload["role"] == "provider" {
+            "view=selling"
+        } else {
+            "view=mine"
+        }));
         return Some(url.to_string());
     }
     if item.event_kind.starts_with("token_listing_")

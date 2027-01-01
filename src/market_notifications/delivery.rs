@@ -335,6 +335,7 @@ fn prepare_in_tx(
     let mut semantic = semantic_key(item, purpose);
     if let Some(ids) = envelope
         .get("outageIds")
+        .or_else(|| envelope.get("exitIds"))
         .or_else(|| envelope.get("listingIds"))
         .or_else(|| envelope.get("accountShares"))
         .or_else(|| envelope.get("consoleClients"))
@@ -694,6 +695,50 @@ fn refresh_expiry_tx(conn: &Connection, content: &mut Claimed) -> Result<bool, A
     Ok(true)
 }
 
+pub(super) fn refresh_exits_tx(
+    c: &Connection,
+    content: &mut Claimed,
+    envelope: &mut Value,
+) -> Result<bool, AppError> {
+    let Some(items) = content.payload["items"].as_array() else {
+        return Ok(false);
+    };
+    let mut live = policy::current_exits_tx(c, &content.recipient_user_id, items)?;
+    if live.is_empty() {
+        return Ok(false);
+    }
+    envelope["exitIds"] = live.iter().map(|p| p["subscriptionId"].clone()).collect();
+    if live.len() == 1 {
+        let mut one = live.remove(0);
+        one["notificationTime"] = content.payload["notificationTime"].take();
+        content.payload = one;
+    } else {
+        content.payload["items"] = Value::Array(live);
+    }
+    Ok(true)
+}
+
+pub(super) fn telegram_content(content: &Claimed, dashboard: &str, envelope: &mut Value) {
+    envelope["text"] = super::render(content, dashboard).1.into();
+    let action = super::daily_action(content).or_else(|| {
+        if matches!(
+            content.event_kind.as_str(),
+            "share_daily_ended" | "share_daily_exit_available" | "token_restricted"
+        ) && content.payload["items"].is_array()
+        {
+            updates::action(&content.event_kind, &content.payload)
+        } else {
+            None
+        }
+    });
+    if let Some(action) = action
+        && let Some(url) = email::destination(content, dashboard)
+    {
+        envelope["button"] = action.into();
+        envelope["url"] = url.into();
+    }
+}
+
 pub(super) async fn deliver(
     state: &ServerState,
     http: &reqwest::Client,
@@ -710,6 +755,19 @@ pub(super) async fn deliver(
         let time = crate::market_wallet::now();
         if let Some(status) = skip_obsolete_tx(&conn, item, &time, live)? {
             return Ok(status.into());
+        }
+        // Another batch (e.g. one already read in the bell) may have sent
+        // after this one was queued. Never count our own sibling's receipt.
+        if item.event_kind == "token_restricted"
+            && let Some(after) = grouped::hold_until(&conn, &item.recipient_user_id, &item.id)
+                .map_err(|e| failure(&e.to_string(), true, None))?
+            && after > Utc::now()
+        {
+            return Err(failure(
+                "waiting for previous order notice",
+                true,
+                Some(after),
+            ));
         }
         let recipient =
             recipient_tx(&conn, item).map_err(|e| failure(&e.to_string(), true, None))?;
@@ -946,6 +1004,11 @@ pub(super) async fn deliver(
                     content.payload = live;
                     return Ok(true);
                 }
+                if item.event_kind == "share_daily_exit_available"
+                    && item.payload["items"].is_array()
+                {
+                    return refresh_exits_tx(&conn, &mut content, &mut envelope);
+                }
                 if purpose == "share_daily_outage_notice"
                     && let Some(items) = item.payload["items"].as_array()
                 {
@@ -1024,13 +1087,7 @@ pub(super) async fn deliver(
                         envelope["button"] = notice.cta.into();
                         envelope["url"] = json!(notice.url);
                     } else if channel == "telegram" {
-                        envelope["text"] = super::render(&content, &dashboard).1.into();
-                        if let Some(action) = super::daily_action(&content)
-                            && let Some(url) = super::email::destination(&content, &dashboard)
-                        {
-                            envelope["button"] = action.into();
-                            envelope["url"] = url.into();
-                        }
+                        telegram_content(&content, &dashboard, &mut envelope);
                     }
                     prepare_with_limits_tx(
                         &conn,
