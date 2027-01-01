@@ -335,7 +335,6 @@ async fn share_impact_is_counted_once_and_shared_even_when_the_client_is_offline
     assert_eq!(queries, 2, "first and second outage only");
     let latest = f.latest().await;
     let zh = latest["summaryZh"].as_str().unwrap();
-    assert!(zh.contains("上面有 5 份 Share：3 份正在接单，2 份正在挂售，1 份正在出租。"));
     assert!(!zh.contains("buyer@example.com"));
     let c = f.store.conn.lock().await;
     let summary:String=c.query_row("SELECT json_extract(payload_json,'$.summaryZh') FROM user_notification_events WHERE scope='owner'",[],|row|row.get(0)).unwrap();
@@ -359,9 +358,55 @@ async fn share_impact_is_counted_once_and_shared_even_when_the_client_is_offline
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert!(chat_zh.contains("第 2 次") && chat_en.contains("second time"));
+    assert_eq!(
+        chat_zh,
+        "Client one 又掉线了：恢复后不到 1 小时，这是第 2 次。之后不再逐次通知，稳定在线 1 小时后再告诉你。"
+    );
+    assert_eq!(
+        chat_en,
+        "Client one went offline for the second time, less than an hour after reconnecting. You won't be notified of each drop. We'll tell you once it has been online for 1 hour."
+    );
+    assert_eq!(
+        zh,
+        format!("{chat_zh}上面有 5 份 Share：3 份正在接单，2 份正在挂售，1 份正在出租。")
+    );
+    assert_eq!(
+        latest["summaryEn"],
+        format!(
+            "{chat_en} This Client has 5 Shares. 3 are accepting requests. 2 are listed. 1 is rented."
+        )
+    );
     for text in [chat_zh, chat_en] {
         assert!(!text.contains("上面有") && !text.contains("Share"));
+    }
+}
+
+#[test]
+fn stable_summary_formats_total_offline_time_in_both_languages() {
+    for (minutes, zh, en) in [
+        (0, "0 分钟", "0 minutes"),
+        (1, "1 分钟", "1 minute"),
+        (44, "44 分钟", "44 minutes"),
+        (60, "1 小时", "1 h"),
+        (61, "1 小时 1 分钟", "1 h 1 min"),
+        (434, "7 小时 14 分钟", "7 h 14 min"),
+        (1440, "24 小时", "24 h"),
+        (1441, "24 小时 1 分钟", "24 h 1 min"),
+    ] {
+        let facts = json!({
+            "clientLabel": "X", "presenceEvent": "stable",
+            "outageCount": 4, "offlineSecs": minutes * 60,
+        });
+        let copy =
+            crate::notification_compose::alert_copy("client_offline", "", "resolved", &facts);
+        assert_eq!(
+            copy.summary_zh,
+            format!("Client X 已稳定在线 1 小时。这段时间掉线 4 次，共 {zh}。")
+        );
+        assert_eq!(
+            copy.summary_en,
+            format!("Client X has been online for 1 hour. The 4 outages lasted {en} in total.")
+        );
     }
 }
 

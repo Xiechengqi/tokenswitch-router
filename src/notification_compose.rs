@@ -1040,9 +1040,11 @@ fn client_presence_copy(copy: &mut AlertCopy, facts: &serde_json::Value) {
         Some("again") => {
             copy.title_zh = "Client 又掉线了".into();
             copy.title_en = "Client offline again".into();
-            copy.summary_zh = format!("{client} 又掉线了：恢复后不到 1 小时，这是第 2 次。");
+            copy.summary_zh = format!(
+                "{client} 又掉线了：恢复后不到 1 小时，这是第 2 次。之后不再逐次通知，稳定在线 1 小时后再告诉你。"
+            );
             copy.summary_en = format!(
-                "{client} went offline for the second time, less than an hour after reconnecting."
+                "{client} went offline for the second time, less than an hour after reconnecting. You won't be notified of each drop. We'll tell you once it has been online for 1 hour."
             );
         }
         Some("long") => {
@@ -1068,12 +1070,20 @@ fn client_presence_copy(copy: &mut AlertCopy, facts: &serde_json::Value) {
         Some("stable") if count >= 2 => {
             copy.title_zh = "Client 已稳定在线".into();
             copy.title_en = "Client connection stable".into();
-            let minutes = facts["offlineSecs"].as_u64().unwrap_or(0) / 60;
-            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            let secs = facts["offlineSecs"].as_u64().unwrap_or(0);
+            let (zh, en) = match secs / 60 {
+                0 => ("0 分钟".into(), "0 minutes".into()),
+                // Keep the total in hours and minutes even when alert_duration switches to days.
+                minutes if minutes >= 24 * 60 => match (minutes / 60, minutes % 60) {
+                    (h, 0) => (format!("{h} 小时"), format!("{h} h")),
+                    (h, m) => (format!("{h} 小时 {m} 分钟"), format!("{h} h {m} min")),
+                },
+                _ => alert_duration(secs),
+            };
             copy.summary_zh =
-                format!("{client} 已稳定在线 1 小时。这段时间掉线 {count} 次，共 {minutes} 分钟。");
+                format!("{client} 已稳定在线 1 小时。这段时间掉线 {count} 次，共 {zh}。");
             copy.summary_en = format!(
-                "{client} has been online for 1 hour. The {count} outages lasted {minutes} {unit} in total."
+                "{client} has been online for 1 hour. The {count} outages lasted {en} in total."
             );
         }
         _ => {}
