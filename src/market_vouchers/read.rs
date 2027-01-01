@@ -647,6 +647,7 @@ pub(super) fn get(
             let (mintable, token_reserve) = mint_capacity(c, user, time)?;
             Ok(
                 json!({"remainingIssueMinor":cards::remaining_issue_minor(c,user,&p)?,"policy":p,"mintableUnits":mintable.to_string(),"tokenReserve":token_reserve,"facesMinor":FACES,
+            "revealFreeMinor":cards::reveal_free_minor(c,user,time)?,
             "outflowsOpen":market_open(&w),"pricing":pricing_json(&pricing),"buyer":buyer}),
             )
         }

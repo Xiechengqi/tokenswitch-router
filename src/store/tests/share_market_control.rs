@@ -536,3 +536,26 @@ async fn managed_control_validated_descriptor_wakes_revocation_but_stale_or_repe
         );
     }
 }
+
+#[tokio::test]
+async fn cleanup_protects_a_legacy_subscription_even_after_its_listing_closed() {
+    let (store, _, _) = managed_control_fixture(false).await;
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE share_market_listings SET status='closed' WHERE id='managed-listing'",
+            [],
+        )
+        .unwrap();
+    mark_installation_last_seen(&store, "managed-install", Utc::now() - Duration::days(6)).await;
+    let kept = store
+        .cleanup_expired_data(&test_config("offline-legacy"), &ProxyRegistry::default())
+        .await
+        .unwrap();
+    assert_eq!((kept.deleted_shares, kept.deleted_installations), (0, 0));
+    let c = store.conn.lock().await;
+    assert!(c.query_row("SELECT status NOT IN ('released','grant_failed') FROM share_market_subscriptions WHERE id='managed-sub'",
+        [],|r|r.get::<_,bool>(0)).unwrap());
+}

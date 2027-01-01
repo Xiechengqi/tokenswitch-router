@@ -34,10 +34,22 @@ type PendingChatScroll = { roomId: string; signal: AbortSignal | null } & (
   | { kind: "prepend"; previousHeight: number; previousTop: number }
 );
 
+type ChatScroll = Pick<HTMLElement, "scrollHeight" | "scrollTop" | "clientHeight">;
+
+function followBottom(height: number, top: number, viewport: number) {
+  return height - top - viewport < 80;
+}
+
+export function chatResizeScrollTop(previousClientHeight: number, scroll: ChatScroll) {
+  if (previousClientHeight === scroll.clientHeight || previousClientHeight <= 0 ||
+      !followBottom(scroll.scrollHeight, scroll.scrollTop, previousClientHeight)) return null;
+  return Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+}
+
 export function chatScrollTop(
   pending: PendingChatScroll,
   roomId: string,
-  scroll: Pick<HTMLElement, "scrollHeight" | "scrollTop" | "clientHeight">,
+  scroll: ChatScroll,
 ) {
   if (pending.roomId !== roomId || pending.signal?.aborted) return null;
   if (pending.kind === "prepend") {
@@ -45,7 +57,7 @@ export function chatScrollTop(
     return Math.max(0, pending.previousTop + (scroll.scrollHeight - pending.previousHeight));
   }
   // Use the old content height but the latest position in case the reader scrolled up.
-  if (pending.kind === "follow" && pending.previousHeight - scroll.scrollTop - scroll.clientHeight >= 80) {
+  if (pending.kind === "follow" && !followBottom(pending.previousHeight, scroll.scrollTop, scroll.clientHeight)) {
     return null;
   }
   return Math.max(0, scroll.scrollHeight - scroll.clientHeight);
@@ -259,6 +271,21 @@ export function ClientChatRoomPanel({
     scroll.scrollTop = top;
     if (pending.kind === "bottom" && pending.focus) textareaRef.current?.focus({ preventScroll: true });
   }, [messages, loading, room.id]);
+
+  React.useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll || typeof ResizeObserver === "undefined") return;
+    let height = scroll.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const previous = height;
+      height = scroll.clientHeight;
+      if (activeRoomIdRef.current !== room.id || pendingScrollRef.current) return;
+      const top = chatResizeScrollTop(previous, scroll);
+      if (top !== null) scroll.scrollTop = top;
+    });
+    observer.observe(scroll);
+    return () => observer.disconnect();
+  }, [room.id]);
 
   const markRead = React.useCallback(
     async (latestSeq: number) => {

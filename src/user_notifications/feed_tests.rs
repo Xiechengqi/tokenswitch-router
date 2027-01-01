@@ -423,3 +423,102 @@ fn failed_batched_lookup_does_not_hide_the_feed_or_cancel_independent_facts() {
             .any(|n| n.event_kind == "client_offline" && n.ended)
     );
 }
+
+#[test]
+fn quota_bell_rechecks_live_advice_once_per_page_and_does_not_write_snapshots() {
+    use crate::share_daily::tests::{SHARE, alive, market};
+    let (mut c, offer) = market();
+    let viewer = Viewer {
+        user_id: "ann",
+        email: "ann@example.org",
+        owner: false,
+    };
+    let now = c.page_time();
+    let today = now.timestamp_millis().div_euclid(86_400_000);
+    alive(&c, now.timestamp_millis());
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+        buyer_email,provider_user_id,entitlement_id,status,current_daily_usd,period_first_day,period_seq,created_ms,updated_ms)
+        VALUES('sub','paid',?1,?2,'client-a','ann','ann@example.org','seller','grant','active',30,?3,1,1,1)",
+        params![offer,SHARE,today]).unwrap();
+    for (kind, day) in [
+        ("share_daily_quota_low", today),
+        ("share_daily_quota_used", today),
+        ("share_daily_quota_used", today - 1),
+    ] {
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c, "buyer","ann",kind,"share_daily","sub",&format!("{kind}:{day}"),
+            json!({"role":"buyer","subscriptionId":"sub","day":day,"overflowLimitUsd":9,"canAdd":true,"dailyUsd":30}),
+            &now.to_rfc3339()).unwrap();
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    c.query_log = Some(log.clone());
+    let original = snapshot(&c);
+    let quota = || {
+        feed_tx(&c, &viewer, None)
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|n| n.event_kind.starts_with("share_daily_quota_"))
+            .collect::<Vec<_>>()
+    };
+    c.execute_batch("UPDATE market_finance_control SET new_orders_paused=1; UPDATE token_market_settings SET enabled=0").unwrap();
+    log.lock().unwrap().clear();
+    let rows = quota();
+    assert_eq!(rows.len(), 3);
+    for query in [
+        "SELECT new_orders_paused",
+        "FROM token_market_settings s WHERE s.id=1",
+    ] {
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains(query))
+                .count(),
+            1
+        );
+    }
+    for n in rows {
+        assert_eq!(n.ended, n.payload["day"] == today - 1);
+        assert!(n.payload.get("overflowLimitUsd").is_none());
+        assert_eq!(n.payload["canAdd"].as_bool(), (!n.ended).then_some(false));
+        assert_eq!(
+            n.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("不能加额度"),
+            !n.ended
+        );
+        assert!(
+            !n.payload["summaryEn"]
+                .as_str()
+                .unwrap()
+                .contains("Token Market")
+        );
+    }
+    c.execute_batch("UPDATE market_finance_control SET new_orders_paused=0; UPDATE token_market_settings SET enabled=1").unwrap();
+    for n in quota().into_iter().filter(|n| !n.ended) {
+        assert_eq!(n.payload["canAdd"], true);
+        assert_eq!(n.payload["overflowLimitUsd"], 0);
+        assert!(
+            n.payload["summaryZh"]
+                .as_str()
+                .unwrap()
+                .contains("打开订阅可加额度")
+        );
+    }
+    c.execute_batch(
+        "ALTER TABLE market_finance_control RENAME TO missing_finance;
+        ALTER TABLE token_market_settings RENAME TO missing_token_settings",
+    )
+    .unwrap();
+    let rows = quota();
+    assert_eq!(rows.len(), 3);
+    for n in rows {
+        assert!(n.payload.get("canAdd").is_none() && n.payload.get("overflowLimitUsd").is_none());
+        assert!(!n.payload["summaryZh"].as_str().unwrap().contains("加额度"));
+    }
+    assert_eq!(snapshot(&c), original);
+}

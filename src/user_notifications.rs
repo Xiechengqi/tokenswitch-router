@@ -191,7 +191,194 @@ fn feed_tx(
     let conn = snapshot.as_ref().unwrap_or(conn);
     let mut page = visible_page_tx(conn, viewer, cursor)?;
     page.unread -= ended::past_unread(conn, viewer, &mut page.items);
+    enrich_page(conn, viewer, &mut page.items);
     Ok(page)
+}
+
+fn enrich_page(conn: &Connection, viewer: &Viewer<'_>, items: &mut [NotificationView]) {
+    use crate::db::By;
+    let ts = conn.page_time().timestamp_millis();
+    let current_quota = |n: &NotificationView| {
+        matches!(
+            n.event_kind.as_str(),
+            "share_daily_quota_low" | "share_daily_quota_used"
+        ) && n.payload["day"].as_i64() == Some(ts.div_euclid(86_400_000))
+    };
+    let live = items.iter().filter(|n| !n.ended);
+    crate::share_daily::orders::prepare_advice(
+        conn,
+        viewer.user_id,
+        live.clone()
+            .filter(|n| {
+                current_quota(n)
+                    || (n.event_kind == "share_daily_ended" && n.payload["trial"] == true)
+            })
+            .filter_map(|n| n.payload["subscriptionId"].as_str()),
+    );
+    for (kind, by) in [("share_daily_pool", By::Pool), ("client_host", By::Client)] {
+        conn.page_keys(
+            by,
+            live.clone()
+                .filter(|n| {
+                    n.event_kind == "market_access_approved" && n.payload["targetKind"] == kind
+                })
+                .filter_map(|n| n.payload["targetId"].as_str()),
+        );
+    }
+    conn.page_keys(
+        By::Subscription,
+        live.clone()
+            .filter(|n| n.event_kind == "share_daily_renewal" && n.payload["fit"].is_object())
+            .filter_map(|n| n.payload["subscriptionId"].as_str()),
+    );
+    let offers = crate::share_daily::plan_advice::prepare_rechecks(
+        conn,
+        live.filter_map(|n| {
+            if n.event_kind == "market_access_approved"
+                && n.payload["targetKind"] == "share_daily_offer"
+            {
+                n.payload["targetId"].as_str()
+            } else {
+                n.payload["planAdvice"]["offerId"].as_str()
+            }
+        }),
+    )
+    .ok();
+    let mut fit_available = true;
+    for item in items {
+        if item.category == "system" {
+            crate::notification_compose::repair_legacy_client_alert(
+                &item.event_kind,
+                &mut item.payload,
+            );
+        }
+        if item.event_kind == "voucher_order_updated"
+            && item.payload["action"] == "paymentReminder"
+            && let Some(deadline) = item.payload["dueAt"].as_str()
+            && let Ok(left) =
+                crate::market_vouchers::payment_minutes_left(deadline, &crate::market_wallet::now())
+        {
+            item.payload["minutes"] = json!(left.max(1));
+        }
+        if item.ended {
+            if let Some(fields) = item.payload.as_object_mut() {
+                fields.remove("planAdvice");
+                fields.remove("fit");
+            }
+        }
+        if item.event_kind == "share_daily_renewal" && item.payload["fit"].is_object() {
+            fit_available = fit_available
+                && crate::share_daily::renewal_plan::filter_fit_tx(
+                    conn,
+                    viewer.user_id,
+                    &mut item.payload,
+                )
+                .is_ok();
+            if !fit_available {
+                item.payload["fit"].take();
+            }
+        }
+        if let Some(id) = item.payload["planAdvice"]["offerId"].as_str()
+            && !offers.as_ref().is_some_and(|ids| ids.contains(id))
+        {
+            item.payload["planAdvice"].take();
+        }
+        if matches!(
+            item.event_kind.as_str(),
+            "share_daily_quota_low" | "share_daily_quota_used"
+        ) && (item.ended || !current_quota(item))
+        {
+            if let Some(fields) = item.payload.as_object_mut() {
+                fields.remove("overflowLimitUsd");
+                fields.remove("canAdd");
+            }
+        } else if !item.ended {
+            crate::market_notifications::recheck_advice(
+                conn,
+                viewer.user_id,
+                &item.event_kind,
+                &mut item.payload,
+                ts,
+            );
+        } else if crate::market_notifications::is_tenant_lease_advice(
+            &item.event_kind,
+            &item.payload,
+        ) {
+            item.payload["rentalsPaused"] = Value::Null;
+        }
+        if matches!(
+            item.event_kind.as_str(),
+            "topup_review_required" | "topup_payment_not_found"
+        ) {
+            item.payload["orderId"] = json!(item.object_id);
+        }
+        let termination = matches!(
+            item.event_kind.as_str(),
+            "client_termination_settled" | "client_termination_claim"
+        );
+        if termination && let Some(fields) = item.payload.as_object_mut() {
+            fields.remove("claim");
+            fields.remove("note");
+        }
+        if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
+            || (termination && item.payload.is_object())
+            || (matches!(
+                item.event_kind.as_str(),
+                "share_daily_sold" | "share_daily_started"
+            ) && item.payload["whole"].is_boolean())
+            || (item.payload["role"].is_string()
+                && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
+                    .is_some())
+            || item.payload.get("leaseId").is_some()
+            || item.payload.get("shortfallUnits").is_some()
+            || (item.event_kind == "share_daily_paused" && item.payload["waitingStart"] == true)
+            || item.payload.get("overflowLimitUsd").is_some()
+            || item.payload["overdue"] == true
+            || item.payload["validUntilMs"].is_i64()
+            || (item.event_kind == "voucher_seller_changed" && item.payload["rate"].is_string())
+            || matches!(
+                item.event_kind.as_str(),
+                "finance_hold"
+                    | "topup_review_required"
+                    | "topup_payment_not_found"
+                    | "topup_closed_unpaid"
+                    | "topup_credited_received"
+                    | "topup_refunded"
+                    | "topup_reversed"
+                    | "topup_duplicate_payment"
+                    | "market_sold"
+                    | "seller_income_week"
+                    | "market_maintenance"
+                    | "share_daily_changed"
+                    | "share_daily_quota_low"
+                    | "share_daily_quota_used"
+                    | "market_access_approved"
+                    | "share_daily_order_failed"
+                    | "share_daily_order_waiting"
+                    | "token_claim"
+                    | "share_daily_claim"
+                    | "token_price_blocked"
+                    | "token_price_up"
+                    | "token_key_limit_low"
+                    | "token_key_limit_used"
+                    | "token_offer_changed"
+                    | "token_source_expiring"
+                    | "secret_exposed"
+                    | "login_password_changed"
+                    | "usage_high"
+            ))
+            && let Some(copy) =
+                crate::market_notifications::localized_copy(&item.event_kind, &item.payload)
+        {
+            item.payload["titleZh"] = json!(copy.title_zh);
+            item.payload["title"] = json!(copy.title_en);
+            item.payload["summaryZh"] = json!(copy.zh);
+            item.payload["summaryEn"] = json!(copy.en);
+        }
+    }
+    if !fit_available || offers.is_none() {
+        tracing::warn!("notification advice unavailable; omitting unverified suggestions");
+    }
 }
 
 // Count all visible rows without a read receipt in the boundary query.
@@ -265,133 +452,6 @@ fn visible_page_tx(
         .map_err(db_error("read notification center"))?;
     let more = items.len() > PAGE_SIZE;
     items.truncate(PAGE_SIZE);
-    conn.page_keys(
-        crate::db::By::Subscription,
-        items
-            .iter()
-            .filter(|n| n.event_kind == "share_daily_renewal" && n.payload["fit"].is_object())
-            .filter_map(|n| n.payload["subscriptionId"].as_str()),
-    );
-    let mut offers = crate::share_daily::plan_advice::prepare_rechecks(
-        conn,
-        items
-            .iter()
-            .filter_map(|n| n.payload["planAdvice"]["offerId"].as_str()),
-    )
-    .ok();
-    let mut fit_available = true;
-    for item in &mut items {
-        if item.category == "system" {
-            crate::notification_compose::repair_legacy_client_alert(
-                &item.event_kind,
-                &mut item.payload,
-            );
-        }
-        if item.event_kind == "voucher_order_updated"
-            && item.payload["action"] == "paymentReminder"
-            && let Some(deadline) = item.payload["dueAt"].as_str()
-            && let Ok(left) =
-                crate::market_vouchers::payment_minutes_left(deadline, &crate::market_wallet::now())
-        {
-            item.payload["minutes"] = json!(left.max(1));
-        }
-        if item.event_kind == "share_daily_renewal" && item.payload["fit"].is_object() {
-            fit_available = fit_available
-                && crate::share_daily::renewal_plan::filter_fit_tx(
-                    conn,
-                    viewer.user_id,
-                    &mut item.payload,
-                )
-                .is_ok();
-            if !fit_available {
-                item.payload["fit"].take();
-            }
-        }
-        if let Some(id) = item.payload["planAdvice"]["offerId"].as_str() {
-            if !offers.as_ref().is_some_and(|ids| ids.contains(id)) {
-                item.payload["planAdvice"].take();
-            } else if crate::share_daily::plan_advice::recheck(
-                conn,
-                viewer.user_id,
-                &mut item.payload,
-                conn.page_time().timestamp_millis(),
-            )
-            .is_err()
-            {
-                offers = None;
-                item.payload["planAdvice"].take();
-            }
-        }
-        if matches!(
-            item.event_kind.as_str(),
-            "topup_review_required" | "topup_payment_not_found"
-        ) {
-            item.payload["orderId"] = json!(item.object_id);
-        }
-        let termination = matches!(
-            item.event_kind.as_str(),
-            "client_termination_settled" | "client_termination_claim"
-        );
-        if termination && let Some(fields) = item.payload.as_object_mut() {
-            fields.remove("claim");
-            fields.remove("note");
-        }
-        if ((item.object_kind == "share_daily" && item.payload["items"].is_array())
-            || (termination && item.payload.is_object())
-            || (matches!(
-                item.event_kind.as_str(),
-                "share_daily_sold" | "share_daily_started"
-            ) && item.payload["whole"].is_boolean())
-            || (item.payload["role"].is_string()
-                && crate::market_notifications::updates::action(&item.event_kind, &item.payload)
-                    .is_some())
-            || item.payload.get("leaseId").is_some()
-            || item.payload.get("shortfallUnits").is_some()
-            || (item.event_kind == "share_daily_paused" && item.payload["waitingStart"] == true)
-            || item.payload.get("overflowLimitUsd").is_some()
-            || item.payload["overdue"] == true
-            || item.payload["validUntilMs"].is_i64()
-            || (item.event_kind == "voucher_seller_changed" && item.payload["rate"].is_string())
-            || matches!(
-                item.event_kind.as_str(),
-                "finance_hold"
-                    | "topup_review_required"
-                    | "topup_payment_not_found"
-                    | "topup_closed_unpaid"
-                    | "topup_credited_received"
-                    | "topup_refunded"
-                    | "topup_reversed"
-                    | "topup_duplicate_payment"
-                    | "market_sold"
-                    | "seller_income_week"
-                    | "market_maintenance"
-                    | "share_daily_changed"
-                    | "share_daily_order_failed"
-                    | "share_daily_order_waiting"
-                    | "token_claim"
-                    | "share_daily_claim"
-                    | "token_price_blocked"
-                    | "token_price_up"
-                    | "token_key_limit_low"
-                    | "token_key_limit_used"
-                    | "token_offer_changed"
-                    | "token_source_expiring"
-                    | "secret_exposed"
-                    | "login_password_changed"
-                    | "usage_high"
-            ))
-            && let Some(copy) =
-                crate::market_notifications::localized_copy(&item.event_kind, &item.payload)
-        {
-            item.payload["titleZh"] = json!(copy.title_zh);
-            item.payload["title"] = json!(copy.title_en);
-            item.payload["summaryZh"] = json!(copy.zh);
-            item.payload["summaryEn"] = json!(copy.en);
-        }
-    }
-    if !fit_available || offers.is_none() {
-        tracing::warn!("notification advice unavailable; omitting unverified suggestions");
-    }
     let next_cursor = more
         .then(|| items.last().map(|item| item.id.clone()))
         .flatten();
@@ -2284,6 +2344,11 @@ mod tests {
             assert!(!old.payload["summaryZh"].as_str().unwrap().contains(bad));
             assert!(!old.payload["summaryEn"].as_str().unwrap().contains(bad));
         }
+
+        let mut past = buyer_feed.items;
+        past[0].ended = true;
+        enrich_page(&c.page(), &buyer(), &mut past);
+        assert_eq!(past[0].payload.get("rentalsPaused"), Some(&Value::Null));
     }
 
     #[test]
@@ -2347,6 +2412,12 @@ mod tests {
         let feed = feed_tx(&c, &buyer(), None).unwrap();
         assert_eq!(feed.unread, 2);
         assert_eq!(feed.items.iter().filter(|n| n.ended).count(), 1);
+        let offline = feed
+            .items
+            .iter()
+            .find(|n| n.ended && n.event_kind == "client_offline")
+            .unwrap();
+        assert_eq!(offline.payload, json!({"clientLabel":"client"}));
         assert!(feed.items.iter().all(|n| n.read_at.is_none()));
         assert!(
             feed.items

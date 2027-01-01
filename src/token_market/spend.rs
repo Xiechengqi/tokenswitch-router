@@ -292,6 +292,9 @@ fn balance_funding_tx(c: &Connection, buyer: &str, kind: &str) -> Result<bool> {
 /// The extra sentence of a balance notice. The notice goes out without it
 /// when it cannot be worked out.
 fn notice_advice(c: &Connection, buyer: &str, now: i64) -> Option<Value> {
+    if crate::market_payments::rentals_paused_tx(c).ok()? {
+        return None;
+    }
     let email = c.query_row(
         "SELECT email_normalized FROM users WHERE id=?1",
         params![buyer],
@@ -317,7 +320,7 @@ fn balance_notice_tx(
     balance: &Balance,
     now: i64,
 ) -> Result<()> {
-    if !billing::buyer_open_tx(c, buyer)? || !balance_funding_tx(c, buyer, kind)? {
+    if !balance_funding_tx(c, buyer, kind)? {
         return Ok(());
     }
     let mut payload = json!({
@@ -383,29 +386,47 @@ fn key_notice_tx(c: &Connection, id: &str, key: &KeyLimit, now: i64) -> Result<(
     )
 }
 
+// A paused buyer must not hold back the settlement cursor for everyone else.
+// Keep just the distinct triggers, never a decision about the buyer's balance or prices.
+#[derive(Clone, Default)]
+pub(super) struct Candidates {
+    keys: BTreeSet<String>,
+    paid_since: Option<i64>,
+    rejected: BTreeMap<String, BTreeMap<String, i64>>,
+}
+
+pub(super) type Pending = BTreeMap<String, Candidates>;
+
+pub(super) fn collect_rejections(pending: &mut Pending, rejected: Vec<Rejection>) {
+    for (buyer, key, price) in rejected {
+        let candidate = pending.entry(buyer).or_default();
+        if let Some((model, cap)) = price {
+            candidate
+                .rejected
+                .entry(key)
+                .or_default()
+                .insert(model, cap);
+        } else {
+            candidate.keys.insert(key);
+        }
+    }
+}
+
+pub(super) fn needs_prices(pending: &Pending) -> bool {
+    pending.values().any(|v| !v.rejected.is_empty())
+}
+
 /// Check one minute's candidates and queue at most the highest current notice
 /// for each balance or key. Returns the settlement cursor to commit in memory
 /// only after the database transaction commits.
 pub(super) fn scan_tx(
     c: &Connection,
     cursor: i64,
-    rejected: Vec<Rejection>,
+    pending: &mut Pending,
     now: i64,
     book: impl FnOnce(&BTreeSet<String>) -> Result<supply::PriceBook>,
 ) -> Result<i64> {
     let mut prices = price_notices::Batch::default();
-    let mut candidates = BTreeSet::new();
-    for (buyer, key, price) in rejected {
-        if let Some((model, cap)) = price {
-            prices
-                .rejected
-                .entry((buyer, key))
-                .or_default()
-                .insert(model, cap);
-        } else {
-            candidates.insert((buyer, key));
-        }
-    }
     {
         let mut stmt = c.prepare(
             "SELECT DISTINCT buyer,key_id,status='success' AND paid_units>0 AND key_id!='web'
@@ -420,10 +441,11 @@ pub(super) fn scan_tx(
         })?;
         for row in rows {
             let (buyer, key, paid) = row?;
+            let candidate = pending.entry(buyer).or_default();
             if paid {
-                prices.paid.insert(buyer.clone());
+                candidate.paid_since.get_or_insert(cursor);
             }
-            candidates.insert((buyer, key));
+            candidate.keys.insert(key);
         }
     }
     let next: i64 = c.query_row(
@@ -431,11 +453,20 @@ pub(super) fn scan_tx(
         params![cursor],
         |r| r.get(0),
     )?;
-    let mut by_buyer: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (buyer, key) in candidates {
-        by_buyer.entry(buyer).or_default().insert(key);
-    }
-    for (buyer, keys) in by_buyer {
+    for (buyer, candidate) in std::mem::take(pending) {
+        if !billing::buyer_open_tx(c, &buyer).unwrap_or(false) {
+            pending.insert(buyer, candidate);
+            continue;
+        }
+        for (key, caps) in candidate.rejected {
+            prices.rejected.insert((buyer.clone(), key), caps);
+        }
+        if let Some(since) = candidate.paid_since {
+            prices.paid.insert(buyer.clone(), since);
+        }
+        if candidate.keys.is_empty() {
+            continue;
+        }
         let balance = balance_tx(c, &buyer, now)?;
         match balance.level {
             BalanceLevel::Out => {
@@ -449,7 +480,7 @@ pub(super) fn scan_tx(
             }
             BalanceLevel::Ok | BalanceLevel::Busy => {}
         }
-        for id in keys {
+        for id in candidate.keys {
             if id == "web" {
                 continue;
             }
@@ -458,7 +489,7 @@ pub(super) fn scan_tx(
             }
         }
     }
-    prices.scan_tx(c, cursor, now, book)?;
+    prices.scan_tx(c, now, book)?;
     Ok(next)
 }
 
@@ -819,8 +850,10 @@ pub(crate) fn notice_balance_current_tx(
         "token_balance_out" => BalanceLevel::Out,
         _ => return Ok(false),
     };
+    // A failed settings read also affects the trial check. Only a confirmed
+    // running trial supersedes an otherwise current balance notice.
     Ok(balance_tx(c, buyer, now_ms)?.level == expected
-        && (expected != BalanceLevel::Out || !trial::running(c, buyer, now_ms)?))
+        && (expected != BalanceLevel::Out || !trial::running(c, buyer, now_ms).unwrap_or(false)))
 }
 
 /// The bell compares UTC period boundaries without loading spend for each key.

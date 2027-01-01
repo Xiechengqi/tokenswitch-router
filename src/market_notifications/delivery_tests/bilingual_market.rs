@@ -652,3 +652,224 @@ fn deposited_vouchers_link_to_the_order_in_mail_and_push() {
     let old = check("voucher_order_updated", payload);
     assert!(old.contains("卡密已到，去兑换") && old.contains("立即兑换 / Redeem now"));
 }
+
+#[test]
+fn quota_suggestions_and_actions_follow_only_verified_facts() {
+    for event in ["share_daily_quota_low", "share_daily_quota_used"] {
+        let used = event == "share_daily_quota_used";
+        for can in [Some(true), Some(false), None] {
+            for limit in [None, Some(0), Some(5)] {
+                let mut p = json!({"role":"buyer","subscriptionId":"sds_1"});
+                if let Some(v) = can {
+                    p["canAdd"] = json!(v);
+                }
+                if let Some(v) = limit {
+                    p["overflowLimitUsd"] = json!(v);
+                }
+                let copy = localized_copy(event, &p).unwrap();
+                let text = check(event, p);
+                assert!(text.contains(&copy.zh) && text.contains(&copy.en));
+                let automatic = limit == Some(5);
+                let add = can == Some(true) && !automatic;
+                let manual = used && limit == Some(0);
+                assert_eq!(text.contains("打开订阅可加额度"), add);
+                assert_eq!(text.contains("Add quota in your subscription"), add);
+                assert_eq!(
+                    text.contains("不能加额度"),
+                    !automatic && can == Some(false)
+                );
+                assert_eq!(
+                    text.contains("can't add quota"),
+                    !automatic && can == Some(false)
+                );
+                assert_eq!(text.contains("Token 市场按量付费"), manual);
+                assert_eq!(text.contains("也可以到 Token 市场按量付费"), manual && add);
+                assert_eq!(text.contains("Token Market"), manual);
+                assert_eq!(text.contains("up to $5 today"), automatic);
+                assert!(text.contains("/share-market/?view=mine&daily=sds_1"));
+                assert_eq!(text.contains("adjust=1"), add);
+                assert_eq!(text.contains("adjust=overflow"), manual);
+                assert_eq!(
+                    text.contains("以后自动按量继续 / Set up automatic pay-as-you-go"),
+                    manual
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn approval_copy_distinguishes_permission_from_current_stock_on_every_channel() {
+    for opened in [false, true] {
+        for can in [Some(true), Some(false), None] {
+            let p = json!({"opened":opened,"canRent":can,"productKind":"share","targetKind":"share_daily_pool",
+                "targetId":"g","link":"/share-market/?view=pools&pool=g"});
+            let event = "market_access_approved";
+            let copy = localized_copy(event, &p).unwrap();
+            let text = check(event, p);
+            assert!(text.contains(&copy.zh) && text.contains(&copy.en));
+            assert!(text.contains("/share-market/?view=pools&pool=g"));
+            assert_eq!(text.contains("现在可以下单"), can == Some(true));
+            assert_eq!(text.contains("You can rent now"), can == Some(true));
+            assert_eq!(text.contains("现在租不了"), can == Some(false));
+            assert_eq!(
+                text.contains("can't be rented right now"),
+                can == Some(false)
+            );
+            assert_eq!(text.contains("开放租用"), opened);
+        }
+    }
+}
+
+#[test]
+fn client_pause_keeps_backup_renewal_and_exit_and_does_not_affect_sellers() {
+    let c = db();
+    for (event, path) in [
+        ("client_lease_expiring", "leaseAction=renew"),
+        ("client_lease_changed", "leaseAction=end"),
+        ("client_lease_exit_free", "leaseAction=end"),
+        ("client_price_increase", "leaseAction=renew"),
+        ("client_termination_settled", "recordId=lease%3Al"),
+    ] {
+        let saved = json!({"role":"buyer","leaseId":"l","term":"monthly","endsAt":1800000000,
+            "action":"increase","effectiveAt":1800000000,"oldPriceMinor":100,"priceMinor":200,
+            "change":{"services":["service"]},"reason":"provider_reclaim","deleted":true});
+        for paused in [false, true] {
+            c.execute(
+                "UPDATE market_finance_control SET new_orders_paused=?1",
+                params![paused],
+            )
+            .unwrap();
+            let mut p = saved.clone();
+            recheck_advice(&c, "user", event, &mut p, 0);
+            let copy = localized_copy(event, &p).unwrap();
+            let text = check(event, p);
+            assert!(
+                text.contains(&copy.zh) && text.contains(&copy.en),
+                "{event}"
+            );
+            assert!(text.contains(path), "{event}");
+            let renew = path.ends_with("renew");
+            let settled = event == "client_termination_settled";
+            assert_eq!(text.contains("leaseAction=backup"), renew);
+            assert_eq!(text.contains("view=catalog&scope=all"), !paused && !renew);
+            assert_eq!(
+                text.contains("现在暂停了新的租用，请先下载备份。"),
+                paused && !settled
+            );
+            assert_eq!(text.contains("download a backup first"), paused && !settled);
+            assert_eq!(
+                text.contains("可以先租一台新的"),
+                !paused && !settled && event != "client_price_increase"
+            );
+        }
+        let mut unknown = saved;
+        unknown["rentalsPaused"] = Value::Null;
+        let text = check(event, unknown);
+        assert!(
+            !text.contains("租一台新的")
+                && !text.contains("New rentals are paused")
+                && !text.contains("scope=all")
+        );
+    }
+    let mut seller = json!({"role":"provider","leaseId":"l","change":{"services":["service"]}});
+    recheck_advice(&c, "user", "client_lease_changed", &mut seller, 0);
+    assert!(seller.get("rentalsPaused").is_none());
+}
+
+#[test]
+fn a_failed_advice_lookup_still_prepares_the_notice_and_never_reuses_stale_links() {
+    let c = db();
+    c.execute_batch(
+        "UPDATE token_market_settings SET enabled=1;
+        ALTER TABLE market_finance_control RENAME TO missing_finance;",
+    )
+    .unwrap();
+    let mut p = json!({"planAdvice":{"offerId":"x","dailyUsd":30,"days":7,"family":"openai",
+        "tokenUnits":"277344000","savingUnits":"360000000"}});
+    recheck_advice(&c, "user", "token_balance_low", &mut p, 0);
+    let text = check("token_balance_low", p);
+    assert!(!text.contains("看这份包月") && text.contains("去充值 / Top up"));
+    for event in ["client_lease_exit_free", "share_daily_ended"] {
+        let mut p = if event.starts_with("client") {
+            json!({"role":"buyer","leaseId":"l"})
+        } else {
+            json!({"role":"buyer","trial":true,"reason":"trial_over","offerId":"x","minDailyUsd":30,"startingPriceCents":1500})
+        };
+        recheck_advice(&c, "user", event, &mut p, 0);
+        let text = check(event, p);
+        assert!(!text.contains("暂停") && !text.contains("scope=all") && !text.contains("offer=x"));
+    }
+}
+
+#[test]
+fn unknown_token_switch_still_allows_both_channel_attempts_without_edit_links() {
+    let c = db();
+    c.execute_batch("ALTER TABLE token_market_settings RENAME TO missing_token_settings")
+        .unwrap();
+    for (event, mut p) in [
+        (
+            "token_key_limit_used",
+            json!({"keyId":"k","label":"Main","limitUnits":"8640000"}),
+        ),
+        (
+            "token_balance_out",
+            json!({"availableUnits":"0","planAdvice":{"offerId":"offer"}}),
+        ),
+        (
+            "token_price_blocked",
+            json!({"keyId":"k","items":[{"model":"m","label":"Main","keyId":"k","cap":100000,"price":200000}]}),
+        ),
+    ] {
+        recheck_advice(&c.page(), "user", event, &mut p, 0);
+        assert_eq!(p["tokenActions"], false);
+        assert!(p.get("planAdvice").is_none());
+        let text = check(event, p.clone());
+        assert!(text.contains("查看 / View"));
+        for bad in [
+            "提高",
+            "Raise the cap",
+            "edit=",
+            "Top up",
+            "去充值",
+            "adjust=",
+        ] {
+            assert!(!text.contains(bad), "{event}: {bad}");
+        }
+    }
+
+    let mut notice = task(&c);
+    notice.event_kind = "token_balance_out".into();
+    notice.payload = json!({"availableUnits":"0"});
+    assert!(notice_current_tx(&c, &notice, AT).unwrap());
+    recheck_advice(
+        &c.page(),
+        "user",
+        &notice.event_kind,
+        &mut notice.payload,
+        0,
+    );
+    let (subject, html, text) = render_email(&notice, ROOT);
+    let mut mail = envelope();
+    mail["subject"] = subject.into();
+    mail["html"] = html.into();
+    mail["text"] = text.into();
+    let tg = json!({"target":"chat","text":render(&notice, ROOT).1});
+    for (channel, envelope) in [("email", mail), ("telegram", tg)] {
+        let attempt = sending(
+            delivery::prepare_tx(
+                &c,
+                &notice,
+                channel,
+                purpose(&notice).unwrap(),
+                envelope,
+                true,
+                AT,
+            )
+            .unwrap(),
+        );
+        let body = attempt.envelope["text"].as_str().unwrap();
+        assert!(body.contains("余额不足") && body.contains("Your balance is below"));
+        assert!(!body.contains("Top up"));
+    }
+}

@@ -13,6 +13,15 @@ const en = (_: string, text: string) => text;
 const row = (reason: string, patch: Partial<Supply> = {}) =>
   ({ authorized: true, selected: true, reason, ...patch }) as Supply;
 
+test("offline Token listings show the deadline and the reason for retirement", () => {
+  const s = row("offline", { schedule: { restoreByMs: Date.UTC(2027, 0, 9) } as Schedule });
+  assert.match(supplyState(zh, "offline", s).fix!, /2027.*前恢复就保留挂售/);
+  assert.match(supplyState(en, "offline", s).fix!, /Reconnect before .*2027.*keep your listing/);
+  s.schedule = { ended: { reason: "client_gone", atMs: 1 } } as Schedule;
+  assert.match(supplyState(zh, "listing_ended", s).fix!, /连续 7 天.*已下架/);
+  assert.match(supplyState(en, "listing_ended", s).fix!, /7 consecutive days.*removed/);
+});
+
 test("only a missing offer points to the site owner, using the seller’s own model or no example", () => {
   const s = row("market_waiting", { unlistedModels: { first: "claude-opus-5-6", count: 3 } });
   assert.equal(supplyState(zh, s.reason, s).fix, "Token 市场还没卖这份 Share 的模型（Claude Opus 5.6 等 3 个），需要站长上架。");

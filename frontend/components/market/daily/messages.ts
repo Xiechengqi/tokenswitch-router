@@ -249,7 +249,17 @@ function hasOutage(o: Offer): o is Offer & { outageReason: string; outageSinceMs
   return o.outage && !!o.outageReason && o.outageSinceMs != null;
 }
 
+export function listingRetention(o: Offer, w: Words, at: (ms: number) => string) {
+  if (o.closeReason === "client_gone") return departedReason({ reason: o.closeReason }, w);
+  if (o.restoreByMs == null) return;
+  const date = at(o.restoreByMs);
+  return w(`离线中，${date} 前恢复就保留挂售和买家`,
+    `Offline. Reconnect before ${date} to keep your listing and subscribers.`);
+}
+
 export function sellingOutage(o: Offer, now: number, w: Words, at: (ms: number) => string) {
+  const retention = listingRetention(o, w, at);
+  if (retention) return { title: retention, fix: "" };
   if (!hasOutage(o)) return;
   const { label, fix } = sellerCause(o.outageReason, o.outageResetMs, w, at);
   const elapsed = duration(now - o.outageSinceMs, w);
@@ -569,6 +579,7 @@ export function departedReason(
     case "seller_declined": return w("你选了到期不续", "You declined renewal");
     case "offer_closed":
     case "share_deleted": return w("挂售已下架", "Listing closed");
+    case "client_gone": return w("Client 连续 7 天没有上线，挂售已下架", "Your Client was offline for 7 consecutive days. The listing was removed.");
     case "content_not_confirmed": return w("没确认服务变更", "Service changes not confirmed");
     case "price_not_confirmed": return w("没确认新价格", "New price not confirmed");
     case "balance": return w("余额不够续订", "Insufficient balance to renew");
@@ -615,7 +626,7 @@ export function departedReason(
   }
 }
 
-export function endReason(reason: string | null, w: Words) {
+export function endReason(reason: string | null, w: Words, trial = false) {
   switch (reason) {
     case "cancelled":
       return w("你取消了续订", "You cancelled");
@@ -623,6 +634,9 @@ export function endReason(reason: string | null, w: Words) {
       return w("车主不再续订", "The seller did not renew");
     case "offer_closed":
       return w("车主下架了", "The seller closed the listing");
+    case "client_gone":
+      return trial ? w("卖家的 Client 连续 7 天没有上线，试用已结束，没有扣款", "The seller’s Client was offline for 7 consecutive days. Your trial ended at no charge.")
+        : w("卖家的 Client 连续 7 天没有上线，订阅已结束，剩余的钱已退回", "The seller’s Client was offline for 7 consecutive days. Your subscription ended and the remaining balance was refunded.");
     case "content_not_confirmed":
       return w("未确认新的服务内容，到期结束", "The subscription ended because the new service was not confirmed");
     case "price_not_confirmed":

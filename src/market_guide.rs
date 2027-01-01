@@ -847,6 +847,30 @@ mod tests {
     }
 
     #[test]
+    fn two_hours_offline_leaves_a_listing_but_no_shop_provider_or_cross_site_stock() {
+        use crate::share_daily::{
+            supply,
+            tests::{T, market},
+            views,
+        };
+        let (c, id) = market();
+        let shares = views::offer_shares(&c).unwrap();
+        for (ts, count) in [(T, 1), (T + 2 * 3_600_000, 0)] {
+            let catalog = views::catalog(&c, None, 30, None, ts).unwrap();
+            let item = &catalog["items"][0];
+            assert_eq!(item["id"], id);
+            assert_eq!(item["blockedReason"] == "share_offline", count == 0);
+            assert_eq!(share_tier(&catalog).offers, count);
+            assert_eq!(share_cards(&catalog, &shares).items.len(), count);
+            for detail in [true, false] {
+                let offers = supply::for_seller(&c, "seller", ts, detail).unwrap();
+                assert_eq!(offers.len(), 1);
+                assert_eq!(offers[0].available, count == 1);
+            }
+        }
+    }
+
+    #[test]
     fn share_cards_use_the_smallest_order_even_when_thirty_is_refused() {
         for (min, left, reason, daily, more, cents) in [
             (30, 40, Some("remainder"), 40, false, 3360),

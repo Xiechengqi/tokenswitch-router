@@ -28,7 +28,7 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, listingRetention, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, oldSeatRows, relistHint, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
@@ -686,6 +686,7 @@ function ListingRow({ row: { offer, attention }, day, expanded, toggle, children
   const id = React.useId();
   const status = offerStatus(offer, w, true);
   const name = offer.shareName || planName(offer, w);
+  const retention = listingRetention(offer, w, useClock().at);
   return (
     <div className="group/listing relative min-w-0">
       <button type="button" aria-expanded={expanded} aria-controls={id} onClick={toggle}
@@ -701,7 +702,8 @@ function ListingRow({ row: { offer, attention }, day, expanded, toggle, children
               <Who compact offered={offer} tag={<Tag tone={status.tone}>{status.label}</Tag>}>
                 <span className="flex min-w-0 flex-wrap gap-x-2 max-md:text-[11px]">
                   <span>{offer.shareName && offer.shareName + " · "}{offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : discountText(offer.rateMilli, w)}</span>
-                  {attention && <span className={cn("font-medium", attention.danger ? "text-rose-700" : "text-amber-800")}>{attention.text}</span>}
+                  {retention ? <span className="font-medium text-amber-800">{retention}</span>
+                    : attention && <span className={cn("font-medium", attention.danger ? "text-rose-700" : "text-amber-800")}>{attention.text}</span>}
                 </span>
               </Who>
             </div>

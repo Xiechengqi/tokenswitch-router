@@ -294,7 +294,7 @@ async fn robots_txt_handler(State(state): State<ServerState>, req: Request) -> R
 
 async fn sitemap_xml_handler(State(state): State<ServerState>, req: Request) -> Response {
     let host = request_host(&req);
-    ui_seo::sitemap_xml(&state, &host)
+    ui_seo::sitemap_xml(&state, &host).await
 }
 
 pub fn router(state: ServerState) -> Router {

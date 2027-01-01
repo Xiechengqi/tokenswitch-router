@@ -863,13 +863,30 @@ async fn market_sales(
     Ok(Json(json!({"items": items})))
 }
 
+fn show_listings(state: &ServerState, c: &Connection, mut view: Value) -> Answer {
+    let ts = now();
+    let items = match view.get_mut("items") {
+        Some(Value::Array(items)) => items.as_mut_slice(),
+        _ => std::slice::from_mut(&mut view),
+    };
+    for item in items {
+        if item["status"] != "closed"
+            && let Some(id) = item["shareId"].as_str()
+            && let Some(at) = crate::store::market_restore_by_tx(c, &state.config, id, ts)?
+        {
+            item["restoreByMs"] = json!(at);
+        }
+    }
+    shown(state, c, view)
+}
+
 async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let who = session(&state, &headers).await?;
     let seller = who.user_id.clone();
     let reader = state.clone();
     let mut response = state
         .store
-        .read(move |c| shown(&reader, c, views::selling(c, &who.user_id, now())?))
+        .read(move |c| show_listings(&reader, c, views::selling(c, &who.user_id, now())?))
         .await?;
     if let Some(profile) = public_seller_profiles(&state, [seller.as_str()])
         .await
@@ -883,7 +900,7 @@ async fn selling(State(state): State<ServerState>, headers: HeaderMap) -> Answer
 async fn offer_detail(state: &ServerState, who: &AuthSession, id: &str) -> Answer {
     let c = state.store.conn.lock().await;
     let o = offers::owned(&c, &who.user_id, id)?;
-    shown(state, &c, views::selling_offer(&c, &o, now())?)
+    show_listings(state, &c, views::selling_offer(&c, &o, now())?)
 }
 
 async fn selling_detail(
@@ -894,7 +911,7 @@ async fn selling_detail(
     let who = session(&state, &headers).await?;
     let c = state.store.conn.lock().await;
     let o = offers::owned(&c, &who.user_id, &id)?;
-    shown(&state, &c, views::selling_detail(&c, &o, now())?)
+    show_listings(&state, &c, views::selling_detail(&c, &o, now())?)
 }
 
 #[derive(Deserialize)]

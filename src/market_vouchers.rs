@@ -2,7 +2,7 @@
 //! change wallet balances. A sale moves exclusive custody of specific cards.
 use crate::db::{Connection, OptionalExtension, params};
 use crate::error::AppError;
-use crate::market_security::Risk;
+use crate::market_security::{LARGE_AMOUNT_MINOR, Risk};
 use crate::market_wallet::{units_from_minor, wallet_snapshot_tx};
 use crate::market_wallet_policy::WalletPolicy;
 use crate::models::AuthSession;
@@ -545,32 +545,34 @@ fn record(
     Ok(())
 }
 fn amount_risk(minor: i64, small: Risk) -> Risk {
-    if minor >= crate::market_security::LARGE_AMOUNT_MINOR {
+    if minor >= LARGE_AMOUNT_MINOR {
         Risk::Immediate
     } else {
         small
     }
 }
 impl Action {
-    fn risk(&self, c: &Connection, actor: &AuthSession) -> Result<Risk, AppError> {
+    fn risk(&self, c: &Connection, actor: &AuthSession, time: &str) -> Result<Risk, AppError> {
         let risk = match self {
             Self::Issue {
                 face_minor,
                 quantity,
                 ..
             } => amount_risk(face_minor.saturating_mul(*quantity), Risk::None),
-            // A bulk reveal of $500 or more needs the password; a smaller one
-            // (a single flip) only the device signature. Taking handed-off
-            // cards back can void a third party's codes, so it asks the same,
-            // and so does settling a hand-off review.
-            Self::RevealCodes { card_ids, .. }
-            | Self::ReclaimCards { card_ids }
-            | Self::ResolveHandoff { card_ids, .. } => {
-                let ids = card_ids.iter().take(MAX_BATCH).collect::<Vec<_>>();
-                let ids = serde_json::to_string(&ids).map_err(|_| invalid("Invalid card list"))?;
-                let total: i64 = c.query_row("SELECT COALESCE(SUM(v.face_minor),0) FROM market_voucher_cards v WHERE v.id IN(SELECT DISTINCT value FROM json_each(?1)) AND v.holder=?2 AND v.state='held'",params![ids,actor.user_id],|r|r.get(0)).storage()?;
-                amount_risk(total, Risk::None)
+            Self::RevealCodes { card_ids, .. } => {
+                let (total, fresh) = cards::selection_amounts(c, &actor.user_id, card_ids)?;
+                if total >= LARGE_AMOUNT_MINOR
+                    || (fresh > 0 && fresh >= cards::reveal_free_minor(c, &actor.user_id, time)?)
+                {
+                    Risk::Immediate
+                } else {
+                    Risk::None
+                }
             }
+            Self::ReclaimCards { card_ids } | Self::ResolveHandoff { card_ids, .. } => amount_risk(
+                cards::selection_amounts(c, &actor.user_id, card_ids)?.0,
+                Risk::None,
+            ),
             Self::Order {
                 order_id,
                 operation: orders::Operation::Deliver,
@@ -583,16 +585,21 @@ impl Action {
         };
         Ok(risk)
     }
+
+    fn authorize(&self, c: &Connection, actor: &AuthSession, time: &str) -> Result<(), AppError> {
+        confirm(c, actor, self.risk(c, actor, time)?)
+    }
 }
 pub(crate) fn request_risk_tx(
     c: &Connection,
     actor: &AuthSession,
     body: &[u8],
+    time: &str,
 ) -> Result<Risk, AppError> {
     serde_json::from_slice::<SignedCommand<Action>>(body)
         .map_err(|_| invalid("Invalid voucher request"))?
         .command
-        .risk(c, actor)
+        .risk(c, actor, time)
 }
 fn confirm(c: &Connection, a: &AuthSession, risk: Risk) -> Result<(), AppError> {
     crate::market_security::require_confirmed_tx(c, a, risk)?;

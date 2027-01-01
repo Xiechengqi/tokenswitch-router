@@ -7,6 +7,7 @@ use super::*;
 use crate::{
     market_reconcile::{FinanceScope, ensure_finance_scopes_safe_tx},
     market_wallet,
+    share_market::daily::{self, DailyShare},
 };
 use control::Purpose;
 
@@ -65,7 +66,7 @@ fn pending_change() -> AppError {
 }
 
 /// Everything that must hold for this buyer to take new access on this offer.
-fn admit(c: &Connection, o: &Offer, buyer: &Buyer, ts: i64) -> Result<()> {
+fn listed_for(c: &Connection, o: &Offer, buyer: &Buyer) -> Result<()> {
     if o.status != "active" {
         return Err(conflict(
             "DAILY_OFFER_CLOSED",
@@ -87,7 +88,16 @@ fn admit(c: &Connection, o: &Offer, buyer: &Buyer, ts: i64) -> Result<()> {
             json!({"reason": "not_for_you"}),
         ));
     }
+    Ok(())
+}
+
+fn admit(c: &Connection, o: &Offer, buyer: &Buyer, ts: i64) -> Result<()> {
+    listed_for(c, o, buyer)?;
     let share = offers::ready(c, o, ts)?;
+    admit_access(c, o, buyer, &share)
+}
+
+fn admit_access(c: &Connection, o: &Offer, buyer: &Buyer, share: &DailyShare) -> Result<()> {
     // The buyer's own trial makes way for the purchase. Any other access
     // belongs to someone else's agreement and must not be overwritten.
     if let Some(grant) = share.grants.get(&buyer.email).filter(|grant| grant.active) {
@@ -227,11 +237,7 @@ pub(super) fn expansion_quote(
     to_daily: i64,
     ts: i64,
 ) -> Result<Quote> {
-    let policy = require_new_rental(c)?;
-    let s = owned(c, buyer, subscription)?;
-    let o = offer(c, &s.offer)?;
-    let days = expandable(c, &s, &o, ts)?;
-    admit_expansion(c, &s, &o, ts)?;
+    let (policy, s, o, days) = expansion_terms(c, buyer, subscription, ts)?;
     let added = to_daily - s.current;
     let left = o.total - sold(c, &o.share)?;
     if added < STEP_USD || added % STEP_USD != 0 {
@@ -262,6 +268,73 @@ pub(super) fn expansion_quote(
         &policy,
         ts,
     )
+}
+
+fn expansion_terms(
+    c: &Connection,
+    buyer: &Buyer,
+    subscription: &str,
+    ts: i64,
+) -> Result<(Policy, Sub, Offer, i64)> {
+    let policy = require_new_rental(c)?;
+    let s = owned(c, buyer, subscription)?;
+    let o = offer(c, &s.offer)?;
+    let days = expandable(c, &s, &o, ts)?;
+    admit_expansion(c, &s, &o, ts)?;
+    Ok((policy, s, o, days))
+}
+
+/// Register dependencies before the first quote check on a bell page.
+pub(crate) fn prepare_advice<'a>(c: &Connection, user: &str, ids: impl Iterator<Item = &'a str>) {
+    let ids: Vec<_> = ids.collect();
+    c.page_keys(By::Subscription, ids.iter().copied());
+    let subs: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| views::buyer_sub(c, user, id).ok())
+        .collect();
+    c.page_keys(By::Offer, subs.iter().map(|s| s.offer.as_str()));
+    c.page_keys(By::Share, subs.iter().map(|s| s.share.as_str()));
+    c.page_keys(By::Client, subs.iter().map(|s| s.installation.as_str()));
+    c.page_keys(By::Seller, subs.iter().map(|s| s.seller.as_str()));
+    c.page_keys(
+        By::Key,
+        subs.iter().filter_map(|s| s.overflow_key.as_deref()),
+    );
+}
+
+/// The smallest expansion must pass exactly the checks of a quote, without saving one.
+pub(crate) fn quota_advice(c: &Connection, user: &str, p: &mut Value, ts: i64) {
+    let Some(fields) = p.as_object_mut() else {
+        return;
+    };
+    fields.remove("overflowLimitUsd");
+    fields.remove("canAdd");
+    let Some(id) = p["subscriptionId"].as_str() else {
+        return;
+    };
+    let Ok(s) = views::buyer_sub(c, user, id) else {
+        return;
+    };
+    if s.trial || s.whole {
+        return;
+    }
+    let buyer = Buyer {
+        id: s.buyer.clone(),
+        email: s.email.clone(),
+    };
+    let can_add = match expansion_terms(c, &buyer, id, ts) {
+        Ok((_, _, o, _)) => sold(c, &o.share)
+            .ok()
+            .map(|sold| o.total - sold >= STEP_USD),
+        Err(AppError::Coded { .. }) => Some(false),
+        Err(_) => None,
+    };
+    if let Some(can_add) = can_add {
+        p["canAdd"] = json!(can_add);
+    }
+    if let Ok(Some(limit)) = views::overflow_notice_limit(c, &s, ts) {
+        p["overflowLimitUsd"] = json!(limit);
+    }
 }
 
 fn owned(c: &Connection, buyer: &Buyer, id: &str) -> Result<Sub> {
@@ -1096,36 +1169,7 @@ pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> R
     if let Some(s) = live(c, &buyer.id, &o.share, "trial")? {
         return Ok(s.id);
     }
-    require_new_rental(c)?;
-    if live(c, &buyer.id, &o.share, "paid")?.is_some() {
-        return Err(conflict(
-            "DAILY_ALREADY_SUBSCRIBED",
-            "You already subscribe to this Share",
-            json!({}),
-        ));
-    }
-    admit(c, &o, buyer, ts)?;
-    if !o.trial {
-        return Err(conflict(
-            "DAILY_TRIAL_OFF",
-            "This offer has no trial",
-            json!({}),
-        ));
-    }
-    if tried(c, buyer, &o)? {
-        return Err(conflict(
-            "DAILY_TRIAL_USED",
-            "You have already tried this Share",
-            json!({}),
-        ));
-    }
-    if !trial_slots(c, &o.share, ts)? {
-        return Err(conflict(
-            "DAILY_TRIAL_BUSY",
-            "Trials on this Share are taken for now",
-            json!({}),
-        ));
-    }
+    admit_trial(c, &o, buyer, ts)?;
     let s = insert_sub(c, &o, buyer, true, PERIOD_DAYS, None, ts)?;
     c.execute(
         "INSERT INTO market_share_trial_scopes(id,buyer_user_id,provider_user_id,share_id,ended_reason,ended_at)
@@ -1142,6 +1186,121 @@ pub(super) fn trial(c: &Connection, buyer: &Buyer, offer_id: &str, ts: i64) -> R
         ts,
     )?;
     Ok(s.id)
+}
+
+fn admit_trial(c: &Connection, o: &Offer, buyer: &Buyer, ts: i64) -> Result<()> {
+    require_new_rental(c)?;
+    if live(c, &buyer.id, &o.share, "paid")?.is_some() {
+        return Err(conflict(
+            "DAILY_ALREADY_SUBSCRIBED",
+            "You already subscribe to this Share",
+            json!({}),
+        ));
+    }
+    admit(c, o, buyer, ts)?;
+    if !o.trial {
+        return Err(conflict(
+            "DAILY_TRIAL_OFF",
+            "This offer has no trial",
+            json!({}),
+        ));
+    }
+    if tried(c, buyer, o)? {
+        return Err(conflict(
+            "DAILY_TRIAL_USED",
+            "You have already tried this Share",
+            json!({}),
+        ));
+    }
+    if !trial_slots(c, &o.share, ts)? {
+        return Err(conflict(
+            "DAILY_TRIAL_BUSY",
+            "Trials on this Share are taken for now",
+            json!({}),
+        ));
+    }
+    Ok(())
+}
+
+/// The smallest order that leaves a sellable remainder, including a whole Share.
+fn starting_quota(
+    c: &Connection,
+    buyer: &Buyer,
+    o: &Offer,
+    policy: &Policy,
+) -> Result<Option<i64>> {
+    if views::subscribed(c, &buyer.id, &o.id)? {
+        return Ok(None);
+    }
+    let parts = sold_parts(c, &o.share)?;
+    let left = o.total - parts.iter().sum::<i64>();
+    let min = o.least(policy);
+    let Some(&daily) = choices(min, left).last() else {
+        return Ok(None);
+    };
+    fits_in(min, left, parts.len() as i64, policy, daily)?;
+    Ok(Some(daily))
+}
+
+pub(crate) fn can_rent(c: &Connection, buyer: &Buyer, id: &str, ts: i64) -> Result<bool> {
+    let policy = require_new_rental(c)?;
+    let o = offer(c, id)?;
+    admit(c, &o, buyer, ts)?;
+    Ok(starting_quota(c, buyer, &o, &policy)?.is_some())
+}
+
+/// Keep the listing during a temporary outage. Starting a new trial, unlike
+/// viewing the offer, still requires a ready Share and an unused trial slot.
+pub(crate) fn trial_advice(c: &Connection, user: &str, p: &mut Value, ts: i64) {
+    let Some(fields) = p.as_object_mut() else {
+        return;
+    };
+    for key in ["offerId", "minDailyUsd", "startingPriceCents", "canRetry"] {
+        fields.remove(key);
+    }
+    if p["rentalsPaused"] != false {
+        return;
+    }
+    let Some(id) = p["subscriptionId"].as_str() else {
+        return;
+    };
+    let Ok(s) = views::buyer_sub(c, user, id) else {
+        return;
+    };
+    if !s.trial {
+        return;
+    }
+    let (Ok(policy), Ok(o)) = (require_sales(c), offer(c, &s.offer)) else {
+        return;
+    };
+    let buyer = Buyer {
+        id: s.buyer,
+        email: s.email,
+    };
+    if s.share != o.share || s.seller != o.seller || listed_for(c, &o, &buyer).is_err() {
+        return;
+    }
+    let Ok(share) = daily::share_tx(c, &o.share) else {
+        return;
+    };
+    if offers::check_listing(c, &o, share.as_ref())
+        .and_then(|share| admit_access(c, &o, &buyer, share))
+        .is_err()
+    {
+        return;
+    }
+    let Ok(Some(daily)) = starting_quota(c, &buyer, &o, &policy) else {
+        return;
+    };
+    p["offerId"] = json!(o.id);
+    p["minDailyUsd"] = json!(daily);
+    p["startingPriceCents"] = json!(monthly_price_cents(daily, o.rate));
+    if p["reason"] == "trial_failed"
+        && matches!(live(c, user, &o.share, "trial"), Ok(None))
+        && admit_trial(c, &o, &buyer, ts).is_ok()
+    {
+        p["canRetry"] = json!(true);
+    }
 }
 
 /// One trial per buyer, seller and Share, seats included.

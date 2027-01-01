@@ -41,6 +41,111 @@ const server = spawn(binary, [], {
 const exited = once(server, "exit");
 let browser;
 const errors = [];
+
+function watchPreview({ locale, mode }) {
+  localStorage.setItem("tokenswitch_router_locale_v1", locale);
+  if (mode === "collapsed") localStorage.setItem("tokenswitch.market-guide.collapsed", "1");
+  if (mode.endsWith("Token")) localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ [mode]: "fixture" }));
+  const trace = window.previewTrace = { seen: false, empty: false, spinner: false, visible: false, cards: false, overflow: false };
+  const visible = selector => !!document.querySelector(selector)?.getClientRects().length;
+  const observe = () => {
+    if (document.getElementById("main-content")) return observer.disconnect();
+    const slot = document.getElementById("router-preview");
+    if (!trace.seen && !slot?.querySelector("h1")) return;
+    trace.seen = true;
+    trace.empty ||= !slot?.textContent.trim();
+    if (!getComputedStyle(document.documentElement).getPropertyValue("--router-background")) return;
+    trace.spinner ||= visible("main > .min-h-dvh[aria-busy]");
+    trace.visible ||= visible("#router-preview h1");
+    trace.cards ||= visible("#router-preview .preview-guide");
+    trace.overflow ||= document.documentElement.scrollWidth > innerWidth;
+  };
+  const observer = new MutationObserver(observe);
+  observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
+  document.addEventListener("DOMContentLoaded", observe);
+}
+
+const boxes = elements => elements.map(element => {
+  const { top, height } = element.getBoundingClientRect();
+  return { top, height };
+});
+
+async function checkPreview(path, locale, width, mode = "visitor") {
+  const label = [path, locale, width, mode].join(" ");
+  const page = await browser.newPage({ locale, viewport: { width, height: 850 } });
+  page.setDefaultTimeout(12000);
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(watchPreview, { locale, mode });
+  await page.route("https://fonts.googleapis.com/**", route => route.abort());
+  let before, blocked;
+  if (mode === "prices") await page.route("**/v1/market-guide", route => { blocked = route; });
+  await page.route("**/_next/static/chunks/*.js", async route => {
+    const path = new URL(route.request().url()).pathname;
+    const script = await readFile(new URL("../out" + path, import.meta.url), "utf8");
+    if (script.includes('"home.loadError":')) {
+      await delay(800);
+      before = await page.locator("#router-preview h1, #preview-guide-title, #router-preview .preview-guide > a").evaluateAll(boxes);
+      // The isolated Router has no sellers. Populate its seed before the real guide mounts.
+      if (mode === "prices") await page.evaluate(() => {
+        if (window.__routerMarketGuide) Object.assign(window.__routerMarketGuide, {
+          token: { open: true, models: 1, lowestPpm: 750000 },
+          share: { open: true, offers: 2, from30: 1234 },
+          client: { available: 1, fromCents: 567, approval: true },
+        });
+      });
+    }
+    await route.continue();
+  });
+  try {
+    await Promise.all([
+      mode === "prices" && page.waitForRequest("**/v1/market-guide"),
+      page.goto(base + path, { waitUntil: "domcontentloaded" }),
+    ]);
+    await page.locator("#main-content").waitFor();
+    assert.equal(await page.locator("html").getAttribute("lang"), locale, label);
+    const trace = await page.evaluate(() => window.previewTrace);
+    assert.ok(before && trace.seen, label + " missed the language delay or preview");
+    assert.equal(before.length, path === "/" ? 5 : 1, label);
+    if (mode.endsWith("Token")) {
+      assert.ok(!trace.visible && before.every(b => !b.height), label);
+      return;
+    }
+    assert.ok(trace.visible && !trace.empty && !trace.spinner && !trace.overflow, label + JSON.stringify(trace));
+    await page.locator("#main-content h1:visible").first().waitFor();
+    assert.equal(await page.locator("#router-preview").count(), 0, label);
+    if (path !== "/") return;
+    assert.equal(trace.cards, mode !== "collapsed", label);
+    if (mode === "collapsed") {
+      assert.ok(before.slice(1).every(b => !b.height), label);
+      await page.locator('button[aria-controls="market-guide-region"][aria-expanded="false"]').waitFor();
+      assert.equal(await page.locator("#market-guide-region").count(), 0);
+      return;
+    }
+    const cards = "#market-guide-region > div:first-child > a";
+    await page.locator(cards).nth(1).locator(":scope > span:nth-child(2)").waitFor();
+    if (mode === "prices") {
+      assert.ok(blocked, "the live guide request must start immediately");
+      const stats = await page.locator(cards + " > span:nth-child(3)").allInnerTexts();
+      assert.deepEqual(stats, [
+        "up to 25% off · 1 model available", "$30 a day, 30 days from $12.34 · 2 available",
+        "from $5.67/month · 1 machine rentable · seller approval needed",
+      ]);
+      return;
+    }
+    const after = await page.locator("#main-content h1:visible, #market-guide-title, " + cards).evaluateAll(boxes);
+    assert.equal(after.length, before.length, label);
+    before.forEach((box, i) => {
+      for (const key of ["top", "height"]) {
+        assert.ok(box.height && Math.abs(box[key] - after[i][key]) <= 16,
+          label + " item " + i + " " + key + " " + box[key] + " -> " + after[i][key]);
+      }
+    });
+  } finally {
+    await blocked?.abort();
+    await page.close();
+  }
+}
+
 async function check(page, path, js) {
   const { title, description, name } = pages[path];
   if (js) {
@@ -66,6 +171,7 @@ async function check(page, path, js) {
   else assert.equal(ld.find(item => item["@type"] === "BreadcrumbList").itemListElement[1].item, canonical + path);
   if (!js && path === "/login/") assert.ok((await page.locator("main").innerText()).includes("Enable JavaScript"));
   if (path === "/") {
+    if (!js) assert.equal(await page.locator("#router-preview .preview-guide > a:visible").count(), 3);
     for (const to of ["/token-market/", "/share-market/", "/client-market/", "/login/"]) {
       assert.ok(await page.locator('a[href="' + to + '"]:visible').count(), to);
     }
@@ -101,6 +207,12 @@ try {
     "--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP *.router.test 127.0.0.1, MAP router.test 127.0.0.1",
     "--unsafely-treat-insecure-origin-as-secure=" + base,
   ] });
+  for (const locale of ["en", "zh-CN"]) {
+    for (const width of [1360, 390]) await checkPreview("/", locale, width);
+    await checkPreview("/token-market/", locale, 390);
+  }
+  for (const mode of ["prices", "collapsed", "accessToken", "refreshToken"]) await checkPreview("/", "en", 390, mode);
+  console.log("PASS uninterrupted public previews, home layout, guide prices and returning visitors");
   for (const js of [false, true]) {
     const page = await browser.newPage({ javaScriptEnabled: js, locale: "en-US" });
     page.setDefaultTimeout(12000);
@@ -157,6 +269,16 @@ try {
     await list.waitFor({ state: "detached" });
     await page.unroute(api);
     console.log("PASS anonymous model markup follows visible results and escapes HTML");
+
+    const unknown = await page.goto(base + "/token-market/?model=%3Cscript%3Eunknown-model%3C%2Fscript%3E");
+    assert.equal(unknown.status(), 200);
+    assert.equal(unknown.headers()["x-robots-tag"], "noindex");
+    assert.doesNotMatch(await unknown.text(), /unknown-model/);
+    await page.getByRole("heading", { name: "This model is not on sale right now" }).waitFor();
+    assert.equal(await page.title(), pages["/token-market/"].title);
+    assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"), canonical + "/token-market/");
+    assert.equal(await page.locator('meta[name="robots"]').getAttribute("content"), "noindex");
+    assert.equal(await page.locator("#router-schema").count(), 0);
 
     await page.setViewportSize({ width: 375, height: 812 });
     for (const path of ["/", "/token-market/", "/share-market/", "/client-market/", "/login/"]) {
