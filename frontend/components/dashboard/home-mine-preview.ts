@@ -44,6 +44,8 @@ export function writeHomeFrame(
 
 export function rememberHomeFrame() {
   if (scrollY !== 0 || location.pathname !== "/" || location.search) return;
+  // The owner's setup check arrives after the page, so it must not shift the outline.
+  if (document.getElementById("setup-heading")) return;
   const header = document.querySelector(".app-header-tabs");
   const logo = header?.querySelector('img[src="/router-logo.svg"]');
   if (!header || !logo) return;
