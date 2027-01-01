@@ -1,8 +1,9 @@
 //! First-party metered model calls. The Share grant controls supply;
 //! the authenticated buyer controls the wallet and conversation scope.
 use crate::{
-    db::{Connection, OptionalExtension, TransactionBehavior, params},
+    db::{Connection, OptionalExtension, params},
     error::AppError,
+    market_common::atomic,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -69,13 +70,6 @@ fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 
 fn encode<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| AppError::Internal(format!("encode market record: {e}")))
-}
-
-fn atomic<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let value = f(&tx)?;
-    tx.commit()?;
-    Ok(value)
 }
 
 fn audit(

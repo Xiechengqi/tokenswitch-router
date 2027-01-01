@@ -1,5 +1,5 @@
 //! Shared rules for platform-wallet markets.
-use crate::db::{Connection, OptionalExtension, params};
+use crate::db::{self, Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::AppError;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 
@@ -20,6 +20,18 @@ pub(crate) const PRICING_PREPAID_CALENDAR_MONTH: &str = "prepaid_calendar_month"
 pub(crate) const BILLING_INTERVAL_CALENDAR_MONTH: &str = "calendar_month";
 fn map_db(context: &'static str) -> impl FnOnce(crate::db::Error) -> AppError {
     move |error| AppError::Internal(format!("{context} failed: {error}"))
+}
+
+pub(crate) fn atomic<T>(
+    c: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    db::blocking(|| {
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    })
 }
 
 pub(crate) fn ceil_minor_units(amount_units: i64) -> i64 {
