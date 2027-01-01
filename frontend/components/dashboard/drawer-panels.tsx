@@ -73,6 +73,7 @@ import {
 } from "@/lib/share-app";
 import {
   averageRecentLatencyMs,
+  shareRequestLatencyMs,
   cacheHitRate,
   clientPlatformLabel,
   CORE_SHARE_APPS,
@@ -2433,6 +2434,7 @@ export function ShareRequestLogs({
     <div className="grid gap-2">
       {logs.slice(0, 10).map((log) => {
         const serviceTier = requestServiceTierLabel(log);
+        const latency = shareRequestLatencyMs(log);
         const imagePreview = imagePreviews[log.requestId];
         const test = log.imageSummary?.isTest ? testResults.find(item => item.requestId === log.requestId) : undefined;
         const deliveryFailed = test && test.delivery !== "received";
@@ -2504,7 +2506,7 @@ export function ShareRequestLogs({
                 >
                   {log.statusCode}
                 </Chip>
-                <span>{log.latencyMs}ms</span>
+                <span>{latency ? `${latency}ms` : "—"}</span>
               </div>
             </div>
             {log.imageSummary && <div className="flex flex-wrap items-center gap-2">

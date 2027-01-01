@@ -304,3 +304,54 @@ fn provider_usage_seeks_each_shares_time_range() {
         );
     }
 }
+
+#[test]
+fn site_users_reads_each_history_by_index_without_per_user_scans() {
+    use crate::usage_account::site_users::queries::{ORDERS, USERS, logs};
+    let c = crate::test_support::database().unwrap();
+    for (sql, args, expected) in [
+        (
+            USERS.to_owned(),
+            params![100],
+            &[
+                "user_api_tokens_owner (user_id=?)",
+                "wallet_statement_postings (subject_id=?)",
+                "wallet_statement_journals (id=?)",
+            ][..],
+        ),
+        (
+            logs(),
+            params![100, 200, i64::MAX, 4096],
+            &[
+                "idx_share_request_logs_created_at (created_at>? AND created_at<?)",
+                "sqlite_autoindex_token_market_attempts_",
+                "sqlite_autoindex_token_market_orders_",
+            ][..],
+        ),
+        (
+            ORDERS.to_owned(),
+            params![100, 200, 0, 4096],
+            &[
+                "token_market_orders_history (started_ms>? AND started_ms<?)",
+                "sqlite_autoindex_token_market_attempts_",
+            ][..],
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            expected.iter().all(|index| plan.contains(index))
+                && !plan.contains("TEMP B-TREE")
+                && !plan
+                    .lines()
+                    .any(|line| line.contains("SCAN ") && line != "SCAN u"),
+            "{plan}"
+        );
+    }
+}

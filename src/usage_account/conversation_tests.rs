@@ -418,6 +418,70 @@ async fn same_second_uses_start_order_even_if_sync_order_is_reversed() {
 }
 
 #[tokio::test]
+async fn restart_time_is_absent_from_wait_and_detail_but_the_request_remains() {
+    let store = market_fixture().await;
+    {
+        let c = store.conn.lock().await;
+        let now = Utc::now().timestamp();
+        for (id, code, ms) in [
+            ("legacy", 0, 77_484_756),
+            ("restart", 502, 77_484_756),
+            ("new", 0, 0),
+            ("video", 200, 7_200_000),
+            ("cancelled", 499, 500),
+        ] {
+            let mut l = test_share_request_log_entry(id, "s", now);
+            l.user_email = Some(BUYER.into());
+            l.session_id = Some("restart".into());
+            l.latency_ms = ms;
+            l.first_token_ms = Some(42);
+            l.status_code = code;
+            if id == "video" {
+                l.request_kind = "video".into();
+            } else {
+                l.usage_state = "interrupted".into();
+            }
+            if id == "restart" {
+                l.service_terminal = Some(crate::models::ShareServiceTerminal {
+                    outcome: "interrupted".into(),
+                    failure_kind: Some("server_restarted".into()),
+                    completed_at_ms: now * 1000 + ms as i64,
+                });
+            }
+            upsert_share_request_log_tx(&c, "inst", l).unwrap();
+        }
+        c.execute(
+            "UPDATE share_request_logs SET latency_ms=77484756
+                   WHERE request_id IN ('legacy','restart')",
+            [],
+        )
+        .unwrap();
+    }
+    let detail = store
+        .usage_conversation(BUYER, "7d", "s:restart")
+        .await
+        .unwrap();
+    assert_eq!((detail.total, detail.summary.failed), (5, 2));
+    let wait = detail.summary.wait;
+    assert_eq!(
+        (wait.total_ms, wait.first_ms, wait.slow_output),
+        (7_200_500, 84, 1)
+    );
+    let rows = serde_json::to_value(detail.items).unwrap();
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["firstTokenMs"], 42);
+        assert_eq!(
+            row["latencyMs"],
+            match row["statusCode"].as_u64().unwrap() {
+                200 => 7_200_000,
+                499 => 500,
+                _ => 0,
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn wait_counts_usage_only_caps_first_and_separates_unknown_slow_requests() {
     let store = market_fixture().await;
     {

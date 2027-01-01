@@ -76,7 +76,7 @@ export function ConversationDetail({ detail, period, locale, t }: {
           </strong>
           <span className="whitespace-nowrap">{t("account.usage.requestCount", { n: formatNumber(row.requests, locale) })}</span>
           <span className="whitespace-nowrap" title={formatNumber(row.totalTokens, locale)}>{compactTokens(row.totalTokens, locale)} {t("account.usage.tokens")}</span>
-          <span className="whitespace-nowrap">{t("account.usage.wait")} {usageDuration(row.wait.totalMs, locale)}</span>
+          <span className="whitespace-nowrap">{t("account.usage.wait")} {row.wait.totalMs > 0 ? usageDuration(row.wait.totalMs, locale) : "—"}</span>
           {row.failed > 0 && <span className="whitespace-nowrap text-rose-700">{t("account.usage.failedCount", { n: formatNumber(row.failed, locale) })}</span>}
         </div>
         {row.totalTokens > 0 && <p className="text-xs text-slate-600">{t("account.usage.listPrice")}</p>}
@@ -99,7 +99,7 @@ export function ConversationDetail({ detail, period, locale, t }: {
                   <span className="whitespace-nowrap tabular-nums">{date.format(r.atMs)}</span>
                   <span className="min-w-0 [overflow-wrap:anywhere]">{shareDisplayName(r.source, r.source.shareId)}</span>
                 </span>
-                <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-600">{usageDuration(r.latencyMs, locale)}</span>
+                <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-600">{r.latencyMs > 0 ? usageDuration(r.latencyMs, locale) : "—"}</span>
                 {!!reasons.length && <span className="col-span-2 text-xs leading-5 text-amber-800">{reasons.join(" · ")}</span>}
               </li>
             );

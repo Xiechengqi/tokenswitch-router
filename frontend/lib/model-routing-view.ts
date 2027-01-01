@@ -8,12 +8,12 @@ import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
   agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteDeepLinkShareId, modelRouteStrategy, modelRouteTargets,
-  modelRoutingShareAccountView, moveModelRouteTarget, sharesForProtocol,
+  modelRoutingShareAccountView, moveModelRouteTarget, routeStrategyFields, sharesForProtocol,
   type DraftAgentLayer, type DraftModelRoute, type GatewayRuleFocus, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
 import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
 import type {
-  AgentKey, ModelRouteAttempt, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
+  AgentKey, ModelRouteAttempt, ModelRouteCooldown, ModelRouteExpiry, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
   UserModelRoutingShareCapability,
 } from "@/lib/types";
 
@@ -75,7 +75,7 @@ export function routingShareDetails(
 /** `unavailable`: revoked, deleted or no longer serving this protocol. */
 export type RouteTargetState = "ready" | "cooling" | "exhausted" | "offline" | "unavailable";
 export type RouteTargetView = {
-  shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown;
+  shareId: string; share?: UserModelRoutingShare; state: RouteTargetState; cooldown?: ModelRouteCooldown; expiry?: ModelRouteExpiry;
 };
 
 /** These preferences change order but always allow a last resort. */
@@ -108,11 +108,27 @@ export function routeTargetViews(profile: RoutingProfile | null, route: DraftMod
     if ((!cooldown || isAnswerDeferred(cooldown)) && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
     return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
   });
+  if (modelRouteStrategy(route) === "expiring") {
+    // Ordinals come from the Router. No dates or amounts are needed to sort.
+    const model = route.requestedModel.trim();
+    for (const target of targets) {
+      const values = shareCapability(target.share, route.appType)?.expiries;
+      target.expiry = values && (Object.hasOwn(values, model) ? values[model] : values["*"]);
+    }
+    const group = (target: RouteTargetView) => target.state === "exhausted" ? 3
+      : isAnswerDeferred(target.cooldown) ? (target.cooldown.reason === "unfinished" ? 1 : 2) : 0;
+    const defer = targets.some(target => !group(target));
+    const usable = (target: RouteTargetView) => target.state === "ready" || !!group(target) || isRetryDue(target.cooldown);
+    targets.sort((a, b) => Number(!!a.share?.maintenance) - Number(!!b.share?.maintenance)
+      || (defer ? group(a) - group(b) : 0)
+      || Number(usable(b)) - Number(usable(a))
+      || (usable(a) ? (a.expiry?.rank ?? 0) - (b.expiry?.rank ?? 0) : 0));
+  }
   // Offline or cooling alternatives (and unsaved removals) can leave only
   // deferred targets. They still answer in the original order.
   if (targets.some(target => target.state === "ready")) return targets;
   return targets.map(target => isAnswerDeferred(target.cooldown)
-    ? { shareId: target.shareId, share: target.share, state: "ready" } : target);
+    ? { ...target, cooldown: undefined, state: "ready" } : target);
 }
 
 export type ProtocolOutlet = {
@@ -263,7 +279,7 @@ export function copyRulesForLayer(rules: DraftModelRoute[], eligibleShares: User
     if (!targetShareId) return [];
     return [{
       clientId: newId(), appType: rule.appType, requestedModel: rule.requestedModel, targetShareId, candidates,
-      ...(modelRouteStrategy(rule) === "balanced" && candidates.length ? { strategy: "balanced" as const } : {}),
+      ...(candidates.length || rule.strategy === "expiring" ? routeStrategyFields(rule) : {}),
     }];
   });
 }

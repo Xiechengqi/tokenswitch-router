@@ -1,5 +1,6 @@
 import { firstToken, seconds } from "../token/speed";
-import { forcedRefundCount, percent, type Catalog, type Item, type Words } from "./model";
+import { uptimeText } from "./messages";
+import { forcedRefundCount, type Catalog, type Item, type Words } from "./model";
 
 /** A poll keeps the last catalog while it loads, so loading must not bring the normal shop back for a moment. */
 export function isEmptyShop({ data, error }: { data?: Catalog; error?: string }) {
@@ -64,7 +65,7 @@ export function mobileStats(item: Item, w: Words, t: Parameters<typeof firstToke
     item.whole
       ? amount && w(`约 $${amount}/天`, `~$${amount}/day`)
       : w(`剩 $${left}/天`, `$${left}/day left`),
-    item.uptimeMilli != null && percent(item.uptimeMilli),
+    item.uptimeMilli != null && uptimeText(item.uptimeMilli, item.watchedMs, w),
     time && w(`首字 ${time}`, `${time} first token`),
   ].filter(Boolean).join(" · ");
 }

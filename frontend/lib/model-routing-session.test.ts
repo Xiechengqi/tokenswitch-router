@@ -550,3 +550,22 @@ test("Buddy drafts keep independent mappings for the same requested model", asyn
     assert.equal(f.inputs[0].agentLayers!.find(layer => layer.agentKey === key)?.routes[0].requestedModel, "same-model");
   }
 });
+
+test("expiring survives default and tool drafts, edits, and save", async () => {
+  const { session, services } = fixture();
+  const p = profile();
+  p.eligibleShares.push({ ...p.eligibleShares[0], shareId: "backup" });
+  const route = { ...p.routes[0], candidates: ["backup"], strategy: "expiring" as const };
+  p.routes = [route];
+  p.agentLayers = [{ agentKey: "codex", routes: [{ ...route, id: "tool" }] }];
+  services.getRouting = async () => p;
+  services.replaceRouting = async input => {
+    assert.equal(input.routes[0].strategy, "expiring");
+    assert.equal(input.agentLayers?.find(layer => layer.agentKey === "codex")?.routes[0].strategy, "expiring");
+    return p;
+  };
+  await session.load();
+  assert.equal(routingDraftIsDirty(session.getSnapshot()), false);
+  session.edit(routes => routes.map(r => ({ ...r, requestedModel: "gpt" })));
+  assert.equal(await session.save(), true);
+});

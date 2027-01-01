@@ -148,16 +148,32 @@ export function buyerCause(reason: unknown, w: Words, reset?: unknown, at?: (ms:
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
-export function weekUptime(uptime: number | null, whole: boolean, t: Translate, w: Words) {
+function shortWatch(watchedMs: number | undefined, w: Words) {
+  if (watchedMs != null && watchedMs < DAY) return duration(Math.floor(watchedMs / HOUR) * HOUR, w);
+}
+
+export function uptimeText(uptime: number | null, watchedMs: number | undefined, w: Words, context: "shop" | "switch" = "shop") {
+  if (uptime === null) return w("刚上架", "New");
+  const rate = percent(uptime);
+  const text = context === "switch" ? w(`近 7 天可用 ${rate}`, `${rate} uptime`) : rate;
+  const watched = shortWatch(watchedMs, w);
+  return watched ? w(`${text} · 观察 ${watched}`, `${text} over ${watched}`) : text;
+}
+
+export function weekUptime(uptime: number | null, whole: boolean, t: Translate, w: Words, watchedMs = 7 * DAY) {
   if (uptime === null) return w("刚上架，还没有记录。", "Just listed. No records yet.");
-  const hours = ((1000 - uptime) / 1000) * 7 * 24;
-  const lost = duration(Math.round(hours) * HOUR, w);
-  const summary = hours < 1
+  const watched = shortWatch(watchedMs, w);
+  const prefix = watched ? w(`只观察了 ${watched}。`, `Only watched for ${watched}. `) : "";
+  const down = ((1000 - uptime) / 1000) * watchedMs;
+  // Half an hour can be half of a new listing's entire record.
+  const unit = watched && down < HOUR ? 60_000 : HOUR;
+  const lost = duration(Math.round(down / unit) * unit, w);
+  const summary = down < unit
     ? w("基本没有中断。", "Hardly any downtime.")
     : w(`累计约 ${lost}用不了。`, `Down for about ${lost} in all. `) + (whole
       ? w("中断多久退多久的钱。", "The price of that time is refunded.")
       : w("中断当天没用完的额度，按时长比例退款。", "Unused quota of such days is refunded in proportion."));
-  return summary + w("", " ") + t("shareMarket.uptime.excludesPlatform");
+  return prefix + summary + w("", " ") + t("shareMarket.uptime.excludesPlatform");
 }
 
 export function accessMessage(access: DailyAccess, t: Translate) {

@@ -11,7 +11,8 @@ import type { AppLocale, MessageKey } from "@/lib/i18n";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
 import { fixedAnswerModel, isAnswerDeferred, myQuotaMeter, quotaMeters, routingShareDetails, shareCapability, shareDisplayName, type RouteTargetView } from "@/lib/model-routing-view";
 import { formatQuotaTime } from "@/lib/share-value-quota";
-import type { ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
+import type { ModelRouteExpiry, ModelRouteStrategy, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
+import { formatQuotaAmount } from "./share-dashboard-utils";
 import { RoutingShareLine } from "./model-hub-share-summary";
 import { ModelHubSort, useModelHubSortable } from "./model-hub-sort";
 import { cooldownText } from "./share-gateway-cooldown";
@@ -62,7 +63,7 @@ export function ShareQuotaMeters({ target, app, locale, t }: { target: RouteTarg
   const quota = target.share?.myQuota;
   const daily = myQuotaMeter(quota);
   const meters = quotaMeters(shareCapability(target.share, app)?.quota, locale);
-  if (!daily && !meters.length) return <span className="text-[11px] text-slate-400">{t("gateway.queue.noQuota")}</span>;
+  if (!daily && !meters.length) return target.expiry ? null : <span className="text-[11px] text-slate-400">{t("gateway.queue.noQuota")}</span>;
   return (
     <span className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(5.25rem,1fr))] gap-x-3.5 gap-y-1.5">
       {daily && quota ? <span className="col-span-full grid min-w-0 gap-1">
@@ -79,12 +80,22 @@ export function ShareQuotaMeters({ target, app, locale, t }: { target: RouteTarg
   );
 }
 
+function expiryText(expiry: ModelRouteExpiry | undefined, locale: AppLocale, t: T) {
+  if (expiry?.nearFull) return t("gateway.expiry.nearFull");
+  if (!expiry?.known) return t("gateway.expiry.unknown");
+  if (expiry.atMs == null) return t("gateway.expiry.known");
+  const date = formatQuotaTime(expiry.atMs, locale, "date");
+  if (expiry.credits != null) return t("gateway.expiry.credits", { amount: formatQuotaAmount(expiry.credits, locale), date });
+  if (expiry.percent != null) return t("gateway.expiry.percent", { percent: formatQuotaAmount(expiry.percent, locale), date });
+  return t("gateway.expiry.date", { date });
+}
+
 type RowProps = {
-  target: RouteTargetView; index: number; app: ModelRoutingApp; model: string; balanced: boolean; current: boolean;
+  target: RouteTargetView; index: number; app: ModelRoutingApp; model: string; strategy: ModelRouteStrategy; current: boolean;
   traffic?: ShareRouteTraffic; answering: boolean; locale: AppLocale; t: T;
 };
 
-function QueueRowBody({ target, index, app, model, balanced, current, traffic, answering, locale, t, handle, rank, remove, dragging = false }: RowProps & {
+function QueueRowBody({ target, index, app, model, strategy, current, traffic, answering, locale, t, handle, rank, remove, dragging = false }: RowProps & {
   handle?: React.ReactNode; rank?: React.ReactNode; remove?: React.ReactNode; dragging?: boolean;
 }) {
   const { share, shareId, state } = target;
@@ -106,7 +117,7 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
       state === "unavailable" ? "border-dashed border-rose-200 bg-rose-50/50"
         : state === "cooling" || state === "exhausted" ? "border-amber-300 bg-amber-50"
           : state === "offline" ? "border-slate-200 bg-slate-50"
-            : current && !balanced ? "border-sky-300 bg-sky-50/50" : "border-slate-200 bg-white",
+            : current && strategy !== "balanced" ? "border-sky-300 bg-sky-50/50" : "border-slate-200 bg-white",
       dragging && "shadow-xl ring-1 ring-slate-300")}>
       {handle ?? <span />}
       {rank ?? <span className="w-7 text-center font-mono text-xs tabular-nums text-slate-500 pointer-coarse:w-11">
@@ -119,6 +130,9 @@ function QueueRowBody({ target, index, app, model, balanced, current, traffic, a
         </span>
         <RoutingShareLine account={account} details={[...new Set([provider, plan])].filter(Boolean).join(" · ")}
           fixed={fixed && t("gateway.queue.fixedModel", { model: fixed })} warn={model !== "*"} />
+        {strategy === "expiring" && <span className={cn("text-xs [overflow-wrap:anywhere]", target.expiry?.nearFull ? "text-amber-800" : "text-slate-600")}>
+          {expiryText(target.expiry, locale, t)}
+        </span>}
       </span>
       {/* DOM order is reading order; the narrow layout only moves the button up. */}
       <span className="col-start-3 col-end-5 row-start-2 min-w-0 @2xl:col-auto @2xl:row-auto">
@@ -162,8 +176,8 @@ function SortableRow({ id, disabled, onMove, removeButton, layoutKey, total, ...
   );
 }
 
-export function ModelHubShareQueue({ routeKey, label, targets, app, model, balanced, readOnly = false, disabled = false, keepLast = false, traffic, answering, onAction, onEmptied, locale, t }: {
-  routeKey: string; label: string; targets: RouteTargetView[]; app: ModelRoutingApp; model: string; balanced: boolean;
+export function ModelHubShareQueue({ routeKey, label, targets, app, model, strategy, readOnly = false, disabled = false, keepLast = false, traffic, answering, onAction, onEmptied, locale, t }: {
+  routeKey: string; label: string; targets: RouteTargetView[]; app: ModelRoutingApp; model: string; strategy: ModelRouteStrategy;
   /** Inherited rules: shown with live state, edited where they live. */
   readOnly?: boolean;
   disabled?: boolean;
@@ -184,14 +198,9 @@ export function ModelHubShareQueue({ routeKey, label, targets, app, model, balan
   const ids = targets.map(target => JSON.stringify([routeKey, target.shareId]));
   const names = targets.map(target => shareDisplayName(target.share, target.shareId));
   const row = (target: RouteTargetView, index: number): RowProps => ({
-    target, index, app, model, balanced, current: target === current, traffic: traffic?.get(target.shareId),
+    target, index, app, model, strategy, current: target === current, traffic: traffic?.get(target.shareId),
     answering: !!answering?.has(target.shareId), locale, t,
   });
-  if (readOnly) {
-    return <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
-      {targets.map((target, index) => <li key={target.shareId} className="min-w-0"><QueueRowBody {...row(target, index)} /></li>)}
-    </ol>;
-  }
   const move = (from: number, to: number) => !disabled && from !== to && !!onAction?.({ kind: "move_target", from, to });
   const remove = (index: number) => {
     const neighbor = targets[index + 1] || targets[index - 1];
@@ -199,21 +208,27 @@ export function ModelHubShareQueue({ routeKey, label, targets, app, model, balan
     setAnnouncement(t("modelHub.removedFromQueue", { name: names[index] }));
     requestAnimationFrame(() => neighbor ? removeButtons.current.get(neighbor.shareId)?.focus() : onEmptied?.());
   };
+  const removeButton = (target: RouteTargetView, index: number) => readOnly ? null
+    : keepLast && targets.length === 1 ? <span className="block size-9 pointer-coarse:size-11" />
+    : <button type="button" disabled={disabled} data-model-route-target={target.shareId} onClick={() => remove(index)}
+        ref={node => { if (node) removeButtons.current.set(target.shareId, node); else removeButtons.current.delete(target.shareId); }}
+        aria-label={t("gateway.queue.remove", { name: names[index] })} title={t("gateway.queue.remove", { name: names[index] })}
+        className={cn(iconButton, "hover:bg-rose-50 hover:text-rose-700")}>
+        <X className="size-4" aria-hidden />
+      </button>;
+  const list = (onMove?: (from: number, to: number) => void) => (
+    <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
+      {targets.map((target, index) => onMove
+        ? <SortableRow key={ids[index]} id={ids[index]} disabled={disabled} layoutKey={ids.join("|")} total={targets.length}
+            onMove={onMove} {...row(target, index)} removeButton={removeButton(target, index)} />
+        : <li key={target.shareId} className="min-w-0">
+            <QueueRowBody {...row(target, index)} remove={removeButton(target, index)} />
+          </li>)}
+    </ol>
+  );
   return (
     <MotionConfig reducedMotion="user">
-      <ModelHubSort ids={ids} names={names} onMove={move} t={t}>
-        {onMove => <ol className="@container grid min-w-0 gap-1.5" aria-label={label}>
-          {targets.map((target, index) => <SortableRow key={ids[index]} id={ids[index]} disabled={disabled} layoutKey={ids.join("|")} total={targets.length}
-            onMove={onMove} {...row(target, index)}
-            removeButton={keepLast && targets.length === 1 ? <span className="block size-9 pointer-coarse:size-11" /> : <button type="button" disabled={disabled}
-              data-model-route-target={target.shareId} onClick={() => remove(index)}
-              ref={node => { if (node) removeButtons.current.set(target.shareId, node); else removeButtons.current.delete(target.shareId); }}
-              aria-label={t("gateway.queue.remove", { name: names[index] })} title={t("gateway.queue.remove", { name: names[index] })}
-              className={cn(iconButton, "hover:bg-rose-50 hover:text-rose-700")}>
-              <X className="size-4" aria-hidden />
-            </button>} />)}
-        </ol>}
-      </ModelHubSort>
+      {readOnly || strategy === "expiring" ? list() : <ModelHubSort ids={ids} names={names} onMove={move} t={t}>{list}</ModelHubSort>}
       <span className="sr-only" role="status">{announcement}</span>
     </MotionConfig>
   );

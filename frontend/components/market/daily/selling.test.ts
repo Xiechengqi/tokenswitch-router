@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { DAY, listedOffers, type Offer, type Words } from "./model";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, relistHint, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -29,6 +29,19 @@ const issues: Partial<Offer>[] = [
   { load: { ...load, advice: { kind: "full" } } },
   { steady: false, uptimeMilli: 894 },
 ];
+
+test("only the latest closed listing of the selected Share explains what carries over", () => {
+  const last = offer("last", { shareId: "one", status: "closed", buyers: 0, uptimeMilli: 683, watchedMs: DAY, steady: false });
+  const earlier = { ...last, id: "first", uptimeMilli: 950, steady: true };
+  const others = [{ ...last, status: "active" as const }, { ...last, status: "paused" as const }, { ...last, shareId: "two" }];
+  assert.equal(relistHint(others, "one", zh), undefined);
+  assert.equal(relistHint([{ ...last, uptimeMilli: null }, earlier], "one", en), undefined);
+  assert.equal(relistHint([{ ...last, watchedMs: undefined }], "one", zh), undefined);
+  const items = [...others, last, earlier];
+  assert.equal(relistHint(items, "one", zh), "这个 Share 近 7 天可用 68.3%，重新上架后照样显示。低于 95%，会标「常中断」。");
+  assert.equal(relistHint(items, "one", en), "This Share was up 68.3% over the last 7 days. That stays after you relist it. Below 95% it is marked as often down.");
+  assert.equal(relistHint([earlier], "one", zh), "这个 Share 近 7 天可用 95.0%，重新上架后照样显示。");
+});
 
 test("selling orders issues by severity, preserves ties and puts paused offers last", () => {
   const ranked = issues.map((fields, index) => offer(String(index), fields));

@@ -27,7 +27,7 @@ import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, relistHint, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -317,7 +317,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>
       ) : shares.data && form ? (
-        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} policy={shares.data.policy} shop={shop} focus={focus} cancel={hasOpen ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
+        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} offers={offers.data?.items ?? []} policy={shares.data.policy} shop={shop} focus={focus} cancel={hasOpen ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
       ) : null}
       {approval && visible.length > 0 && (
         <p className={sub}>
@@ -391,7 +391,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   );
 }
 
-function Create({ reviews, approval, shares: listable, policy, shop, focus, cancel, done }: { reviews: SourceReviews; approval: string; shares: Candidate[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
+function Create({ reviews, approval, shares: listable, offers, policy, shop, focus, cancel, done }: { reviews: SourceReviews; approval: string; shares: Candidate[]; offers: Offer[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [whole, setWhole] = React.useState(false);
@@ -399,6 +399,7 @@ function Create({ reviews, approval, shares: listable, policy, shop, focus, canc
   const shares = idleFirst(listable, blocked);
   const [chosenShare, choose] = React.useState(() => shares.find((share) => share.shareId === focus)?.shareId ?? shares[0].shareId);
   const share = shares.find((candidate) => candidate.shareId === chosenShare) ?? shares[0];
+  const relist = relistHint(offers, share.shareId, w);
   const peers = peerRates(shop, share);
   // Taken once per Share: a refresh must not move the numbers under the seller.
   const [start, restart] = React.useState(() => startTerms(share, policy, peers));
@@ -501,6 +502,7 @@ function Create({ reviews, approval, shares: listable, policy, shop, focus, canc
             {!whole && w("额度不够时，系统会自动给买家退款，从你这天的收入里扣。", " If the quota runs short, buyers are refunded automatically out of that day's income.")}
           </p>
         )}
+        {relist && <p className={sub}>{relist}</p>}
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
         <ShareFreeUsers shareId={share.shareId} action="list" />
         <div className="flex gap-2">

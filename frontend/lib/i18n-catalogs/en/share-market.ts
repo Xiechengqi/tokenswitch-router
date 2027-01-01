@@ -538,6 +538,7 @@ export default {
  "shareMarket.gateway.dismiss": "No thanks",
  "shareMarket.gateway.exact": "Rules for specific models take priority ({count}).",
  "shareMarket.gateway.exhausted": "Daily quota used up",
+ "shareMarket.gateway.expiring": "New sessions use the Share whose quota expires first. Running sessions stay where they are.",
  "shareMarket.gateway.full": "There’s no room for this selection. A queue holds up to {max} Shares.",
  "shareMarket.gateway.hint": "Use one address for all your Shares. If one runs out of quota or goes offline, the gateway tries the next one.",
  "shareMarket.gateway.limit": "You’ve reached the rule limit. Remove a rule to add a default queue.",

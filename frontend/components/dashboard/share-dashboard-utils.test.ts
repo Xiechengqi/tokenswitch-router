@@ -5,7 +5,9 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 
 import {
+  averageRecentLatencyMs,
   clientTunnelDisplayUrl,
+  formatLatencySeconds,
   formatCompactQuotaTier,
   formatUnobservedQuotaTier,
   modelHealthTitle,
@@ -270,6 +272,16 @@ function performanceLog(overrides: Partial<ShareRequestLog> = {}): ShareRequestL
     ...overrides,
   };
 }
+
+test("Share latency skips interrupted restarts without losing long or cancelled requests", () => {
+  const restart = performanceLog({ statusCode: 0, usageState: "interrupted", latencyMs: 77_484_756 });
+  const unknown = performanceLog({ latencyMs: 0 });
+  const long = performanceLog({ latencyMs: 7_200_000 });
+  const cancelled = performanceLog({ statusCode: 499, usageState: "interrupted", latencyMs: 500 });
+  assert.equal(averageRecentLatencyMs([restart, unknown]), null);
+  assert.equal(formatLatencySeconds(averageRecentLatencyMs([restart])), "—");
+  assert.equal(averageRecentLatencyMs([restart, unknown, long, cancelled]), 3_600_250);
+});
 
 test("TPS spans the whole request, so a burst at the end does not inflate it", () => {
   const performance = recentSharePerformance([

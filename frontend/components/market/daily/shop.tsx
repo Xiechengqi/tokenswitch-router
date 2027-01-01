@@ -491,7 +491,7 @@ export function Shop({
                       <Quota item={item} wanted={wanted} compact />
                     </div>
                     <div className="hidden min-w-0 gap-1 lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:grid">
-                      <Uptime days={item.uptimeDays} average={item.uptimeMilli} inline />
+                      <Uptime days={item.uptimeDays} average={item.uptimeMilli} watchedMs={item.watchedMs} inline />
                       {speed && <span className={cn(sub, "truncate tabular-nums xl:hidden")}>{speed}</span>}
                       <div className={speed ? "hidden xl:contents" : "contents"}>
                         <SpeedLine speed={item.speed} showModel={sort === "first"} shop />
@@ -616,8 +616,8 @@ function More({ item, wanted, reset, lowest, trialUsd, tool, reason }: {
           </>,
     ],
     [w("近 7 天", "Last 7 days"), <>
-      <Uptime days={item.uptimeDays} average={item.uptimeMilli} inline />
-      {weekUptime(item.uptimeMilli, item.whole, t, w)}
+      <Uptime days={item.uptimeDays} average={item.uptimeMilli} watchedMs={item.watchedMs} inline />
+      {weekUptime(item.uptimeMilli, item.whole, t, w, item.watchedMs)}
     </>],
   ];
   return (

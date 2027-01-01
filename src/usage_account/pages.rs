@@ -74,7 +74,7 @@ pub(super) enum LogScope {
 
 // Only failed provider rows need these fields. Keep JSON operations inside
 // the CASE so a normal request never touches the terminal document.
-fn failure_columns(status: &str, stream: &str, message: &str) -> String {
+pub(super) fn failure_columns(status: &str, stream: &str, message: &str) -> String {
     format!(
         ",CASE WHEN {status}>=400 THEN CASE WHEN json_valid(l.service_terminal_json)
                   THEN CAST(l.service_terminal_json->>'failureKind' AS TEXT) END END,
@@ -86,7 +86,14 @@ fn failure_columns(status: &str, stream: &str, message: &str) -> String {
 pub(super) fn log_sql(scope: LogScope) -> String {
     let extra = match scope {
         LogScope::Consumer | LogScope::Conversation => {
-            ",l.session_id,l.agent_key,l.client_family,l.latency_ms,l.first_token_ms,l.started_at_ms"
+            // Only expose the duration. Parse terminal JSON for possible restarts only.
+            ",l.session_id,l.agent_key,l.client_family,
+             CASE WHEN l.status_code=0 AND (l.usage_state='interrupted' OR l.stream_status='interrupted') THEN 0
+                  WHEN CASE WHEN (l.status_code=0 OR instr(l.service_terminal_json,'server_restarted'))
+                              AND json_valid(l.service_terminal_json)
+                       THEN l.service_terminal_json->>'failureKind'='server_restarted'
+                         OR (l.status_code=0 AND l.service_terminal_json->>'outcome'='interrupted') END
+                  THEN 0 ELSE l.latency_ms END AS latency_ms,l.first_token_ms,l.started_at_ms"
         }
         LogScope::Provider => {
             &failure_columns("l.status_code", "l.stream_status", "l.error_message")
@@ -218,7 +225,13 @@ fn consumer_row(row: &Row<'_>, filter: Option<&str>) -> crate::db::Result<PageRo
         r.first_token_ms = row
             .get::<_, Option<i64>>(23)?
             .and_then(|n| u64::try_from(n).ok())
-            .map(|n| n.min(r.latency_ms));
+            .map(|n| {
+                if r.latency_ms == 0 {
+                    n
+                } else {
+                    n.min(r.latency_ms)
+                }
+            });
         r.started_at_ms = row.get(24)?;
     }
     Ok((cursor, request))

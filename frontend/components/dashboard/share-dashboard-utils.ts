@@ -148,6 +148,11 @@ export function shareExpiryProgress(share: ShareView, locale: AppLocale) {
   return `${age}/${expiry}`;
 }
 
+export function shareRequestLatencyMs(log: ShareRequestLog) {
+  if (log.statusCode === 0 && (log.usageState === "interrupted" || log.streamStatus === "interrupted")) return 0;
+  return Number.isFinite(log.latencyMs) && log.latencyMs > 0 ? log.latencyMs : 0;
+}
+
 export function averageRecentLatencyMs(logs?: ShareRequestLog[], limit = 10) {
   const samples = [...(logs || [])]
     .sort(
@@ -155,8 +160,8 @@ export function averageRecentLatencyMs(logs?: ShareRequestLog[], limit = 10) {
         Number(right.createdAt || 0) - Number(left.createdAt || 0),
     )
     .slice(0, limit)
-    .map((log) => Number(log.latencyMs || 0))
-    .filter((latency) => Number.isFinite(latency) && latency > 0);
+    .map(shareRequestLatencyMs)
+    .filter((latency) => latency > 0);
   if (!samples.length) return null;
   return samples.reduce((sum, latency) => sum + latency, 0) / samples.length;
 }
@@ -249,7 +254,7 @@ export function formatTtftTps(performance: RecentSharePerformance) {
 
 export function formatLatencySeconds(latencyMs: number | null) {
   if (latencyMs == null || !Number.isFinite(latencyMs) || latencyMs <= 0)
-    return "-";
+    return "—";
   const seconds = latencyMs / 1000;
   return `${seconds < 1 ? seconds.toFixed(2) : seconds.toFixed(1)}s`;
 }

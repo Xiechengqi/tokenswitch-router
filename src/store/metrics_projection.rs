@@ -163,7 +163,7 @@ impl AppStore {
             let map = |r: &Row<'_>| {
                 if i == 0 {
                     let subdomain = r.get(r.column_count() - 2)?;
-                    Ok(share_metric(&map_share_request_log_row(r)?, subdomain))
+                    Ok(share_metric(&raw_share_request_log_row(r)?, subdomain))
                 } else {
                     gateway_row(r).map(Some)
                 }

@@ -152,6 +152,7 @@ use presence_notices::Change;
 pub(crate) mod process_operations;
 mod provider_change;
 pub(crate) mod request_health;
+pub(crate) mod route_expiry;
 pub(crate) mod share_availability;
 pub(crate) mod share_error_history;
 pub(crate) mod share_keys;
@@ -8619,11 +8620,12 @@ impl AppStore {
             for target in &route.candidates {
                 current_breaker_keys.insert((route_id.clone(), target.clone()));
             }
+            let expiring = route.strategy == crate::models::ModelRouteStrategy::Expiring;
             tx.execute(
                 "INSERT INTO user_model_routes (
                     id, user_id, agent_key, app_type, requested_model, target_share_id,
-                    created_at, updated_at, strategy
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    created_at, updated_at, strategy, expiring_first
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     route_id,
                     user.id,
@@ -8635,7 +8637,12 @@ impl AppStore {
                         .map(|record| record.created_at.to_rfc3339())
                         .unwrap_or_else(|| now_text.clone()),
                     now_text,
-                    route.strategy.as_str(),
+                    if expiring {
+                        "priority"
+                    } else {
+                        route.strategy.as_str()
+                    },
+                    expiring,
                 ],
             )
             .map_err(|e| AppError::Internal(format!("insert model route failed: {e}")))?;
@@ -16747,7 +16754,7 @@ impl AppStore {
                     log.status,
                     log.status_code.map(i64::from),
                     log.error_message,
-                    log.latency_ms.map(|value| value as i64),
+                    log.measured_latency_ms().map(|value| value as i64),
                     i64::from(log.input_tokens),
                     i64::from(log.output_tokens),
                     i64::from(log.cache_read_tokens),
@@ -20891,7 +20898,7 @@ pub(crate) fn upsert_share_request_log_tx(
             log.stream_status,
             log.usage_revision as i64,
             i64::from(log.status_code),
-            log.latency_ms as i64,
+            log.measured_latency_ms() as i64,
             log.first_token_ms.map(|v| v as i64),
             i64::from(log.input_tokens),
             i64::from(log.output_tokens),
@@ -29189,6 +29196,13 @@ fn list_recent_share_request_logs(
 }
 
 fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<ShareRequestLogEntry> {
+    let mut log = raw_share_request_log_row(row)?;
+    log.latency_ms = log.measured_latency_ms();
+    Ok(log)
+}
+
+// Projection also needs the original service-time fallback for legacy rows.
+fn raw_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<ShareRequestLogEntry> {
     Ok(ShareRequestLogEntry {
         reported_model: None,
         started_at_ms: row.get(46)?,
@@ -33507,7 +33521,7 @@ fn list_user_model_routes(
     let mut statement = conn
         .prepare(
             "SELECT id, app_type, requested_model, target_share_id, created_at, updated_at,
-                    agent_key, strategy
+                    agent_key, strategy, expiring_first
              FROM user_model_routes
              WHERE user_id = ?1
              ORDER BY agent_key ASC, app_type ASC, requested_model ASC",
@@ -33632,28 +33646,13 @@ fn user_model_routing_share_capability(
     share: &crate::models::ShareDescriptor,
     app: &str,
 ) -> Option<UserModelRoutingShareCapability> {
-    let runtime = match app {
-        "claude" => share.app_runtimes.claude.as_ref(),
-        "codex" => share.app_runtimes.codex.as_ref(),
-        "gemini" => share.app_runtimes.gemini.as_ref(),
-        _ => None,
-    };
     let bound_id = share
         .bindings
         .get(app)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
-    let bound_provider = bound_id.and_then(|provider_id| {
-        let candidates = match app {
-            "claude" => share.app_providers.claude.as_slice(),
-            "codex" => share.app_providers.codex.as_slice(),
-            "gemini" => share.app_providers.gemini.as_slice(),
-            _ => &[],
-        };
-        candidates
-            .iter()
-            .find(|provider| provider.id == provider_id)
-    });
+    let (runtime, bound_provider) =
+        route_expiry::sources(&share.app_runtimes, &share.app_providers, app, bound_id);
     let provider_name = first_nonempty_owned([
         runtime.and_then(|value| value.provider_name.clone()),
         bound_provider.map(|provider| provider.name.clone()),
@@ -33677,9 +33676,7 @@ fn user_model_routing_share_capability(
         bound_provider
             .and_then(|provider| provider.quota.as_ref().and_then(|quota| quota.plan.clone())),
     ]);
-    let quota = runtime
-        .and_then(|value| value.quota.clone())
-        .or_else(|| bound_provider.and_then(|provider| provider.quota.clone()));
+    let quota = route_expiry::quota(runtime, bound_provider).cloned();
     let account_label = first_nonempty_owned([
         runtime.and_then(|value| value.account_label.clone()),
         bound_provider.and_then(|provider| provider.account_label.clone()),
@@ -33719,6 +33716,7 @@ fn user_model_routing_share_capability(
         return None;
     }
     Some(UserModelRoutingShareCapability {
+        expiries: Default::default(),
         app: app.to_string(),
         provider_id: bound_id
             .filter(|_| provider_type.as_deref() == Some("opencode_zen"))
@@ -33825,8 +33823,9 @@ fn load_user_model_routing_response(
     let route_ids: HashSet<String> = all_routes.iter().map(|route| route.id.clone()).collect();
     let route_cooldowns =
         model_route_cooldowns(breakers, user_id, &all_routes, Some(&runtime.answers));
-    let (routes, agent_layers) = split_model_routing_layers(all_routes);
-    let now_ms = Utc::now().timestamp_millis();
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let maintenance = crate::share_daily::maintenance::snapshot();
     let mut quotas = crate::share_daily::usage::routing_quotas(conn, user_id, now_ms)?;
     let mut eligible_shares = Vec::new();
     let denied = share_protection::denied_shares(conn, Some(email))?;
@@ -33883,8 +33882,6 @@ fn load_user_model_routing_response(
         // Read-only projection of the same evidence used by Share cards. The
         // current monitor observes one representative App: do not infer health
         // for other enabled protocols or consult legacy mutable summaries.
-        let now = DateTime::from_timestamp_millis(now_ms)
-            .ok_or_else(|| AppError::Internal("invalid model routing clock".into()))?;
         let canonical = model_health::current_status(
             conn,
             &share.share_id,
@@ -33917,6 +33914,7 @@ fn load_user_model_routing_response(
             capability.live_model_health_status = applies(&live).then(|| live.clone());
         }
         eligible_shares.push(UserModelRoutingShareView {
+            maintenance: maintenance.holds_share(&share.share_id, now_ms),
             my_quota: quotas.remove(&share.share_id).map(|mut quota| {
                 quota.exhausted |= runtime.quotas.valid(
                     user_id,
@@ -33960,6 +33958,8 @@ fn load_user_model_routing_response(
             is_online: active_subdomains.contains(&share.subdomain),
         });
     }
+    route_expiry::project(&mut eligible_shares, &all_routes, now);
+    let (routes, agent_layers) = split_model_routing_layers(all_routes);
     eligible_shares.sort_by(|left, right| {
         left.share_name
             .cmp(&right.share_name)
@@ -34266,7 +34266,7 @@ fn select_layered_model_route(
                     r.id,
                     COALESCE((SELECT revision FROM user_model_routing_profiles p WHERE p.user_id = r.user_id), 0),
                     r.agent_key,
-                    r.strategy, {fixed_model}
+                    r.strategy, r.expiring_first, {fixed_model}
              FROM user_model_routes r
              LEFT JOIN shares s ON s.share_id = r.target_share_id
              WHERE r.user_id = ?1 AND r.app_type = ?2
@@ -34291,7 +34291,7 @@ fn select_layered_model_route(
                     row.get::<_, u64>(16)?,
                     row.get::<_, String>(17)?,
                     read_model_route_strategy(row, 18)?,
-                    read_fixed_model(row, 19),
+                    read_fixed_model(row, 20),
                 ))
             },
         )
@@ -34364,6 +34364,9 @@ fn read_model_route_strategy(
     index: usize,
 ) -> crate::db::Result<crate::models::ModelRouteStrategy> {
     let value = row.get::<_, String>(index)?;
+    if value == "priority" && row.get::<_, bool>(index + 1)? {
+        return Ok(crate::models::ModelRouteStrategy::Expiring);
+    }
     crate::models::ModelRouteStrategy::parse(&value).ok_or_else(|| {
         crate::db::Error::FromSqlConversionFailure(
             index,
@@ -34742,6 +34745,7 @@ fn gateway_share_label(share_id: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     mod conditional_writes;
+    mod expiring;
     mod identity_recovery;
     mod listing_usage_rollup;
     mod model_health_status;
@@ -43399,6 +43403,56 @@ pub(crate) mod tests {
         assert_eq!(ids(" Me@Example.com ", 10), ["mine-new", "mine-old"]);
         assert_eq!(ids("me@example.com", 1), ["mine-new"]);
         assert!(ids("nobody@example.com", 10).is_empty());
+    }
+
+    #[test]
+    fn share_and_gateway_latency_ignore_restarts_but_keep_real_interruptions() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut log = test_share_request_log_entry("req_restart", "share-restart", 100);
+        log.status_code = 0;
+        log.usage_state = "interrupted".into();
+        log.latency_ms = 77_484_756;
+        log.first_token_ms = Some(42);
+        let metric = |l: &ShareRequestLogEntry| crate::metrics::share_metric(l, None).unwrap();
+        assert_eq!(metric(&log).latency_ms.unwrap_or_default(), 0);
+        upsert_share_request_log_tx(&conn, "inst", log.clone()).unwrap();
+        let stored = || {
+            conn.query_row("SELECT latency_ms FROM share_request_logs", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(stored(), 0);
+        conn.execute("UPDATE share_request_logs SET latency_ms=77484756", [])
+            .unwrap();
+        let rows = list_global_recent_share_request_logs(&conn, 10).unwrap();
+        assert_eq!(rows[0].latency_ms, 0);
+        assert_eq!(rows[0].first_token_ms, Some(42));
+        assert_eq!(stored(), 77_484_756);
+        log.status_code = 499;
+        log.latency_ms = 321;
+        assert_eq!(metric(&log).latency_ms, Some(321));
+        log.service_terminal = Some(crate::models::ShareServiceTerminal {
+            outcome: "interrupted".into(),
+            failure_kind: Some("server_restarted".into()),
+            completed_at_ms: 80_000_000,
+        });
+        log.usage_revision += 1;
+        upsert_share_request_log_tx(&conn, "inst", log.clone()).unwrap();
+        assert_eq!(stored(), 0);
+        assert_eq!(metric(&log).evidence.ended_at, Some(80_000));
+        assert_eq!(metric(&log).latency_ms.unwrap_or_default(), 0);
+
+        let mut gateway = test_gateway_request_observation("req_gateway", "interrupted", 1);
+        let project =
+            |g: &GatewayRequestObservation| crate::metrics::gateway_metric("gw", g, "").latency_ms;
+        assert_eq!(project(&gateway), Some(100));
+        gateway.status_code = Some(0);
+        assert_eq!(project(&gateway).unwrap_or_default(), 0);
+        gateway.status_code = Some(200);
+        gateway.status = "server_restarted".into();
+        assert_eq!(project(&gateway).unwrap_or_default(), 0);
     }
 
     #[test]

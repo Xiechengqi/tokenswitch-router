@@ -721,6 +721,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0239_token_market_hot_queries.sql"),
     ),
     (240, include_str!("../schema/0240_share_daily_answers.sql")),
+    (241, include_str!("../schema/0241_model_route_expiring.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -8379,6 +8380,36 @@ mod tests {
             ))
             .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn migration_241_preserves_existing_strategies_and_checks_the_flag() {
+        let conn = memory_connection();
+        install_schema_through(&conn, 240);
+        conn.execute_batch("
+          INSERT INTO users (id,email_normalized,created_at,last_login_at) VALUES ('u','u@example.com','t','t');
+          INSERT INTO user_model_routes (id,user_id,app_type,requested_model,target_share_id,created_at,updated_at,strategy)
+          VALUES ('a','u','codex','*','s','t','t','priority'),('b','u','codex','gpt','s','t','t','balanced');
+        ").unwrap();
+        apply(&conn).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM user_model_routes WHERE expiring_first=0 AND
+            ((id='a' AND strategy='priority') OR (id='b' AND strategy='balanced'))",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(
+            conn.execute("UPDATE user_model_routes SET expiring_first=2", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE user_model_routes SET strategy='expiring'", [])
+                .is_err()
         );
     }
 
