@@ -61,6 +61,64 @@ fn detection(f: &QueueFixture, mode: DetectionMode) {
 }
 
 #[tokio::test]
+async fn claude_sees_the_reason_on_both_entries_but_gateway_records_404() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let store = &f.state.store;
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE installations SET client_activated_at=created_at;
+         UPDATE shares SET enabled_claude=1 WHERE share_id='queue-0';
+         INSERT INTO share_bindings (share_id, app_type, provider_id)
+         VALUES ('queue-0', 'claude', 'fixture-provider');",
+        )
+        .unwrap();
+    let missing = "user_model_route_not_configured";
+    let url = format!("{}/gateway/?protocol=claude", f.config.web_origin());
+    for (mode, file, index, status) in [
+        (DetectionMode::Off, "claude-code/2.1.329.json", 0, 404),
+        (DetectionMode::Route, "negative/2026-11-30.json", 0, 404),
+        (DetectionMode::Route, "negative/2026-11-30.json", 3, 404),
+        (DetectionMode::Observe, "claude-code/2.1.329.json", 0, 403),
+        (DetectionMode::Route, "claude-code/2.1.329.json", 0, 403),
+    ] {
+        detection(&f, mode);
+        for (host, code) in [("api", missing), ("unknown", "share_address_unknown")] {
+            let mut req = Request::post("/v1/messages?beta=true")
+                .header(header::HOST, format!("{host}.{}", f.config.tunnel_domain))
+                .header(header::AUTHORIZATION, format!("Bearer {}", f.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"fixture-model","messages":[]}"#))
+                .unwrap();
+            req.headers_mut().extend(fixture(file, index));
+            let r = dispatch(&f, host, req).await;
+            assert_eq!(r.status(), status, "{host} {mode:?} {file}#{index}");
+            assert_eq!(r.headers()["x-tokenswitch-error-code"], code);
+            assert_eq!(r.headers()["x-should-retry"], "false");
+            let doc: Value = serde_json::from_slice(&bytes(r).await).unwrap();
+            assert_eq!(doc["code"], code);
+            assert_eq!(doc["error"]["type"], "not_found_error");
+            if host == "api" {
+                assert_eq!(doc["details"]["url"], url);
+                assert!(doc["error"]["message"].as_str().unwrap().contains(&url));
+            }
+        }
+    }
+    let traffic = store
+        .get_user_model_routing_traffic("owner@example.com", None, None)
+        .await
+        .unwrap();
+    assert_eq!(traffic.events.len(), 5);
+    for event in traffic.events {
+        assert_eq!(event.status_code, Some(404));
+        assert_eq!(event.error_code, Some(missing));
+        assert!(event.attempts.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn auth_failures_use_native_headers_without_counting_or_routing_them() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let runtime = &f.state.store.agent_detect;
