@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Words } from "./model";
-import { dollars, largestRequest, modelRows, switchedText, usageNotes, warnsAboutSwitchedExtra, type DayUsage } from "./usage";
+import { dollars, largestRequest, modelRows, reportedText, switchedText, usageNotes, warnsAboutSwitchedExtra, type DayUsage } from "./usage";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -52,4 +52,12 @@ test("switched requests explain names, cost direction and the warning threshold"
   assert.equal(warnsAboutSwitchedExtra(day), true);
   assert.equal(warnsAboutSwitchedExtra({ ...day, usedPicos: "20000000000000" }), false);
   assert.equal(warnsAboutSwitchedExtra({ ...day, models: [{ ...model, switched: { ...model.switched, extra: "499000000000" } }] }), false);
+});
+
+test("only requests with a Router finding show the upstream model ID", () => {
+  const call = { reportedModel: "gpt-5.4-mini" };
+  assert.equal(reportedText(call, zh), "上游报告的模型：gpt-5.4-mini");
+  assert.equal(reportedText(call, en), "Upstream reported gpt-5.4-mini");
+  assert.equal(reportedText({}, zh), undefined);
+  assert.equal(reportedText({ reportedModel: "" }, en), undefined);
 });

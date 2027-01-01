@@ -720,6 +720,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         239,
         include_str!("../schema/0239_token_market_hot_queries.sql"),
     ),
+    (240, include_str!("../schema/0240_share_daily_answers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

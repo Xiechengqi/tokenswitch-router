@@ -486,6 +486,7 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
             </div>
           }
         >
+          {changes.some(d => d.kind === "answered") && w("可以继续用。", "You can keep using this Share. ")}
           {changedService ? t(policy?.salesEnabled ? "shareMarket.change.options" : "shareMarket.change.leave") : !s.exit.reason || s.exit.reason === "outage"
             ? w("用不了的那些天已经按规则退款。也可以继续用，照常不变。", "Those days are refunded already. You can also stay; nothing changes.")
             : w("剩余的整天全额退款。也可以继续用，照常不变。", "All full days left are refunded. You can also stay; nothing changes.")}

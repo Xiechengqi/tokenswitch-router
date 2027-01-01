@@ -24,15 +24,21 @@ export function shareAlertText(criteria: ReturnType<typeof shareAlertCriteria>, 
   );
 }
 
+export const answeredWarning = (w: Words) => w(
+  "近 7 天有请求由别的模型回答",
+  "Another model answered some requests in the last 7 days",
+);
+
 /** Only count warnings that have something to say in the shop. */
 export function shopReminder(
-  { steady, privateDays, sellerRecord }: Pick<Item, "steady" | "privateDays" | "sellerRecord">,
+  { steady, privateDays, sellerRecord, answered }: Pick<Item, "steady" | "privateDays" | "sellerRecord" | "answered">,
   w: Words,
   notes: { incompatibleTool?: string; burn?: string | null; limit?: string; maintenance?: string | null },
 ) {
   const refunds = sellerRecord && forcedRefundCount(sellerRecord.claims);
   const lines = [
     notes.incompatibleTool && w(`用不了 ${notes.incompatibleTool}`, `Not for ${notes.incompatibleTool}`),
+    answered && answeredWarning(w),
     steady === false && w("常中断", "Often down"),
     notes.burn,
     notes.limit,

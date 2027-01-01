@@ -797,7 +797,7 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
           {impact.exitAtMs === null ? t("shareMarket.change.paused") : impact.exitAtMs <= now
             ? t("shareMarket.change.now")
             : t("shareMarket.change.deadline", { time: clock.at(impact.exitAtMs) })}{locale === "zh-CN" ? "" : " "}
-          {t("shareMarket.change.restore")}
+          {t(impact.changes.some(d => d.kind === "answered") ? "shareMarket.change.answeredWindow" : "shareMarket.change.restore")}
         </Notice>
       ) : null}
       {advice ? (

@@ -1314,9 +1314,10 @@ pub(super) fn confirm_renewal(
         return Err(changed(&s));
     }
     let state = content_notices::current(c, &s, ts)?;
-    if state.pending() || state.changes(true) != changes {
+    if state.pending() || !content::same_terms(&state.changes(true), changes) {
         return Err(changed(&s));
     }
+    let changes = state.changes(true);
     if s.confirmed && days == s.next_days && !state.needs_consent(&s) {
         return Ok(());
     }

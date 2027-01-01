@@ -59,3 +59,13 @@ test("only forced and timed-out refunds count, with no reminder for private or c
   assert.equal(shopReminder(withClaims({ pending: true }), zh, {}), null);
   assert.equal(shopReminder({ ...offer, sellerRecord: undefined }, zh, { burn: null, maintenance: null }), null);
 });
+
+test("a qualifying Share warns in both languages and keeps the other reminders", () => {
+  const item = { ...offer, answered: true };
+  assert.deepEqual(shopReminder(item, zh, {}), { text: "近 7 天有请求由别的模型回答", more: 1 });
+  assert.deepEqual(shopReminder({ ...item, steady: false }, en, {}), {
+    text: "Another model answered some requests in the last 7 days", more: 2,
+  });
+  assert.deepEqual(shopReminder(item, zh, { incompatibleTool: "Codex" }), { text: "用不了 Codex", more: 2 });
+  assert.equal(shopReminder({ ...item, answered: false, sellerRecord: undefined }, zh, {}), null);
+});

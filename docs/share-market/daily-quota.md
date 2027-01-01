@@ -89,12 +89,17 @@ Sellers may list a Share whose API address they entered themselves. Buyers see �
 
 报价保存供应商类别、能否确认是第三方中转、账号档位和固定模型。付款前再核对一次，内容变化时返回 `DAILY_QUOTE_STALE`，请买家重看报价。次日开通也以购买时为准。扩容不覆盖本期记录。续订成功后才按新内容开始下一期。迁移 0207 之前的付费订阅在第一次能核实内容时补记，不追溯、不通知。试用除外。
 
-| 变化 | 判断依据 |
-| --- | --- |
-| `provider` | 供应商类别改变，或明确从官方账号变为第三方中转。同类换账号不算。仅有密钥或自定义地址无法判断是否中转 |
-| `plan` | 同系列的已知档位降低。升档和未识别档位不算 |
-| `model` | 从自选变为固定，或换成另一个固定模型。价目表别名、大小写和日期后缀不算变化。恢复自选不算变差 |
-| `removed` | 本期买家成功请求过的模型现在被 Share 的请求模型过滤规则拒绝。失败请求、探测和按量订单不算 |
+| 变化 / Change | 判断依据 | Evidence |
+| --- | --- | --- |
+| `provider` | 供应商类别改变，或明确从官方账号变为第三方中转。同类换账号不算。仅有密钥或自定义地址无法判断是否中转 | A different provider category or a confirmed move from an official account to a relay. Changing accounts in the same category alone does not count. |
+| `plan` | 同系列的已知档位降低。升档和未识别档位不算 | A lower known plan in the same family. |
+| `model` | 从自选变为固定，或换成另一个固定模型。价目表别名、大小写和日期后缀不算变化。恢复自选不算变差 | Model choice becomes fixed, or the fixed model changes. Aliases, case and date suffixes do not count. |
+| `removed` | 本期买家成功请求过的模型现在被 Share 的请求模型过滤规则拒绝。失败请求、探测和按量订单不算 | A filter blocks a model this buyer successfully requested this period. Failed calls, probes and Token orders are excluded. |
+| `answered` | 最近 7 天内，同一付费订阅买家的成功请求中，至少 5 次且至少 5% 的上游自报模型与发出的模型不同 | In a rolling 7 days the upstream reports a different model for at least 5 calls and at least 5% of one paid buyer’s successful calls on that subscription. |
+
+`answered` 只依据上游原始回应中的模型名。Client 仅在自报不一致且无冲突时发送 `reportedModel`。Router 用实际发出的模型比较，缺失时用请求模型。双方都须能在目录中识别。厂商前缀、大小写、日期、`-latest`、`:free`、思考强度和同一模型的别名不算差异。按请求 ID 去重，记录保留 30 天。整租也适用。试用、免费使用、探测、失败请求和 Token 订单不参与分子或分母。
+
+买家在自己的每日用量明细里可逐条看上游自报。任一买家达到门槛就提醒卖家，商店只显示提醒，不公开买家身份。门槛累计满足 30 分钟才通知该买家并允许退出。滚动统计低于门槛时关闭该项资格。没有提示不代表本站验证过模型。
 
 后台按原有节拍检查在用的付费订阅。离线、暂停或信息不全时暂停相应判断，保留已经取得的退出资格。按订阅、当期和变化类型分别累计最近 7 天的时长。首次发现就用 `share_daily_changed` 提醒卖家。卖家在「挂售」可见变化前后、受影响人数、最早可退出时间和全部退出会少收的金额。金额按每笔订单的日结退款和实际佣金计算。修改和下架照常。
 
@@ -108,7 +113,11 @@ Each quote and paid period records the provider category, any clear indication o
 
 The comparison uses what the Client reports, never the wording on the page. Older periods take the current source type as sold, without a notice. Only a recorded move from an official source to a self-entered address counts as a switch to a relay.
 
-A provider change, a switch to a relay, a lower plan, a new or different fixed model, or a filter blocking a model the buyer used successfully alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
+For `answered`, the Client sends `reportedModel` only for an unambiguous mismatch in the original upstream response. The Router compares it with the sent model, falling back to the requested model. Both names must be known. Provider prefixes, case, dates, `-latest`, `:free`, reasoning effort and aliases are ignored. Reports are deduplicated by request ID and retained for 30 days. Whole rentals count. Trials, free use, probes, failures and Token orders are excluded from both counts.
+
+Buyers can see individual reports in their own daily usage details. One qualifying buyer triggers a public warning without identifying the buyer. Falling below the threshold closes this exit option. The upstream supplies the evidence. Absence of a warning does not mean the site has verified the model.
+
+Any of these changes alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
 
 A change the buyer was told about stops automatic charging at expiry. One still within the 30 minutes does not: it carries over to the new period, with the same right to leave. One confirmation covers the new service and any price increase. The next paid period starts with the newly accepted service.
 

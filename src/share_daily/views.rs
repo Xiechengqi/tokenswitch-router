@@ -493,6 +493,9 @@ pub(super) fn catalog_with_models(
             "own": own,
             "subscriptionId": subscription,
         });
+        if !answered::changes(c, &o.share, ts)?.is_empty() {
+            item["answered"] = json!(true);
+        }
         if shown.limits.credits_used_up && blocked.as_deref() == Some("quota_blocked") {
             item["creditsUsedUp"] = json!(true);
         }

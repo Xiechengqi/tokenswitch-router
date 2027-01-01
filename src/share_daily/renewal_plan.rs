@@ -500,8 +500,9 @@ pub(crate) fn current_tx(
                     && !current.needs_consent(&s))
                 || (p["termChanged"] == true)
                     != (s.next_days != s.renewal_days(&offer(c, &s.offer)?))
-                || (p["changes"] != json!(changes)
-                    && !(p["changes"].is_null() && changes.is_empty()))
+                || !(p["changes"].is_null() && changes.is_empty()
+                    || serde_json::from_value::<Vec<content::Change>>(p["changes"].clone())
+                        .is_ok_and(|sent| content::same_terms(&changes, &sent)))
         })
     {
         return Ok(false);

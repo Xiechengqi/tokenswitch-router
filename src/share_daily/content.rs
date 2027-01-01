@@ -26,6 +26,7 @@ pub(super) enum Kind {
     Plan,
     Model,
     Removed,
+    Answered,
 }
 
 impl Kind {
@@ -35,6 +36,7 @@ impl Kind {
             Self::Plan => "plan",
             Self::Model => "model",
             Self::Removed => "removed",
+            Self::Answered => "answered",
         }
     }
 }
@@ -44,6 +46,30 @@ pub(super) struct Change {
     pub kind: Kind,
     pub before: String,
     pub after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
+}
+
+impl Change {
+    // A rolling count is display information. A new model pair, unlike
+    // another request for the same pair, changes the terms being confirmed.
+    fn same_terms(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.before == other.before && self.after == other.after
+    }
+
+    pub fn merge(&self, changes: &mut Vec<Self>) {
+        if let Some(old) = changes.iter_mut().find(|d| d.same_terms(self)) {
+            if let (Some(n), Some(add)) = (&mut old.count, self.count) {
+                *n += add;
+            }
+        } else {
+            changes.push(self.clone());
+        }
+    }
+}
+
+pub(super) fn same_terms(a: &[Change], b: &[Change]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_terms(b))
 }
 
 enum Evidence {
@@ -96,6 +122,7 @@ fn compare(kind: Kind, sold: &Sold, live: &Sold, removed: &[String]) -> Evidence
         Kind::Removed if live.model.is_none() => Unknown,
         Kind::Removed if !removed.is_empty() => Changed(removed.join(", "), String::new()),
         Kind::Removed => Restored,
+        Kind::Answered => Unknown, // Observed independently from paid receipts.
     }
 }
 
@@ -103,6 +130,8 @@ fn compare(kind: Kind, sold: &Sold, live: &Sold, removed: &[String]) -> Evidence
 struct Clock {
     spans: Vec<Span>,
     change: Option<Change>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Change>,
     eligible: Option<i64>,
     started: i64,
     checked: i64,
@@ -145,6 +174,7 @@ impl Clock {
                 kind,
                 before,
                 after,
+                count: None,
             });
             if !self.running() {
                 self.spans.push(Span { from: ts, to: None });
@@ -215,11 +245,36 @@ impl State {
             .retain(|_, clock| clock.change.is_some() || !clock.spans.is_empty());
     }
 
+    // All pairs share one threshold and one grace period, even for whole rentals.
+    pub fn observe_answers(&mut self, answers: &[Change], ts: i64) {
+        let kind = Kind::Answered;
+        if answers.is_empty() && !self.clocks.contains_key(&kind) {
+            return;
+        }
+        let clock = self.clocks.entry(kind).or_default();
+        if let Some((first, more)) = answers.split_first() {
+            clock.observe(
+                kind,
+                Evidence::Changed(first.before.clone(), first.after.clone()),
+                false,
+                ts,
+            );
+            clock.change = Some(first.clone());
+            clock.more = more.to_owned();
+        } else {
+            clock.observe(kind, Evidence::Restored, false, ts);
+            clock.more.clear();
+            if clock.spans.is_empty() {
+                self.clocks.remove(&kind);
+            }
+        }
+    }
+
     pub fn changes(&self, eligible: bool) -> Vec<Change> {
         self.clocks
             .values()
             .filter(|clock| !eligible || clock.eligible.is_some())
-            .filter_map(|clock| clock.change.clone())
+            .flat_map(|clock| clock.change.iter().chain(&clock.more).cloned())
             .collect()
     }
 
@@ -228,7 +283,11 @@ impl State {
     pub fn needs_consent(&self, s: &Sub) -> bool {
         let changes = self.changes(true);
         !changes.is_empty()
-            && (!s.confirmed || s.confirmed_changes.as_ref() != Some(&json!(changes).to_string()))
+            && !(s.confirmed
+                && s.confirmed_changes
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<Change>>(raw).ok())
+                    .is_some_and(|confirmed| same_terms(&changes, &confirmed)))
     }
 
     pub fn pending(&self) -> bool {
@@ -237,9 +296,21 @@ impl State {
             .any(|clock| clock.change.is_some() && clock.eligible.is_none())
     }
 
+    pub fn eligible(&self, kind: Kind) -> bool {
+        self.clocks
+            .get(&kind)
+            .is_some_and(|clock| clock.eligible.is_some())
+    }
+
     pub fn visible(&self, change: &Change, at: i64) -> bool {
         self.clocks.get(&change.kind).is_some_and(|clock| {
-            clock.started <= at && clock.running() && clock.change.as_ref() == Some(change)
+            clock.started <= at
+                && clock.running()
+                && clock
+                    .change
+                    .iter()
+                    .chain(&clock.more)
+                    .any(|d| d.same_terms(change))
         })
     }
 

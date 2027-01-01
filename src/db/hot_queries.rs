@@ -16,6 +16,7 @@ const HISTORY: &str = "
     market_notification_outbox market_finance_reconciliation_cases market_platform_contracts
     market_platform_periods online_client_leases share_market_subscriptions
     share_daily_offers share_daily_subscriptions share_daily_usage share_daily_settlements
+    share_daily_answers share_daily_lots
     user_api_tokens share_user_blocks share_edit_requests share_key_requests share_key_days
     share_request_logs share_request_error_snapshots request_nonces usage_observations
     share_model_probe_epochs share_model_probe_observations share_model_health_slots
@@ -87,6 +88,13 @@ const ALLOWED: &[&str] = &[
     "online_client_leases sqlite_autoindex_online_client_leases_1 (id=?)", // One bound lease.
     "share_market_subscriptions share_market_live_subscriptions (share_id=?)", // Only unreleased grants.
     "share_daily_offers uq_share_daily_offer_share (share_id=?)", // One non-closed offer.
+    "share_daily_subscriptions share_daily_paid_buyer (share_id=? AND buyer_email=? AND created_ms<?)", // Paid periods for this buyer.
+    "share_daily_subscriptions idx_share_daily_sub_share (share_id=? AND status=?)", // Active subscriptions of this Share.
+    "share_daily_lots share_daily_record_period (subscription_id=? AND <expr>>?)", // Base lots intersecting the window.
+    "share_daily_answers share_daily_answers_buyer (share_id=? AND buyer_email=? AND started_ms>? AND started_ms<?)", // Fifth report this week.
+    "share_daily_answers sqlite_autoindex_share_daily_answers_1 (request_id=?)", // Report for this revision.
+    "share_daily_answers share_daily_answers_expiry (started_ms<?)", // Expired evidence only.
+    "share_request_logs client_first_call (share_id=? AND user_email=? AND created_at>? AND created_at<?)", // This buyer's successful calls this week.
     "share_daily_subscriptions share_daily_live_whole (share_id=?)", // Non-ended whole rentals for this Share.
     "share_daily_subscriptions idx_share_daily_whole (status=?)", // Only currently active whole rentals.
     "user_api_tokens sqlite_autoindex_user_api_tokens_1 (id=?)", // Touch a single authenticated token.

@@ -7589,6 +7589,7 @@ mod tests {
 
     fn share_log(request_id: &str, created_at: i64) -> crate::models::ShareRequestLogEntry {
         crate::models::ShareRequestLogEntry {
+            reported_model: None,
             started_at_ms: None,
             quota_attribution: None,
             export_sequence: 0,

@@ -10,7 +10,7 @@ const NOTICE: &str = "share_daily_changed";
 
 // A derived channel is a price source, not the fixed model being sold.
 // Keep unpriced names distinct, except for case and release dates.
-fn undated(name: &str) -> &str {
+pub(super) fn undated(name: &str) -> &str {
     for (size, format) in [(9, "-%Y%m%d"), (11, "-%Y-%m-%d")] {
         if let Some((base, stamp)) = name.split_at_checked(name.len().saturating_sub(size))
             && !base.is_empty()
@@ -22,9 +22,8 @@ fn undated(name: &str) -> &str {
     name
 }
 
-fn model_key(c: &Connection, raw: &str) -> Result<String> {
-    let raw = raw.trim().to_ascii_lowercase();
-    for candidate in crate::model_price_catalog::identity_candidates(&raw) {
+pub(super) fn known_model(c: &Connection, raw: &str) -> Result<Option<String>> {
+    for candidate in crate::model_price_catalog::identity_candidates(raw) {
         if let Some(key) = c
             .cached_row(
                 "SELECT CASE source WHEN 'derived' THEN pattern ELSE price_key END
@@ -35,10 +34,15 @@ fn model_key(c: &Connection, raw: &str) -> Result<String> {
             )
             .optional()?
         {
-            return Ok(undated(&key).to_owned());
+            return Ok(Some(undated(&key).to_owned()));
         }
     }
-    Ok(undated(&raw).to_owned())
+    Ok(None)
+}
+
+fn model_key(c: &Connection, raw: &str) -> Result<String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    Ok(known_model(c, &raw)?.unwrap_or_else(|| undated(&raw).to_owned()))
 }
 
 /// What the Client reports, not what pages make of it: new wording on a page
@@ -187,7 +191,14 @@ pub(super) fn prepare_impact(c: &Connection, offers: &[Offer], ts: i64) -> Resul
 
 // The filter applies to the exact requested ID. Keep successful IDs across
 // log retention, reading completed days once and the open day only as needed.
-fn observe(c: &Connection, s: &Sub, state: &mut State, live: Option<&Live>, ts: i64) -> Result<()> {
+fn observe(
+    c: &Connection,
+    s: &Sub,
+    state: &mut State,
+    live: Option<&Live>,
+    answers: &[(String, Change)],
+    ts: i64,
+) -> Result<()> {
     let Some(sold) = &s.sold else { return Ok(()) };
     let (start, end) = window(s, state, ts);
     let filter = live.and_then(|v| v.filter.as_ref());
@@ -225,6 +236,12 @@ fn observe(c: &Connection, s: &Sub, state: &mut State, live: Option<&Live>, ts: 
         sold.model.clone_from(&live.sold.model);
     }
     state.observe(&sold, live.map(|v| &v.sold), &removed, s.whole, ts);
+    let mine: Vec<_> = answers
+        .iter()
+        .filter(|(id, _)| *id == s.id)
+        .map(|(_, d)| d.clone())
+        .collect();
+    state.observe_answers(&mine, ts);
     Ok(())
 }
 
@@ -233,7 +250,14 @@ pub(super) fn current(c: &Connection, s: &Sub, ts: i64) -> Result<State> {
         return Ok(State::default());
     }
     let mut state = stored(s)?;
-    observe(c, s, &mut state, live(c, &s.share, ts)?.as_ref(), ts)?;
+    observe(
+        c,
+        s,
+        &mut state,
+        live(c, &s.share, ts)?.as_ref(),
+        &answered::changes(c, &s.share, ts)?,
+        ts,
+    )?;
     Ok(state)
 }
 
@@ -265,6 +289,7 @@ fn remember_profile(c: &Connection, s: &Sub, live: &Sold) -> Result<()> {
 
 pub(super) fn scan(c: &Connection, share: &str, ts: i64) -> Result<()> {
     let live = live(c, share, ts)?;
+    let answers = answered::changes(c, share, ts)?;
     let mut warnings = vec![];
     for s in active(c, share, ts)? {
         if s.sold.is_none() {
@@ -279,7 +304,7 @@ pub(super) fn scan(c: &Connection, share: &str, ts: i64) -> Result<()> {
         }
         let old = stored(&s)?;
         let mut state = old.clone();
-        observe(c, &s, &mut state, live.as_ref(), ts)?;
+        observe(c, &s, &mut state, live.as_ref(), &answers, ts)?;
         if state == old {
             continue;
         }
@@ -326,9 +351,7 @@ pub(super) fn scan(c: &Connection, share: &str, ts: i64) -> Result<()> {
         let mut changes = Vec::new();
         for (_, items, _) in &warnings {
             for item in items {
-                if !changes.contains(item) {
-                    changes.push(item.clone());
-                }
+                item.merge(&mut changes);
             }
         }
         crate::market_notifications::enqueue_user_notification_tx(
@@ -351,9 +374,8 @@ pub(crate) fn current_tx(c: &Connection, user: &str, p: &Value, ts: i64) -> Resu
     let Some(share) = p["shareId"].as_str() else {
         return Ok(false);
     };
-    let Some(live) = live(c, share, ts)? else {
-        return Ok(false);
-    };
+    let live = live(c, share, ts)?;
+    let answers = answered::changes(c, share, ts)?;
     let seller = p["role"] == "provider";
     let changes: Vec<Change> = decode(&p["changes"].to_string())?;
     if changes.is_empty() {
@@ -369,10 +391,10 @@ pub(crate) fn current_tx(c: &Connection, user: &str, p: &Value, ts: i64) -> Resu
             continue;
         }
         let mut state = stored(&s)?;
-        observe(c, &s, &mut state, Some(&live), ts)?;
-        let current = state.changes(!seller);
+        observe(c, &s, &mut state, live.as_ref(), &answers, ts)?;
         remaining.retain(|d| {
-            !state.visible(d, p["atMs"].as_i64().unwrap_or_default()) || !current.contains(d)
+            !state.visible(d, p["atMs"].as_i64().unwrap_or_default())
+                || (!seller && !state.eligible(d.kind))
         });
     }
     Ok(remaining.is_empty())
@@ -391,9 +413,7 @@ pub(super) fn impact(c: &Connection, o: &Offer, ts: i64) -> Result<Value> {
             continue;
         }
         for change in affected {
-            if !changes.contains(&change) {
-                changes.push(change);
-            }
+            change.merge(&mut changes);
         }
         let deadline = state.deadline(ts);
         first = first.into_iter().chain(deadline).min();
