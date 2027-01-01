@@ -6,6 +6,7 @@ use axum::http::{Method, request::Parts};
 use serde_json::json;
 
 mod lookup;
+mod market;
 mod upstream;
 use lookup::Facts;
 pub(crate) use upstream::LimitCache;
@@ -1204,9 +1205,9 @@ pub(super) fn target(
     }
 }
 
-pub(super) fn no_route(
-    config: &Config,
-    c: &crate::db::Connection,
+pub(super) async fn no_route(
+    state: &ServerState,
+    c: crate::database_lock::DatabaseGuard<'_>,
     user: &str,
     app: &str,
     count: usize,
@@ -1218,15 +1219,15 @@ pub(super) fn no_route(
     let refusal = if count > 0 {
         details["eligibleShares"] = json!(count);
         Refusal::NoRoute(count)
-    } else if let Some((name, end)) = lookup::recent(c, user, app, now) {
+    } else if let Some((name, end)) = lookup::recent(&c, user, app, now) {
         details["shareName"] = json!(name);
         facts.name = Some(name);
         Refusal::Ended(end)
     } else {
         Refusal::NoRoute(0)
     };
-    let url = format!("{}{}", config.web_origin(), refusal.link("", &facts));
-    details["url"] = json!(url);
+    drop(c);
+    let mut path = refusal.link("", &facts);
     let (en, zh) = if count > 0
         && details["strict"] == true
         && let Some(agent) = details["agentKey"]
@@ -1242,9 +1243,16 @@ pub(super) fn no_route(
                 "{name} 有单独的规则，但没有包含这个模型。请到统一网关加上，或改为沿用默认规则"
             ),
         )
+    } else if matches!(refusal, Refusal::NoRoute(0))
+        && let Some((link, text)) = market::alternative(state, app).await
+    {
+        path = link.into();
+        text
     } else {
         refusal.copy(&facts, app, now)
     };
+    let url = format!("{}{path}", state.config.web_origin());
+    details["url"] = json!(url);
     AppError::Coded {
         status: StatusCode::NOT_FOUND,
         code: UNCONFIGURED,

@@ -5587,15 +5587,7 @@ pub(crate) async fn model_route_not_configured(
     }
     let count = AppStore::eligible_model_route_share_count(&c, user_id, email, app_type)
         .unwrap_or_default();
-    refusals::no_route(
-        &state.config,
-        &c,
-        user_id,
-        app_type,
-        count,
-        language,
-        details,
-    )
+    refusals::no_route(state, c, user_id, app_type, count, language, details).await
 }
 
 pub(crate) fn model_route_test_timeout() -> AppError {

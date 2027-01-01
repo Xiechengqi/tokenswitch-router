@@ -106,7 +106,7 @@ function DrawerHarness() {
     <DashboardFocusProvider data={null}>
       <DashboardViewStateProvider>
         <OperationVerificationProvider data={null}>
-          <ClientBoard clients={[]} shares={[share]} />
+          <ClientBoard clients={[]} shares={[share]} guide={{settled:false,failed:false}} />
         </OperationVerificationProvider>
       </DashboardViewStateProvider>
     </DashboardFocusProvider>

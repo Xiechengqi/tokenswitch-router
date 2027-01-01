@@ -19,7 +19,7 @@ const stubs = new Map([
   ],
   ["@/components/i18n/locale-provider", 'export const useLocaleText=()=>({locale:"zh-CN",t:(s)=>s})'],
   ["@/lib/auth", `
-    export { AuthError, callerAbortError, readAuthState, waitForCaller } from "./lib/auth";
+    export { AuthError, authBearerHeaders, callerAbortError, readAuthState, waitForCaller } from "./lib/auth";
     export const authFetch = (url, init) => fetch(url, init);
   `],
   [

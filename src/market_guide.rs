@@ -21,7 +21,7 @@ async fn guide(State(state): State<ServerState>) -> Json<Value> {
 
 /// Holding the slot while rebuilding makes concurrent misses wait for the one
 /// recomputation, the same shape as the Token Market catalog cache.
-async fn cached_guide(state: &ServerState) -> Value {
+pub(crate) async fn cached_guide(state: &ServerState) -> Value {
     let mut cached = state.store.market_guide.lock().await;
     if let Some((at, value)) = cached.as_ref()
         && at.elapsed() < GUIDE_TTL
@@ -61,6 +61,7 @@ async fn build_guide(state: &ServerState) -> Value {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TokenGuide {
     open: bool,
+    apps: BTreeSet<&'static str>,
     models: usize,
     lowest_ppm: Option<i64>,
     trial: Option<Value>,
@@ -69,8 +70,15 @@ struct TokenGuide {
 
 impl TokenGuide {
     fn json(&self) -> Value {
-        json!({"open": self.open, "models": self.models, "lowestPpm": self.lowest_ppm, "trial": self.trial})
+        json!({"open": self.open, "apps": self.apps, "models": self.models, "lowestPpm": self.lowest_ppm, "trial": self.trial})
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShareStock {
+    items: Vec<Value>,
+    apps: BTreeSet<&'static str>,
+    listed: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -80,15 +88,17 @@ struct ShareGuide {
     from30: Option<i64>,
     steady30: Option<bool>,
     trial: Option<Value>,
-    items: Vec<Value>,
+    stock: Option<ShareStock>,
     families: BTreeMap<String, BTreeMap<i64, Option<SharePrice>>>,
 }
 
 impl ShareGuide {
     fn json(&self) -> Value {
+        let stock = self.stock.as_ref();
         json!({
             "open": self.open, "offers": self.offers, "from30": self.from30,
-            "steady30": self.steady30, "items": self.items, "trial": self.trial,
+            "steady30": self.steady30, "items": stock.map_or(&[][..], |s| &s.items), "trial": self.trial,
+            "apps": stock.map(|s| &s.apps), "listed": stock.map(|s| &s.listed),
         })
     }
 }
@@ -127,9 +137,14 @@ async fn share_part(state: &ServerState) -> Result<ShareGuide, AppError> {
         catalogs.insert(daily, catalog);
     }
     let mut guide = share_guide_from_catalogs(&catalogs);
-    if let Some(catalog) = catalogs.get(&30) {
-        guide.items = share_cards(catalog, &shares);
-    }
+    guide.stock = share_stock(
+        &catalogs[&30],
+        &shares,
+        crate::share_market::public_catalog_value(state),
+    )
+    .await
+    .inspect_err(|error| tracing::warn!(%error, "market guide seat catalog failed"))
+    .ok();
     Ok(guide)
 }
 
@@ -185,14 +200,21 @@ fn comparable(row: &Value) -> bool {
 }
 
 fn token_guide(catalog: &Value) -> TokenGuide {
+    use crate::token_market::routes::Api;
     let open =
         catalog["enabled"].as_bool() == Some(true) && catalog["open"].as_bool() == Some(true);
     let mut names = BTreeSet::new();
+    let mut apps = BTreeSet::new();
     let mut rows = Vec::new();
     let mut by_family: BTreeMap<&'static str, Vec<&Value>> = BTreeMap::new();
     for row in catalog["models"].as_array().into_iter().flatten() {
         if row["available"].as_i64().unwrap_or(0) <= 0 {
             continue;
+        }
+        if !row["price"].is_null()
+            && let Some(api) = Api::ALL.into_iter().find(|api| row["api"] == api.id())
+        {
+            apps.insert(api.app());
         }
         rows.push(row);
         let Some(model) = row["model"].as_str() else {
@@ -220,6 +242,7 @@ fn token_guide(catalog: &Value) -> TokenGuide {
     }
     TokenGuide {
         open,
+        apps,
         models: names.len(),
         lowest_ppm,
         trial,
@@ -283,14 +306,68 @@ fn share_tier(catalog: &Value) -> ShareTier {
     }
 }
 
+async fn share_stock(
+    catalog: &Value,
+    shares: &BTreeMap<String, String>,
+    seats: impl Future<Output = Result<Value, AppError>>,
+) -> Result<ShareStock, AppError> {
+    if catalog["policy"]["salesEnabled"] == true {
+        Ok(share_cards(catalog, shares))
+    } else {
+        Ok(seat_stock(&seats.await?))
+    }
+}
+
 /// What each Share's card on the home page quotes: its smallest order,
 /// independent of the $30 floor.
-fn share_cards(catalog: &Value, shares: &BTreeMap<String, String>) -> Vec<Value> {
+fn share_cards(catalog: &Value, shares: &BTreeMap<String, String>) -> ShareStock {
+    let mut stock = ShareStock::default();
     if catalog["policy"]["salesEnabled"] != true {
-        return Vec::new();
+        return stock;
     }
-    let items = catalog["items"].as_array().into_iter().flatten();
-    items.filter_map(|item| share_card(item, shares)).collect()
+    for item in catalog["items"].as_array().into_iter().flatten() {
+        let Some(share) = item["id"].as_str().and_then(|id| shares.get(id)) else {
+            continue;
+        };
+        if let Some(card) = share_card(item, share) {
+            stock.items.push(card);
+            stock.apps.extend(market_app(&item["appType"]));
+        } else {
+            stock.listed.insert(share.clone());
+        }
+    }
+    stock
+}
+
+fn market_app(value: &Value) -> Option<&'static str> {
+    ["claude", "codex", "gemini"]
+        .into_iter()
+        .find(|&app| value == app)
+}
+
+fn seat_stock(catalog: &Value) -> ShareStock {
+    let mut stock = ShareStock::default();
+    for listing in catalog["listings"].as_array().into_iter().flatten() {
+        let rentable = listing["seats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|seat| {
+                seat["publiclyAvailable"] == true && seat["sellerApprovalRequired"] != true
+            });
+        if rentable {
+            stock.apps.extend(
+                listing["supportedApps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(market_app),
+            );
+        } else if let Some(id) = listing["shareId"].as_str() {
+            stock.listed.insert(id.to_owned());
+        }
+    }
+    stock
 }
 
 fn smallest_order(item: &Value) -> Option<(i64, bool)> {
@@ -298,12 +375,12 @@ fn smallest_order(item: &Value) -> Option<(i64, bool)> {
     Some((*amounts.last()?, amounts.len() > 1))
 }
 
-fn share_card(item: &Value, shares: &BTreeMap<String, String>) -> Option<Value> {
+fn share_card(item: &Value, share: &str) -> Option<Value> {
     let id = item["id"].as_str()?;
     let (daily, more) = smallest_order(item)?;
     let cents = crate::share_daily::monthly_price_cents(daily, item["rateMilli"].as_i64()?);
     Some(json!({
-        "shareId": shares.get(id)?, "offerId": id,
+        "shareId": share, "offerId": id,
         "dailyUsd": daily, "monthlyCents": cents, "more": more,
         "whole": item["whole"], "trial": item["trial"],
     }))
@@ -456,6 +533,34 @@ mod tests {
     }
 
     #[test]
+    fn token_apps_use_only_priced_in_stock_endpoints_while_open() {
+        let mut catalog = json!({"enabled": true, "open": true, "models": [
+            {"api":"gemini","available":1,"price":{}},
+            {"api":"chat","available":2,"price":{}},
+            {"api":"messages","available":1,"price":{}},
+            {"api":"responses","available":1,"price":{}},
+            {"api":"unknown","available":1,"price":{}}
+        ]});
+        let apps = |c: &Value| token_guide(c).json()["apps"].clone();
+        assert_eq!(apps(&catalog), json!(["claude", "codex", "gemini"]));
+        for field in ["enabled", "open"] {
+            catalog[field] = json!(false);
+            assert_eq!(apps(&catalog), json!([]));
+            catalog[field] = json!(true);
+        }
+        catalog["models"][0]["available"] = json!(0);
+        catalog["models"][2]["price"] = Value::Null;
+        for i in [1, 3] {
+            catalog["models"][i]["price"] = Value::Null;
+            assert_eq!(apps(&catalog), json!(["codex"]));
+            catalog["models"][i]["price"] = json!({});
+        }
+        catalog["models"][1]["price"] = Value::Null;
+        catalog["models"][3]["available"] = json!(0);
+        assert_eq!(apps(&catalog), json!([]));
+    }
+
+    #[test]
     fn token_trial_requires_an_open_market_and_an_available_trial_supplier() {
         let mut catalog = json!({"enabled": true, "open": true, "models": [
             {"model":"a", "supplier":"paid", "available":1, "coefficientPpm":10, "trialAvailable":false},
@@ -580,7 +685,64 @@ mod tests {
 
     fn cards(catalog: &Value) -> Vec<Value> {
         let shares = ["a", "b", "c"].map(|n| (format!("offer-{n}"), format!("share-{n}")));
-        share_cards(catalog, &shares.into())
+        share_cards(catalog, &shares.into()).items
+    }
+
+    #[test]
+    fn share_stock_uses_card_choices_and_only_lists_blocked_public_ids() {
+        let mut shares = BTreeMap::new();
+        let mut items = Vec::new();
+        for (id, app, reason) in [
+            ("a", "gemini", Some("not_enough")),
+            ("b", "claude", None),
+            ("c", "claude", None),
+            ("d", "codex", Some("sold_out")),
+            ("e", "codex", Some("buyers_full")),
+            ("f", "codex", Some("not_for_you")),
+            ("g", "codex", Some("maintenance")),
+        ] {
+            let mut item = daily_item(15, 15, reason);
+            item["id"] = json!(id);
+            item["appType"] = json!(app);
+            items.push(item);
+            shares.insert(id.to_owned(), format!("share-{id}"));
+        }
+        shares.insert("hidden".into(), "unlisted".into());
+        let guide = ShareGuide {
+            stock: Some(share_cards(&share_catalog(true, items), &shares)),
+            ..Default::default()
+        }
+        .json();
+        assert_eq!(guide["items"].as_array().unwrap().len(), 3);
+        assert_eq!(guide["apps"], json!(["claude", "gemini"]));
+        assert_eq!(
+            guide["listed"],
+            json!(["share-d", "share-e", "share-f", "share-g"])
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_seat_shop_counts_publicly_rentable_seats() {
+        let seats = async {
+            Ok(json!({"listings":[
+                {"shareId":"a","supportedApps":["gemini","codex"],"seats":[{"publiclyAvailable":false},{"publiclyAvailable":true}]},
+                {"shareId":"b","supportedApps":["claude"],"seats":[{"publiclyAvailable":false}]},
+                {"shareId":"c","supportedApps":["claude"],"seats":[{"publiclyAvailable":true,"sellerApprovalRequired":true}]}
+            ]}))
+        };
+        let shares = BTreeMap::new();
+        let stock = share_stock(&share_catalog(false, vec![]), &shares, seats)
+            .await
+            .unwrap();
+        assert_eq!(json!(stock.apps), json!(["codex", "gemini"]));
+        assert_eq!(json!(stock.listed), json!(["b", "c"]));
+        assert!(stock.items.is_empty());
+        let daily = share_stock(&share_catalog(true, vec![]), &shares, async {
+            panic!("daily sales must skip the seat shop")
+        })
+        .await
+        .unwrap();
+        assert_eq!(daily, ShareStock::default());
     }
 
     #[test]
