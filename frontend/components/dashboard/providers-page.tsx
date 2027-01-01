@@ -395,45 +395,50 @@ function SupplyBlock({
 
 const SUPPLY_CHIP = "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-md bg-slate-100 px-2 text-xs";
 
-function DailyShareRow({ item }: { item: MarketProviderDailySupply }) {
+function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySupply; inDialog?: boolean }) {
   const { t } = useLocaleText();
   const w = useWords();
   const href = dailySupplyHref(item);
   const verified = item.source?.verification;
   const row = (
     <>
-      <span className="flex min-w-0 flex-1 basis-full items-center gap-2 wrap-anywhere sm:basis-52">
+      <span className={cn("col-span-2 flex min-w-0 items-center gap-2", !inDialog && "lg:col-span-1")}>
         <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
-        <span className="min-w-0">
+        <span className="min-w-0 wrap-anywhere">
           <span className="font-medium">{dailySupplyTitle(item, w)}</span>
           <span className="text-slate-500"> · {item.shareName}</span>
         </span>
       </span>
-      {verified && verified.expiresMs > Date.now() ? <span>{t("providers.offers.verified")}</span> : null}
-      {!item.source?.custom && item.models?.length === 0 && !item.fixedModel ? (
-        <span className="text-slate-500">{t("providers.offers.upstream")}</span>
-      ) : null}
-      <Discount rate={item.rateMilli} burn={item.burnMilli} />
-      {item.monthlyUnits ? (
+      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        {verified && verified.expiresMs > Date.now() ? <span>{t("providers.offers.verified")}</span> : null}
+        {!item.source?.custom && item.models?.length === 0 && !item.fixedModel ? (
+          <span className="text-slate-500">{t("providers.offers.upstream")}</span>
+        ) : null}
+        <Discount rate={item.rateMilli} burn={item.burnMilli} />
+        {item.monthlyUnits ? (
+          <span className="tabular-nums">
+            {t(item.whole ? "providers.offers.wholePrice" : "providers.offers.startPrice", { price: money(item.monthlyUnits) })}
+          </span>
+        ) : item.whole ? <span>{t("providers.detail.whole")}</span> : null}
         <span className="tabular-nums">
-          {t(item.whole ? "providers.offers.wholePrice" : "providers.offers.startPrice", { price: money(item.monthlyUnits) })}
+          {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
         </span>
-      ) : item.whole ? <span>{t("providers.detail.whole")}</span> : null}
-      <span className="tabular-nums">
-        {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
+        <InterruptionTag steady={item.steady} w={w} />
+        {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
       </span>
-      <InterruptionTag steady={item.steady} w={w} />
-      {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
-      {href ? <ArrowUpRight className="ml-auto size-3.5 shrink-0 text-primary" aria-hidden /> : (
-        <span>{t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}</span>
+      {href ? <ArrowUpRight className="size-3.5 text-primary" aria-hidden /> : (
+        <span className="whitespace-nowrap">{t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}</span>
       )}
     </>
   );
-  const layout = "flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-1.5 py-1 text-xs";
+  const layout = cn(
+    "grid min-h-9 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 rounded-md px-1.5 py-1 text-xs",
+    !inDialog && "lg:grid-cols-[minmax(13rem,1fr)_auto_auto]",
+  );
   return (
     <li className="min-w-0 py-0.5">
       {href ? (
-        <Link href={href} prefetch={false} className={cn(layout, "text-slate-800 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
+        <Link href={href} prefetch={false} className={cn(layout, "text-slate-800 outline-none hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
           {row}
         </Link>
       ) : (
@@ -569,7 +574,7 @@ function ProviderDetailDialog({
                 {detail.dailySupply?.length ? (
                   <SupplyBlock title={t("providers.detail.shareSupply")}>
                     <ul className="min-w-0 divide-y divide-slate-200">
-                      {sortedDailySupply(detail.dailySupply).map((item) => <DailyShareRow key={item.id} item={item} />)}
+                      {sortedDailySupply(detail.dailySupply).map((item) => <DailyShareRow key={item.id} item={item} inDialog />)}
                     </ul>
                   </SupplyBlock>
                 ) : null}
@@ -1091,7 +1096,7 @@ export function ProvidersPage() {
                 generation={generation}
                 onOpen={updateProviderQuery}
                 items={showOffers && offers ? items : undefined}
-                summaryItems={summaryItems}
+                summaryItems={matches.length ? [] : summaryItems}
                 sort={sort}
               />
               {matches.length ? (
