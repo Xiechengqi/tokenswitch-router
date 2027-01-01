@@ -9,6 +9,23 @@ import { needsRentalAttention } from "@/components/dashboard/share-market/subscr
 
 const ACTIVE_SEAT_STATUSES = new Set(["available", "reserved", "occupied", "revoking"]);
 
+export function ownerSeatActions(
+  seatsRetired: boolean,
+  listing?: Pick<ShareMarketListing, "status">,
+  seat?: Pick<ShareMarketSeat, "status" | "readOnly" | "subscription">,
+) {
+  const active = listing?.status === "active";
+  const edit = !!seat && !seat.subscription && isSeatIdle(seat);
+  return {
+    create: !seatsRetired,
+    add: active && !seatsRetired,
+    reopen: !!listing && !active && !seatsRetired,
+    copy: edit && !seatsRetired,
+    edit,
+    close: active,
+  };
+}
+
 export function reopenableListingSeats(
   listing: Pick<ShareMarketListing, "seats">,
 ) {

@@ -9,8 +9,8 @@
 import * as React from "react";
 import { ArrowDown, ArrowUp, BadgeCheck, Check, PauseCircle, Sparkles } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { isFormallyRanked, rankProgress } from "@/components/dashboard/providers-page-utils";
-import type { MarketProvider, MarketProviderRankGeneration } from "@/lib/types";
+import { isFormallyRanked, rankProgress, showExploration } from "@/components/dashboard/providers-page-utils";
+import type { MarketProvider, MarketProviderDailySupply, MarketProviderRankGeneration } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** The official operator's name is the Router's to say, in the reader's language. */
@@ -25,10 +25,11 @@ export function useProviderName() {
 
 const PILL = "inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-full px-2 text-[11px] font-semibold";
 
-export function ProviderBadges({ provider }: { provider: Pick<MarketProvider, "official" | "exploration" | "status"> }) {
+export function ProviderBadges({ provider, items }: { provider: MarketProvider; items?: MarketProviderDailySupply[] }) {
   const { t } = useLocaleText();
   const paused = provider.status === "paused";
-  if (!provider.official && !provider.exploration && !paused) return null;
+  const exploration = showExploration(provider, items);
+  if (!provider.official && !exploration && !paused) return null;
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1.5">
       {provider.official ? (
@@ -37,7 +38,7 @@ export function ProviderBadges({ provider }: { provider: Pick<MarketProvider, "o
           {t("providers.official")}
         </span>
       ) : null}
-      {provider.exploration && !paused ? (
+      {exploration ? (
         <span className={cn(PILL, "bg-amber-50 font-medium text-amber-800")} title={t("providers.exploration.hint")}>
           <Sparkles className="h-3 w-3" aria-hidden="true" />
           {t("providers.exploration")}

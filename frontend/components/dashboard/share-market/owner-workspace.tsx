@@ -114,6 +114,7 @@ import {
   ownedListingSections,
   ownedSeatSections,
   ownedShareBlockedReasonKey,
+  ownerSeatActions,
   reopenableListingSeats,
   reopenBlockedReasonKey,
 } from "@/components/dashboard/share-market/owner-workspace-utils";
@@ -1239,6 +1240,7 @@ function seatStatusLabel(seat: ShareMarketSeat, t: TFn) {
  * actions and their confirmations must stay identical in both places. */
 export function ShareMarketOwnerSeatManager({
   listings,
+  seatsRetired,
   selected,
   onClose,
   onChanged,
@@ -1248,6 +1250,7 @@ export function ShareMarketOwnerSeatManager({
   refreshing = false,
 }: {
   listings: ShareMarketListing[];
+  seatsRetired: boolean;
   selected: ShareMarketListing | null;
   onClose: () => void;
   onChanged: () => Promise<void> | void;
@@ -1283,6 +1286,12 @@ export function ShareMarketOwnerSeatManager({
   }, [interactionActive, onInteractionChange]);
 
   React.useEffect(() => { setHistoryExpanded(false); setError(""); }, [selected?.id]);
+
+  React.useEffect(() => {
+    if (!seatsRetired) return;
+    setReopenListing(null);
+    setSeatDialog((dialog) => dialog?.seat ? dialog : null);
+  }, [seatsRetired]);
 
   React.useEffect(() => {
     const shareId = selected?.shareId;
@@ -1426,7 +1435,8 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
     }> = [];
     const destructive: typeof compact = [];
 
-    if (!subscription && seat.status === "available" && !seat.readOnly) {
+    const actions = ownerSeatActions(seatsRetired, listing, seat);
+    if (actions.edit) {
       compact.push(
         {
           key: "edit",
@@ -1435,6 +1445,10 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
           iconOnly: true,
           onClick: () => setSeatDialog({ listing, seat }),
         },
+      );
+    }
+    if (actions.copy) {
+      compact.push(
         {
           key: "copy",
           label: t("shareMarket.copySeat"),
@@ -1530,7 +1544,8 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
     }];
     const destructive: typeof compact = [];
 
-    if (listing.status === "active") {
+    const actions = ownerSeatActions(seatsRetired, listing);
+    if (actions.add) {
       compact.push({
         key: "add",
         label: t("shareMarket.addSeat"),
@@ -1538,6 +1553,8 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
         iconOnly: true,
         onClick: () => setSeatDialog({ listing }),
       });
+    }
+    if (actions.close) {
       destructive.push({
         key: "close",
         label: t("shareMarket.closeListing"),
@@ -1550,7 +1567,7 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
         }),
       });
     } else {
-      destructive.push({
+      if (actions.reopen) destructive.push({
         key: "reopen",
         label: t("shareMarket.reopen.action"),
         icon: <RotateCcw className="h-3.5 w-3.5" />,
@@ -1694,7 +1711,7 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
               {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : null}
               {selected ? (
                 <>
-                  {selected.status === "closed" && !selected.canReopen ? (
+                  {!seatsRetired && selected.status === "closed" && !selected.canReopen ? (
                     <p className="border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
                       {t(reopenBlockedReasonKey(selected.reopenBlockedReason))}
                     </p>
@@ -1743,9 +1760,10 @@ const renderSeatActions = (listing: ShareMarketListing, seat: ShareMarketSeat) =
 }
 
 export function ShareMarketOwnerWorkspace({
-  listings, loading, focusedShareId, onChanged, onInteractionChange, showHeading = true,
+  listings, loading, focusedShareId, onChanged, onInteractionChange, showHeading = true, seatsRetired,
 }: {
   listings: ShareMarketListing[];
+  seatsRetired: boolean;
   loading: boolean;
   focusedShareId?: string;
   onChanged: () => Promise<void> | void;
@@ -1756,6 +1774,8 @@ export function ShareMarketOwnerWorkspace({
   const zh = locale.startsWith("zh");
   const actor = useQuotaActor();
   const [addOpen, setAddOpen] = React.useState(false);
+  const { create } = ownerSeatActions(seatsRetired);
+  React.useEffect(() => { if (!create) setAddOpen(false); }, [create]);
   const [families, setFamilies] = React.useState<ShareProviderCategory[]>([]);
   const [query, setQuery] = React.useState("");
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
@@ -1780,11 +1800,11 @@ export function ShareMarketOwnerWorkspace({
     focusedRef.current = focusedShareId;
     target.scrollIntoView({ block: "start" });
   }, [focusedShareId, listings, loading]);
-  return <ShareMarketOwnerSeatManager key={actor} listings={listings} selected={selected} onClose={() => setSelectedId(null)} onChanged={onChanged} onInteractionChange={setManagementActive}>
+  return <ShareMarketOwnerSeatManager key={actor} seatsRetired={seatsRetired} listings={listings} selected={selected} onClose={() => setSelectedId(null)} onChanged={onChanged} onInteractionChange={setManagementActive}>
     {({ renderListingActions, openReopenListing, error }) => {
       const renderListingCard = (listing: ShareMarketListing, muted = false) => {
         const counts = listingOccupancyCounts(listing);
-        const reopenable = reopenableListingSeats(listing).length;
+        const reopenable = seatsRetired ? 0 : reopenableListingSeats(listing).length;
         const remaining = listingClosedRentalSeats(listing).length;
         const attention = attentionShareIds.has(listing.id);
         const stats = listing.sellerStats;
@@ -1837,7 +1857,7 @@ export function ShareMarketOwnerWorkspace({
           {showHeading ? (
             <div className="flex min-w-0 items-center gap-1">
               <h2 className="text-sm font-semibold text-slate-900">{t("shareMarket.workspace.selling")}</h2>
-              <InfoHint>{t("shareMarket.workspace.sellingHint")}</InfoHint>
+              {create ? <InfoHint>{t("shareMarket.workspace.sellingHint")}</InfoHint> : null}
             </div>
           ) : null}
           {error ? <p className="border-l-2 border-rose-400 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p> : null}
@@ -1866,7 +1886,7 @@ export function ShareMarketOwnerWorkspace({
                     <Link href={PROVIDER_ACCESS_HREF} className="button button--outline h-9 whitespace-nowrap">
                       {zh ? "租用权限" : "Rental access"}
                     </Link>
-                    {addShareButton(hasListings ? "outline" : "primary")}
+                    {create ? addShareButton(hasListings ? "outline" : "primary") : null}
                   </div>
                 )}
               />
@@ -1892,7 +1912,7 @@ export function ShareMarketOwnerWorkspace({
                 ) : (
                   <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
                     <span>{t("shareMarket.workspace.noListings")}</span>
-                    {!hasListings ? (
+                    {create && !hasListings ? (
                       <p className="text-xs text-slate-400">{t("shareMarket.workspace.sellingHint")}</p>
                     ) : null}
                   </div>
@@ -1917,7 +1937,7 @@ export function ShareMarketOwnerWorkspace({
             </>
           )}
 
-          <ShareMarketAddListingDialog open={addOpen} onOpenChange={setAddOpen} onSaved={() => void onChanged()} onReopenListing={openReopenListing} />
+          {create ? <ShareMarketAddListingDialog open={addOpen} onOpenChange={setAddOpen} onSaved={() => void onChanged()} onReopenListing={openReopenListing} /> : null}
         </div>
       );
     }}

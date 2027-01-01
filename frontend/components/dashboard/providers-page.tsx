@@ -57,7 +57,6 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   actorBoundValue,
-  availableShares,
   canReuseProviderOffers,
   dailySupplyHref,
   dailySupplySoldOut,
@@ -70,13 +69,13 @@ import {
   providerMarketFilter,
   providerResults,
   providerSort,
+  providerSupplySummary,
   providerUptime,
   rowQuality,
   shareSupplyGroups,
   showsDailyOffers,
   sortedDailySupply,
   tokenSupplyDetail,
-  tokenSupplySummary,
   writeProviderSort,
   type ProviderLoadError,
   type ProviderMarketFilter,
@@ -148,19 +147,8 @@ function ScoreComponents({ provider }: { provider: MarketProvider }) {
 
 function SupplySummary({ provider, items }: { provider: MarketProvider; items?: MarketProviderDailySupply[] }) {
   const { t } = useLocaleText();
-  const { inventory } = provider;
-  const shares = items
-    ? inventory.availableShareSeats + items.filter((item) => item.available).length
-    : availableShares(inventory);
-  const supply = [
-    (inventory.hasShareMarket || items?.length) && (items !== undefined || shares > 0)
-      ? { key: "share", available: shares, label: t("providers.supply.shareAvailable", { count: shares }) }
-      : null,
-    inventory.hasTokenMarket ? tokenSupplySummary(inventory, t) : null,
-    inventory.hasClientMarket
-      ? { key: "client", available: inventory.idleHostTotal, label: t("providers.supply.clientAvailable", { count: inventory.idleHostTotal }) }
-      : null,
-  ].filter((item): item is { key: string; available: number; label: string } => !!item);
+  const w = useWords();
+  const supply = providerSupplySummary(provider.inventory, items, t, w);
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
       {supply.length ? supply.map((item) => (
@@ -243,7 +231,7 @@ function ProviderRankRow({
             {nameOf(provider)}
           </strong>
           <span className="hidden shrink-0 sm:inline-flex">
-            <ProviderBadges provider={provider} />
+            <ProviderBadges provider={provider} items={items} />
           </span>
         </span>
         <span className="order-last flex min-w-0 basis-full flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground md:order-none md:max-w-[48%] md:basis-auto xl:max-w-[60%]">
@@ -468,6 +456,7 @@ function ProviderDetailDialog({
   const { locale, t } = useLocaleText();
   const nameOf = useProviderName();
   const provider = detail ?? summary;
+  const w = useWords();
   const ranked = provider ? isFormallyRanked(provider) : false;
   const regionNames = React.useMemo(() => {
     try {
@@ -583,6 +572,11 @@ function ProviderDetailDialog({
                     title={t("providers.detail.seats")}
                     href={shareMarketHref({ providerId: detail.id })}
                   >
+                    {detail.inventory.seatsRetired ? (
+                      <p className="text-xs leading-5 text-slate-600">
+                        {w("不再新增。空闲的还能租，按原来的规则用到结束。", "No new ones. Free seats can still be rented under their old rules.")}
+                      </p>
+                    ) : null}
                     <ul className="flex min-w-0 flex-wrap gap-1.5">
                       {shareGroups.map((group) => {
                         const label = t("providers.detail.shareGroup", {

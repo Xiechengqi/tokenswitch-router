@@ -44,6 +44,8 @@ pub(super) struct SeatContext {
 #[serde(rename_all = "camelCase")]
 pub(super) struct OwnerSeatContext {
     pub share_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seats_retired: bool,
     pub listings: Vec<ListingView>,
 }
 
@@ -342,6 +344,7 @@ impl AppStore {
         verify(&conn)?;
         Ok(OwnerSeatContext {
             share_id: id.into(),
+            seats_retired: crate::share_daily::policy(&conn)?.sales_enabled,
             listings: catalog
                 .listings
                 .into_iter()

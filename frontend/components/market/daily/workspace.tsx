@@ -341,7 +341,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
           buyer={query.get("buyer") || undefined}
           changed={changed}
           startGroup={() => { setGroupDialog("start"); show("pools"); }}
-          legacy={seats.listed ? legacy(shareMarketHref({ workspace: "selling", seats: true }), w("你还有旧车位挂售。", "You still have seats listed.")) : null}
+          seats={seats}
         />
       ) : (
         <>
@@ -362,17 +362,16 @@ function Count({ of }: { of?: number }) {
 
 /** Seats somebody still has under the old product. */
 function useSeats(authed: boolean) {
-  const [seats, set] = React.useState({ rented: 0, listed: 0 });
+  const [rented, setRented] = React.useState(0);
+  const [version, refresh] = React.useReducer((n: number) => n + 1, 0);
+  const owned = useDaily(authed ? getShareMarketOwnedListings : null, version);
   React.useEffect(() => {
     if (!authed) return;
     const controller = new AbortController();
     void getShareMarketSubscriptions(controller.signal, undefined, 50)
-      .then(({ subscriptions }) => set((old) => ({ ...old, rented: subscriptions.filter((s) => !isHistorySubscription(s.status)).length })))
-      .catch(() => undefined);
-    void getShareMarketOwnedListings(controller.signal)
-      .then(({ listings }) => set((old) => ({ ...old, listed: listings.length })))
+      .then(({ subscriptions }) => setRented(subscriptions.filter((s) => !isHistorySubscription(s.status)).length))
       .catch(() => undefined);
     return () => controller.abort();
   }, [authed]);
-  return seats;
+  return { rented, listings: owned.data?.listings, loading: owned.loading, error: owned.error, refresh };
 }

@@ -17,7 +17,9 @@ import { RentalStat } from "@/components/dashboard/share-market/rental-ui";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { ShareFreeUsers } from "@/components/dashboard/share-free-users";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
+import { closeShareMarketListing } from "@/lib/api";
+import { PROVIDER_ACCESS_HREF, shareMarketHref } from "@/lib/dashboard-nav";
+import type { ShareMarketListing } from "@/lib/types";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
 import { modelName } from "@/components/market/token/model-groups";
 import { discountText as inputText, editDiscount, type DiscountDraft } from "@/components/market/token/pricing";
@@ -27,7 +29,7 @@ import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, relistHint, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, oldSeatRows, relistHint, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -208,7 +210,9 @@ function SellerFixedModel({ model }: { model: string | null }) {
   );
 }
 
-export function Selling({ authed, shop, focus, buyer, changed, startGroup, legacy }: { authed: boolean; shop: Item[]; focus?: string; buyer?: string; changed: () => void; startGroup: () => void; legacy?: React.ReactNode }) {
+type Seats = { listings?: ShareMarketListing[]; loading: boolean; error?: string; refresh: () => void };
+
+export function Selling({ authed, shop, focus, buyer, changed, startGroup, seats }: { authed: boolean; shop: Item[]; focus?: string; buyer?: string; changed: () => void; startGroup: () => void; seats: Seats }) {
   const w = useWords();
   const { t, locale } = useLocaleText();
   const { rentalsPaused } = React.useContext(DailyBuyer);
@@ -231,10 +235,12 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const all = offers.data?.items ?? [];
   const departed = linkedDeparture(all, focus, buyer);
   const mine = sellingRows(listedOffers(all, departed), useNow(), w);
+  const legacy = oldSeatRows(seats.listings ?? []);
+  const loadingSeats = seats.loading && !seats.listings;
   const { guide, hasSales } = useSellerStart("share", {
-    enabled: !authed || !!(shares.data && offers.data),
+    enabled: !authed || !!(shares.data && offers.data && !loadingSeats),
     hasShares: !!shares.data?.items.length,
-    hasListings: !!offers.data?.items?.length || !!legacy,
+    hasListings: !!offers.data?.items?.length || legacy.length > 0,
     refreshShares: bump,
   });
   const visible = mine.map(row => row.offer);
@@ -247,9 +253,15 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const free = (shares.data?.items ?? []).filter((share) => !share.offerId);
   const idle = useDaily<SpareSum>(authed && hasOpen && free.length ? "me/spare" : null, version, 60_000);
   const more = moreIdle(idle.data, w);
-  const error = shares.error || offers.error;
+  const error = shares.error || offers.error || seats.error;
   // The form is the page until something is on sale, one button afterwards.
-  const [adding, add] = React.useState<boolean>();
+  const [adding, add] = React.useState<boolean | { shareId: string; before?: Candidate[] }>();
+  const switching = typeof adding === "object" ? adding : undefined;
+  const switchToDaily = (shareId: string) => {
+    add({ shareId, before: shares.data?.items });
+    seats.refresh();
+    refresh();
+  };
   const target = sellingTarget(visible, focus, buyer);
   const gone = !!(offers.data && buyer && !target);
   const missingListing = useMissing(JSON.stringify([focus, buyer]), loaded(offers, shares) ? gone : undefined);
@@ -263,7 +275,19 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const clock = useClock();
   const searchLabel = w("搜子域名或标题", "Subdomain or title");
   const firstGroup = hasOpen ? "on" : "off";
-  const form = !!shares.data && !!free.length && !!offers.data && (gone || departed ? adding : (adding ?? (!!focus && !target)) || !hasOpen);
+  const onlySeats = legacy.length > 0 && free.every((share) => share.blockedReason === "seat_listing");
+  const showCreate = gone || departed ? !!adding
+    : (adding ?? (!!focus && !target)) || (!hasOpen && !onlySeats && !loadingSeats);
+  // Wait for a fresh candidate, including its blocked reason, before selecting it.
+  const waiting = switching && switching.before === shares.data?.items;
+  const form = !!shares.data && !!offers.data && !!free.length && (switching
+    ? !waiting && free.some((share) => share.shareId === switching.shareId)
+    : showCreate);
+  React.useEffect(() => {
+    if (!switching || !form) return;
+    const frame = requestAnimationFrame(() => document.getElementById("daily-create")?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [switching, form]);
   return (
     <div className={cn("grid min-w-0", visible.length ? "gap-3" : "gap-5")}>
       {missingListing && (
@@ -310,14 +334,21 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
       {guide}
       <BuyersWaiting market="share" version={version} names={alertNames} />
       {error ? <Alert status="danger">{error}</Alert> : null}
-      {!shares.data && shares.loading ? (
+      {(!shares.data && shares.loading) || (waiting && !shares.error) ? (
         <p role="status" className="py-10 text-center text-sm text-slate-600">{w("正在加载…", "Loading…")}</p>
-      ) : hasSales && shares.data && !shares.data.items.length ? (
+      ) : switching && offers.data && !form && !error ? (
+        <Alert status="warning">
+          {shareReason("share_changed", w)}{" "}
+          <Button size="sm" variant="outline" className="h-9" onPress={() => add(false)}>{w("返回", "Back")}</Button>
+        </Alert>
+      ) : hasSales && !legacy.length && shares.data && !shares.data.items.length ? (
         <Empty>
           <p>{w("你还没有 Share。先在自己的 Client 上建一个，它会出现在这里。", "You have no Shares yet. Create one on your Client and it appears here.")}</p>
         </Empty>
       ) : shares.data && form ? (
-        <Create key={focus ?? ""} reviews={reviews} approval={approval} shares={free} offers={offers.data?.items ?? []} policy={shares.data.policy} shop={shop} focus={focus} cancel={hasOpen ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
+        <Create key={switching ? `seats:${switching.shareId}` : focus ?? ""} reviews={reviews} approval={approval} shares={free}
+          offers={offers.data?.items ?? []} policy={shares.data.policy} shop={shop} focus={switching?.shareId ?? focus}
+          hasSeats={legacy.length > 0} cancel={hasOpen ? () => add(false) : undefined} done={() => { add(false); refresh(); }} />
       ) : null}
       {approval && visible.length > 0 && (
         <p className={sub}>
@@ -386,12 +417,71 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           <Button size="sm" variant="outline" className="h-9" isDisabled={rentalsPaused} onPress={startGroup}>{w("发起拼团", "Start a group")}</Button>
         </p>
       ) : null}
-      {legacy}
+      {legacy.length > 0 && <OldSeats rows={legacy} onClosed={switchToDaily} />}
     </div>
   );
 }
 
-function Create({ reviews, approval, shares: listable, offers, policy, shop, focus, cancel, done }: { reviews: SourceReviews; approval: string; shares: Candidate[]; offers: Offer[]; policy: Policy; shop: Item[]; focus?: string; cancel?: () => void; done: () => void }) {
+function OldSeats({ rows, onClosed }: { rows: ReturnType<typeof oldSeatRows>; onClosed: (shareId: string) => void }) {
+  const w = useWords();
+  const task = useTask();
+  const selling = React.useContext(DailyBuyer).policy?.salesEnabled;
+  const [selected, select] = React.useState<string>();
+  const row = selling && rows.find((item) => item.id === selected && item.canSwitch);
+  const close = () => task.run(async () => {
+    if (!row) return;
+    await closeShareMarketListing(row.id);
+    select(undefined);
+    onClosed(row.shareId);
+  });
+  return (
+    <section id="daily-old-seats" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="daily-old-seats-title">
+      <h3 id="daily-old-seats-title" className={heading}>
+        {w("旧车位", "Old seats")}<span className="ml-1.5 tabular-nums text-slate-400">{rows.length}</span>
+      </h3>
+      {rows.map(({ id, shareId, shareName, free, rented, canSwitch }) => (
+        <div key={id} className={cn(card, "flex flex-wrap items-center justify-between gap-3")}>
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <h4 className={label}>{shareName}</h4>
+            <p className={cn(sub, "tabular-nums")}>{w(`${free} 个空闲 · ${rented} 个在租`, `${free} free · ${rented} rented`)}</p>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 sm:justify-end">
+            {selling && (canSwitch ? (
+              <Button size="sm" variant="outline" className="h-9 max-w-full" isDisabled={task.busy} onPress={() => { task.clear(); select(id); }}>
+                {w("下架，改卖每日额度", "Close and sell daily quota")}
+              </Button>
+            ) : (
+              <p className={sub}>{w(
+                `还有 ${rented} 个在租，结束后才能改卖每日额度。`,
+                rented === 1
+                  ? "1 seat is still rented. You can switch when it ends."
+                  : `${rented} seats are still rented. You can switch when they all end.`,
+              )}</p>
+            ))}
+            <a className="rounded text-xs font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]"
+              href={shareMarketHref({ workspace: "selling", seats: true, shareId })}>{w("查看旧车位", "Open seats")}</a>
+          </div>
+        </div>
+      ))}
+      <ConfirmAlertDialog
+        open={!!row}
+        busy={task.busy}
+        title={w("下架，改卖每日额度？", "Close and sell daily quota?")}
+        description={row && <span className="[overflow-wrap:anywhere]">{w(
+          `「${row.shareName}」的空闲车位会下架，下一步设置每天卖多少。取消的话什么都不变。`,
+          `The free seats on “${row.shareName}” will close. Next, set how much to sell each day. Cancel to leave everything as it is.`,
+        )}</span>}
+        extra={task.error ? <Alert status="danger">{task.error}</Alert> : null}
+        confirmLabel={w("下架并继续", "Close and continue")}
+        cancelLabel={w("取消", "Cancel")}
+        onConfirm={() => void close()}
+        onOpenChange={(open) => { if (!open && !task.busy) select(undefined); }}
+      />
+    </section>
+  );
+}
+
+function Create({ reviews, approval, shares: listable, offers, policy, shop, focus, hasSeats, cancel, done }: { reviews: SourceReviews; approval: string; shares: Candidate[]; offers: Offer[]; policy: Policy; shop: Item[]; focus?: string; hasSeats: boolean; cancel?: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [whole, setWhole] = React.useState(false);
@@ -436,7 +526,7 @@ function Create({ reviews, approval, shares: listable, offers, policy, shop, foc
   return (
     <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
       <section className={cn(card, "grid gap-5")} aria-labelledby="daily-create">
-        <h2 id="daily-create" className="text-base font-semibold text-slate-900">{w("挂售一个 Share", "Sell a Share")}</h2>
+        <h2 id="daily-create" tabIndex={-1} className="text-base font-semibold text-slate-900 focus-visible:outline-offset-[-2px]">{w("挂售一个 Share", "Sell a Share")}</h2>
         <fieldset className="grid gap-2">
           <legend className={cn(label, "mb-2")}>{w("怎么卖", "How to sell it")}</legend>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -454,7 +544,7 @@ function Create({ reviews, approval, shares: listable, offers, policy, shop, foc
             ))}
           </div>
         </fieldset>
-        <div className="grid gap-2">
+        <div className="grid min-w-0 gap-2">
           <label htmlFor="daily-share" className={label}>{w("用哪个 Share", "Which Share")}</label>
           <select id="daily-share" className={cn(field, "w-full pr-8")} value={share.shareId} onChange={(event) => { choose(event.target.value); setTerms({ ...terms, allowWebSearch: undefined }); }}>
             {shares.map((candidate) => (
@@ -468,7 +558,12 @@ function Create({ reviews, approval, shares: listable, offers, policy, shop, foc
           ) : null}
           {ending ? <p className={cn(sub, "[overflow-wrap:anywhere]")}>{ending}</p> : null}
           {blocked(share) ? (
-            <p role="status" className="text-xs leading-5 text-amber-800">{shareReason(blocked(share), w)}</p>
+            <p role="status" className="text-xs leading-5 text-amber-800">
+              {shareReason(blocked(share), w)}
+              {hasSeats && blocked(share) === "seat_listing" && (
+                <a href="#daily-old-seats" className="block w-fit rounded font-medium text-accent hover:underline focus-visible:outline-offset-[-2px]">{w("去看旧车位", "See old seats")}</a>
+              )}
+            </p>
           ) : (
             <p className={cn(sub, "[overflow-wrap:anywhere]")}>
               {share.pricedModels.length
