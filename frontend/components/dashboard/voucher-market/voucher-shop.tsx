@@ -721,10 +721,10 @@ export function VoucherBuyDialog({
                       </dd>
                     </div>
                   </dl>
-                  <label className="flex min-w-0 cursor-pointer items-start gap-2 text-sm text-slate-700">
+                  <label className="flex min-w-0 cursor-pointer items-start gap-2 p-1 text-sm text-slate-700">
                     <input
                       type="checkbox"
-                      className="mt-0.5 size-4 shrink-0 border-input focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      className="mt-0.5 size-4 shrink-0 border-input focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       checked={deposit}
                       disabled={work.busy}
                       onChange={(e) => setDeposit(e.target.checked)}

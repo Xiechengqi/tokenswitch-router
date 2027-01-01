@@ -472,6 +472,7 @@ async fn wallet_spend_and_rejected_key_show_the_same_unredeemed_cards() {
         let c = state.store.conn.lock().await;
         c.execute_batch("DROP VIEW temp.market_voucher_cards")
             .unwrap();
+        crate::market_finance_auth::test_session(&c, "owner");
         let b = actor(&c, "buyer");
         let s = actor(&c, "issuer");
         crate::market_wallet::credit_verified_topup_tx(
