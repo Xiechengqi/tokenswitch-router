@@ -2,7 +2,7 @@
 //! including the historical token_market and platform_period debit actions.
 //! A reservation can also have a positive wallet leg.
 use super::*;
-use crate::db::{Row, Statement};
+use crate::db::{self, FromSql, Row, Statement, types::Value};
 use std::collections::VecDeque;
 
 pub(crate) const USERS: &str = "
@@ -27,8 +27,14 @@ const PAGE: usize = 4096;
 
 pub(crate) fn logs() -> String {
     let evidence = pages::failure_columns("l.status_code", "l.stream_status", "l.error_message");
+    // Leave the status NULL while a request has neither a final HTTP status
+    // nor a terminal outcome. Only sub-200 rows need the outcome lookup.
     format!(
-        "SELECT l.created_at,l.rowid,coalesce(l.user_email,''),l.status_code{evidence}
+        "SELECT l.created_at,l.rowid,coalesce(l.user_email,''),
+            CASE WHEN l.status_code>=200 THEN l.status_code
+                 WHEN json_valid(l.service_terminal_json)
+                  AND trim(l.service_terminal_json->>'outcome') NOT IN ('','pending')
+                 THEN l.status_code END{evidence}
         FROM share_request_logs l INDEXED BY idx_share_request_logs_created_at
         WHERE (l.created_at,l.rowid)>(?1,?3) AND l.created_at<=?2 AND l.is_health_check=0
         AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
@@ -47,32 +53,48 @@ pub(crate) const ORDERS: &str = "
     WHERE o.started_ms>=?1 AND o.started_ms<=?2 AND (o.started_ms>?1 OR o.rowid<?3)
     ORDER BY o.started_ms,o.rowid DESC LIMIT ?4";
 
-fn outcome(row: &Row<'_>, market: bool) -> crate::db::Result<Outcome> {
+// Decode the borrowed order status before the row is dropped. Only failed
+// orders need more columns to determine their reason.
+struct OrderStatus(Option<Outcome>);
+
+impl FromSql for OrderStatus {
+    fn from_sql(value: &Value, index: usize) -> db::Result<Self> {
+        let Value::Text(status) = value else {
+            return Err(db::Error::InvalidColumnType(index));
+        };
+        Ok(Self(match status.as_str() {
+            "success" => Some(Outcome::Success),
+            "active" | "awaiting_usage" => Some(Outcome::Pending),
+            "buyer_cancelled" => Some(Outcome::Cancelled),
+            _ => None,
+        }))
+    }
+}
+
+fn outcome(row: &Row<'_>, market: bool) -> db::Result<Outcome> {
     let field = |i: usize| {
         row.get::<_, Option<String>>(i)
             .map(Option::unwrap_or_default)
     };
     let reason = if market {
-        match row.get::<_, String>(3)?.as_str() {
-            "success" => return Ok(Outcome::Success),
-            "active" | "awaiting_usage" => return Ok(Outcome::Pending),
-            "buyer_cancelled" => return Ok(Outcome::Cancelled),
-            _ => {
-                // A failed settlement can follow an HTTP 200. Without an error
-                // status, let r31 use the machine code and fall back to "other".
-                let status = row
-                    .get::<_, Option<i64>>(5)?
-                    .filter(|s| *s >= 400)
-                    .unwrap_or(600);
-                people::failure(status, &field(4)?, "", "")
-            }
+        if let OrderStatus(Some(result)) = row.get(3)? {
+            return Ok(result);
         }
+        // A failed settlement can follow an HTTP 200. Without an error
+        // status, let r31 use the machine code and fall back to "other".
+        let status = row
+            .get::<_, Option<i64>>(5)?
+            .filter(|s| *s >= 400)
+            .unwrap_or(600);
+        people::failure(status, &field(4)?, "", "")
     } else {
-        let status = row.get::<_, i64>(3)?;
-        if status < 400 {
-            return Ok(Outcome::Success);
+        match row.get::<_, Option<i64>>(3)? {
+            Some(200..=399) => return Ok(Outcome::Success),
+            // A Client restart can close a request without a final HTTP status.
+            Some(..=199) => return Ok(Outcome::Interrupted),
+            None => return Ok(Outcome::Pending),
+            Some(status) => people::failure(status, &field(4)?, &field(5)?, &field(6)?),
         }
-        people::failure(status, &field(4)?, &field(5)?, &field(6)?)
     };
     Ok(match reason {
         Some(people::Failure::Cancelled) => Outcome::Cancelled,

@@ -1,5 +1,6 @@
 //! Administrator-only user counts. This view never consults the metrics database.
 use super::*;
+use crate::config::Config;
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -85,6 +86,7 @@ struct Person {
 enum Outcome {
     Success,
     Pending,
+    Interrupted,
     Cancelled,
     Failed(&'static str),
 }
@@ -122,6 +124,7 @@ impl Account {
             }
             Outcome::Cancelled => self.last_incomplete = Some((ms, "cancelled")),
             Outcome::Pending => self.last_incomplete = Some((ms, "pending")),
+            Outcome::Interrupted => self.last_incomplete = Some((ms, "interrupted")),
         }
         // Include ties in the baseline regardless of which source came first.
         if self.last_success_ms == Some(ms) {
@@ -168,17 +171,23 @@ fn read(
         accounts.push(account);
     }
     let mut unknown = HashSet::new();
+    let start = window.start_at.timestamp();
     queries::requests(c, window, |market, ms, mut caller, result| {
-        let (index, key) = if market {
-            (&ids, caller.as_str())
+        let index = if market {
+            ids.get(&caller)
+        } else if let Some(i) = emails.get(caller.trim()) {
+            Some(i)
         } else {
             caller.make_ascii_lowercase();
-            (&emails, caller.trim())
+            emails.get(caller.trim())
         };
-        if let Some(&i) = index.get(key) {
-            accounts[i].record(ms, result, window.start_at.timestamp());
+        if let Some(&i) = index {
+            accounts[i].record(ms, result, start);
         } else {
-            unknown.insert((market, key.to_owned()));
+            if !market && caller.trim().len() != caller.len() {
+                caller = caller.trim().to_owned();
+            }
+            unknown.insert((market, caller));
         }
     })?;
     Ok(Snapshot {
@@ -189,7 +198,7 @@ fn read(
 }
 
 impl Snapshot {
-    fn finish(self, window: &AccountUsagePeriodWindow) -> SiteUsers {
+    fn finish(self, window: &AccountUsagePeriodWindow, config: &Config) -> SiteUsers {
         let now = window.end.timestamp();
         let start = window.start_at.timestamp();
         let week_ago = now - 7 * DAY;
@@ -242,7 +251,10 @@ impl Snapshot {
                     }
                 }
             }
-            if !account.active || p.last_success_at.is_some_and(|last| last >= week_ago) {
+            if !account.active
+                || p.last_success_at.is_some_and(|last| last >= week_ago)
+                || config.is_admin(&p.email)
+            {
                 continue;
             }
             match p.last_tried_at {
@@ -281,17 +293,25 @@ impl AppStore {
     pub(crate) async fn site_users(
         &self,
         period: &str,
-        retention: u32,
+        config: Config,
     ) -> Result<SiteUsers, AppError> {
         if !matches!(period, "7d" | "30d") {
             return Err(AppError::BadRequest("period must be 7d or 30d".into()));
         }
         let window = normalize_account_usage_period(period)?;
-        let key = format!("{retention}/{}", window.start_at.timestamp());
+        let retention = config.request_log_retention_days;
+        // Admins can change at runtime. Keep the key stable across set iteration orders.
+        let mut admins: Vec<_> = config.admin_emails.iter().map(String::as_str).collect();
+        admins.sort_unstable();
+        let key = format!(
+            "{retention}/{}/{}",
+            window.start_at.timestamp(),
+            crate::store::hash_token(&admins.join(","))
+        );
         let snapshot = self.with_usage_snapshot(
             window,
             move |c, _, window| read(c, window, retention),
-            |snapshot, window| Ok(snapshot.finish(window)),
+            move |snapshot, window| Ok(snapshot.finish(window, &config)),
         );
         self.account_usage
             .site_users

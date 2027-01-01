@@ -1,3 +1,4 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -100,7 +101,7 @@ for (const locale of ["zh-CN", "en"] as const) {
   test(`recent retries show the reason before the previous success in ${locale}`, () => {
     const last = locale === "zh-CN" ? "上次调通 12 天前" : "Last success 12 days ago";
     const again = { ...person, lastSuccessAt: now - 12 * day, successCount: 340 };
-    for (const reason of ["busy", "noRecord", "cancelled", "pending"] as const) {
+    for (const reason of ["busy", "noRecord", "cancelled", "interrupted", "pending"] as const) {
       const row = { ...again, lastFailure: reason, failedCount: reason === "busy" ? 2 : 0 };
       const html = renderUsers({ ...users, lists: { ...users.lists, notWorking: { total: 1, items: [row] } } });
       const text = html.replace(/<[^>]+>/g, "");
@@ -138,7 +139,7 @@ for (const locale of ["zh-CN", "en"] as const) {
   });
 }
 
-test("user copy distinguishes an unused account, a key without a receipt and an unfinished order", () => {
+test("user copy distinguishes an unused account, a key without a receipt and unfinished requests", () => {
   for (const locale of ["zh-CN", "en"] as const) {
     const labels = messages[locale];
     const zh = locale === "zh-CN";
@@ -156,6 +157,8 @@ test("user copy distinguishes an unused account, a key without a receipt and an 
       : "Last success and last attempt were both over 7 days ago. Counts cover saved records.");
     assert.match(labels["metrics.users.noRecord"], zh ? /用过 Key，没有请求记录/ : /used a key.*no request record/i);
     assert.notEqual(labels["metrics.users.cancelled"], labels["metrics.users.pending"]);
+    assert.equal(labels["metrics.users.interrupted"], zh ? "请求中断了" : "Request interrupted");
+    assert.equal(labels["metrics.users.pending"], zh ? "请求还没结束" : "Request still in progress");
     for (const [key, text] of Object.entries(labels).filter(([key]) => key.startsWith("metrics.users."))) {
       const slots = (value: string) => value.match(/\{\w+\}/g)?.sort();
       assert.deepEqual(slots(text), slots(messages.en[key as MessageKey]));

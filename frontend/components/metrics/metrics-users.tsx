@@ -162,7 +162,7 @@ function detail(group: keyof Lists, person: MetricsUser, now: number, locale: st
   }
   const reason = person.lastFailure;
   if (!reason) return null;
-  const failure = reason === "noRecord" || reason === "cancelled" || reason === "pending"
+  const failure = reason === "noRecord" || reason === "cancelled" || reason === "interrupted" || reason === "pending"
     ? t(`metrics.users.${reason}`)
     : t("metrics.users.failures", {
       n: formatNumber(person.failedCount, locale), reason: t(`account.providerUsage.reason.${reason}`),

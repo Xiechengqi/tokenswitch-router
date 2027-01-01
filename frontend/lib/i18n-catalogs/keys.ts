@@ -4893,6 +4893,7 @@ export type MessageKey =
   | "metrics.users.failures"
   | "metrics.users.gone"
   | "metrics.users.goneHint"
+  | "metrics.users.interrupted"
   | "metrics.users.joined"
   | "metrics.users.lastSuccess"
   | "metrics.users.lastUsed"

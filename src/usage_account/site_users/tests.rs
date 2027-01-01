@@ -1,17 +1,23 @@
 use super::*;
 use crate::market_wallet::{Posting, post_journal_tx};
+use crate::store::tests::test_config;
 use serde_json::{Value, json};
 
 const NOW: i64 = 21_000 * DAY + DAY / 2;
 
 fn report(c: &Connection, days: u32, retention: u32) -> Value {
-    let window = account_usage_day_window(
+    let window = window(days);
+    let snapshot = read(c, &window, retention).unwrap();
+    json!(snapshot.finish(&window, &test_config("site-users")))
+}
+
+fn window(days: u32) -> AccountUsagePeriodWindow {
+    account_usage_day_window(
         &format!("{days}d"),
         days,
         DateTime::from_timestamp(NOW, 0).unwrap(),
     )
-    .unwrap();
-    json!(read(c, &window, retention).unwrap().finish(&window))
+    .unwrap()
 }
 
 fn user(c: &Connection, id: &str, age: i64) {
@@ -122,6 +128,85 @@ fn funnel_counts_people_in_utc_days_and_requires_another_success_after_24_hours(
     ] {
         assert!(!page.to_string().contains(hidden));
     }
+}
+
+#[test]
+fn zero_and_informational_statuses_only_count_as_attempts() {
+    let c = crate::test_support::database().unwrap();
+    user(&c, "new", 2 * DAY);
+    log(&c, "try", "new@example.test", 60, 0);
+    for (status, terminal, reason) in [
+        (
+            0,
+            Some(r#"{"outcome":"interrupted","failureKind":"server_restarted"}"#),
+            "interrupted",
+        ),
+        (0, None, "pending"),
+        (100, Some(r#"{"outcome":"pending"}"#), "pending"),
+        (
+            101,
+            Some(r#"{"failureKind":"server_restarted"}"#),
+            "pending",
+        ),
+        (102, Some("invalid"), "pending"),
+        (199, Some(r#"{"outcome":"failed"}"#), "interrupted"),
+    ] {
+        c.execute(
+            "UPDATE share_request_logs SET status_code=?1,service_terminal_json=?2 WHERE request_id='try'",
+            params![status, terminal],
+        ).unwrap();
+        let page = report(&c, 7, 30);
+        assert_eq!(page["steps"]["tried"], 1);
+        assert_eq!(page["steps"]["succeeded"], 0);
+        assert_eq!(page["steps"]["tooEarly"], 0);
+        assert_eq!(page["activeUsers"], 0);
+        assert_eq!(page["daily"][6]["activeUsers"], 0);
+        assert_eq!(page["lists"]["notWorking"]["total"], 1);
+        let row = &page["lists"]["notWorking"]["items"][0];
+        assert_eq!(row["lastTriedAt"], NOW - 60);
+        assert_eq!(row["successCount"], 0);
+        assert!(row["lastSuccessAt"].is_null());
+        assert_eq!(row["failedCount"], 0);
+        assert_eq!(row["lastFailure"], reason, "status {status}");
+    }
+}
+
+#[test]
+fn interruptions_preserve_200_and_399_successes_and_do_not_hide_a_400_failure() {
+    let c = crate::test_support::database().unwrap();
+    for id in ["ok", "redirect", "bad"] {
+        user(&c, id, 15 * DAY);
+    }
+    log(&c, "ok", "ok@example.test", 12 * DAY, 200);
+    log(&c, "retry", "ok@example.test", DAY, 0);
+    log(&c, "before", "redirect@example.test", 5 * DAY, 0);
+    log(&c, "redirect", "redirect@example.test", 4 * DAY, 399);
+    log(&c, "bad", "bad@example.test", 3 * DAY, 400);
+    log(&c, "after", "bad@example.test", 2 * DAY, 0);
+    c.execute(
+        r#"UPDATE share_request_logs SET service_terminal_json='{"outcome":"interrupted"}' WHERE status_code=0"#,
+        [],
+    ).unwrap();
+
+    let page = report(&c, 30, 30);
+    assert_eq!(page["steps"]["succeeded"], 2);
+    assert_eq!(page["steps"]["cameBack"], 0);
+    assert_eq!(page["activeUsers"], 2);
+    assert_eq!(page["daily"][17]["activeUsers"], 1);
+    assert_eq!(page["daily"][25]["activeUsers"], 1);
+    assert_eq!(page["daily"][28]["activeUsers"], 0);
+    assert_eq!(page["lists"]["notWorking"]["total"], 2);
+    let rows = &page["lists"]["notWorking"]["items"];
+    assert_eq!(rows[0]["email"], "ok@example.test");
+    assert_eq!(rows[0]["lastSuccessAt"], NOW - 12 * DAY);
+    assert_eq!(rows[0]["lastTriedAt"], NOW - DAY);
+    assert_eq!(rows[0]["successCount"], 1);
+    assert_eq!(rows[0]["failedCount"], 0);
+    assert_eq!(rows[0]["lastFailure"], "interrupted");
+    assert_eq!(rows[1]["email"], "bad@example.test");
+    assert_eq!(rows[1]["successCount"], 0);
+    assert_eq!(rows[1]["failedCount"], 1);
+    assert_eq!(rows[1]["lastFailure"], "request");
 }
 
 #[test]
@@ -242,6 +327,33 @@ fn site_wide_lists_are_disjoint_ignore_disabled_and_observe_rolling_boundaries()
     assert_eq!(rows[1]["email"], "old@example.test");
     assert_eq!(lists["gone"]["total"], 1);
     assert_eq!(lists["gone"]["items"][0]["email"], "recent@example.test");
+}
+
+#[test]
+fn admins_count_toward_totals_steps_and_days_but_stay_out_of_all_three_lists() {
+    let c = crate::test_support::database().unwrap();
+    let mut config = test_config("site-users");
+    for id in ["owner", "failed", "away"] {
+        user(&c, id, 12 * DAY);
+        config.admin_emails.insert(format!("{id}@example.test"));
+    }
+    user(&c, "member", 12 * DAY);
+    log(&c, "failed", "failed@example.test", DAY, 503);
+    log(&c, "success", "away@example.test", 8 * DAY, 200);
+
+    let window = window(30);
+    let page = read(&c, &window, 30).unwrap().finish(&window, &config);
+    assert_eq!(page.total_users, 4);
+    assert_eq!(page.active_users, 1);
+    assert_eq!(page.steps.registered, 4);
+    assert_eq!(page.steps.tried, 2);
+    assert_eq!(page.steps.succeeded, 1);
+    assert_eq!(page.daily[17].new_users, 4);
+    assert_eq!(page.daily[21].active_users, 1);
+    assert_eq!(page.lists.not_tried.total, 1);
+    assert_eq!(page.lists.not_tried.items[0].email, "member@example.test");
+    assert_eq!(page.lists.not_working.total, 0);
+    assert_eq!(page.lists.gone.total, 0);
 }
 
 #[test]
@@ -487,18 +599,28 @@ fn spent_needs_a_purchase_and_a_debit_to_the_buyers_wallet() {
 #[tokio::test]
 async fn cache_is_private_to_the_view_and_separates_period_and_retention() {
     let store = AppStore::new_in_memory_for_tests().unwrap();
-    let original = store.site_users("7d", 30).await.unwrap();
+    let mut config = test_config("site-users");
+    let original = store.site_users("7d", config.clone()).await.unwrap();
     user(&*store.conn.lock().await, "new", DAY);
     assert_eq!(
-        store.site_users("7d", 30).await.unwrap().total_users,
+        store
+            .site_users("7d", config.clone())
+            .await
+            .unwrap()
+            .total_users,
         original.total_users
     );
     assert_eq!(
-        store.site_users("30d", 30).await.unwrap().total_users,
+        store
+            .site_users("30d", config.clone())
+            .await
+            .unwrap()
+            .total_users,
         original.total_users + 1
     );
+    config.request_log_retention_days = 1;
     assert_eq!(
-        store.site_users("7d", 1).await.unwrap().total_users,
+        store.site_users("7d", config).await.unwrap().total_users,
         original.total_users + 1
     );
 }
@@ -521,10 +643,11 @@ async fn time_site_users() {
         SELECT 'r'||i,'inst','s','name','p','p','app','m','m',iif(i%50=0,504,200),1,2,3,0,0,0,
             'u'||(i%2000)||'@example.test',?1-i*4 FROM t",params![now]).unwrap();
     drop(c);
+    let config = test_config("site-users");
     for _ in 0..3 {
         store.account_usage.site_users.0.lock().await.clear();
         let start = Instant::now();
-        let page = store.site_users("30d", 30).await.unwrap();
+        let page = store.site_users("30d", config.clone()).await.unwrap();
         let elapsed = start.elapsed();
         eprintln!("site users: {elapsed:?}");
         assert_eq!(page.active_users, 1960);

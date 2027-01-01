@@ -5650,6 +5650,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn site_user_lists_follow_admin_changes_even_with_a_warm_cache() {
+        let (_dir, state) = llm_metrics_state().await;
+        state.store.conn.lock().await.execute(
+            "UPDATE users SET created_at=datetime('now','-2 days') WHERE id IN ('operator','visitor')",
+            [],
+        ).unwrap();
+        for (admin, member) in [("operator", "visitor"), ("visitor", "operator")] {
+            state.dynamic.write().await.admin_emails = [format!("{admin}@example.test")].into();
+            let headers = HeaderMap::from_iter([(
+                header::AUTHORIZATION,
+                format!("Bearer {admin}").parse().unwrap(),
+            )]);
+            let response = admin_metrics_users(
+                State(state.clone()),
+                headers,
+                Query(AccountUsageQuery { period: None }),
+            )
+            .await
+            .unwrap()
+            .into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page["totalUsers"], 2);
+            assert_eq!(page["lists"]["notTried"]["total"], 1);
+            assert_eq!(
+                page["lists"]["notTried"]["items"][0]["email"],
+                format!("{member}@example.test")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn llm_refusals_are_admin_only_and_use_the_requested_range_and_end() {
         use crate::metrics::market_routes::tests::decision;
         let (_dir, state) = llm_metrics_state().await;
@@ -11839,10 +11873,10 @@ async fn admin_metrics_users(
 ) -> Result<impl IntoResponse, AppError> {
     require_admin_session(&state, &headers).await?;
     let period = query.period.as_deref().unwrap_or("7d");
-    let users = state
-        .store
-        .site_users(period, state.config.request_log_retention_days)
-        .await?;
+    // Use the same live admin list as require_admin_session on this request's config.
+    let mut config = state.config;
+    config.admin_emails = state.dynamic.read().await.admin_emails.clone();
+    let users = state.store.site_users(period, config).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(users)))
 }
 

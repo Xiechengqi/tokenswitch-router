@@ -2902,7 +2902,7 @@ export type MetricsUser = {
   successCount: number;
   spent: boolean;
   failedCount: number;
-  lastFailure: ProviderFailureReason | "noRecord" | "cancelled" | "pending" | null;
+  lastFailure: ProviderFailureReason | "noRecord" | "cancelled" | "interrupted" | "pending" | null;
 };
 
 export type MetricsUsersResponse = {
