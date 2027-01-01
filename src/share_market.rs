@@ -4421,6 +4421,10 @@ pub(crate) fn enqueue_share_lifecycle_event_tx(
             |row| row.get::<_, String>(0),
         )
         .map_err(map_db("read Share lifecycle event"))?;
+    // Keep each confirmed edge for audit. Chat sees the whole room after the probe cycle.
+    if matches!(event_type, "service_offline" | "service_recovered") {
+        return Ok(stored_event_id);
+    }
     enqueue_share_market_system_event_tx(
         conn,
         &stored_event_id,

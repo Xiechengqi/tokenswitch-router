@@ -4732,7 +4732,7 @@ impl AppStore {
                         stats.recovered += 1;
                     }
                 }
-                "offline" if now - last_seen >= Duration::minutes(30) => {
+                "offline" if presence_notices::long_offline(last_seen, now) => {
                     changes.push((state, Change::Long));
                 }
                 "online"
@@ -34703,6 +34703,7 @@ pub(crate) mod tests {
     mod share_account_identity;
     mod share_edit_cycles;
     mod share_market_control;
+    mod share_presence_chat;
     mod share_read;
     mod share_token_periods;
     mod share_value_owner_prices;
@@ -67353,9 +67354,9 @@ pub(crate) mod tests {
                 crate::share_market::enqueue_share_lifecycle_event_tx(
                     &conn,
                     &format!("share-chat-{suffix}"),
-                    "service_offline",
-                    serde_json::json!({ "reason": format!("share {suffix} unavailable") }),
-                    &format!("test:share-offline:{suffix}"),
+                    "share_enabled",
+                    serde_json::json!({ "reason": format!("share {suffix} enabled") }),
+                    &format!("test:share-enabled:{suffix}"),
                     Utc::now(),
                 )
                 .expect("enqueue Share lifecycle event");

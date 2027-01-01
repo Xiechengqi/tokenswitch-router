@@ -437,7 +437,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 聊天室身份只使用 `installation.id`。每个已验证 Owner 的 installation 最多有一个 active 房间,该 Client 下所有 Share、Share Market 租约和 Client Market 租约的市场事件都写入同一房间；系统不创建 Share 房间或 Share 成员期。
 
-市场事件在原业务事务内写入 `client_chat_system_outbox`。Client 在线状态通知在状态提交后单独写入同一发件箱。后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
+市场事件在原业务事务内写入 `client_chat_system_outbox`。Client 在线状态通知在状态提交后单独写入同一发件箱。Share 离线和恢复逐份留审计，每轮探测结束后按房间归并，首次离线立即说，仍有有效 Share 离线时不报恢复。1 小时内再次断开后不再逐次说，只补充新离线的 Share、单份连续离线满 30 分钟的提醒和全部稳定在线满 1 小时的总结。后台再物化为 `author_kind=system`、`message_kind=market_event` 的不可删除消息。`source_kind + source_event_id + installation_id` 提供幂等键；失败事件指数退避,达到上限进入 dead-letter,不会阻塞后续事件。Owner、Provider、租客和事件 actor 会自动写入 `chat_visits`,因此可在各自入口看到房间与未读数。
 
 当前房主发言时，Router 用保存点将 `chat_reply` 写入 `market_notification_outbox`，按收件人和 `chat_room` 合并，只通知近 30 天在本房间有未删除发言、账号正常且邮箱已验证的最近 50 人，归档申诉房间只通知房主快照所对应的申诉对方。铃铛立即显示，邮件和 Telegram 等 2 分钟后逐渠道核对房主、已读进度和可见回复并现取摘要，同一房间持续未读时两次外发至少间隔 1 小时。
 
