@@ -141,6 +141,10 @@ async fn read_batch_response_bytes(
     Ok(body)
 }
 
+fn route_refuses_batch(status: u16) -> bool {
+    matches!(status, 401 | 403)
+}
+
 async fn send_batch_request(
     client: &reqwest::Client,
     config: &Config,
@@ -497,7 +501,7 @@ async fn run_installation_batch(
     };
     let mut received = None;
     let mut last_transport_error = None::<(String, Option<u16>)>;
-    for subdomain in route_candidates {
+    for (index, subdomain) in route_candidates.iter().enumerate() {
         let Some(request_timeout) = remaining_request_timeout(deadline) else {
             last_transport_error = Some((
                 "Share model health batch exhausted its total request budget".to_string(),
@@ -570,6 +574,19 @@ async fn run_installation_batch(
             if !evidence_v2 {
                 break;
             }
+            continue;
+        }
+        // A rented Client refuses machine-wide calls on its own host and answers
+        // only on its Shares' hosts. A refusal has not used a Provider probe.
+        if evidence_v2 && route_refuses_batch(status.as_u16()) && index + 1 < route_candidates.len()
+        {
+            last_transport_error = Some((
+                format!(
+                    "installation control route returned HTTP {}",
+                    status.as_u16()
+                ),
+                Some(status.as_u16()),
+            ));
             continue;
         }
         let bytes = match read_batch_response_bytes(response).await {
@@ -1609,5 +1626,80 @@ mod tests {
         server.abort();
 
         assert!(matches!(result, Err(BatchResponseReadError::TooLarge)));
+    }
+
+    /// A rented Client answers 401 on its own host and serves only Share hosts.
+    #[tokio::test]
+    async fn a_refused_client_route_falls_back_to_the_share_route_once() {
+        use axum::http::{HeaderMap, StatusCode};
+        for share_status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+            let store = AppStore::new_in_memory_for_tests().unwrap();
+            store
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "INSERT INTO installations(id,public_key,platform,app_version,created_at,
+                         last_seen_at,control_secret_b64)
+                     VALUES('installation-1','key','linux','1',strftime('%FT%TZ','now'),
+                         strftime('%FT%TZ','now'),'fixture')",
+                    [],
+                )
+                .unwrap();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hosts = seen.clone();
+            let app = axum::Router::new().route(
+                BATCH_V2_PATH,
+                axum::routing::post(move |headers: HeaderMap| async move {
+                    let host = headers["host"].to_str().unwrap().to_owned();
+                    let client_route = host.starts_with("127.0.");
+                    hosts.lock().unwrap().push(host);
+                    if client_route {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        share_status
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut config = crate::store::tests::test_config("refused-client-route");
+            config.use_localhost = true;
+            config.tunnel_domain = format!("0.1:{port}");
+            let target = target(ShareSupport {
+                claude: false,
+                codex: true,
+                gemini: false,
+            });
+            let claimed = ClaimedTarget {
+                target,
+                selected: SelectedApp {
+                    app_type: "codex",
+                    api_type: "openai",
+                    probe: None,
+                },
+                claim_token: "claim".into(),
+            };
+            let now = Utc::now().timestamp();
+            run_installation_batch(
+                &store,
+                &config,
+                &reqwest::Client::builder().no_proxy().build().unwrap(),
+                "installation-1",
+                &["127.0".into(), "127.1".into()],
+                &[claimed],
+                now,
+                now,
+                "utc-test",
+                "test",
+            )
+            .await;
+            server.abort();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [format!("127.0.0.1:{port}"), format!("127.1.0.1:{port}")]
+            );
+        }
     }
 }
