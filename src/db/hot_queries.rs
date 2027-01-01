@@ -86,6 +86,7 @@ const ALLOWED: &[&str] = &[
     "online_client_leases sqlite_autoindex_online_client_leases_1 (id=?)", // One bound lease.
     "share_market_listings idx_share_market_active_listing (share_id=?)", // Only the active listing.
     "share_market_listings idx_share_market_listings_market_provider (market_provider_id=? AND status=?)", // One seller's own active listings.
+    "share_market_listings idx_share_market_listings_market_provider (market_provider_id=?)", // One seller's own listings.
     "share_market_subscriptions share_market_live_subscriptions (share_id=?)", // Only unreleased grants.
     "share_daily_offers uq_share_daily_offer_share (share_id=?)", // One non-closed offer.
     "share_daily_subscriptions share_daily_live_whole (share_id=?)", // Non-ended whole rentals for this Share.

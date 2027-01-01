@@ -38,9 +38,10 @@ CREATE INDEX journal_wallet_postings ON market_journal_postings(journal_id,subje
     WHERE account_kind='wallet_available';
 
 -- Keep the most recent 32 per API addressable even if another API dominates.
+-- json_extract, not ->>: SQLite before 3.38 cannot open a schema that uses the operator.
 -- Older bindings have no JSON constraint. Don't fail an upgrade on a bad row.
 CREATE INDEX token_market_quality_api ON token_market_attempts(
-    pool,model,coalesce(binding->>'api','responses'),seq DESC) WHERE json_valid(binding);
+    pool,model,coalesce(json_extract(binding,'$.api'),'responses'),seq DESC) WHERE json_valid(binding);
 
 -- FK probes when inserting an order also need the released restrictions.
 CREATE INDEX token_market_restrictions_order ON token_market_restrictions(order_id);

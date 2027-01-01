@@ -133,7 +133,7 @@ pub(in crate::token_market) fn batch(
       CASE WHEN ?5 IS NOT NULL THEN (SELECT count(*)>=12 AND (sum(effect='model')*4>=count(*) OR
         (count(output_ms)>=12 AND sum(output_ms-started_ms>15000)*2>count(output_ms)))
         FROM (SELECT effect,output_ms,started_ms,decision_json FROM token_market_attempts a INDEXED BY token_market_quality_api
-          WHERE json_valid(a.binding) AND a.pool=q.pool AND a.model=?2 AND coalesce(a.binding->>'api','responses')=q.api
+          WHERE json_valid(a.binding) AND a.pool=q.pool AND a.model=?2 AND coalesce(json_extract(a.binding,'$.api'),'responses')=q.api
           ORDER BY seq DESC LIMIT 32)
         WHERE started_ms>?4-900000 AND effect IN ('success','model') AND decision_json->>'class'=?5) ELSE 0 END,coalesce(cap.mismatch,0)
     FROM candidates q LEFT JOIN capacity cap ON cap.pool=q.pool AND cap.installation=q.installation
