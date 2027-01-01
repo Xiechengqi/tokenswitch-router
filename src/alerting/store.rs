@@ -2098,7 +2098,7 @@ fn update_observation_tx(
     tx.execute(
         "UPDATE alert_incidents
          SET severity = ?2, title = ?3, message = ?4, details_json = ?5,
-             occurrence_count = occurrence_count + 1, last_seen_at = ?6
+             occurrence_count = coalesce(?7, occurrence_count + 1), last_seen_at = ?6
          WHERE id = ?1",
         params![
             incident.id,
@@ -2107,16 +2107,18 @@ fn update_observation_tx(
             condition.message,
             condition.details.to_string(),
             now,
+            presence_count(&condition),
         ],
     )
     .map_err(|error| AppError::Internal(format!("update active alert incident failed: {error}")))?;
 
+    incident.occurrence_count =
+        presence_count(&condition).unwrap_or_else(|| incident.occurrence_count.saturating_add(1));
     incident.severity = condition.severity;
     incident.title = condition.title;
     incident.message = condition.message;
     incident.details = condition.details;
     incident.last_seen_at = now;
-    incident.occurrence_count = incident.occurrence_count.saturating_add(1);
     Ok(escalated)
 }
 
@@ -2190,29 +2192,7 @@ fn observe_condition_tx(
             if let Some((incident_id, last_resolved_at, prior_severity)) = recent
                 && now.saturating_sub(last_resolved_at) < flap_window
             {
-                tx.execute(
-                    "UPDATE alert_incidents
-                     SET severity = ?2, status = 'firing', title = ?3, message = ?4,
-                         details_json = ?5, occurrence_count = occurrence_count + 1,
-                         last_seen_at = ?6, last_transition_at = ?6,
-                         resolved_at = NULL, acknowledged_at = NULL, acknowledged_by = NULL,
-                         acknowledgement_note = NULL, silenced_at = NULL, silenced_until = NULL,
-                         silenced_by = NULL, silence_note = NULL
-                     WHERE id = ?1",
-                    params![
-                        incident_id,
-                        condition_severity,
-                        condition.title,
-                        condition.message,
-                        condition.details.to_string(),
-                        now,
-                    ],
-                )
-                .map_err(|error| {
-                    AppError::Internal(format!("reopen flapping alert incident failed: {error}"))
-                })?;
-                let reopened = load_incident_by_id_tx(tx, &incident_id)?
-                    .ok_or_else(|| AppError::Internal("missing reopened LLM incident".into()))?;
+                let reopened = reopen_incident_tx(tx, &incident_id, &condition, now)?;
                 let upgraded = severity_rank(condition_severity) > severity_rank(&prior_severity);
                 return insert_transition_tx(
                     tx,
@@ -2332,6 +2312,45 @@ fn reminder_interval_secs_tx(
         .min(MAX_REMINDER_INTERVAL_SECS))
 }
 
+fn reopen_incident_tx(
+    tx: &Transaction<'_>,
+    incident_id: &str,
+    condition: &AlertCondition,
+    now: i64,
+) -> Result<StoredIncident, AppError> {
+    tx.execute(
+        "UPDATE alert_incidents
+         SET severity = ?2, status = 'firing', title = ?3, message = ?4,
+             details_json = ?5, occurrence_count = occurrence_count + 1,
+             last_seen_at = ?6, last_transition_at = ?6,
+             resolved_at = NULL, acknowledged_at = NULL, acknowledged_by = NULL,
+             acknowledgement_note = NULL, silenced_at = NULL, silenced_until = NULL,
+             silenced_by = NULL, silence_note = NULL
+         WHERE id = ?1",
+        params![
+            incident_id,
+            condition.severity,
+            condition.title,
+            condition.message,
+            condition.details.to_string(),
+            now,
+        ],
+    )
+    .map_err(|error| {
+        AppError::Internal(format!("reopen flapping alert incident failed: {error}"))
+    })?;
+    let reopened = load_incident_by_id_tx(tx, &incident_id)?
+        .ok_or_else(|| AppError::Internal("missing reopened alert incident".into()))?;
+    Ok(reopened)
+}
+
+fn presence_count(condition: &AlertCondition) -> Option<u64> {
+    (condition.kind == "client_offline")
+        .then(|| condition.details["outageCount"].as_u64())
+        .flatten()
+        .filter(|n| *n > 0)
+}
+
 fn observe_signal_tx(
     tx: &Transaction<'_>,
     signal: &OperatorAlertSignal,
@@ -2352,23 +2371,81 @@ fn observe_signal_tx(
         message: signal.message.clone(),
         details: signal.details.clone(),
     };
-    if let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &signal.fingerprint)? {
-        let escalated =
-            update_observation_tx(tx, &mut incident, condition, signal.occurred_at, false)?;
-        return insert_transition_tx(
+    let phase = if signal.kind == "client_offline" {
+        signal.details["presenceEvent"].as_str()
+    } else {
+        None
+    };
+    let record = |incident: &StoredIncident, transition: &str, notify: bool| {
+        insert_transition_tx(
             tx,
-            &incident,
+            incident,
             Some(&signal.source_event_id),
-            if escalated { "escalated" } else { "observed" },
+            transition,
             &signal.message,
             signal.details.clone(),
             None,
             None,
             signal.occurred_at,
-            escalated,
+            notify,
             policy,
         )
-        .map(Some);
+        .map(Some)
+    };
+    if let Some(mut incident) = load_active_incident_by_fingerprint_tx(tx, &signal.fingerprint)? {
+        let escalated =
+            update_observation_tx(tx, &mut incident, condition, signal.occurred_at, false)?;
+        // A long outage overrides acknowledgement, but respects an active silence.
+        if phase == Some("long")
+            && incident.status == "silenced"
+            && incident
+                .silenced_until
+                .is_some_and(|until| until > signal.occurred_at)
+        {
+            return record(&incident, "observed", false);
+        }
+        if matches!(phase, Some("long" | "again")) {
+            reset_to_firing_tx(tx, &incident.id, signal.occurred_at)?;
+            return record(&incident, "firing", true);
+        }
+        return record(
+            &incident,
+            if escalated { "escalated" } else { "observed" },
+            escalated,
+        );
+    }
+    if matches!(phase, Some("watching" | "update")) {
+        return Ok(None);
+    }
+    // The presence producer already decided the window. Look up exactly the
+    // previous recovery, even if signal ingestion was delayed by a restart.
+    if phase == Some("again")
+        && let (Some(id), Some(episode)) = (
+            signal.entity_id.as_deref(),
+            signal.details["episode"].as_i64(),
+        )
+    {
+        let previous = format!(
+            "client_presence:recovered:{id}:{}",
+            episode.saturating_sub(1)
+        );
+        let closed: Option<String> = tx
+            .query_row(
+                "SELECT i.id FROM alert_transitions t JOIN alert_incidents i ON i.id=t.incident_id
+             WHERE t.source_event_id=?1 AND t.transition='resolved'
+               AND i.fingerprint=?2 AND i.resolved_at IS NOT NULL",
+                params![previous, signal.fingerprint],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(format!("read previous Client recovery: {e}")))?;
+        if let Some(id) = closed {
+            return record(
+                &reopen_incident_tx(tx, &id, &condition, signal.occurred_at)?,
+                "reopened",
+                true,
+            );
+        }
     }
     create_incident_tx(
         tx,
@@ -2405,7 +2482,7 @@ fn create_incident_tx(
         message: condition.message.clone(),
         details: condition.details.clone(),
         trigger: None,
-        occurrence_count: 1,
+        occurrence_count: presence_count(condition).unwrap_or(1),
         started_at: now,
         last_seen_at: now,
         last_transition_at: now,
@@ -2423,7 +2500,7 @@ fn create_incident_tx(
             id, fingerprint, scope, kind, entity_kind, entity_id, severity, status,
             title, message, details_json, occurrence_count, started_at, last_seen_at,
             last_transition_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'firing', ?8, ?9, ?10, 1, ?11, ?11, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'firing', ?8, ?9, ?10, ?12, ?11, ?11, ?11)",
         params![
             incident.id,
             incident.fingerprint,
@@ -2436,6 +2513,7 @@ fn create_incident_tx(
             incident.message,
             incident.details.to_string(),
             now,
+            incident.occurrence_count,
         ],
     )
     .map_err(|error| AppError::Internal(format!("create alert incident failed: {error}")))?;
@@ -2558,6 +2636,7 @@ fn resolve_incident_tx(
     if updated == 0 {
         return Ok(None);
     }
+    let notify = !(incident.kind == "client_offline" && details["presenceEvent"] == "ended");
     insert_transition_tx(
         tx,
         incident,
@@ -2568,7 +2647,7 @@ fn resolve_incident_tx(
         None,
         None,
         now,
-        true,
+        notify,
         policy,
     )
     .map(Some)
@@ -2619,7 +2698,12 @@ fn insert_transition_tx(
         ],
     )
     .map_err(|error| AppError::Internal(format!("insert alert transition failed: {error}")))?;
-    if notify || matches!(transition, "acknowledged" | "silenced" | "reopened") {
+    if notify
+        || matches!(
+            transition,
+            "acknowledged" | "silenced" | "reopened" | "resolved"
+        )
+    {
         supersede_stale_deliveries_tx(tx, incident, &record, now)?;
     }
     if notify && policy.enabled {
@@ -2636,11 +2720,11 @@ fn enqueue_deliveries_tx(
 ) -> Result<(), AppError> {
     let notice = compose_delivery_notice(incident, transition, policy);
     for channel in &policy.channels {
-        let transition_level =
-            crate::notification_kinds::alert_level(&incident.kind, &transition.severity);
-        let meets = transition_level.meets(crate::notification_kinds::NoticeLevel::parse(
-            &channel.min_severity,
-        ));
+        let meets = notice
+            .level
+            .meets(crate::notification_kinds::NoticeLevel::parse(
+                &channel.min_severity,
+            ));
         if !meets && transition.transition != "resolved" {
             continue;
         }
@@ -2754,7 +2838,11 @@ fn compose_delivery_notice(
             .trim_start_matches("http://")
             .to_string(),
     );
-    notice.level = crate::notification_kinds::alert_level(&incident.kind, &transition.severity);
+    notice.level = crate::notification_kinds::delivery_level(
+        &incident.kind,
+        &transition.severity,
+        &transition.details,
+    );
     notice
 }
 

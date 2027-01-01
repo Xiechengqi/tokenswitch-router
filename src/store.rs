@@ -146,6 +146,8 @@ pub(crate) mod model_health;
 pub(crate) mod move_targets;
 pub(crate) mod password_auth;
 mod presence;
+mod presence_notices;
+use presence_notices::Change;
 pub(crate) mod process_operations;
 pub(crate) mod request_health;
 pub(crate) mod share_availability;
@@ -1763,6 +1765,7 @@ struct ClientPresenceScanRow {
     last_heartbeat_at: Option<DateTime<Utc>>,
     recovery_candidate_since: Option<DateTime<Utc>>,
     offline_episode: i64,
+    last_recovered_at: Option<DateTime<Utc>>,
     last_offline_event_at: Option<DateTime<Utc>>,
     platform: String,
     app_version: String,
@@ -4377,7 +4380,7 @@ impl AppStore {
                      ) OR (
                          status = 'claimed' AND claim_expires_at <= ?1
                      )
-                     ORDER BY occurred_at, source_event_id
+                     ORDER BY occurred_at, rowid
                      LIMIT ?2",
                 )
                 .map_err(|error| {
@@ -4594,7 +4597,20 @@ impl AppStore {
         let deleted = conn
             .execute(
                 "DELETE FROM operator_alert_signal_outbox
-                 WHERE status = 'completed' AND completed_at < ?1",
+                 WHERE status = 'completed' AND completed_at < ?1
+                   AND NOT (kind='client_offline' AND EXISTS (
+                       SELECT 1 FROM installation_notification_state ns
+                       WHERE ns.installation_id=operator_alert_signal_outbox.entity_id
+                         AND ns.offline_episode=json_extract(details_json,'$.episode')
+                         AND ns.monitoring_enabled=1
+                         AND (ns.presence_state IN ('offline','recovering') OR
+                             (json_extract(details_json,'$.presenceEvent')='watching'
+                              AND NOT EXISTS(SELECT 1 FROM operator_alert_signal_outbox done
+                                  WHERE done.source_event_id=operator_alert_signal_outbox.source_event_id||':notice'))
+                             OR (json_extract(details_json,'$.presenceEvent')='stable' AND EXISTS(
+                                SELECT 1 FROM operator_alert_signal_outbox prior
+                                WHERE prior.source_event_id='client_presence:recovered:'||ns.installation_id||':'||ns.offline_episode)))
+                   ))",
                 params![cutoff.to_rfc3339()],
             )
             .map_err(|error| {
@@ -4619,6 +4635,12 @@ impl AppStore {
     ) -> Result<NotificationReconcileStats, AppError> {
         let conn = self.conn.lock().await;
         let now = clock();
+        let mut stats = NotificationReconcileStats::default();
+        let current =
+            presence_notices::best_effort(client_notification_policy_is_current(&conn, policy));
+        if current == Some(false) {
+            return Ok(stats);
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -4626,19 +4648,6 @@ impl AppStore {
                     "begin client notification reconcile failed: {error}"
                 ))
             })?;
-        let mut stats = NotificationReconcileStats::default();
-        if !client_notification_policy_is_current(&tx, policy)? {
-            tx.commit().map_err(|error| {
-                AppError::Internal(format!(
-                    "commit stale client notification reconcile failed: {error}"
-                ))
-            })?;
-            return Ok(stats);
-        }
-        if !policy.enabled {
-            suppress_disabled_notification_work_tx(&tx, now, &mut stats)?;
-        }
-
         let baselined = tx
             .execute(
                 "INSERT OR IGNORE INTO installation_notification_state (
@@ -4653,82 +4662,20 @@ impl AppStore {
             })?;
         stats.baselined += baselined as u64;
 
-        let states = {
-            let mut statement = tx
-                .prepare(&format!(
-                    "SELECT ns.installation_id, ns.presence_state,
-                            ns.last_heartbeat_at, ns.recovery_candidate_since,
-                            ns.offline_episode, ns.last_offline_event_at,
-                            i.platform, i.app_version, i.owner_email,
-                            i.owner_verified_at, i.country_code, i.created_at,
-                            ict.subdomain, {intentional_stop}
-                     FROM installation_notification_state ns
-                     INNER JOIN installations i ON i.id = ns.installation_id
-                     LEFT JOIN installation_client_tunnels ict
-                       ON ict.installation_id = ns.installation_id
-                     WHERE ns.monitoring_enabled = 1
-                       AND i.client_activated_at IS NOT NULL",
-                    intentional_stop = process_operations::INTENTIONAL_STOP_SQL,
-                ))
-                .map_err(|error| {
-                    AppError::Internal(format!(
-                        "prepare notification presence scan failed: {error}"
-                    ))
-                })?;
-            let restart_window_start =
-                (now - Duration::seconds(process_operations::RESTART_WINDOW_SECS)).to_rfc3339();
-            let rows = statement
-                .query_map(params![restart_window_start], |row| {
-                    Ok(ClientPresenceScanRow {
-                        installation_id: row.get(0)?,
-                        presence_state: row.get(1)?,
-                        last_heartbeat_at: row
-                            .get::<_, Option<String>>(2)?
-                            .map(|value| parse_dt_sql(&value))
-                            .transpose()?,
-                        recovery_candidate_since: row
-                            .get::<_, Option<String>>(3)?
-                            .map(|value| parse_dt_sql(&value))
-                            .transpose()?,
-                        offline_episode: row.get(4)?,
-                        last_offline_event_at: row
-                            .get::<_, Option<String>>(5)?
-                            .map(|value| parse_dt_sql(&value))
-                            .transpose()?,
-                        platform: row.get(6)?,
-                        app_version: row.get(7)?,
-                        owner_email: row.get(8)?,
-                        owner_verified_at: row.get(9)?,
-                        country_code: row.get(10)?,
-                        created_at: parse_dt_sql(&row.get::<_, String>(11)?)?,
-                        tunnel_subdomain: row.get(12)?,
-                        intentional_stop: row.get(13)?,
-                    })
-                })
-                .map_err(|error| {
-                    AppError::Internal(format!("query notification presence scan failed: {error}"))
-                })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
-                AppError::Internal(format!("read notification presence scan failed: {error}"))
-            })?
-        };
-
+        let states = presence_states(&tx, now, None, true)?;
+        let mut changes = Vec::new();
         let presence_floor = self.presence.floor(&tx, now)?;
         let offline_cutoff = now - Duration::seconds(policy.offline_alert_secs.max(1));
         let recovery_cutoff = now - Duration::seconds(policy.recovery_stable_secs.max(1));
         let recovery_fresh_cutoff =
             now - Duration::seconds((policy.offline_alert_secs / 2).max(30));
-        for state in states {
+        for mut state in states {
             let Some(last_seen) = state.last_heartbeat_at else {
                 continue;
             };
             match state.presence_state.as_str() {
                 "online" if last_seen.max(presence_floor) <= offline_cutoff => {
                     let episode = state.offline_episode.saturating_add(1);
-                    let event_status = offline_notification_status(
-                        state.intentional_stop,
-                        policy.enabled && policy.offline_enabled,
-                    );
                     let timestamp = now.to_rfc3339();
                     tx.execute(
                         "UPDATE installation_notification_state
@@ -4741,67 +4688,8 @@ impl AppStore {
                     .map_err(|error| {
                         AppError::Internal(format!("confirm client offline failed: {error}"))
                     })?;
-                    let last_seen_timestamp = last_seen.to_rfc3339();
-                    let verified_owner_email = state
-                        .owner_verified_at
-                        .as_ref()
-                        .and_then(|_| state.owner_email.as_deref());
-                    // The owner asked for this stop (or was told when the
-                    // Router owner forced it), so no offline message.
-                    if !state.intentional_stop {
-                        enqueue_client_offline_chat_event_tx(
-                            &tx,
-                            &state.installation_id,
-                            verified_owner_email,
-                            episode,
-                            &last_seen_timestamp,
-                            &now,
-                        )?;
-                    }
-                    enqueue_client_presence_operator_signal_tx(
-                        &tx,
-                        &state.installation_id,
-                        episode,
-                        "firing",
-                        if state.intentional_stop {
-                            INTENTIONAL_STOP_REASON
-                        } else {
-                            "heartbeat_timeout"
-                        },
-                        &state.platform,
-                        &state.app_version,
-                        state.tunnel_subdomain.as_deref(),
-                        Some(&last_seen_timestamp),
-                        now,
-                    )?;
-                    let snapshot = serde_json::json!({
-                        "installationId": state.installation_id,
-                        "platform": state.platform,
-                        "appVersion": state.app_version,
-                        "ownerEmail": state.owner_email,
-                        "ownerVerified": state.owner_verified_at.is_some(),
-                        "countryCode": state.country_code,
-                        "tunnelSubdomain": state.tunnel_subdomain,
-                        "registeredAt": state.created_at,
-                        "lastHeartbeatAt": last_seen,
-                        "offlineSince": now,
-                    });
-                    insert_offline_notification_tx(
-                        &tx,
-                        &state.installation_id,
-                        episode,
-                        event_status,
-                        snapshot,
-                        now,
-                        last_seen.max(presence_floor),
-                        state.last_offline_event_at,
-                        policy.cooldown_secs,
-                    )?;
-                    if event_status == "pending" {
-                        stats.offline_events += 1;
-                    } else if event_status == "suppressed_disabled" {
-                        stats.suppressed_disabled += 1;
-                    }
+                    state.offline_episode = episode;
+                    changes.push((state, Change::Down("heartbeat_timeout")));
                 }
                 "recovering" => {
                     let candidate = state.recovery_candidate_since.unwrap_or(last_seen);
@@ -4816,6 +4704,7 @@ impl AppStore {
                         .map_err(|error| {
                             AppError::Internal(format!("restore offline episode failed: {error}"))
                         })?;
+                        changes.push((state, Change::Interrupted));
                     } else if candidate <= recovery_cutoff && last_seen >= recovery_fresh_cutoff {
                         tx.execute(
                             "UPDATE installation_notification_state
@@ -4827,90 +4716,50 @@ impl AppStore {
                         .map_err(|error| {
                             AppError::Internal(format!("confirm client recovery failed: {error}"))
                         })?;
-                        // If recovery beat the first provider call, this queued
-                        // alert must not delay the next outage. A previous
-                        // episode's clock predates this event and stays intact.
-                        tx.execute(
-                            "UPDATE installation_notification_state AS ns
-                             SET last_offline_event_at=NULL
-                             WHERE installation_id=?1 AND EXISTS (
-                                 SELECT 1 FROM client_notification_events e
-                                 WHERE e.installation_id=?1 AND e.episode=?2
-                                   AND e.kind='client_offline' AND e.status IN ('pending','batched')
-                                   AND e.occurred_at<=ns.last_offline_event_at
-                                   AND NOT EXISTS (
-                                       SELECT 1 FROM notification_delivery_items bi
-                                       JOIN notification_deliveries d ON d.id=bi.batch_id
-                                       WHERE bi.event_id=e.id AND (d.status='sent' OR d.attempts>0)
-                                   )
-                             )",
-                            params![state.installation_id, state.offline_episode],
-                        )?;
-                        tx.execute(
-                            "UPDATE client_notification_events
-                             SET status='cancelled_recovered', updated_at=?3,
-                                 suppression_reason='client recovered before delivery'
-                             WHERE installation_id=?1 AND episode=?2
-                               AND kind='client_offline' AND status='pending'",
-                            params![
-                                state.installation_id,
-                                state.offline_episode,
-                                now.to_rfc3339()
-                            ],
-                        )?;
-                        let recovered_last_seen = last_seen.to_rfc3339();
-                        // A Client resumed after an intentional stop got no
-                        // offline notice, so it gets no recovery notice either.
-                        let stopped_on_purpose = tx
-                            .query_row(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM client_notification_events
-                                    WHERE dedupe_key = ?1 AND status = 'suppressed_intentional'
-                                 )",
-                                params![format!(
-                                    "offline:{}:{}",
-                                    state.installation_id, state.offline_episode
-                                )],
-                                |row| row.get::<_, bool>(0),
-                            )
-                            .map_err(|error| {
-                                AppError::Internal(format!(
-                                    "read intentional stop for recovery failed: {error}"
-                                ))
-                            })?;
-                        if policy.enabled && policy.offline_enabled && !stopped_on_purpose {
-                            enqueue_client_recovery_tx(&tx, &state, candidate, now)?;
-                        }
-                        enqueue_client_presence_operator_signal_tx(
-                            &tx,
-                            &state.installation_id,
-                            state.offline_episode,
-                            "resolved",
-                            if stopped_on_purpose {
-                                INTENTIONAL_STOP_REASON
-                            } else {
-                                "stable_heartbeats"
-                            },
-                            &state.platform,
-                            &state.app_version,
-                            state.tunnel_subdomain.as_deref(),
-                            Some(&recovered_last_seen),
-                            now,
-                        )?;
+                        changes.push((state, Change::Back(candidate)));
                         stats.recovered += 1;
                     }
+                }
+                "offline" if now - last_seen >= Duration::minutes(30) => {
+                    changes.push((state, Change::Long));
+                }
+                "online"
+                    if state.last_recovered_at.is_some_and(|at| {
+                        now - at >= Duration::seconds(crate::notification_kinds::CLIENT_STABLE_SECS)
+                    }) =>
+                {
+                    changes.push((state, Change::Stable));
                 }
                 _ => {}
             }
         }
-
-        clear_inactive_setup_password_hints_tx(&tx, now)?;
-
         tx.commit().map_err(|error| {
             AppError::Internal(format!(
                 "commit client notification reconcile failed: {error}"
             ))
         })?;
+
+        // Keep the same connection until the outboxes are written, but never hold
+        // the presence transaction open for notification work.
+        if current.is_some() && !policy.enabled {
+            presence_notices::best_effort(suppress_disabled_notification_work_tx(
+                &conn, now, &mut stats,
+            ));
+        }
+        presence_notices::dispatch(
+            &conn,
+            changes,
+            now,
+            presence_floor,
+            current.is_some() && policy.enabled && policy.offline_enabled,
+            policy.cooldown_secs,
+            &mut stats,
+            || {
+                self.presence
+                    .offline_notifications_ready(&conn, now, policy.offline_alert_secs)
+            },
+        );
+        presence_notices::best_effort(clear_inactive_setup_password_hints_tx(&conn, now));
         Ok(stats)
     }
 
@@ -15923,6 +15772,16 @@ impl AppStore {
         .to_rfc3339();
         let (mut result, stale_subdomains, stale_image_storage_keys) = {
             let conn = self.conn.lock().await;
+            let cleanup_notification_policy =
+                ClientNotificationPolicy::for_runtime(&config.client_notifications, config).0;
+            materialize_offline_events_before_cleanup_tx(
+                &conn,
+                &self.presence,
+                config.client_stale_secs,
+                cleanup_notification_policy.cooldown_secs,
+                now,
+            )?;
+
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| AppError::Internal(format!("begin cleanup tx failed: {e}")))?;
@@ -15937,16 +15796,6 @@ impl AppStore {
                 params![log_cutoff_ts],
             )
             .map_err(|e| AppError::Internal(format!("expire Gateway metric bindings: {e}")))?;
-            let cleanup_notification_policy =
-                ClientNotificationPolicy::for_runtime(&config.client_notifications, config).0;
-            materialize_offline_events_before_cleanup_tx(
-                &tx,
-                &self.presence,
-                config.client_stale_secs,
-                cleanup_notification_policy.cooldown_secs,
-                Utc::now(),
-            )?;
-
             let unlisted_clients = crate::online_client_market::lifecycle::unlist_offline_tx(
                 &tx,
                 &installation_retention_cutoff,
@@ -23764,6 +23613,77 @@ fn insert_offline_notification_tx(
     Ok(())
 }
 
+fn presence_states(
+    tx: &Connection,
+    now: DateTime<Utc>,
+    stale_cutoff: Option<String>,
+    allow_offline: bool,
+) -> Result<Vec<ClientPresenceScanRow>, AppError> {
+    let mut statement = tx
+        .prepare(&format!(
+            "SELECT ns.installation_id, ns.presence_state,
+                    ns.last_heartbeat_at, ns.recovery_candidate_since,
+                    ns.offline_episode, ns.last_offline_event_at,
+                    i.platform, i.app_version, i.owner_email,
+                    i.owner_verified_at, i.country_code, i.created_at,
+                    ict.subdomain, {intentional_stop}, ns.last_recovered_at
+             FROM installation_notification_state ns
+             INNER JOIN installations i ON i.id = ns.installation_id
+             LEFT JOIN installation_client_tunnels ict
+               ON ict.installation_id = ns.installation_id
+             WHERE ns.monitoring_enabled = 1
+               AND i.client_activated_at IS NOT NULL
+               AND (?2 IS NULL OR (ns.last_heartbeat_at < ?2 AND
+                 (ns.presence_state='recovering' OR (ns.presence_state='online' AND ?3))))",
+            intentional_stop = process_operations::INTENTIONAL_STOP_SQL,
+        ))
+        .map_err(|error| {
+            AppError::Internal(format!(
+                "prepare notification presence scan failed: {error}"
+            ))
+        })?;
+    let restart_window_start =
+        (now - Duration::seconds(process_operations::RESTART_WINDOW_SECS)).to_rfc3339();
+    let rows = statement
+        .query_map(
+            params![restart_window_start, stale_cutoff, allow_offline],
+            |row| {
+                Ok(ClientPresenceScanRow {
+                    installation_id: row.get(0)?,
+                    presence_state: row.get(1)?,
+                    last_heartbeat_at: row
+                        .get::<_, Option<String>>(2)?
+                        .map(|value| parse_dt_sql(&value))
+                        .transpose()?,
+                    recovery_candidate_since: row
+                        .get::<_, Option<String>>(3)?
+                        .map(|value| parse_dt_sql(&value))
+                        .transpose()?,
+                    offline_episode: row.get(4)?,
+                    last_offline_event_at: row
+                        .get::<_, Option<String>>(5)?
+                        .map(|value| parse_dt_sql(&value))
+                        .transpose()?,
+                    platform: row.get(6)?,
+                    app_version: row.get(7)?,
+                    owner_email: row.get(8)?,
+                    owner_verified_at: row.get(9)?,
+                    country_code: row.get(10)?,
+                    created_at: parse_dt_sql(&row.get::<_, String>(11)?)?,
+                    tunnel_subdomain: row.get(12)?,
+                    intentional_stop: row.get(13)?,
+                    last_recovered_at: row
+                        .get::<_, Option<String>>(14)?
+                        .and_then(|v| v.parse().ok()),
+                })
+            },
+        )
+        .map_err(|error| {
+            AppError::Internal(format!("query notification presence scan failed: {error}"))
+        })?;
+    collect_rows(rows)
+}
+
 fn materialize_offline_events_before_cleanup_tx(
     conn: &Connection,
     presence: &presence::Presence,
@@ -23772,220 +23692,72 @@ fn materialize_offline_events_before_cleanup_tx(
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let stale_cutoff = now - Duration::seconds(stale_secs);
-    let floor = presence.floor(conn, now)?;
-    let candidates = {
-        let mut statement = conn
-            .prepare(&format!(
-                "SELECT ns.installation_id, ns.presence_state, ns.offline_episode,
-                        ns.last_heartbeat_at, i.platform, i.app_version,
-                        i.owner_email, i.owner_verified_at, i.country_code,
-                        i.created_at, ict.subdomain, ns.last_offline_event_at, {}
-                 FROM installation_notification_state ns
-                 INNER JOIN installations i ON i.id = ns.installation_id
-                 LEFT JOIN installation_client_tunnels ict
-                   ON ict.installation_id = ns.installation_id
-                 WHERE ns.monitoring_enabled = 1
-                   AND ns.last_heartbeat_at < ?2
-                   AND i.client_activated_at IS NOT NULL
-                   AND (ns.presence_state = 'recovering' OR (ns.presence_state = 'online' AND ?3))",
-                process_operations::INTENTIONAL_STOP_SQL
-            ))
-            .map_err(|error| {
-                AppError::Internal(format!("prepare cleanup offline events failed: {error}"))
-            })?;
-        let rows = statement
-            .query_map(
-                params![
-                    (now - Duration::seconds(process_operations::RESTART_WINDOW_SECS)).to_rfc3339(),
-                    stale_cutoff.to_rfc3339(),
-                    floor < stale_cutoff
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        parse_dt_sql(&row.get::<_, String>(3)?)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                        row.get::<_, Option<String>>(11)?
-                            .as_deref()
-                            .map(parse_dt_sql)
-                            .transpose()?,
-                        row.get::<_, bool>(12)?,
-                    ))
-                },
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("query cleanup offline events failed: {error}"))
-            })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
-            AppError::Internal(format!("read cleanup offline events failed: {error}"))
-        })?
-    };
-    let notifications_enabled =
-        conn.query_row(
-            "SELECT enabled AND offline_enabled FROM client_notification_runtime WHERE id = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|error| {
-            AppError::Internal(format!(
-                "read cleanup notification activation failed: {error}"
-            ))
-        })? == Some(1);
-    let timestamp = now.to_rfc3339();
-    for (
-        installation_id,
-        presence_state,
-        previous_episode,
-        last_heartbeat_at,
-        platform,
-        app_version,
-        owner_email,
-        owner_verified_at,
-        country_code,
-        created_at,
-        tunnel_subdomain,
-        last_offline_event_at,
-        intentional_stop,
-    ) in candidates
-    {
-        if presence_state == "recovering" {
-            conn.execute(
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.transaction_with_behavior(TransactionBehavior::Immediate))
+        .transpose()?;
+    let db = tx.as_deref().unwrap_or(conn);
+    let floor = presence.floor(db, now)?;
+    let states = presence_states(
+        db,
+        now,
+        Some(stale_cutoff.to_rfc3339()),
+        floor < stale_cutoff,
+    )?;
+    let mut changes = Vec::new();
+    for mut state in states {
+        if state.presence_state == "recovering" {
+            db.execute(
                 "UPDATE installation_notification_state
                  SET presence_state = 'offline', recovery_candidate_since = NULL, updated_at = ?2
                  WHERE installation_id = ?1 AND presence_state = 'recovering'",
-                params![installation_id, timestamp],
-            )
-            .map_err(|error| {
-                AppError::Internal(format!("restore cleanup offline episode failed: {error}"))
-            })?;
+                params![state.installation_id, now.to_rfc3339()],
+            )?;
+            changes.push((state, Change::Interrupted));
             continue;
         }
-        let episode = previous_episode.saturating_add(1);
-        conn.execute(
+        state.offline_episode = state.offline_episode.saturating_add(1);
+        db.execute(
             "UPDATE installation_notification_state
              SET presence_state = 'offline', offline_since = ?2,
                  offline_candidate_since = NULL, recovery_candidate_since = NULL,
-                 offline_episode = ?3,
-                 updated_at = ?2
+                 offline_episode = ?3, updated_at = ?2
              WHERE installation_id = ?1 AND presence_state = 'online'",
-            params![installation_id, timestamp, episode,],
+            params![
+                state.installation_id,
+                now.to_rfc3339(),
+                state.offline_episode
+            ],
+        )?;
+        changes.push((state, Change::Down("cleanup_timeout")));
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    if !changes.is_empty() {
+        let enabled = presence_notices::best_effort(
+            conn.query_row(
+                "SELECT enabled AND offline_enabled FROM client_notification_runtime WHERE id = 1",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(AppError::from),
         )
-        .map_err(|error| {
-            AppError::Internal(format!("materialize cleanup offline state failed: {error}"))
-        })?;
-        let last_seen_timestamp = last_heartbeat_at.to_rfc3339();
-        if !intentional_stop {
-            let verified_owner_email = owner_verified_at
-                .as_ref()
-                .and_then(|_| owner_email.as_deref());
-            enqueue_client_offline_chat_event_tx(
-                conn,
-                &installation_id,
-                verified_owner_email,
-                episode,
-                &last_seen_timestamp,
-                &now,
-            )?;
-        }
-        enqueue_client_presence_operator_signal_tx(
+        .flatten()
+        .unwrap_or(false);
+        presence_notices::dispatch(
             conn,
-            &installation_id,
-            episode,
-            "firing",
-            if intentional_stop {
-                INTENTIONAL_STOP_REASON
-            } else {
-                "cleanup_timeout"
-            },
-            &platform,
-            &app_version,
-            tunnel_subdomain.as_deref(),
-            Some(&last_seen_timestamp),
+            changes,
             now,
-        )?;
-        let snapshot = serde_json::json!({
-            "installationId": installation_id,
-            "platform": platform,
-            "appVersion": app_version,
-            "ownerEmail": owner_email,
-            "ownerVerified": owner_verified_at.is_some(),
-            "countryCode": country_code,
-            "tunnelSubdomain": tunnel_subdomain,
-            "registeredAt": created_at,
-            "lastHeartbeatAt": last_heartbeat_at,
-            "offlineSince": now,
-        });
-        insert_offline_notification_tx(
-            conn,
-            &installation_id,
-            episode,
-            offline_notification_status(intentional_stop, notifications_enabled),
-            snapshot,
-            now,
-            last_heartbeat_at.max(floor),
-            last_offline_event_at,
+            floor,
+            enabled,
             cooldown_secs,
-        )?;
+            &mut Default::default(),
+            || Ok(false),
+        );
     }
     Ok(())
-}
-
-fn enqueue_client_offline_chat_event_tx(
-    conn: &Connection,
-    installation_id: &str,
-    verified_owner_email: Option<&str>,
-    episode: i64,
-    last_heartbeat_at: &str,
-    confirmed_offline_at: &DateTime<Utc>,
-) -> Result<(), AppError> {
-    let Some(owner_email) = verified_owner_email
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(());
-    };
-    let room_id = client_chat::ensure_room_for_verified_owner_tx(
-        conn,
-        installation_id,
-        owner_email,
-        confirmed_offline_at.to_owned(),
-    )?;
-    let client_label = conn
-        .query_row(
-            "SELECT client_label_snapshot FROM chat_rooms WHERE id = ?1",
-            params![room_id],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|error| {
-            AppError::Internal(format!("read Client offline chat label failed: {error}"))
-        })?;
-    let source_event_id = format!("offline:{installation_id}:{episode}");
-    let summary = format!("Client {client_label} is confirmed offline.");
-    let confirmed_offline_at = confirmed_offline_at.to_rfc3339();
-    client_chat::enqueue_client_system_event_tx(
-        conn,
-        installation_id,
-        "client_presence",
-        &source_event_id,
-        "client_offline",
-        serde_json::json!({
-            "summary": summary,
-            "clientLabel": client_label,
-            "lastHeartbeatAt": last_heartbeat_at,
-            "confirmedOfflineAt": confirmed_offline_at,
-        }),
-        &[],
-        &confirmed_offline_at,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24047,17 +23819,11 @@ fn enqueue_client_presence_operator_signal_tx(
     last_heartbeat_at: Option<&str>,
     occurred_at: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    if reason != INTENTIONAL_STOP_REASON {
+    if reason == "installation_removed" {
         crate::user_notifications::client_event_tx(
             conn,
             installation_id,
-            if reason == "installation_removed" {
-                "client_removed"
-            } else if transition == "firing" {
-                "client_offline"
-            } else {
-                "client_recovered"
-            },
+            "client_removed",
             episode,
             occurred_at,
         )?;
@@ -24155,6 +23921,34 @@ fn enqueue_removed_client_operator_signal_tx(
     let Some((episode, presence_state, platform, app_version, subdomain, last_seen)) = state else {
         return Ok(());
     };
+    if presence_state == "online" && episode > 0 {
+        // A reconnected Client can now still have an open incident. End it
+        // quietly without changing the ordinary online removal flow.
+        let recovery = format!("client_presence:recovered:{installation_id}:{episode}");
+        let watching=conn.query_row("SELECT EXISTS(
+            SELECT 1 FROM operator_alert_signal_outbox WHERE source_event_id=?1
+              AND json_extract(details_json,'$.presenceEvent')='watching'
+              AND NOT EXISTS(SELECT 1 FROM operator_alert_signal_outbox WHERE source_event_id=?1||':notice'))",
+            params![recovery], |r|r.get::<_,bool>(0));
+        if presence_notices::best_effort(watching.map_err(AppError::from)) == Some(true) {
+            presence_notices::best_effort(enqueue_operator_alert_signal_tx(
+                conn,
+                &format!("client_presence:removed:{installation_id}:{episode}"),
+                &format!("client_offline:client:{installation_id}"),
+                "resolved",
+                "client_offline",
+                "client",
+                Some(installation_id),
+                "warning",
+                "Client monitoring ended",
+                "Client monitoring ended.",
+                serde_json::json!({"clientLabel":subdomain.as_deref().unwrap_or(installation_id),
+                  "reason":"installation_removed","presenceEvent":"ended","episode":episode}),
+                occurred_at,
+            ));
+        }
+        return Ok(());
+    }
     if episode <= 0 || !matches!(presence_state.as_str(), "offline" | "recovering") {
         return Ok(());
     }

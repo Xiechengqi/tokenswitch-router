@@ -204,18 +204,23 @@ pub(super) fn active_share_tenants(
     count_active_share_tenants(conn, installation_id, None)
 }
 
+pub(super) const LIVE_SEAT: &str = "status NOT IN ('released', 'grant_failed')";
+pub(super) const LIVE_DAILY: &str = "status != 'ended'";
+
 pub(super) fn count_active_share_tenants(
     conn: &Connection,
     installation_id: &str,
     share_id: Option<&str>,
 ) -> Result<i64, AppError> {
     conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM share_market_subscriptions
+        &format!(
+            "SELECT (SELECT COUNT(*) FROM share_market_subscriptions
                  WHERE installation_id = ?1 AND (?2 IS NULL OR share_id = ?2)
-                   AND status NOT IN ('released', 'grant_failed'))
+                   AND {LIVE_SEAT})
               + (SELECT COUNT(*) FROM share_daily_subscriptions
                  WHERE installation_id = ?1 AND (?2 IS NULL OR share_id = ?2)
-                   AND status != 'ended')",
+                   AND {LIVE_DAILY})"
+        ),
         params![installation_id, share_id],
         |row| row.get(0),
     )
