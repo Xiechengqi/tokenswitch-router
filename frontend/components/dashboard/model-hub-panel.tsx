@@ -37,6 +37,7 @@ import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRo
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
+import { GatewayNoShares } from "./gateway-no-shares";
 import { ModelHubLayerLogo, ModelHubToolList, ModelHubToolOptions, modelHubLayerName, type ToolRequestStats } from "./model-hub-tool-list";
 
 type View = "routes" | "requests";
@@ -271,14 +272,7 @@ export function ModelHubPanel({ controller, focus }: {
       {agentKey && detection && detection !== "route" ? <p role="note" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
         {t(detection === "off" ? "modelHub.agent.detection.off" : "modelHub.agent.detection.observe")}</p> : null}
 
-      {noShares && !layerRoutes.length ? <div className={emptyBox}>
-        <strong className="font-semibold text-slate-900">{t("gateway.noShare.title")}</strong>
-        <p className="max-w-md">{t("gateway.noShare.description")}</p>
-        <div className="flex flex-wrap justify-center gap-2">
-          <LinkButton href="/share-market/">{t("gateway.noShare.market")}</LinkButton>
-          <LinkButton href="/clients/?tab=mine" quiet>{t("gateway.noShare.client")}</LinkButton>
-        </div>
-      </div> : nothingYet ? <div className={emptyBox}>
+      {noShares && !layerRoutes.length ? <GatewayNoShares className={emptyBox} /> : nothingYet ? <div className={emptyBox}>
         <strong className="font-semibold text-slate-900">{t("gateway.start.title")}</strong>
         <p className="max-w-md">{t("gateway.start.description")}</p>
         <ul className="grid min-w-0 gap-2 text-left text-[13px] text-slate-700">
@@ -410,9 +404,4 @@ export function ModelHubPanel({ controller, focus }: {
         onOpenChange={open => setConfirm(open ? "reload" : null)} />
     </section>
   );
-}
-
-function LinkButton({ href, quiet = false, children }: { href: string; quiet?: boolean; children: React.ReactNode }) {
-  return <Link href={href} className={cn("inline-flex h-9 items-center rounded-lg border px-3 text-[13px] font-medium text-slate-900 transition-colors duration-200 hover:bg-slate-50 pointer-coarse:h-11", focusRing,
-    quiet ? "border-slate-200" : "border-slate-300 bg-white shadow-sm hover:border-slate-400")}>{children}</Link>;
 }

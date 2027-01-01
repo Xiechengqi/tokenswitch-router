@@ -2,6 +2,8 @@ use super::*;
 use crate::db::params;
 use serde_json::json;
 
+mod market;
+
 const ID: &str = "queue-0";
 const RESET: &str = "2030-01-01T08:23:00+08:00";
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);

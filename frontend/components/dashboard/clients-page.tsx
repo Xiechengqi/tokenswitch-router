@@ -7,7 +7,7 @@ import { MarketGuide } from "@/components/market/guide/market-guide";
 import { useMarketGuide } from "@/components/market/guide/use-market-guide";
 import { guideTrials } from "@/components/market/guide/trials";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
@@ -22,12 +22,12 @@ import type { MineInfo } from "./home-mine";
 import { HomeMine } from "./lazy-board";
 import { readMine } from "./home-mine-preview";
 
-function HomeStart({ actor, userId, signedIn, intro, guide }: {
+function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trials }: {
   actor: string; userId?: string; signedIn: boolean; intro: boolean; guide: ReturnType<typeof useMarketGuide>;
+  info?: MineInfo; publish: (info: MineInfo) => void; trials?: MineInfo["trials"];
 }) {
   // Known before the session is confirmed, so a reload does not move the page.
   const [last] = useState(() => readMine(actor));
-  const [info, setInfo] = useState<MineInfo>();
   const waiting = signedIn && !!last && !info?.ready;
   const hasMine = signedIn && (info?.visible || (waiting && !last.firstCall));
   const visible = hasMine || waiting || (signedIn && info?.firstCall);
@@ -35,10 +35,10 @@ function HomeStart({ actor, userId, signedIn, intro, guide }: {
     <>
       <div className={visible ? "grid min-w-0" : "contents"} style={waiting ? { minHeight: last.height } : undefined}>
         {waiting && !info?.visible && <div aria-hidden="true" className="rounded-xl border border-slate-200 bg-white shadow-sm" />}
-        {userId && <HomeMine userId={userId} guide={guide} publish={setInfo} />}
+        {userId && <HomeMine userId={userId} guide={guide} publish={publish} />}
       </div>
       {intro && <PublicIntro path="/" />}
-      <MarketGuide {...guide} hasMine={hasMine} spare={info?.spare} trials={signedIn ? info?.trials : guideTrials(guide.data)} />
+      <MarketGuide {...guide} hasMine={hasMine} spare={info?.spare} trials={trials} />
     </>
   );
 }
@@ -49,7 +49,12 @@ export function ClientsPage() {
   const { t, locale } = useLocaleText();
   const { session, pendingEmail, loading: authLoading } = useAuth();
   const actor = useLoginContextKey();
+  const [report, setReport] = useState<{ actor: string; info: MineInfo }>();
+  const publish = useCallback((info: MineInfo) => setReport({ actor, info }), [actor]);
+  const info = report?.actor === actor ? report.info : undefined;
   const userId = session?.authenticated ? session.user?.id : undefined;
+  const signedIn = authLoading || !!userId;
+  const trials = signedIn ? info?.trials : guideTrials(guide.data);
   const params = useSearchParams();
   const mine = params.get("tab") === "mine";
   const initialLoading = loading && !data && !error;
@@ -68,7 +73,8 @@ export function ClientsPage() {
   return (
     <ClientShareMarketProvider onChanged={refresh}>
       <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing || initialLoading}>
-        <HomeStart key={actor} actor={actor} userId={userId} signedIn={authLoading || !!userId} intro={pendingEmail === null} guide={guide} />
+        <HomeStart key={actor} actor={actor} userId={userId} signedIn={signedIn} intro={pendingEmail === null}
+          guide={guide} info={info} publish={publish} trials={trials} />
         {initialLoading ? (
           <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -82,7 +88,8 @@ export function ClientsPage() {
               clients={data?.clients || []}
               pendingClients={pendingClients}
               shares={data?.shares || []}
-              shareGuide={guide.data?.share}
+              guide={guide}
+              tokenTrial={trials?.token}
               onChanged={refresh}
             />
             {pendingEmail === null && !session?.authenticated && !mine && (
