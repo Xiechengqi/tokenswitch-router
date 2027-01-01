@@ -33,6 +33,13 @@ test("Market Provider deep links use opaque query values without losing other sc
   );
   assert.equal(client.pathname, "/client-market/");
   assert.equal(client.searchParams.get("provider"), "mp_public/value");
+  assert.equal(client.searchParams.has("country"), false);
+  const country = new URL(clientMarketHref({ providerId: "mp_public/value", country: " de " }), client);
+  assert.equal(country.searchParams.get("provider"), "mp_public/value");
+  assert.equal(country.searchParams.get("country"), "DE");
+  for (const unknown of ["—", "", "unknown"]) {
+    assert.equal(new URL(clientMarketHref({ providerId: "mp_public/value", country: unknown }), client).href, client.href);
+  }
 });
 
 test("Provider Rank is a first-class dashboard destination", () => {
