@@ -8,8 +8,10 @@
 //! - Top-ups and spending never ask for confirmation.
 //! - Transfers credit at once. The first transfer to a recipient asks for the
 //!   password.
-//! - Large irreversible operations (US$500+ transfers to anyone, US$500+
-//!   voucher deliveries and exports, Owner finance writes) ask for the password.
+//! - Transfers, voucher issuance, delivery, reclaim and hand-off review require
+//!   a password at US$500. Owner finance writes always require one.
+//! - Showing codes requires a password at US$500 in one request or in first
+//!   views over 24 hours. A confirmed reveal restarts the count.
 use crate::{
     ServerState,
     db::{Connection, OptionalExtension, TransactionBehavior, params},
@@ -195,7 +197,12 @@ pub(crate) fn risk_tx(
         return Ok(Risk::None);
     }
     if path == "/v1/market-wallet/vouchers/actions" {
-        return crate::market_vouchers::request_risk_tx(conn, actor, body);
+        return crate::market_vouchers::request_risk_tx(
+            conn,
+            actor,
+            body,
+            &crate::market_wallet::now(),
+        );
     }
     if path == crate::market_payments::RECHECK_PATH
         && let Some(Value::String(cursor)) = body_object(body)?.get("cursor")

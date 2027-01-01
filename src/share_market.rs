@@ -12113,7 +12113,7 @@ fn recycle_released_seat(
                   AND lower(listing.owner_email) = lower(share.owner_email)
                   AND COALESCE(subscription.release_reason, '') NOT IN
                       ('share_missing', 'share_unavailable', 'installation_takeover',
-                       'share_deleted', 'listing_deleted')
+                       'share_deleted', 'client_gone', 'listing_deleted')
              )",
             params![seat_id, subscription_id],
             |row| row.get::<_, i64>(0),
@@ -12241,12 +12241,49 @@ pub(crate) fn terminate_installation_for_takeover_tx(
     Ok(())
 }
 
+// A pool has no Share before binding. Binding creates the offer and all
+// members' subscriptions atomically. Only listings need a seller fallback
+// when no paid subscription will send its own end notice.
+pub(crate) const SHARE_COMMITMENTS: &str = "
+    SELECT share_id,provider_user_id AS seller,'share_daily' AS product FROM share_daily_offers WHERE status!='closed'
+    UNION ALL SELECT share_id,owner_user_id,'share_daily' FROM share_market_listings WHERE status='active' AND deleted_at IS NULL
+    UNION ALL SELECT share_id,seller,'token_listing' FROM token_market_listings WHERE retired_ms IS NULL
+    UNION ALL SELECT share_id,NULL,NULL FROM share_daily_subscriptions WHERE status!='ended'
+    UNION ALL SELECT share_id,NULL,NULL FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')";
+
 pub(crate) fn retire_deleted_share_market_tx(
     conn: &Connection,
     share_id: &str,
     reason: &str,
     now: &str,
 ) -> Result<(), AppError> {
+    if reason == "client_gone" {
+        // Paid subscriptions send their own end notices. A listing with no
+        // paying buyers still needs to tell its seller why it disappeared.
+        let listing = conn.query_row(
+            &format!("SELECT seller,product FROM ({SHARE_COMMITMENTS})
+                  WHERE share_id=?1 AND seller IS NOT NULL AND seller!=''
+                    AND NOT EXISTS (SELECT 1 FROM share_daily_subscriptions
+                      WHERE share_id=?1 AND kind='paid' AND status IN ('active','renewing')) LIMIT 1"),
+            params![share_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).optional()?;
+        if let Some((seller, product)) = listing {
+            crate::market_notifications::enqueue_user_notification_tx(
+                conn,
+                "provider",
+                &seller,
+                "share_daily_ended",
+                &product,
+                share_id,
+                &format!("client_gone:{share_id}:{now}"),
+                serde_json::json!({"role":"provider","reason":reason,"shareId":share_id}),
+                now,
+            )?;
+        }
+        conn.execute("UPDATE token_market_listings SET reason=?2,retired_ms=?3 WHERE share_id=?1 AND retired_ms IS NULL",
+            params![share_id,reason,parse_time(now)?.timestamp_millis()])?;
+    }
     conn.execute(
         "UPDATE market_access_requests
          SET status = 'cancelled', revision = revision + 1, resolved_at = ?2,

@@ -376,6 +376,8 @@ export type Offer = Offered &
     outage: boolean;
     outageReason?: string | null;
     outageSinceMs?: number | null;
+    restoreByMs?: number;
+    closeReason?: string;
     affectedBuyers?: number;
     ending?: (Ending & { buyers: number; lastEndMs: number }) | null;
     orderWaiting?: { count: number; amountUnits: string; deadlineMs: number | null } | null;
@@ -846,8 +848,10 @@ export function planName(
 export const downFirst = <T extends { outage: boolean }>(list: T[]) => [...list].sort((a, b) => Number(b.outage) - Number(a.outage));
 
 /** After relisting, buyers is Share-wide but subscriptionIds is per listing. */
-export function listedOffers<T extends Pick<Offer, "status" | "buyers" | "outage" | "subscriptionIds">>(items: T[], linked?: T) {
-  return downFirst(items.filter(o => o.status !== "closed" || (o.subscriptionIds?.length ?? o.buyers) > 0 || o === linked));
+export function listedOffers<T extends Pick<Offer, "status" | "buyers" | "outage" | "subscriptionIds" | "closeReason"> & { shareId?: string }>(items: T[], linked?: T) {
+  const listed = new Set(items.filter(o => o.status !== "closed").map(o => o.shareId));
+  return downFirst(items.filter(o => o.status !== "closed" || (o.subscriptionIds?.length ?? o.buyers) > 0 || o === linked
+    || (o.closeReason === "client_gone" && !listed.has(o.shareId))));
 }
 
 export const closedWithBuyers = (w: Words) => w("已下架，还有买家", "Closed, still used");

@@ -768,12 +768,26 @@ test("reported answers give each party the count, the source and the two models"
   }
 });
 
+test("offline listings use the Client deadline even if the Share went down earlier", () => {
+  const offer = { outage: true, outageReason: "share_offline", outageSinceMs: 0, restoreByMs: 9 * DAY } as Offer;
+  const at = (ms: number) => `D${ms / DAY}`;
+  assert.equal(sellingOutage(offer, 3 * DAY, zh, at)?.title, "离线中，D9 前恢复就保留挂售和买家");
+  assert.match(sellingOutage(offer, 3 * DAY, en, at)!.title, /Reconnect before D9.*listing and subscribers/);
+  const closed = { ...offer, restoreByMs: undefined, closeReason: "client_gone" };
+  assert.match(sellingOutage(closed, 10 * DAY, zh, at)!.title, /连续 7 天.*已下架/);
+  assert.match(sellingOutage(closed, 10 * DAY, en, at)!.title, /7 consecutive days.*removed/);
+  assert.match(endReason("client_gone", zh), /卖家的 Client 连续 7 天.*订阅已结束.*已退回/);
+  assert.match(endReason("client_gone", en), /7 consecutive days.*subscription ended.*refunded/);
+  assert.match(endReason("client_gone", zh, true), /试用已结束，没有扣款/);
+});
+
 test("departure reasons speak to the seller in both languages", () => {
   for (const [reason, cn, english] of [
     ["cancelled", "买家关了续订", "Buyer turned off renewal"],
     ["seller_declined", "你选了到期不续", "You declined renewal"],
     ["offer_closed", "挂售已下架", "Listing closed"],
     ["share_deleted", "挂售已下架", "Listing closed"],
+    ["client_gone", "Client 连续 7 天没有上线，挂售已下架", "Your Client was offline for 7 consecutive days. The listing was removed."],
     ["content_not_confirmed", "没确认服务变更", "Service changes not confirmed"],
     ["price_not_confirmed", "没确认新价格", "New price not confirmed"],
     ["balance", "余额不够续订", "Insufficient balance to renew"],

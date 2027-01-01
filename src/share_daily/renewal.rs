@@ -571,6 +571,14 @@ pub(crate) fn retire_installation_tx(
 /// The Share is gone or belongs to someone else. Days the buyers paid for and
 /// will not get are refunded in full.
 pub(crate) fn retire_share_tx(c: &Connection, share: &str, reason: &str, ts: i64) -> Result<()> {
+    if reason == "client_gone" {
+        c.execute(
+            "INSERT INTO share_daily_events(subject,actor,kind,detail_json,created_ms)
+             SELECT id,?2,'offer_status',json_object('from',status,'to','closed','reason',?3),?4
+             FROM share_daily_offers WHERE share_id=?1 AND status!='closed'",
+            params![share, ROUTER, reason, ts],
+        )?;
+    }
     c.execute(
         "UPDATE share_daily_offers SET status='closed',revision=revision+1,updated_ms=?2 WHERE share_id=?1 AND status!='closed'",
         params![share, ts],

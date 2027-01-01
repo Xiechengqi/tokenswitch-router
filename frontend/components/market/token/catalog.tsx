@@ -114,21 +114,26 @@ export function Models({
   const alerts = useMarketAlerts("token", { onAvailable: refresh });
   const chosenSuppliers = React.useRef(new Map<string, string>());
   const pendingDefault = React.useRef("");
-  // Resolve a model-only link or a card opened before /me/spend arrived once.
-  // An explicit offer link and a manual choice are already final.
+  // Links and the drawer use the unfiltered card order, including availability.
+  const everything = data ? modelGroups(offersByApi(data.models, ""), data.open) : [];
+  const [, wanted] = /^[^/]+\/(.+)$/.exec(selection.id) ?? [];
+  const selected = everything.find((g) => g.model === wanted);
   React.useEffect(() => {
     const id = selection.id;
-    if (!id || (!id.startsWith("_/") && id !== pendingDefault.current)) return;
-    if (!data?.models.length || (user && spend?.trial === undefined)) return;
-    const model = id.slice(id.indexOf("/") + 1);
-    const offers = offersByApi(data.models.filter((m) => m.model === model), "");
-    if (!offers.length) return;
+    if (!selected) return;
+    const { model, offers } = selected;
+    if (id.startsWith("_/")) {
+      selection.select(idOf(offers[0]));
+      return;
+    }
+    // Only a card opened before /me/spend arrived still needs a trial default.
+    if (id !== pendingDefault.current || (user && spend?.trial === undefined)) return;
     const lead = offers.find((m) => idOf(m) === id) ?? offers[0];
     const chosen = offers.find((m) => m.supplier === chosenSuppliers.current.get(model));
     const next = openingOffer(lead, trialOffer(offers, user, spend), chosen);
     pendingDefault.current = "";
     if (idOf(next) !== id) selection.select(idOf(next));
-  }, [data, selection, user, spend]);
+  }, [selected, selection, user, spend]);
   const recovery = previous ? (
     <Recovery
       key={previous}
@@ -158,10 +163,6 @@ export function Models({
   const ready = groups.filter((g) => g.status === "ready");
   const rest = groups.filter((g) => g.status !== "ready");
   const split = ready.length > 0 && rest.length > 0;
-  // The drawer and the card's last line cover every supplier, whatever the list is filtered by.
-  const everything = modelGroups(offersByApi(data.models, ""), data.open);
-  const [, wanted] = /^[^/]+\/(.+)$/.exec(selection.id) ?? [];
-  const selected = everything.find((g) => g.model === wanted);
   const filtered = !!(filter || from || selectedApi || readyOnly);
   const grid = (items: ModelGroup[], remind = false) => (
     <div className={cards}>
@@ -343,14 +344,10 @@ export function Models({
               <Drawer.CloseTrigger />
               <Drawer.Header className="gap-0 px-4 pb-3 pt-4 sm:px-6 sm:pt-5">
                 <Drawer.Heading className="min-w-0 pr-12 text-xl font-semibold leading-7 tracking-tight [overflow-wrap:anywhere]">
-                  {modelName(wanted)}
+                  {w("这个模型现在没有在卖", "This model is not on sale right now")}
                 </Drawer.Heading>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
-                  <CopyId id={wanted} />
-                </div>
               </Drawer.Header>
               <Drawer.Body className="!m-0 grid min-w-0 content-start gap-4 px-4 pb-6 pt-1 text-sm sm:px-6">
-                <p className="text-slate-600">{w("Token 市场已不再提供这个模型。", "The Token Market no longer offers this model.")}</p>
                 <div>
                   <Button size="sm" variant="outline" className="h-9" onPress={() => selection.select("")}>
                     {w("看全部模型", "See all models")}

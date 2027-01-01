@@ -147,6 +147,14 @@ Bundle 绑定聚合，不从 Claude/Codex/Gemini API、兼容类型或名称猜�
 
 `/v1/gateways/register`、`/v1/gateway/*` 与 `/_gateway/proxy/*` 是未来跨 Router 容量消费者的基础入口。Gateway 使用 Ed25519 公钥、timestamp、nonce、原始 body SHA-256 和 scope；当前 self-reported owner email 仅用于本地审计，绝不参与授权。完整 tenant/seat/grant contract 尚未形成，而旧 `forSale=Yes + marketAccessMode=all` 已退役，因此当前 Gateway Share inventory/proxy 对普通 Share 整体 fail-closed。站内 Token Market 直接使用本站已绑定的 Share 隧道，外部 Gateway 没有本站按量扣款权限。
 
+#### Share 离线清理
+
+Router 默认每 5 分钟检查一次。Client 没有心跳，或启用的 Share 没有隧道且长期未更新时，普通 Share 按 `TOKENSWITCH_ROUTER_CLIENT_STALE_SECS`（默认 1 小时）清理。已暂停的普通 Share 按 `TOKENSWITCH_ROUTER_PAUSED_SHARE_STALE_SECS`（默认 1 小时）清理。
+
+未结束的每日额度订阅、未关闭的每日额度挂售（含暂停、整租和已绑定的拼团）、未下架的 Token 挂售、在售或仍有未释放订阅的旧车位，都会保留对应 Share。保留期从 Client 最后一次上线（`installations.last_seen_at`）起算，取 7 天和 Client 离线阈值中较长者。期间暂停或断开隧道不会删除该 Share，整机回收也会等待。同机其他 Share 各自判断，请求历史仍按独立期限清理。
+
+离线期间停止接单，恢复心跳、同步和健康检查后可自动恢复销售。持续离线到期后才下架，未结束的订阅按原规则退款。卖家删除、站长下架和 Client 主动同步删除仍即时生效。详见[每日额度离线保留](../share-market/daily-quota.md#卖家离线与挂售保留)。
+
 ### ③ Client Market 在线 Client 租用
 
 每个上架项对应卖家的一台 installation。Router 经现有隧道发送签名控制请求，Client 经业务实际使用的出站路径回调 Router，确认出口 IP 与地区。每份租约有独立 ID、子域名和工作区。在独占管理租约中，物理域名的控制台关闭，当前买家从租约主机名管理应用，Web Terminal 对所有人关闭。签名探测报告 `physicalHostLease` 的 Client，新租约直接使用其自身子域名（`online_client_leases.host_label`，迁移 146）；旧 Client 仍使用 `rent-…` 租约别名。只有付费他租建立钱包合同。自租成交价为零，使用同一套工作区与交还流程。

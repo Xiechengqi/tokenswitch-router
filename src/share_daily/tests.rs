@@ -17,6 +17,7 @@ mod interruptions;
 mod listings;
 mod market_reads;
 mod market_uptime;
+mod offline_retention;
 mod order_failures;
 mod performance;
 mod periods;
@@ -128,7 +129,7 @@ pub(crate) fn market() -> (Connection, String) {
     (c, offer)
 }
 
-fn stock(c: &Connection) -> String {
+pub(crate) fn stock(c: &Connection) -> String {
     for name in ["seller", "ann", "bob"] {
         user(c, name, T);
     }
@@ -3207,4 +3208,185 @@ pub(super) fn maintenance_market() -> (Connection, i64) {
     )
     .unwrap();
     (c, T)
+}
+
+#[test]
+fn notice_can_add_matches_a_five_dollar_quote_and_preserves_error_precedence() {
+    for (case, expected) in [
+        ("open", None),
+        ("paused", Some("MARKET_RENTALS_PAUSED")),
+        ("disabled", Some("DAILY_SALES_DISABLED")),
+        ("closed", Some("DAILY_OFFER_CLOSED")),
+        ("full", Some("DAILY_CAPACITY_CHANGED")),
+        ("three_left", Some("DAILY_CAPACITY_CHANGED")),
+        ("outage", Some("DAILY_SHARE_UNAVAILABLE")),
+        ("pending", Some("DAILY_CHANGE_PENDING")),
+    ] {
+        let (c, offer) = market();
+        let who = buyer("ann");
+        let id = subscribed(&c, &who, &offer, 30, T);
+        let mut p = json!({"subscriptionId":id,"overflowLimitUsd":10,"canAdd":false});
+        let sql = match case {
+            "paused" => {
+                "UPDATE market_finance_control SET new_orders_paused=1; UPDATE share_daily_policy SET sales_enabled=0"
+            }
+            "disabled" => {
+                "UPDATE share_daily_policy SET sales_enabled=0; UPDATE share_daily_offers SET status='paused'"
+            }
+            "closed" => "UPDATE share_daily_offers SET status='closed'",
+            "full" => "UPDATE share_daily_offers SET total_daily_usd=30",
+            "three_left" => {
+                "UPDATE share_daily_offers SET total_daily_usd=35; UPDATE share_daily_subscriptions SET current_daily_usd=32"
+            }
+            "outage" => {
+                down(&c, T, None);
+                ""
+            }
+            "pending" => {
+                let q = orders::expansion_quote(&c, &who, &id, 35, T).unwrap();
+                orders::expand(&c, &who, &id, &q.id, "notice-growth", None, T).unwrap();
+                "UPDATE share_daily_offers SET status='paused'"
+            }
+            _ => "",
+        };
+        c.execute_batch(sql).unwrap();
+        let current = sub(&c, &id).unwrap().current;
+        let before = total(&c, "SELECT count(*) FROM share_daily_quotes");
+        orders::quota_advice(&c.page(), "ann", &mut p, T);
+        assert_eq!(total(&c, "SELECT count(*) FROM share_daily_quotes"), before);
+        let q = orders::expansion_quote(&c, &who, &id, current + STEP_USD, T);
+        assert_eq!(p["canAdd"], q.is_ok(), "{case}");
+        assert_eq!(q.err().and_then(|e| e.code()), expected, "{case}");
+        let amount_error = code(orders::expansion_quote(&c, &who, &id, current + 1, T));
+        assert_eq!(
+            amount_error,
+            expected
+                .filter(|e| *e != "DAILY_CAPACITY_CHANGED")
+                .unwrap_or("DAILY_QUOTA_INVALID"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn quota_advice_rechecks_independent_switches_and_drops_failed_reads() {
+    let (c, offer) = market();
+    let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+    let event = "share_daily_quota_used";
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
+    snapshot(&c, &id, quota_picos(30), T, 1);
+    let raw = || {
+        c.query_row(
+            "SELECT payload_json FROM market_notification_outbox WHERE event_kind=?1",
+            params![event],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let saved = raw();
+    let checked = || {
+        let mut p = serde_json::from_str(&saved).unwrap();
+        crate::market_notifications::recheck_advice(&c, "ann", event, &mut p, T);
+        p
+    };
+    assert_eq!(checked()["overflowLimitUsd"], 0);
+    assert_eq!(checked()["canAdd"], true);
+    c.execute_batch(
+        "UPDATE market_finance_control SET new_orders_paused=1;
+        INSERT INTO token_market_blocks VALUES('buyer','ann','private owner note')",
+    )
+    .unwrap();
+    let p = checked();
+    assert_eq!(p["canAdd"], false);
+    assert!(p.get("overflowLimitUsd").is_none());
+    assert!(!p.to_string().contains("private owner note"));
+    c.execute_batch(
+        "UPDATE market_finance_control SET new_orders_paused=0; DELETE FROM token_market_blocks",
+    )
+    .unwrap();
+    assert_eq!(checked()["canAdd"], true);
+    assert_eq!(checked()["overflowLimitUsd"], 0);
+    c.execute_batch("ALTER TABLE market_finance_control RENAME TO missing_finance")
+        .unwrap();
+    let p = checked();
+    assert!(p.get("canAdd").is_none());
+    assert_eq!(p["overflowLimitUsd"], 0);
+    c.execute_batch("ALTER TABLE token_market_settings RENAME TO missing_settings")
+        .unwrap();
+    let p = checked();
+    assert!(p.get("canAdd").is_none() && p.get("overflowLimitUsd").is_none());
+    assert_eq!(raw(), saved);
+}
+
+#[test]
+fn trial_notice_refreshes_the_price_and_ignores_only_temporary_downtime() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = orders::trial(&c, &ann, &offer, T).unwrap();
+    client(&c, true, T);
+    let at = T + DAY_MS;
+    pass(&c, at);
+    client(&c, true, at);
+    let saved = trial_notice(&c, &id, "trial_over");
+    let checked = || {
+        let mut p = saved.clone();
+        crate::market_notifications::recheck_advice(&c, "ann", "share_daily_ended", &mut p, at);
+        p
+    };
+    c.execute(
+        "UPDATE share_daily_offers SET total_daily_usd=45,rate_milli=40",
+        [],
+    )
+    .unwrap();
+    down(&c, at, None);
+    let p = checked();
+    assert_eq!(p["offerId"], offer);
+    assert_eq!(p["minDailyUsd"], 45);
+    assert_eq!(p["startingPriceCents"], 5400);
+    c.execute_batch("UPDATE share_daily_offers SET status='paused'")
+        .unwrap();
+    assert!(checked().get("offerId").is_none());
+    c.execute_batch("UPDATE share_daily_offers SET status='active'; UPDATE share_daily_policy SET sales_enabled=0").unwrap();
+    assert!(checked().get("startingPriceCents").is_none());
+    c.execute_batch("UPDATE share_daily_policy SET sales_enabled=1; UPDATE market_finance_control SET new_orders_paused=1").unwrap();
+    let paused = checked();
+    assert_eq!(paused["rentalsPaused"], true);
+    assert!(paused.get("minDailyUsd").is_none());
+    c.execute_batch("UPDATE market_finance_control SET new_orders_paused=0; UPDATE share_daily_outages SET ended_ms=started_ms+1").unwrap();
+    subscribed(&c, &ann, &offer, 45, at + 2);
+    assert!(checked().get("offerId").is_none());
+}
+
+#[test]
+fn failed_trial_retry_requires_a_new_trial_to_still_be_possible() {
+    let (c, offer) = market();
+    let ann = buyer("ann");
+    let id = orders::trial(&c, &ann, &offer, T).unwrap();
+    client(&c, false, T);
+    client(&c, true, T);
+    let saved = trial_notice(&c, &id, "trial_failed");
+    let check = |can_retry: bool| {
+        let mut p = saved.clone();
+        crate::market_notifications::recheck_advice(
+            &c.page(),
+            "ann",
+            "share_daily_ended",
+            &mut p,
+            T + 1,
+        );
+        assert_eq!(p["canRetry"] == true, can_retry);
+        let copy = crate::market_notifications::localized_copy("share_daily_ended", &p).unwrap();
+        assert_eq!(copy.zh.contains("可以再试"), can_retry);
+        assert_eq!(copy.en.contains("You can try again"), can_retry);
+    };
+    check(true);
+    c.execute("UPDATE share_daily_offers SET trial_enabled=0", [])
+        .unwrap();
+    check(false);
+    c.execute("UPDATE share_daily_offers SET trial_enabled=1", [])
+        .unwrap();
+    check(true);
+    orders::trial(&c, &ann, &offer, T + 1).unwrap();
+    check(false);
 }

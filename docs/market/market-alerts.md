@@ -25,7 +25,7 @@
 ## 防抖与通知
 
 - Worker 每 60 秒一轮；没有 active 提醒时只做一次索引存在性查询。先过期，再匹配。
-- 连续两轮扫描都匹配才通知；中间断一次，`matched_ms` 清零。
+- 连续两轮扫描都匹配才通知，中间断一次，`matched_ms` 清零。暂停新租用时 Share 和 Client 不算命中，Token 市场或买家暂停时 Token 不算命中，提醒继续保留。
 - 状态改为 `notified` 与入队通知（`market_notification_outbox`，dedupe_key = `market_alert:<id>`）在同一事务，所以一个提醒最多通知一次。
 - 相同（市场+条件）的 token 匹配每轮只算一次；share/client 与买家有关按人算，每条提醒之间释放数据库锁。单条出错只记日志。
 - 通知 kind 为 `market_alert_matched`（非 mandatory），audience `buyer`；`policy.rs` 只在提醒仍是 `notified` 时发信。payload 携带 market、criteria 与直达链接。

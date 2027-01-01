@@ -33,6 +33,8 @@ export type VoucherAccess = {
   mintableUnits: string;
   tokenReserve?: TokenReserve | null;
   remainingIssueMinor: number;
+  /** First views at or above this amount require a password. Older servers omit it. */
+  revealFreeMinor?: number;
   outflowsOpen: boolean;
   pricing: VoucherPricing;
   /** What the caller may buy now. Missing from servers older than this field. */
@@ -289,7 +291,7 @@ export type VoucherCommand =
   | { action: "redeemCode"; code: string }
   | { action: "redeemCards"; cardIds: string[] }
   /**
-   * Unused cards only: one flip, or an export (≥ $500 asks for the password).
+   * Unused cards only: one flip or an export. See voucherRevealReason.
    * `handOff` marks the cards as handed to someone off the platform.
    */
   | { action: "revealCodes"; cardIds: string[]; handOff?: boolean }
@@ -424,6 +426,8 @@ export async function voucherRead<T>(
   if (
     view === "policy" &&
     (!Number.isSafeInteger(data.remainingIssueMinor) ||
+      (data.revealFreeMinor !== undefined &&
+        (!Number.isSafeInteger(data.revealFreeMinor) || data.revealFreeMinor < 0)) ||
       !data.policy ||
       !Number.isSafeInteger(data.policy.version) ||
       (data.tokenReserve != null && !validTokenReserve(data.tokenReserve)) ||
@@ -494,6 +498,13 @@ export async function voucherPublicListings(face = 0, before = "", id = ""): Pro
     throw new Error("Invalid voucher page");
   return data;
 }
+/** The per-request limit includes repeat views. Only new codes use the 24-hour allowance. */
+export function voucherRevealReason(totalMinor: number, freshMinor: number, revealFreeMinor?: number) {
+  if (totalMinor >= 50_000) return "batch";
+  if (freshMinor > 0 && revealFreeMinor !== undefined && freshMinor >= revealFreeMinor) return "day";
+  return null;
+}
+
 /** A retry must keep the exact command, including an absent pre-upgrade flag. */
 export function voucherBuyCommand(pending: VoucherBuy | null, listing: Listing, quantity: number, deposit: boolean): VoucherBuy | null {
   if (pending) return pending;

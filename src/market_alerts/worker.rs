@@ -390,6 +390,8 @@ pub(crate) fn writeback_tx(c: &Connection, alert: &Alert, found: Match, ts: i64)
     if !matched
         || (matches!(alert.market.as_str(), "share" | "client")
             && crate::market_payments::rentals_paused_tx(c)?)
+        || (alert.market == "token"
+            && !crate::token_market::buyer_open_tx(c, &alert.user_id).unwrap_or(false))
     {
         if matched_ms.is_some() {
             c.execute(

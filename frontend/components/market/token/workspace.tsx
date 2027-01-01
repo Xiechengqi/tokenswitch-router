@@ -101,6 +101,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
   const select = (id: string) => {
     setOffer(id);
     replaceCurrentSearch((query) => {
+      query.delete("model");
       if (id) {
         query.set("offer", id);
         query.set("view", "catalog");
@@ -123,6 +124,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       query.delete("claim");
       query.delete("share");
       query.delete("offer");
+      query.delete("model");
       query.delete("order");
       query.delete("suggest");
       if (destination === "suggest") {

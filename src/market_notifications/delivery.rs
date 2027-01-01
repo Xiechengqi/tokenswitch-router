@@ -702,7 +702,7 @@ pub(super) async fn deliver(
     let Some(purpose) = purpose(item) else {
         return Ok("suppressed".into());
     };
-    let (recipient, mut content) = {
+    let (recipient, base) = {
         let live = policy::supply_live(state, item)
             .await
             .map_err(|e| failure(&e.to_string(), true, None))?;
@@ -813,6 +813,7 @@ pub(super) async fn deliver(
     let mut outcomes = Vec::new();
     let mut retry: Option<DeliveryFailure> = None;
     for (channel, mut envelope, ready, credential) in channels {
+        let mut content = base.clone();
         let prepared = {
             let live = policy::supply_live(state, item).await;
             let online = if purpose == "account_quota" {
@@ -830,6 +831,17 @@ pub(super) async fn deliver(
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
             let mut chat = None;
+            // Reuse the same read-only inputs across checks within this channel only.
+            let snapshot = matches!(
+                purpose,
+                "token_balance_notice"
+                    | "token_key_notice"
+                    | "share_daily_quota_notice"
+                    | "share_daily_ended"
+                    | "market_access"
+            )
+            .then(|| conn.page());
+            let checks = snapshot.as_ref().unwrap_or(&conn);
             let current = live.and_then(|ok| {
                 if purpose == "chat_reply" {
                     let Some(reply) = chat_reply::current_tx(&conn, item, &time)? else {
@@ -958,7 +970,7 @@ pub(super) async fn deliver(
                     };
                     return Ok(true);
                 }
-                Ok(ok && super::notice_current_tx(&conn, item, &time)?)
+                Ok(ok && super::notice_current_tx(checks, item, &time)?)
             });
             match current {
                 Err(e) => Err(e),
@@ -976,13 +988,13 @@ pub(super) async fn deliver(
                             Some(at),
                         ));
                     }
-                    crate::share_daily::plan_advice::recheck(
-                        &conn,
+                    super::recheck_advice(
+                        checks,
                         &item.recipient_user_id,
+                        &item.event_kind,
                         &mut content.payload,
                         chrono::Utc::now().timestamp_millis(),
-                    )
-                    .map_err(|e| failure(&e.to_string(), true, None))?;
+                    );
                     let mut chat_mail = None;
                     if let Some(reply) = chat {
                         // The preview belongs to the outgoing envelope only. Neither

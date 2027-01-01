@@ -68,9 +68,8 @@ fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
         ("租客现在可以免费退租", "Your renter can now leave for free")
     } else {
         zh += "你可以免费退租，剩余租金会退回。";
-        zh += MOVE_ZH;
         en += "You can end the rental for free and get the unused rent back.";
-        en += MOVE_EN;
+        move_hint(p, &mut zh, &mut en);
         ("你现在可以免费退租", "You can now end your rental for free")
     };
     Some(LocalizedCopy {
@@ -708,9 +707,10 @@ pub(super) fn copy_for(event: &str, p: &Value, external: bool) -> Option<Localiz
         }
         _ => return None,
     };
-    if matches!(event, "client_lease_exit_free" | "client_lease_expiring") {
-        zh += MOVE_ZH;
-        en += MOVE_EN;
+    if matches!(event, "client_lease_exit_free" | "client_lease_expiring")
+        || (event == "client_price_increase" && p["rentalsPaused"] == true)
+    {
+        move_hint(p, &mut zh, &mut en);
     }
     if event == "client_termination_settled" && p["role"] == "buyer" {
         zh += "有备份可以在新 Client 导入。";
@@ -757,6 +757,7 @@ pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)
         "client_lease_expiring" | "client_price_increase" => {
             Some((BACKUP, format!("{}backup", link.strip_suffix("renew")?)))
         }
+        _ if !can_shop(&item.payload) => None,
         "client_termination_settled" => Some(("再租一台 / Rent another Client", catalog(link)?)),
         changes::CHANGED | "client_lease_exit_free" if item.payload["role"] != "provider" => {
             Some(("选购 Client / Browse Clients", catalog(link)?))
@@ -765,8 +766,20 @@ pub(super) fn extra(item: &Claimed, link: &str) -> Option<(&'static str, String)
     }
 }
 
-const MOVE_ZH: &str = "可以先租一台新的，把账号搬过去。";
-const MOVE_EN: &str = " You can rent a new Client first and move your accounts there.";
+// Legacy copies have no field. An explicit null means the live check failed.
+fn can_shop(p: &Value) -> bool {
+    p.get("rentalsPaused").is_none() || p["rentalsPaused"] == false
+}
+
+fn move_hint(p: &Value, zh: &mut String, en: &mut String) {
+    if p["rentalsPaused"] == true {
+        zh.push_str("现在暂停了新的租用，请先下载备份。");
+        en.push_str(" New rentals are paused right now, so download a backup first.");
+    } else if can_shop(p) {
+        zh.push_str("可以先租一台新的，把账号搬过去。");
+        en.push_str(" You can rent a new Client first and move your accounts there.");
+    }
+}
 
 fn catalog(link: &str) -> Option<String> {
     Some(format!(

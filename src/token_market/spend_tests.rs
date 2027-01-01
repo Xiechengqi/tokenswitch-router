@@ -35,13 +35,14 @@ fn memory(cents: i64) -> Connection {
 }
 
 fn scan_tx(c: &Connection, cursor: i64, rejected: Vec<(String, String)>, now: i64) -> Result<i64> {
-    spend::scan_tx(
-        c,
-        cursor,
+    let mut pending = spend::Pending::default();
+    spend::collect_rejections(
+        &mut pending,
         rejected.into_iter().map(|(b, k)| (b, k, None)).collect(),
-        now,
-        |_| panic!("no price rejections"),
-    )
+    );
+    spend::scan_tx(c, cursor, &mut pending, now, |_| {
+        panic!("no price rejections")
+    })
 }
 
 fn daily(c: &Connection, audience: &str, subject: &str, day: i64, gross: i64) {
@@ -175,7 +176,7 @@ fn key_thresholds_and_periods_are_read_once() {
 }
 
 #[test]
-fn paused_buyers_skip_only_balance_notices_until_a_new_trigger() {
+fn paused_buyers_skip_balance_and_key_notices_until_a_new_trigger() {
     for pause in [
         "UPDATE token_market_settings SET enabled=0",
         "INSERT INTO token_market_blocks VALUES('buyer','b','private owner note')",
@@ -190,7 +191,7 @@ fn paused_buyers_skip_only_balance_notices_until_a_new_trigger() {
             scan_tx(&c, 0, rejected.clone(), T).unwrap();
             assert_eq!(count(&c, "token_balance_out"), 0);
             assert_eq!(count(&c, "token_balance_low"), 0);
-            assert_eq!(count(&c, "token_key_limit_low"), i64::from(cents == 105));
+            assert_eq!(count(&c, "token_key_limit_low"), 0);
 
             c.execute_batch(
                 "UPDATE token_market_settings SET enabled=1;
@@ -199,6 +200,7 @@ fn paused_buyers_skip_only_balance_notices_until_a_new_trigger() {
             .unwrap();
             scan_tx(&c, 0, rejected, T + 1).unwrap();
             assert_eq!(count(&c, event), 1);
+            assert_eq!(count(&c, "token_key_limit_low"), i64::from(cents == 105));
         }
     }
 }
@@ -662,14 +664,18 @@ fn price_refusals_require_recent_use_and_all_used_models_above_the_cap() {
     .unwrap();
     let rejected = spend::Rejections::default();
     rejected.record_price("b", "k", "m", 100000);
-    spend::scan_tx(&c, 0, rejected.drain(), T, |_| panic!("no history")).unwrap();
+    let mut pending = spend::Pending::default();
+    spend::collect_rejections(&mut pending, rejected.drain());
+    spend::scan_tx(&c, 0, &mut pending, T, |_| panic!("no history")).unwrap();
     payment(&c, "k", "m", 1, "a", 100000, CENT);
     payment(&c, "k", "n", 2, "a", 100000, CENT);
     scan_tx(&c, 0, vec![], T + 3).unwrap();
     assert_eq!(count(&c, "token_price_blocked"), 0);
     let scan = |other, now| {
         rejected.record_price("b", "k", "m", 100000);
-        spend::scan_tx(&c, 2, rejected.drain(), now, |models| {
+        let mut pending = spend::Pending::default();
+        spend::collect_rejections(&mut pending, rejected.drain());
+        spend::scan_tx(&c, 2, &mut pending, now, |models| {
             assert_eq!(models.len(), 2);
             Ok(prices(&[("m", "a", 500000, true), ("n", "a", other, true)]))
         })
@@ -971,4 +977,71 @@ async fn chinese_voucher_hint_leaves_a_space_after_the_topup_url() {
     }
     let message = spend::request_error(&state, &headers, "key", "m", error).to_string();
     assert!(message.contains("http://router.test/account/wallet/ 你还有 $20.00"));
+}
+
+#[test]
+fn paused_settlements_advance_the_cursor_and_retry_only_the_skipped_work() {
+    for pause in [
+        "UPDATE token_market_settings SET enabled=0",
+        "INSERT INTO token_market_blocks VALUES('buyer','b','private owner note')",
+    ] {
+        let c = memory(10_000);
+        key(&c, "k", units(10), "total");
+        daily(&c, "key", "k", T / DAY, units(10));
+        c.execute("INSERT INTO token_market_products VALUES('m','m',1,json_object('a',100000,'b',500000),1)", []).unwrap();
+        payment(&c, "k", "m", 1, "a", 100000, units(1));
+        for seq in 2..=4 {
+            payment(&c, "k", "m", seq, "b", 500000, CENT);
+        }
+        c.execute(pause, []).unwrap();
+        let mut pending = spend::Pending::default();
+        let scan = |cursor, pending: &mut spend::Pending| {
+            spend::scan_tx(&c, cursor, pending, T + 5, |_| panic!("no refusals")).unwrap()
+        };
+        let cursor = scan(1, &mut pending);
+        assert_eq!(cursor, 4);
+        assert_eq!(scan(cursor, &mut pending), cursor);
+        assert_eq!(pending.len(), 1);
+        for event in ["token_price_up", "token_key_limit_used"] {
+            assert_eq!(count(&c, event), 0);
+        }
+        c.execute_batch(
+            "UPDATE token_market_settings SET enabled=1; DELETE FROM token_market_blocks",
+        )
+        .unwrap();
+        assert_eq!(scan(cursor, &mut pending), 4);
+        assert!(pending.is_empty());
+        assert_eq!(scan(cursor, &mut pending), 4);
+        assert_eq!(count(&c, "token_price_up"), 1);
+        assert_eq!(count(&c, "token_key_limit_used"), 1);
+    }
+}
+
+#[test]
+fn a_price_refusal_during_a_pause_does_not_consume_the_price_notice() {
+    let c = memory(10_000);
+    key(&c, "k", units(5), "total");
+    payment(&c, "k", "m", 1, "a", 100000, CENT);
+    c.execute_batch(
+        "UPDATE token_market_keys SET max_coefficient_ppm=100000;
+        INSERT INTO token_market_blocks VALUES('buyer','b','private owner note')",
+    )
+    .unwrap();
+    let mut pending = spend::Pending::default();
+    spend::collect_rejections(
+        &mut pending,
+        vec![("b".into(), "k".into(), Some(("m".into(), 100000)))],
+    );
+    assert_eq!(
+        spend::scan_tx(&c, 1, &mut pending, T + 2, |_| panic!("paused")).unwrap(),
+        1
+    );
+    assert_eq!(count(&c, "token_price_blocked"), 0);
+    c.execute("DELETE FROM token_market_blocks", []).unwrap();
+    spend::scan_tx(&c, 1, &mut pending, T + 3, |_| {
+        Ok(prices(&[("m", "a", 500000, true)]))
+    })
+    .unwrap();
+    assert_eq!(count(&c, "token_price_blocked"), 1);
+    assert!(!spend::needs_prices(&pending));
 }

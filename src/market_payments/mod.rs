@@ -256,7 +256,7 @@ fn payment_webhook_url(domain: &str, use_localhost: bool) -> String {
 }
 
 pub(crate) fn rentals_paused_tx(conn: &Connection) -> Result<bool, AppError> {
-    conn.query_row(
+    conn.cached_row(
         "SELECT new_orders_paused FROM market_finance_control WHERE id = 1",
         [],
         |row| row.get(0),

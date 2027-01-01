@@ -201,6 +201,77 @@ pub(super) fn backfill_codes(c: &Connection, vault: &Vault) -> Result<usize, App
     Ok(ids.len())
 }
 
+/// Total and first-view face value. IN counts a card once even before selection validation.
+pub(super) fn selection_amounts(
+    c: &Connection,
+    user: &str,
+    ids: &[String],
+) -> Result<(i64, i64), AppError> {
+    let list = serde_json::to_string(&ids[..ids.len().min(MAX_BATCH)])
+        .map_err(|_| invalid("Invalid card list"))?;
+    c.query_row(
+        "SELECT COALESCE(SUM(face_minor),0),
+                COALESCE(SUM(face_minor) FILTER (WHERE code_revealed_at IS NULL),0)
+         FROM market_voucher_cards
+         WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held'",
+        params![list, user],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .storage()
+}
+
+pub(super) const CONFIRMED_REVEALS: &str = "SELECT e.created_at
+    FROM market_voucher_events e INDEXED BY market_voucher_events_actor
+    JOIN market_financial_request_proofs p ON p.id=e.proof_id AND p.user_id=e.actor
+    JOIN market_password_confirmations k ON k.id=p.stepup_id AND k.user_id=e.actor
+    WHERE e.actor=?1 AND e.action='reveal' AND e.created_at>=?2
+      AND k.risk='immediate' AND k.completed_at IS NOT NULL";
+
+pub(super) const REVEALED_CARDS: &str =
+    "SELECT face_minor,code_revealed_at FROM market_voucher_cards
+    WHERE holder=?1 AND state='held' AND code_revealed_at>=?2
+    UNION ALL
+    SELECT face_minor,code_revealed_at FROM market_voucher_cards
+    WHERE redeemed_from=?1 AND redeemed_at>=?2 AND state='redeemed'
+      AND redeemed_by!=?1 AND code_revealed_at>=?2";
+
+/// A first view at the cutoff is already covered. The indexed date bound
+/// allows a day for UTC offsets. Compare exact RFC3339 instants in Rust so
+/// even views one nanosecond apart stay distinct.
+pub(super) fn reveal_free_minor(c: &Connection, user: &str, time: &str) -> Result<i64, AppError> {
+    let mut since = parse_time(time)? - Duration::hours(24);
+    let floor = (since.with_timezone(&Utc) - Duration::days(1))
+        .date_naive()
+        .to_string();
+    for row in c
+        .prepare(CONFIRMED_REVEALS)
+        .storage()?
+        .query_map(params![user, floor], |r| r.get::<_, String>(0))
+        .storage()?
+    {
+        since = since.max(parse_time(&row.storage()?)?);
+    }
+
+    let mut free = LARGE_AMOUNT_MINOR;
+    for row in c
+        .prepare(REVEALED_CARDS)
+        .storage()?
+        .query_map(params![user, floor], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .storage()?
+    {
+        let (face, shown) = row.storage()?;
+        if parse_time(&shown)? > since {
+            free -= face;
+            if free <= 0 {
+                return Ok(0);
+            }
+        }
+    }
+    Ok(free)
+}
+
 /// Shows the codes of the caller's unused cards. Cards keep their state;
 /// the first view of each code uses the holder's daily outflow budget, since
 /// whoever has the code can redeem the card. Each view is recorded.

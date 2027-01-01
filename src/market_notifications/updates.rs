@@ -9,7 +9,9 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
         }
         "share_daily_self_use" | "share_daily_private_use" => "查看挂售 / View listings",
         "share_daily_ended" if p["trial"] == true => {
-            if trial_offer(p).is_some() {
+            if p["rentalsPaused"] == true {
+                "打开 Share 市场 / Open Share market"
+            } else if trial_offer(p).is_some() {
                 "查看并购买 / View and buy"
             } else {
                 "看看其他 Share / Browse Shares"
@@ -31,6 +33,9 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn trial_offer(p: &Value) -> Option<(&str, i64)> {
+    if p["rentalsPaused"] == true {
+        return None;
+    }
     let daily = p["minDailyUsd"].as_i64().filter(|n| *n > 0)?;
     Some((email::field(p, "offerId")?, daily))
 }
@@ -146,6 +151,10 @@ fn ended(reason: &str) -> (&'static str, &'static str) {
         "offer_closed" | "share_deleted" => {
             ("Share 已下架。", "The Share was taken off the market.")
         }
+        "client_gone" => (
+            "卖家的 Client 连续 7 天没有上线。",
+            "The seller’s Client was offline for 7 consecutive days.",
+        ),
         "unavailable" => (
             "续订时 Share 一直不可用。",
             "The Share stayed unavailable during renewal.",
@@ -219,6 +228,20 @@ fn seller_exit(p: &Value) -> Option<(String, String)> {
 
 fn paid_end_body(reason: &str, p: &Value) -> (String, String) {
     let buyer = p["role"] == "buyer";
+    if reason == "client_gone" {
+        return if buyer {
+            let (zh, en) = ended(reason);
+            (
+                format!("{zh}订阅已结束，剩余的钱已退回。"),
+                format!("{en} Your subscription ended and the remaining balance was refunded."),
+            )
+        } else {
+            (
+                "Client 连续 7 天没有上线，挂售已下架。".into(),
+                "Your Client was offline for 7 consecutive days. The listing was removed.".into(),
+            )
+        };
+    }
     let (zh, en) = match reason {
         "exit" if buyer => ("你已提前退出。", "You left early."),
         "cancelled" if buyer => ("你关闭了续订。", "You turned off renewal."),
@@ -270,7 +293,7 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
                 format!("You used all {usd} of your trial quota."),
             )
         }
-        ("trial_failed", _) if p["canRetry"] == true => (
+        ("trial_failed", _) if p["canRetry"] == true && p["rentalsPaused"] != true => (
             "这次不算，可以再试。".into(),
             "This attempt does not count. You can try again.".into(),
         ),
@@ -292,7 +315,10 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
         zh.push_str("新请求会被拒绝。");
         en.push_str(" New requests will be rejected.");
     }
-    if let Some((_, daily)) = trial_offer(p)
+    if p["rentalsPaused"] == true {
+        zh += "现在暂停了新的租用。";
+        en += " New rentals are paused right now.";
+    } else if let Some((_, daily)) = trial_offer(p)
         && let Some(cents) = p["startingPriceCents"].as_i64()
     {
         let price = format!("${}.{:02}", cents / 100, cents % 100);
@@ -450,7 +476,12 @@ pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCo
             };
             trial_body(reason, p)
         }
-        "share_daily_ended" => paid_end_body(reason, p),
+        "share_daily_ended" => {
+            if seller && reason == "client_gone" {
+                title = ("挂售已下架", "Listing removed");
+            }
+            paid_end_body(reason, p)
+        }
         "share_daily_declined" => {
             let end = utc_before_han(&p["atMs"], external, false);
             if p["declined"] != true {

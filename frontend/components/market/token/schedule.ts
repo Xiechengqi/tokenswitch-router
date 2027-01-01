@@ -17,6 +17,7 @@ export type Schedule = {
   allowTrial?: boolean;
   trialTodayUnits?: string;
   confirmed?: boolean;
+  restoreByMs?: number;
   offerChanges?: OfferChange[];
   officialChanges?: Record<string, import("./pricing").OfficialChange>;
   dailyListed?: boolean;

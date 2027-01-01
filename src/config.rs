@@ -953,7 +953,13 @@ pub struct Config {
     pub clock_health: ClockHealthConfig,
 }
 
+pub(crate) const MARKET_SHARE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
 impl Config {
+    pub(crate) fn market_share_retention_secs(&self) -> i64 {
+        self.client_stale_secs.max(MARKET_SHARE_RETENTION_SECS)
+    }
+
     pub fn from_env() -> Self {
         let tunnel_domain = env_var("TOKENSWITCH_ROUTER_TUNNEL_DOMAIN").unwrap_or_default();
         let mut admin_emails =

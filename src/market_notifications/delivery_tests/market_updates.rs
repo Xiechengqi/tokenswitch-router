@@ -670,6 +670,32 @@ fn only_seller_exit_notices_explain_the_recorded_cause_in_all_three_channels() {
 }
 
 #[test]
+fn client_gone_explains_the_refund_or_listing_removal_in_both_languages() {
+    let event = "share_daily_ended";
+    for (role, zh, en) in [
+        (
+            "buyer",
+            "订阅已结束，剩余的钱已退回",
+            "remaining balance was refunded",
+        ),
+        ("provider", "挂售已下架", "listing was removed"),
+    ] {
+        let n = item(
+            event,
+            json!({"role":role,"reason":"client_gone","shareId":"s","subscriptionId":"sub","refundUnits":"93312000"}),
+        );
+        assert_eq!(purpose(&n), Some(event));
+        let bell = localized_copy(event, &n.payload).unwrap();
+        assert!(bell.zh.contains("连续 7 天") && bell.zh.contains(zh));
+        assert!(bell.en.contains("7 consecutive days") && bell.en.contains(en));
+        let (_, html, text) = render_email(&n, "https://router.example");
+        for output in [html, text] {
+            assert!(output.contains(zh) && output.contains(en));
+        }
+    }
+}
+
+#[test]
 fn paid_end_refunds_use_the_same_copy_in_the_bell_email_and_telegram() {
     let root = "https://router.example";
     let event = "share_daily_ended";
