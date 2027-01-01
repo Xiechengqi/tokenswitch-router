@@ -101,6 +101,7 @@ const ALLOWED: &[&str] = &[
     "share_model_probe_epochs sqlite_autoindex_share_model_probe_epochs_1 (epoch_id=?)", // One probe epoch.
     "share_model_probe_epochs idx_share_model_probe_epochs_open (share_id=?)", // Unique open epoch.
     "share_model_probe_epochs sqlite_autoindex_share_model_probe_epochs_2 (share_id=? AND starts_at_slot<?)", // Latest epoch for this slot, ordered LIMIT 1.
+    "share_model_probe_epochs idx_share_model_probe_epochs_calendar (share_id=? AND starts_at_slot<?)", // Same prefix and order; SQLite may pick either.
     "share_model_health_slots sqlite_autoindex_share_model_health_slots_1 (share_id=? AND slot_start=?)", // Exact health slot.
     "share_model_probe_observations sqlite_autoindex_share_model_probe_observations_1 (observation_id=?)", // Unique observation.
     "share_value_pricing_snapshots sqlite_autoindex_share_value_pricing_snapshots_1 (revision=?)", // One revision, payload only on cache miss.
