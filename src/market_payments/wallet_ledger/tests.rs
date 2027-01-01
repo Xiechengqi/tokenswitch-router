@@ -301,6 +301,165 @@ fn share_purchases_keep_their_own_quota_and_daily_credits_group_by_share() {
     }
 }
 
+// Seven-day lots bought in October. Only the refunds hit the buyer in November.
+pub(super) fn share_refunds(c: &Connection) {
+    topup(c, "buyer", "initial", Z);
+    daily_share(c, "a", "studio-pro");
+    daily_share(c, "b", "studio-lite");
+    for (id, share, kind) in [
+        ("a", "a", "base"),
+        ("extra", "a", "expand"),
+        ("b", "b", "base"),
+    ] {
+        let journal = debit(c, "share_daily", id, "capture", 604_800, Z);
+        c.execute(
+            "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,
+             period_seq,kind,daily_usd,rate_milli,first_day,days,amount_units,commission_bps,
+             commission_version,request_key,debit_journal_id,status,applied_ms,created_ms,updated_ms)
+             VALUES(?1,'sub-'||?2,'buyer','seller',1,?3,10,1,20756,7,604800,0,1,?1,?4,'active',1,1,1)",
+            params![id, share, kind, journal],
+        ).unwrap();
+    }
+    for (minute, (lot, day, action, down, amount)) in [
+        ("a", 20756, "refund", Some(36), 864),
+        ("b", 20756, "refund", Some(72), 1728),
+        ("a", 20757, "refund", Some(108), 2592),
+        ("extra", 20757, "refund", Some(36), 864),
+        ("a", 20757, "claim", None, 83_808),
+        ("a", 20758, "refund", Some(0), 86_400),
+        ("extra", 20758, "refund", Some(0), 86_400),
+        ("a", 20759, "refund", Some(0), 86_400),
+        ("extra", 20759, "refund", None, 864),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(seconds) = down {
+            c.execute(
+                "INSERT INTO share_daily_settlements(lot_id,day,subscription_id,fee_units,service_seconds,
+                 down_seconds,quota_usd,usage_source,refund_units,commission_units,payout,unlock_ms,settled_ms)
+                 SELECT id,?2,subscription_id,86400,CASE WHEN ?3=0 THEN 0 ELSE 3600 END,
+                     ?3,10,'none',?4,0,CASE WHEN ?4=86400 THEN 'none' ELSE 'pending' END,1,1
+                 FROM share_daily_lots WHERE id=?1",
+                params![lot, day, seconds, amount],
+            ).unwrap();
+        }
+        credit_wallet_from_liability_tx(
+            c,
+            "buyer",
+            amount,
+            "unfulfilled",
+            lot,
+            "share_daily_day",
+            &format!("{lot}:{day}"),
+            action,
+            &format!("2026-11-01T00:{minute:02}:00Z"),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn refunds_separate_service_days_and_reasons_while_reconciling_the_posting_day() {
+    let c = crate::test_support::database().unwrap();
+    share_refunds(&c);
+    let refunds: Vec<_> = bills(&c, "buyer")
+        .into_iter()
+        .filter(|r| r.source_kind == "share_daily_day")
+        .collect();
+    assert_eq!(refunds.len(), 5);
+    assert_eq!(refunds.iter().map(|r| r.delta_units).sum::<i64>(), 349_920);
+    for r in &refunds {
+        assert_eq!(r.market, Some(Market::Share));
+        assert_eq!(r.detail.day.as_deref(), Some("2026-11-01"));
+    }
+    let [fallback, unused, claim, single, many] = refunds.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(many.kind, Kind::ShareDownRefund);
+    assert_eq!(many.delta_units, 2592);
+    assert_eq!(
+        json!(many.detail),
+        json!({"day":"2026-11-01","serviceDay":"2026-10-30","shares":2})
+    );
+    assert!(many.title.is_none() && many.target_id.is_none());
+    for r in [single, claim, unused, fallback] {
+        assert_eq!(r.title.as_deref(), Some("studio-pro"));
+        assert_eq!(r.target_id.as_deref(), Some("sub-a"));
+    }
+    assert_eq!(single.kind, Kind::ShareDownRefund);
+    assert_eq!(single.delta_units, 3456);
+    assert_eq!(
+        json!(single.detail),
+        json!({"day":"2026-11-01","serviceDay":"2026-10-31","downSeconds":108})
+    );
+    // The shorter interruption was posted last. Its journal must represent the bill.
+    assert_eq!(single.created_at, "2026-11-01T00:03:00Z");
+    assert_eq!(claim.kind, Kind::ShareClaimRefund);
+    assert_eq!(claim.delta_units, 83_808);
+    assert_eq!(
+        json!(claim.detail),
+        json!({"day":"2026-11-01","serviceDay":"2026-10-31"})
+    );
+    assert_eq!(unused.kind, Kind::ShareUnusedRefund);
+    assert_eq!(unused.delta_units, 259_200);
+    assert_eq!(json!(unused.detail), json!({"day":"2026-11-01","days":2}));
+    assert_eq!(fallback.kind, Kind::ShareRefund);
+    assert_eq!(fallback.delta_units, 864);
+    assert_eq!(json!(fallback.detail), json!({"day":"2026-11-01"}));
+
+    let raw: Vec<_> = recent_journals_tx(&c, "buyer")
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.source_kind == "share_daily_day")
+        .collect();
+    assert_eq!(raw.len(), 9);
+    assert_eq!(raw.iter().map(|r| r.delta_units).sum::<i64>(), 349_920);
+    assert!(raw.iter().all(|r| json!(r.detail) == json!({})));
+    assert_eq!(raw[5].id, single.id);
+    for (kind, count) in [
+        (Kind::ShareDownRefund, 4),
+        (Kind::ShareUnusedRefund, 3),
+        (Kind::ShareClaimRefund, 1),
+        (Kind::ShareRefund, 1),
+    ] {
+        assert_eq!(raw.iter().filter(|r| r.kind == kind).count(), count);
+    }
+}
+
+#[test]
+fn daily_income_includes_platform_cover_without_buyer_or_refund_details() {
+    let c = crate::test_support::database().unwrap();
+    share_refunds(&c);
+    let at = "2026-11-03T00:05:00Z";
+    credit_wallet_from_liability_tx(
+        &c,
+        "seller",
+        85_536,
+        "unfulfilled",
+        "a",
+        "share_daily_day",
+        "a:20756",
+        "credit",
+        at,
+    )
+    .unwrap();
+    crate::market_wallet::credit_daily_cover_tx(&c, "seller", 864, "a:20756", at).unwrap();
+    let seller = bills(&c, "seller");
+    assert_eq!(seller.len(), 1);
+    assert_eq!(seller[0].delta_units, 86_400);
+    assert_eq!(json!(seller[0].detail), json!({"day":"2026-11-03"}));
+    let raw = recent_journals_tx(&c, "seller").unwrap();
+    assert_eq!(raw.len(), 2);
+    for r in seller.iter().chain(&raw) {
+        assert_eq!(r.kind, Kind::ShareIncome);
+        assert_eq!(r.title.as_deref(), Some("studio-pro"));
+        assert!(r.target_id.is_none() && r.counterparty_email.is_none());
+        let data = json!(r).to_string();
+        assert!(!data.contains("buyer") && !data.contains("sub-a"));
+    }
+}
+
 #[test]
 fn client_period_and_refund_link_to_the_buyers_record() {
     let c = crate::test_support::database().unwrap();
@@ -470,7 +629,7 @@ fn both_date_seeks_and_day_range_use_the_subject_index() {
     for (sql, args, seeks) in [
         (PREVIOUS_DAY, params!["buyer", AFTER_HISTORY], 2),
         (
-            DAY_ENTRIES,
+            DAY_ENTRIES.as_str(),
             params!["buyer", "2026-10-01", "2026-10-02", false],
             1,
         ),
@@ -495,7 +654,19 @@ fn both_date_seeks_and_day_range_use_the_subject_index() {
             "{plan}"
         );
         assert!(!plan.contains("SCAN j "), "{plan}");
+        if sql == DAY_ENTRIES.as_str() {
+            assert_settlement_lookup(&plan);
+        }
     }
+}
+
+pub(super) fn assert_settlement_lookup(plan: &str) {
+    assert!(
+        plan.lines().any(|line| line
+            .contains("SEARCH d USING INDEX sqlite_autoindex_share_daily_settlements_1")
+            && line.contains("lot_id=? AND day=?")),
+        "{plan}"
+    );
 }
 
 #[test]

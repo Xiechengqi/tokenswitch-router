@@ -4,6 +4,7 @@
 use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use super::{AppError, Connection, Page, db_error, params};
 use crate::db::{self, OptionalExtension, Row};
@@ -39,6 +40,9 @@ enum Kind {
     ShareGroupRenewal,
     ShareIncome,
     ShareRefund,
+    ShareDownRefund,
+    ShareUnusedRefund,
+    ShareClaimRefund,
     ShareSeat,
     ShareSeatRenewal,
     ShareUsage,
@@ -82,6 +86,14 @@ struct Detail {
     daily_usd: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     day: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_day: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    down_seconds: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -119,12 +131,25 @@ const PREVIOUS_DAY: &str = "
         WHERE account_kind='wallet_held' AND subject_id=?1 AND created_at<?2
     )";
 
+// Bills and individual exports use the same reason. A missing settlement
+// leaves it NULL, including for a historical claim.
+const DAILY_SETTLEMENT: &str = "
+    LEFT JOIN share_daily_settlements d ON d.lot_id=l.id AND d.day=CASE
+        WHEN j.source_kind='share_daily_day' AND s.buyer_user_id=?1
+        THEN CAST(substr(j.source_id,instr(j.source_id,':')+1) AS INTEGER) END";
+const REFUND_REASON: &str = "CASE WHEN d.day IS NOT NULL THEN CASE j.action
+    WHEN 'claim' THEN 'claim'
+    WHEN 'refund' THEN CASE WHEN d.service_seconds=0 THEN 'unused' ELSE 'down' END
+    END END";
+
 // Net the two accounts *before* grouping orders. CROSS JOIN keeps this bounded
 // set on the outside of the journal primary-key lookup. A single MAX selects
-// the latest contributing journal's compatibility fields in SQLite. Only the
+// the latest contributing journal's compatibility fields in SQLite. Find the
+// longest downtime in a separate SELECT so bills has only one MIN/MAX. Only the
 // grouped rows cross the libSQL boundary, even on a high-volume Token day.
 // ?4 requests individual journals, including zero movements, for admin lookup.
-const DAY_ENTRIES: &str = "
+static DAY_ENTRIES: LazyLock<String> = LazyLock::new(|| {
+    format!("
     WITH movement AS (
         SELECT journal_id, -sum(signed_units) AS delta,
                -sum(CASE WHEN account_kind='wallet_held' THEN signed_units ELSE 0 END) AS held
@@ -137,7 +162,11 @@ const DAY_ENTRIES: &str = "
         SELECT j.id, j.source_kind, j.source_id, j.action, max(j.created_at) AS stamp,
                sum(m.delta) AS delta, sum(m.held) AS held, count(DISTINCT j.source_id) AS requests,
                l.kind AS part, l.period_seq, l.daily_usd, s.whole, s.share_id,
-               CASE WHEN s.buyer_user_id=?1 THEN s.id END AS subscription_id
+               CASE WHEN s.buyer_user_id=?1 THEN s.id END AS subscription_id,
+               {REFUND_REASON} AS refund_reason, d.day AS service_day,
+               count(DISTINCT s.share_id) FILTER (WHERE d.day IS NOT NULL) AS shares,
+               count(DISTINCT d.day) FILTER (WHERE d.day IS NOT NULL) AS days,
+               json_group_array(d.down_seconds) FILTER (WHERE d.day IS NOT NULL) AS downtimes
         FROM movement m
         CROSS JOIN market_journal_transactions j ON j.id=m.journal_id
         LEFT JOIN share_daily_lots l ON l.id=CASE j.source_kind
@@ -145,13 +174,17 @@ const DAY_ENTRIES: &str = "
             WHEN 'share_daily_day' THEN substr(j.source_id,1,instr(j.source_id,':')-1) END
         LEFT JOIN share_daily_subscriptions s ON s.id=l.subscription_id
             AND (s.buyer_user_id=?1 OR s.provider_user_id=?1)
+        {DAILY_SETTLEMENT}
         GROUP BY CASE
             WHEN ?4 THEN j.id
             WHEN j.source_kind IN ('token_order','token_market') THEN
                 CASE WHEN m.delta<0 THEN 'token:usage'
                      WHEN j.action='refund' THEN 'token:refund' ELSE 'token:income' END
-            WHEN j.source_kind='share_daily_day' AND s.share_id IS NOT NULL THEN
-                CASE WHEN j.action IN ('credit','platform_cover') THEN 'income:' ELSE 'refund:' END || s.share_id
+            WHEN j.source_kind='share_daily_day' AND s.share_id IS NOT NULL THEN CASE refund_reason
+                WHEN 'down' THEN 'down:'||d.day
+                WHEN 'unused' THEN 'unused:'||s.share_id
+                WHEN 'claim' THEN 'claim:'||s.share_id||':'||d.day
+                ELSE CASE WHEN j.action IN ('credit','platform_cover') THEN 'income:' ELSE 'refund:' END || s.share_id END
             ELSE j.id END
     )
     SELECT b.id,b.source_kind,b.source_id,b.action,b.stamp,b.delta,b.held,b.requests,
@@ -160,12 +193,16 @@ const DAY_ENTRIES: &str = "
                   WHERE pm.subscription_id=b.subscription_id),
            t.id,CASE WHEN t.sender_user_id=?1 THEN t.recipient_email ELSE t.sender_email END,
            b.source_kind='c2c_order' OR (b.source_kind='hold' AND EXISTS(
-               SELECT 1 FROM market_wallet_holds h WHERE h.id=b.source_id AND h.purpose='c2c'))
+               SELECT 1 FROM market_wallet_holds h WHERE h.id=b.source_id AND h.purpose='c2c')),
+           b.refund_reason,date(b.service_day*86400,'unixepoch'),b.shares,b.days,
+           CASE WHEN b.refund_reason='down' AND b.shares=1 THEN
+               (SELECT max(value) FROM json_each(b.downtimes)) END
     FROM bills b
     LEFT JOIN shares sh ON sh.share_id=b.share_id
     LEFT JOIN market_wallet_transfers t ON b.source_kind='wallet_transfer' AND t.journal_id=b.id
         AND (t.sender_user_id=?1 OR t.recipient_user_id=?1)
-    ORDER BY b.stamp DESC,b.id DESC";
+    ORDER BY b.stamp DESC,b.id DESC")
+});
 
 fn previous_day(conn: &Connection, user: &str, before: &str) -> db::Result<Option<String>> {
     conn.query_row(PREVIOUS_DAY, params![user, before], |r| r.get(0))
@@ -179,7 +216,7 @@ fn read_history(
 ) -> db::Result<Page<WalletTransactionView>> {
     let mut items = Vec::new();
     let mut day = previous_day(conn, user, before)?;
-    let mut statement = conn.prepare(DAY_ENTRIES)?;
+    let mut statement = conn.prepare(&DAY_ENTRIES)?;
     let mut cursor = None;
     // Raw history has at least one result per day and stops at 50 journals.
     let max_days = if raw { PAGE_SIZE } else { MAX_DAYS };
@@ -415,6 +452,7 @@ struct Daily {
     renewal: bool,
     whole: bool,
     group: bool,
+    refund: Option<String>,
 }
 
 impl Daily {
@@ -423,12 +461,14 @@ impl Daily {
         period: Option<i64>,
         whole: Option<bool>,
         group: bool,
+        refund: Option<String>,
     ) -> Self {
         Self {
             expand: part.as_deref() == Some("expand"),
             renewal: period.is_some_and(|seq| seq > 1),
             whole: whole.unwrap_or_default(),
             group,
+            refund,
         }
     }
 }
@@ -457,7 +497,12 @@ fn classify(source: &str, action: &str, delta: i64, market: Option<Market>, dail
             _ => SharePayment,
         },
         "share_daily_day" if matches!(action, "credit" | "platform_cover") => ShareIncome,
-        "share_daily_day" => ShareRefund,
+        "share_daily_day" => match daily.refund.as_deref() {
+            Some("down") => ShareDownRefund,
+            Some("unused") => ShareUnusedRefund,
+            Some("claim") => ShareClaimRefund,
+            _ => ShareRefund,
+        },
         "share_addon" if action == "refund" => ShareAddonRefund,
         "share_addon" => ShareAddon,
         "share_termination" => ShareSeatRefund,
@@ -513,7 +558,7 @@ fn entry(
     let legacy_trade = row.get(17)?;
     let mut detail = Detail::default();
     let mut daily = Daily::default();
-    let subject = match source_kind.as_str() {
+    let mut subject = match source_kind.as_str() {
         "topup" => Subject {
             target_id: conn.query_row(
                 "SELECT id FROM market_topup_orders WHERE id = ?1 AND user_id = ?2 AND (gateway_chain = 'binance_pay' OR corrects_order_id IS NOT NULL)",
@@ -532,12 +577,8 @@ fn entry(
             }
         }
         "share_daily" | "share_daily_day" => {
-            daily = Daily::from_lot(row.get(8)?, row.get(9)?, row.get(11)?, row.get(14)?);
-            if source_kind == "share_daily_day" {
-                if !raw {
-                    detail.day = Some(day.to_owned());
-                }
-            } else if !daily.whole {
+            daily = Daily::from_lot(row.get(8)?, row.get(9)?, row.get(11)?, row.get(14)?, row.get(18)?);
+            if source_kind == "share_daily" && !daily.whole {
                 // Whole rentals have no quota. Their nominal units are only for pricing.
                 detail.daily_usd = row.get(10)?;
             }
@@ -561,6 +602,25 @@ fn entry(
             &daily,
         )
     };
+    if !raw && source_kind == "share_daily_day" {
+        detail.day = Some(day.to_owned());
+        match kind {
+            Kind::ShareDownRefund => {
+                detail.service_day = row.get(19)?;
+                let shares = row.get(20)?;
+                if shares > 1 {
+                    detail.shares = Some(shares);
+                    subject.title = None;
+                    subject.target_id = None;
+                } else {
+                    detail.down_seconds = row.get(22)?;
+                }
+            }
+            Kind::ShareClaimRefund => detail.service_day = row.get(19)?,
+            Kind::ShareUnusedRefund => detail.days = row.get(21)?,
+            _ => {}
+        }
+    }
     Ok(WalletTransactionView {
         id: row.get(0)?,
         source_kind,

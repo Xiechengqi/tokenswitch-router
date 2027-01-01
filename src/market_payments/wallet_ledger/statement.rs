@@ -1,7 +1,10 @@
 //! Monthly statement and export, derived from immutable wallet postings.
 use std::collections::BTreeMap;
 
-use super::{Daily, Kind, Market, SERVICE_SUBJECT, Subject, classify, service_subject};
+use super::{
+    DAILY_SETTLEMENT, Daily, Kind, Market, REFUND_REASON, SERVICE_SUBJECT, Subject, classify,
+    service_subject,
+};
 use crate::ServerState;
 use crate::db::{self, Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::error::AppError;
@@ -101,6 +104,11 @@ enum View {
 }
 
 fn entries_sql(view: View) -> String {
+    let (settlement, reason) = if view == View::Export {
+        (DAILY_SETTLEMENT, REFUND_REASON)
+    } else {
+        ("", "NULL")
+    };
     let (metadata, joins) = if view == View::Previous {
         (
             "NULL AS key_id, NULL AS model, NULL AS subject".to_owned(),
@@ -114,11 +122,12 @@ fn entries_sql(view: View) -> String {
             WHEN j.source_kind IN ('share_daily','share_daily_day') THEN (
                 SELECT json_array(sh.subdomain,CASE WHEN s.buyer_user_id=?1 THEN s.id END,
                     l.kind,l.period_seq,s.whole,EXISTS(SELECT 1 FROM share_daily_pool_members pm
-                        WHERE pm.subscription_id=s.id AND s.buyer_user_id=?1))
+                        WHERE pm.subscription_id=s.id AND s.buyer_user_id=?1),{reason})
                 FROM share_daily_lots l
                 LEFT JOIN share_daily_subscriptions s ON s.id=l.subscription_id
                     AND (s.buyer_user_id=?1 OR s.provider_user_id=?1)
                 LEFT JOIN shares sh ON sh.share_id=s.share_id
+                {settlement}
                 WHERE l.id=CASE j.source_kind WHEN 'share_daily' THEN j.source_id
                     ELSE substr(j.source_id,1,instr(j.source_id,':')-1) END)
             ELSE {SERVICE_SUBJECT} END AS subject"
@@ -186,15 +195,16 @@ fn entry(row: &Row<'_>) -> db::Result<Entry> {
                 Option<i64>,
                 Option<i64>,
                 i64,
+                Option<String>,
             );
-            let (title, target_id, part, period, whole, group): Lot = row
+            let (title, target_id, part, period, whole, group, refund): Lot = row
                 .get::<_, Option<String>>(4)?
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(|e| db::Error::Runtime(format!("invalid wallet lot: {e}")))?
                 .unwrap_or_default();
-            daily = Daily::from_lot(part, period, whole.map(|v| v != 0), group != 0);
+            daily = Daily::from_lot(part, period, whole.map(|v| v != 0), group != 0, refund);
             Subject {
                 market: Some(Market::Share),
                 title,
@@ -350,7 +360,8 @@ impl Totals {
                 self.other_out += (-d).max(0);
             }
             TokenUsage | TokenRefund | SharePayment | ShareRenewal | ShareExpand | ShareWhole
-            | ShareWholeRenewal | ShareGroup | ShareGroupRenewal | ShareRefund | ShareSeat
+            | ShareWholeRenewal | ShareGroup | ShareGroupRenewal | ShareRefund
+            | ShareDownRefund | ShareUnusedRefund | ShareClaimRefund | ShareSeat
             | ShareSeatRenewal | ShareUsage | ShareAddon | ShareAddonRefund | ShareSeatRefund
             | ClientPayment | ClientRenewal | ClientUsage | ClientRefund | ServicePayment
             | ServiceRenewal | ServiceUsage | ServiceRefund | ServiceDispute | ClientReclaimPay => {

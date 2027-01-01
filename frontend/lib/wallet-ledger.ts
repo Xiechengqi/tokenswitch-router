@@ -1,3 +1,4 @@
+import { trialDuration } from "./client-checkout";
 import {
   clientMarketMineHref,
   clientMarketTenantHref,
@@ -5,6 +6,7 @@ import {
   shareDailyHref,
   shareMarketTenantHref,
 } from "./dashboard-nav";
+import type { MessageKey, MessageValues } from "./i18n";
 import type { MarketWalletPage, MarketWalletTransaction, UpcomingCharge } from "./market-wallet-api";
 import { formatWalletUnits, roundWalletUnits, walletTopupCheckoutHref } from "./market-wallet-money";
 import { walletMessagesEn } from "./wallet-messages";
@@ -12,6 +14,7 @@ import { walletMessagesEn } from "./wallet-messages";
 export const ledgerFilters = ["all", "token", "share", "client", "topup", "transfer", "voucher"] as const;
 export type LedgerFilter = (typeof ledgerFilters)[number];
 type EntryKey = Extract<keyof typeof walletMessagesEn, `walletPage.entry.${string}`>;
+const shareRefundKinds = new Set(["share_down_refund", "share_unused_refund", "share_claim_refund"]);
 
 export function ledgerEntryKey(kind: string): EntryKey {
   const key = `walletPage.entry.${kind}`;
@@ -22,6 +25,7 @@ export function ledgerEntryKey(kind: string): EntryKey {
 
 export function ledgerCategory(entry: Pick<MarketWalletTransaction, "kind" | "market">): LedgerFilter {
   if (entry.market) return entry.market;
+  if (shareRefundKinds.has(entry.kind)) return "share";
   switch (entry.kind) {
     case "topup":
     case "topup_reversal":
@@ -49,6 +53,7 @@ export function shortfallAfter(items: UpcomingCharge[], spend: bigint) {
 
 export function ledgerHref(entry: Pick<MarketWalletTransaction, "kind" | "targetId"> & { market?: MarketWalletTransaction["market"] }) {
   const target = entry.targetId ?? undefined;
+  if (shareRefundKinds.has(entry.kind)) return shareDailyHref("mine", target);
   switch (entry.kind) {
     case "topup":
       return target ? walletTopupCheckoutHref(target) : null;
@@ -119,6 +124,41 @@ export function ledgerTime(
     day: "numeric",
     ...(day ? { timeZone: "UTC" } : { hour: "2-digit", minute: "2-digit" }),
   }).format(time);
+}
+
+export function shareRefundSubtitle(
+  entry: Pick<MarketWalletTransaction, "kind" | "title" | "detail">,
+  locale: string,
+  t: (key: MessageKey, values?: MessageValues) => string,
+) {
+  if (!shareRefundKinds.has(entry.kind)) return null;
+  const { day, serviceDay, downSeconds, shares, days } = entry.detail ?? {};
+  const formatter = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", timeZone: "UTC" });
+  const date = (value?: string) => {
+    const time = value ? Date.parse(value) : NaN;
+    return Number.isFinite(time) ? formatter.format(time) : null;
+  };
+  const service = date(serviceDay);
+  const posted = date(day);
+  let name = entry.title;
+  let reason: string | null = null;
+  if (entry.kind === "share_down_refund") {
+    const many = shares != null && Number.isSafeInteger(shares) && shares > 1;
+    if (many) name = t("walletPage.shareRefund.shares", { count: shares });
+    const duration = !many && downSeconds != null && Number.isSafeInteger(downSeconds) && downSeconds >= 0
+      ? trialDuration(downSeconds, locale).replace(/(\d)(?=\p{Script=Han})/gu, "$1 ")
+      : null;
+    if (!service) reason = duration;
+    else if (duration) reason = t("walletPage.shareRefund.down", { day: service, duration });
+    else reason = t("walletPage.shareRefund.interruption", { day: service });
+  } else if (entry.kind === "share_unused_refund") {
+    if (days != null && Number.isSafeInteger(days) && days > 0) {
+      reason = t(days === 1 ? "walletPage.shareRefund.unusedDay" : "walletPage.shareRefund.unusedDays", { count: days });
+    }
+  } else {
+    reason = service && t("walletPage.shareRefund.claim", { day: service });
+  }
+  return [name, reason, posted && t("walletPage.shareRefund.posted", { day: posted })].filter(Boolean).join(" · ");
 }
 
 type History = MarketWalletPage<MarketWalletTransaction>;
