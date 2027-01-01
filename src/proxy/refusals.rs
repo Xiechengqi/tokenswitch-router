@@ -12,8 +12,54 @@ pub(super) const RETRY_SOON: Duration = Duration::from_secs(60);
 
 const MARKET: &str = "/share-market/";
 const MINE: &str = "/share-market/?view=mine";
+const LIMITS: &str = "/?limits=";
 const TIMEOUT: &str = "share_response_timeout";
 const UNCONFIGURED: &str = "user_model_route_not_configured";
+
+#[derive(Default)]
+enum QuotaUser {
+    Owner,
+    Invited,
+    Subscriber,
+    #[default]
+    Other,
+}
+
+impl QuotaUser {
+    fn copy(&self, en: &str, zh: &str, reset: Option<i64>, now: i64) -> (String, String) {
+        let mut en = format!("{en} has reached its quota.");
+        let mut zh = format!("{zh} 的额度已用完");
+        if let Some(at) = reset.and_then(DateTime::from_timestamp_millis) {
+            let time = at.format("%Y-%m-%d %H:%M UTC");
+            en.push_str(&format!(" It resets on {time}"));
+            zh.push_str(&format!("，{time} 重置"));
+            let left = at.timestamp_millis() - now;
+            if left >= lookup::DAY {
+                let (days, hours) = (left / lookup::DAY, left / 3_600_000 % 24);
+                en.push_str(&format!(" (in {days}d {hours}h)"));
+                zh.push_str(&format!("（还有 {days} 天 {hours} 小时）"));
+            } else if left > 0 {
+                let minutes = (left + 59_999) / 60_000;
+                let (hours, mins) = (minutes / 60, minutes % 60);
+                en.push_str(&format!(" (in {hours}h {mins}m)"));
+                zh.push_str(&format!("（还有 {hours} 小时 {mins} 分）"));
+            }
+            en.push('.');
+        }
+        let (action, next) = match self {
+            Self::Owner => (
+                "You set this limit and can raise it.",
+                "这是你给自己设的上限，可以调高",
+            ),
+            Self::Invited => (
+                "Ask the owner if you need more.",
+                "需要更多额度，请联系主人",
+            ),
+            _ => ("View status.", "查看状态"),
+        };
+        (format!("{en} {action}"), format!("{zh}。{next}"))
+    }
+}
 
 #[derive(Default)]
 enum Refusal {
@@ -151,6 +197,13 @@ impl Refusal {
                 (Some(id), Some(_)) => format!("{MINE}&daily={}&adjust=overflow", encoded(id)),
                 _ => MINE.into(),
             },
+            Self::Quota(_)
+                if facts.daily.is_none()
+                    && matches!(facts.quota_user, QuotaUser::Owner | QuotaUser::Invited)
+                    && crate::market_notifications::safe_share_id(id) =>
+            {
+                format!("{LIMITS}{}", encoded(id))
+            }
             Self::Offline(true) | Self::Quota(_) => facts
                 .subscription
                 .as_deref()
@@ -179,26 +232,21 @@ impl Refusal {
             Self::NotPurchased if facts.listed => (format!("You don't have access to {en}. View and buy this Share."),format!("你没有 {zh} 的使用权。查看并购买")),
             Self::NotPurchased => ("You don't have access to this Share. Browse Shares.".into(),"你没有这份 Share 的使用权。查看其他 Share".into()),
             Self::Quota(reset) => {
-                let (mut en,mut zh) = if let Some(q) = facts.daily {
-                    (format!("You've used today's ${q} quota for {en}."),format!("{zh} 今天的 ${q} 额度已用完"))
-                } else {
-                    (format!("{en} has reached its quota."),format!("{zh} 的额度已用完"))
+                let Some(q) = facts.daily else {
+                    return facts.quota_user.copy(en, zh, *reset, now);
                 };
+                let mut en = format!("You've used today's ${q} quota for {en}.");
+                let mut zh = format!("{zh} 今天的 ${q} 额度已用完");
                 if let Some(at) = reset.and_then(DateTime::from_timestamp_millis) {
-                    let minutes = ((at.timestamp_millis()-now).max(0)+59_999)/60_000;
-                    let (hours,mins)=(minutes/60,minutes%60);
-                    let time=at.format("%H:%M UTC");
+                    let minutes = ((at.timestamp_millis() - now).max(0) + 59_999) / 60_000;
+                    let (hours, mins) = (minutes / 60, minutes % 60);
+                    let time = at.format("%H:%M UTC");
                     en.push_str(&format!(" It resets at {time} (in {hours}h {mins}m)."));
                     zh.push_str(&format!("，{time} 重置（还有 {hours} 小时 {mins} 分）"));
                 }
-                if facts.daily.is_some() {
-                    en.push_str(" Increase your quota now.");
-                    zh.push_str("。立即扩容");
-                } else {
-                    en.push_str(" View status.");
-                    zh.push_str("。查看状态");
-                }
-                (en,zh)
+                en.push_str(" Increase your quota now.");
+                zh.push_str("。立即扩容");
+                (en, zh)
             }
             Self::Account(limit) => {
                 let (mut en, mut zh) = match limit.reason {
@@ -1020,7 +1068,11 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     };
     let url = format!("{}{link}", state.config.web_origin());
     details["url"] = json!(url);
-    let message = hint.lang.message(en, zh, &url);
+    let message = if link.starts_with(LIMITS) {
+        format!("{}\n{url}", hint.lang.text(en, format!("{zh}：")))
+    } else {
+        hint.lang.message(en, zh, &url)
+    };
     if local_summary {
         // These Router responses already have protocol-specific concurrency
         // metadata, request IDs and retry advice. Only update the message.
@@ -1128,5 +1180,60 @@ pub(super) fn no_route(
         code: UNCONFIGURED,
         message: Language::from(language).message(en, zh, &url),
         details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_reset_includes_the_utc_day_and_switches_units_at_one_day() {
+        let at = reset_ms(&json!("2027-01-06T01:39:00Z")).unwrap();
+        for (quota_user, action, next) in [
+            (
+                QuotaUser::Owner,
+                "You set this limit and can raise it.",
+                "这是你给自己设的上限，可以调高",
+            ),
+            (QuotaUser::Subscriber, "View status.", "查看状态"),
+        ] {
+            let facts = Facts {
+                name: Some("demo".into()),
+                quota_user,
+                ..Default::default()
+            };
+            for (minutes, en, zh) in [
+                (59, " (in 0h 59m)", "（还有 0 小时 59 分）"),
+                (1439, " (in 23h 59m)", "（还有 23 小时 59 分）"),
+                (1440, " (in 1d 0h)", "（还有 1 天 0 小时）"),
+                (7320, " (in 5d 2h)", "（还有 5 天 2 小时）"),
+                (0, "", ""),
+                (-1, "", ""),
+            ] {
+                assert_eq!(
+                    Refusal::Quota(Some(at)).copy(&facts, "", at - minutes * 60_000),
+                    (
+                        format!(
+                            "demo has reached its quota. It resets on 2027-01-06 01:39 UTC{en}. {action}"
+                        ),
+                        format!("demo 的额度已用完，2027-01-06 01:39 UTC 重置{zh}。{next}")
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quota_links_encode_share_ids_and_never_publish_unsafe_ids() {
+        let facts = Facts {
+            quota_user: QuotaUser::Invited,
+            ..Default::default()
+        };
+        let quota = Refusal::Quota(None);
+        assert_eq!(quota.link("s/a+b", &facts), "/?limits=s%2Fa%2Bb");
+        for id in ["", "a@example.org", "127.0.0.1", "a\nb"] {
+            assert_eq!(quota.link(id, &facts), MINE);
+        }
     }
 }

@@ -32,7 +32,7 @@ impl Access {
     }
 }
 
-pub(super) fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     share_account::safe_id(id) && id.parse::<std::net::IpAddr>().is_err()
 }
 

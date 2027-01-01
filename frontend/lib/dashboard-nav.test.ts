@@ -8,6 +8,8 @@ import {
   pathnameForDashboardShell,
   shareMarketHref,
   shareCardUrl,
+  shareLimitsId,
+  shareLimitsTarget,
   accountNavHrefFromPathname, isAccountNavHref, PROVIDER_ACCESS_HREF, PROVIDER_INCOME_HREF, providerCenterTab,
   ACCOUNT_MARKET_FILTERS, accountMarketFilter, accountUsageView, legacyAccountHref, notificationSettingsTab,
   clientMarketRegionHref, marketAlertHref, shareMarketShopHref, tokenMarketModelHref,
@@ -133,6 +135,33 @@ test("Provider center tabs come from the query and still honor the old income an
   // Without a tab the page opens at once on what the Provider rents out.
   assert.equal(providerCenterTab("unknown", ""), "listings");
   assert.equal(providerCenterTab(null), "listings");
+});
+
+test("only an unambiguous limits link can prompt for sign-in", () => {
+  assert.equal(shareLimitsId("?limits=s%2Fa%2Bb"), "s/a+b");
+  for (const search of ["", "?limits=", "?limits=demo&limits=demo", "?limits=demo&focusKind=share",
+    "?limits=demo&drawerKind=client", "?limits=demo&action=connect", "?limits=demo&tab="]) {
+    assert.equal(shareLimitsId(search), null, search);
+  }
+});
+
+test("a limits link waits for the signed-in list and only opens settings for a manager", () => {
+  const manager = { canManage: true };
+  const shares = new Map([["s/a+b", manager], ["invited", { canManage: false }]]);
+  const search = "?limits=s%2Fa%2Bb";
+  assert.equal(shareLimitsTarget(search, null), null);
+  assert.deepEqual(shareLimitsTarget(search, shares), { id: "s/a+b", edit: manager });
+  assert.deepEqual(shareLimitsTarget("?limits=invited", shares), { id: "invited", edit: null });
+  assert.deepEqual(shareLimitsTarget("?limits=missing", shares), { id: "missing", edit: null });
+});
+
+test("ordinary visits, existing focus links and the card left after consuming limits never open settings", () => {
+  const shares = new Map([["demo", { canManage: true }]]);
+  const card = new URL(shareCardUrl("https://router.test", "demo"));
+  for (const search of ["", "?limits=", "?limits=demo&limits=other", card.search,
+    card.search + "&limits=demo", "?focusKind=client&focusId=abc", "?action=connect&limits=demo"]) {
+    assert.equal(shareLimitsTarget(search, shares), null);
+  }
 });
 
 test("a shared card URL contains only the stable encoded Share focus on the Router home page", () => {

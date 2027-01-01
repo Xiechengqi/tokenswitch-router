@@ -2,6 +2,7 @@
 //! reads to authorize a request, decide on a purchase or record an outage.
 use super::*;
 use crate::db::{Connection, OptionalExtension, params};
+use crate::models::ShareGrantManager;
 
 pub(super) const DAY: i64 = 86_400_000;
 
@@ -76,6 +77,7 @@ pub(super) struct Facts {
     pub listed: bool,
     pub subscription: Option<String>,
     pub daily: Option<i64>,
+    pub quota_user: QuotaUser,
     /// Web search is included, so a refused tool was another one.
     pub search: bool,
     pub access: Refusal,
@@ -88,20 +90,34 @@ pub(super) fn facts(
     cause: Cause,
     now: i64,
 ) -> Result<Facts, AppError> {
-    let (name, listed, apps, allowed): (Option<String>, bool, Option<String>, bool) =
+    let (name, listed, apps, allowed, quota_user) =
         c.query_row(&share_sql(), params![share], |r| {
             let owner: Option<String> = r.get(3)?;
+            let owner =
+                crate::share_account_identity::is_share_owner(owner.as_deref(), Some(&hint.email));
+            let free: bool = r.get(5)?;
+            let grant = if owner || (free && !matches!(cause, Cause::Quota)) {
+                None
+            } else {
+                let grant = crate::store::share_grant_manager(r.get(4)?, &hint.email, now);
+                if free {
+                    grant.unwrap_or_default()
+                } else {
+                    grant?
+                }
+            };
             Ok((
                 r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
                 // The seller and people the seller invited can already see it.
-                r.get(5)?
-                    || crate::share_account_identity::is_share_owner(
-                        owner.as_deref(),
-                        Some(&hint.email),
-                    )
-                    || crate::store::share_grants_allow(r.get(4)?, &hint.email, now)?,
+                free || owner || grant.is_some(),
+                match grant {
+                    _ if owner => QuotaUser::Owner,
+                    Some(ShareGrantManager::Manual) => QuotaUser::Invited,
+                    Some(ShareGrantManager::RouterShareMarket) => QuotaUser::Subscriber,
+                    _ => QuotaUser::Other,
+                },
             ))
         })?;
     let sub = c
@@ -123,9 +139,14 @@ pub(super) fn facts(
     let mut facts = Facts {
         name,
         listed,
+        quota_user,
         ..Default::default()
     };
     if let Some((id, trial, end, quota, paid)) = sub {
+        // An expired trial or rental must not override a current invite or ownership.
+        if end.is_none_or(|end| end > now) {
+            facts.quota_user = QuotaUser::Subscriber;
+        }
         if let Some(end) = end.filter(|&end| end <= now && !allowed) {
             facts.access = if trial {
                 Refusal::TrialEnded

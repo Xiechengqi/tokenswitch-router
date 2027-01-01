@@ -173,6 +173,251 @@ async fn refused(f: &QueueFixture, buyer: &str, req: Request, code: &'static str
     refusals::finish(&f.state, PEER, r).await
 }
 
+// A past timestamp with an offset tests UTC conversion and keeps the daily
+// countdown at zero, independent of when this test runs.
+const PAST: &str = "2020-01-06T09:39:00+08:00";
+
+async fn check_quota(
+    f: &QueueFixture,
+    buyer: &str,
+    reset: Option<&str>,
+    en: &str,
+    zh: &str,
+    link: &str,
+) {
+    let url = format!("{}{link}", f.config.web_origin());
+    let (space, colon) = if link.starts_with("/?limits=") {
+        ("\n", "：\n")
+    } else {
+        (" ", "：")
+    };
+    for path in [
+        "/v1/responses",
+        "/v1/messages",
+        "/v1beta/models/test:generateContent",
+    ] {
+        for (lang, expected) in [
+            ("en", format!("{en}{space}{url}")),
+            ("zh", format!("{zh}{colon}{url}")),
+            ("", format!("{en} {zh}{colon}{url}")),
+        ] {
+            let (mut parts, _) = request(f, path, ID, lang).into_parts();
+            if lang.is_empty() {
+                parts.headers.remove(header::ACCEPT_LANGUAGE);
+            }
+            let body = reset.map_or_else(|| json!({}), |at| json!({"details":{"resetsAt":at}}));
+            let r = (
+                StatusCode::FORBIDDEN,
+                [("x-tokenswitch-error-code", overflow::CODE)],
+                axum::Json(body),
+            )
+                .into_response();
+            let r = refusals::client(r, &parts, Some(ID), Some(buyer), Some("owner@example.com"));
+            let r = refusals::finish(&f.state, PEER, r).await;
+            assert_eq!(r.status(), 403);
+            assert_eq!(r.headers()["x-should-retry"], "false");
+            let v = payload(r).await;
+            assert_eq!(v["code"], overflow::CODE);
+            assert_eq!(v["message"], expected, "{path} {lang}");
+            assert_eq!(v["error"]["message"], expected);
+            assert_eq!(v["details"]["url"], url);
+            assert_eq!(
+                v["details"].get("resetsAt"),
+                reset.map(Value::from).as_ref()
+            );
+            match path {
+                "/v1/messages" => assert_eq!(v["type"], "error"),
+                "/v1/responses" => assert_eq!(v["error"]["code"], overflow::CODE),
+                _ => assert_eq!(v["error"]["code"], 403),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_limits_are_specific_to_owners_and_invitees() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE share_daily_subscriptions SET buyer_user_id='other';
+         UPDATE shares SET owner_email='OWNER@example.com'",
+        )
+        .unwrap();
+    let limits = "/?limits=queue-0";
+    check_quota(&f, &buyer, Some(PAST),
+        "queue-0 has reached its quota. It resets on 2020-01-06 01:39 UTC. You set this limit and can raise it.",
+        "queue-0 的额度已用完，2020-01-06 01:39 UTC 重置。这是你给自己设的上限，可以调高", limits).await;
+    check_quota(
+        &f,
+        &buyer,
+        None,
+        "queue-0 has reached its quota. You set this limit and can raise it.",
+        "queue-0 的额度已用完。这是你给自己设的上限，可以调高",
+        limits,
+    )
+    .await;
+    f.state.store.conn.lock().await.execute_batch(
+        r#"UPDATE shares SET owner_email='seller@example.org', free_access=1,
+           user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto"}}'"#).unwrap();
+    check_quota(&f, &buyer, Some(PAST),
+        "queue-0 has reached its quota. It resets on 2020-01-06 01:39 UTC. Ask the owner if you need more.",
+        "queue-0 的额度已用完，2020-01-06 01:39 UTC 重置。需要更多额度，请联系主人", limits).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute("UPDATE shares SET user_grants_json='{}'", [])
+        .unwrap();
+    check_quota(
+        &f,
+        &buyer,
+        Some(PAST),
+        "queue-0 has reached its quota. It resets on 2020-01-06 01:39 UTC. View status.",
+        "queue-0 的额度已用完，2020-01-06 01:39 UTC 重置。查看状态",
+        "/share-market/?view=mine",
+    )
+    .await;
+    // Even a failed lookup must leave the original quota refusal intact.
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE shares SET free_access=0, user_grants_json='broken'",
+            [],
+        )
+        .unwrap();
+    let r = refused(
+        &f,
+        &buyer,
+        request(&f, "/v1/responses", ID, "en"),
+        overflow::CODE,
+    )
+    .await;
+    assert_eq!(r.status(), 403);
+    let v = payload(r).await;
+    assert_eq!(v["code"], overflow::CODE);
+    assert_eq!(v["details"]["resetsAt"], RESET);
+    assert!(v["message"].as_str().unwrap().ends_with(&format!(
+        "View status. {}/share-market/?view=mine",
+        f.config.web_origin()
+    )));
+}
+
+#[tokio::test]
+async fn trials_and_rentals_show_full_reset_dates_and_keep_status_links() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    let conn = &f.state.store.conn;
+    conn.lock().await.execute_batch(
+        r#"UPDATE shares SET user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto"}}'"#).unwrap();
+    let daily = "/share-market/?view=mine&daily=sub";
+    let mine = "/share-market/?view=mine";
+    check_quota(&f, &buyer, Some(PAST),
+        "You've used today's $30 quota for queue-0. It resets at 01:39 UTC (in 0h 0m). Increase your quota now.",
+        "queue-0 今天的 $30 额度已用完，01:39 UTC 重置（还有 0 小时 0 分）。立即扩容", daily).await;
+    for (sql, link) in [
+        ("UPDATE share_daily_subscriptions SET whole=1", daily),
+        (
+            "UPDATE share_daily_subscriptions SET whole=0, kind='trial'",
+            mine,
+        ),
+        (
+            r#"UPDATE share_daily_subscriptions SET buyer_user_id='other';
+            INSERT INTO share_market_listings(id,share_id,installation_id,owner_user_id,owner_email,status,created_at,updated_at)
+            SELECT 'listing',share_id,installation_id,'seller',owner_email,'active',created_at,updated_at FROM shares WHERE share_id='queue-0';
+            INSERT INTO share_market_seats(id,listing_id,position,status,token_period_json,current_subscription_id,created_at,updated_at)
+            SELECT 'seat',id,1,'occupied','"day"','rental',created_at,updated_at FROM share_market_listings WHERE id='listing';
+            INSERT INTO share_market_subscriptions(id,seat_id,listing_id,share_id,installation_id,entitlement_id,owner_user_id,owner_email,renter_user_id,renter_email,status,token_period_json,offer_revision,created_at,updated_at,activated_at)
+            SELECT 'rental','seat','listing',share_id,installation_id,'rental-ent','seller',owner_email,u.id,u.email_normalized,'active','"day"',1,s.created_at,s.updated_at,s.created_at
+            FROM shares s, users u WHERE s.share_id='queue-0' AND u.email_normalized='owner@example.com'"#,
+            mine,
+        ),
+        (
+            r#"UPDATE share_market_subscriptions SET renter_user_id='other';
+            UPDATE shares SET user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto","manager":"routerShareMarket"}}'"#,
+            mine,
+        ),
+    ] {
+        conn.lock().await.execute_batch(sql).unwrap();
+        check_quota(
+            &f,
+            &buyer,
+            Some(PAST),
+            "queue-0 has reached its quota. It resets on 2020-01-06 01:39 UTC. View status.",
+            "queue-0 的额度已用完，2020-01-06 01:39 UTC 重置。查看状态",
+            link,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn ended_trials_and_subscriptions_do_not_override_invites_or_ownership() {
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let buyer = setup(&f).await;
+    let conn = &f.state.store.conn;
+    conn.lock().await.execute_batch(
+        r#"UPDATE share_daily_subscriptions SET kind='trial', status='ended', ended_ms=unixepoch()*1000-86400000 WHERE id='sub';
+           UPDATE shares SET user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto"}}' WHERE share_id='queue-0'"#,
+    ).unwrap();
+    check_quota(
+        &f,
+        &buyer,
+        None,
+        "queue-0 has reached its quota. Ask the owner if you need more.",
+        "queue-0 的额度已用完。需要更多额度，请联系主人",
+        "/?limits=queue-0",
+    )
+    .await;
+
+    conn.lock().await.execute_batch(
+        "UPDATE share_daily_subscriptions SET kind='paid' WHERE id='sub';
+         UPDATE shares SET owner_email='owner@example.com', user_grants_json='{}' WHERE share_id='queue-0'",
+    ).unwrap();
+    check_quota(
+        &f,
+        &buyer,
+        None,
+        "queue-0 has reached its quota. You set this limit and can raise it.",
+        "queue-0 的额度已用完。这是你给自己设的上限，可以调高",
+        "/?limits=queue-0",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn direct_and_gateway_quota_messages_agree_for_one_or_all_exhausted_shares() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-tokenswitch-error-code",
+        HeaderValue::from_static(overflow::CODE),
+    );
+    let reply = (headers, r#"{"resetsAt":"2020-01-06T01:39:00Z"}"#);
+    let f = QueueFixture::with_replies([true; 6], [StatusCode::FORBIDDEN; 6], reply.clone(), reply)
+        .await;
+    for (revision, backup) in [(1, false), (2, true)] {
+        f.save_rules(revision, vec![quota::rule("*", backup)]).await;
+        let gateway = payload(f.request().await).await;
+        let id = gateway["details"]["shareName"].as_str().unwrap();
+        let direct = payload(call_with_key(&f, id, "/v1/responses", Some(&f.token)).await).await;
+        assert_eq!(gateway["message"], direct["message"]);
+        assert_eq!(gateway["details"]["resetsAt"], "2020-01-06T01:39:00Z");
+        assert!(gateway["message"].as_str().unwrap().ends_with(&format!(
+            "可以调高：\n{}/?limits={id}",
+            f.config.web_origin()
+        )));
+        assert_eq!(f.quota_attempts().await.len(), if backup { 2 } else { 1 });
+    }
+}
+
 #[tokio::test]
 async fn share_refusals_follow_the_callers_protocol_and_language() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
