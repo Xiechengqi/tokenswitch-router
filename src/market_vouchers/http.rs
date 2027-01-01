@@ -235,7 +235,7 @@ async fn user_write(
         &input,
         "user",
         |c, t| {
-            confirm(c, &a, input.risk(c, &a)?)?;
+            input.authorize(c, &a, t)?;
             match &input {
                 Action::Issue {
                     face_minor,

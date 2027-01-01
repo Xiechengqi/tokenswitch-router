@@ -411,7 +411,7 @@ fn seller_delivery_of_a_large_late_payment_needs_password_confirmation() {
             operation: Deliver,
             note: None,
         };
-        let risk = action.risk(&c, &s).unwrap();
+        let risk = action.risk(&c, &s, AT).unwrap();
         assert_eq!(risk, expected);
         assert_eq!(confirm(&c, &s, risk).is_err(), quantity >= 5);
     }

@@ -53,10 +53,15 @@ export class FinancialConfirmCancelled extends Error {
   }
 }
 
+// Independent flips share one dialog. Queue only prompts for the same host.
+let promptDone = Promise.resolve();
+
 export async function askFinancialPassword(request: FinancialPasswordRequest): Promise<string> {
   const dialog = await mountedHost();
   if (!dialog) throw new FinancialConfirmCancelled();
-  const password = await dialog.askPassword(request);
+  const answer = promptDone.then(() => host === dialog ? dialog.askPassword(request) : null);
+  promptDone = answer.then(() => {}, () => {});
+  const password = await answer;
   if (password == null) throw new FinancialConfirmCancelled();
   return password;
 }

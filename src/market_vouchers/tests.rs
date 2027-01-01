@@ -586,6 +586,265 @@ fn discounted_sale_reserves_across_midnight_and_credits_only_on_redemption() {
     assert_eq!(balance(&c, &buyer), units_from_minor(1000).unwrap());
     assert_eq!(audit::audit_tx(&c, "2026-12-02T00:02:00Z").unwrap(), 0);
 }
+fn hundreds(c: &Connection, a: &AuthSession, count: i64) -> Vec<String> {
+    let batch = transaction(c, |tx| cards::issue(tx, vault(), a, 10_000, count, AT)).unwrap();
+    cards::batch_cards(c, batch["id"].as_str().unwrap()).unwrap()
+}
+
+fn reveal_risk(c: &Connection, a: &AuthSession, ids: &[String], time: &str) -> Risk {
+    let body = json!({"actor":a.user_id,"command":{"action":"revealCodes","cardIds":ids}});
+    request_risk_tx(c, a, &serde_json::to_vec(&body).unwrap(), time).unwrap()
+}
+
+fn reveal_free(c: &Connection, a: &AuthSession, time: &str) -> i64 {
+    view(c, a, "policy", "", time).unwrap()["revealFreeMinor"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn reveal_window_uses_the_actor_holder_and_redemption_indexes() {
+    let c = crate::test_support::database().unwrap();
+    for (sql, indexes) in [
+        (
+            cards::CONFIRMED_REVEALS,
+            &["market_voucher_events_actor"][..],
+        ),
+        (
+            cards::REVEALED_CARDS,
+            &[
+                "market_voucher_cards_holder",
+                "market_voucher_cards_redeemed_from",
+            ][..],
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params!["issuer", AT], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap();
+        for &index in indexes {
+            assert!(
+                plan.iter()
+                    .any(|s| s.contains("SEARCH") && s.contains(index)),
+                "{plan:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_preflighted_reveals_recheck_inside_the_write_transaction_and_reset_on_confirmation() {
+    let (c, seller, _) = fixture(140_000);
+    let cards = hundreds(&c, &seller, 14);
+    let (first, second) = (&cards[..4], &cards[4..8]);
+    let confirmed = "2026-11-29T23:55:00.100000001+00:00";
+    let next = "2026-11-29T23:55:00.100000002Z";
+    c.execute(
+        "INSERT INTO auth_devices(id,public_key,kind,platform,app_version,created_at,last_seen_at)
+        VALUES(?1,'key','browser','test','test',?2,?2)",
+        params![seller.auth_source_id, AT],
+    )
+    .unwrap();
+    c.execute("INSERT INTO user_password_credentials(user_id,password_hash,updated_at) VALUES(?1,'hash',?2)",
+        params![seller.user_id,AT]).unwrap();
+    // Each attempt has a separate proof. Confirmations bind the selection.
+    let submit = |ids: &[String], key: &str, stepup: Option<&str>, time: &str| {
+        let mut a = seller.clone();
+        a.financial_proof_id = Some(key.into());
+        c.execute("INSERT INTO market_financial_request_proofs(id,user_id,session_id,device_id,nonce,binding,canonical,signature,public_key,stepup_id,created_at,expires_at)
+            VALUES(?1,?2,?3,?4,?1,?5,'','','key',?6,?7,'2100-01-01T00:00:00Z')",
+            params![key,a.user_id,a.session_id,a.auth_source_id,digest(ids.join(",")),stepup,time]).unwrap();
+        let command = Action::RevealCodes {
+            card_ids: ids.to_vec(),
+            hand_off: true,
+        };
+        transaction(&c, |tx| {
+            crate::market_finance_auth::require_live_session_tx(tx, &a, time)?;
+            http::apply_once(tx, &a, key, "user", &command, time, |tx, t| {
+                command.authorize(tx, &a, t)?;
+                cards::reveal(tx, vault(), &a, ids, true, t)
+            })
+        })
+    };
+    assert_eq!(reveal_risk(&c, &seller, first, AT), Risk::None);
+    assert_eq!(reveal_risk(&c, &seller, second, AT), Risk::None);
+    submit(first, "first-400", None, AT).unwrap();
+    assert_eq!(reveal_free(&c, &seller, confirmed), 10_000);
+    assert_eq!(reveal_risk(&c, &seller, second, confirmed), Risk::Immediate);
+    assert!(matches!(
+        submit(second, "second-400", None, confirmed),
+        Err(AppError::Coded {
+            code: "FINANCIAL_STEPUP_INVALID",
+            ..
+        })
+    ));
+    let counts: (i64, i64, i64, i64) = c
+        .query_row(
+            "SELECT COUNT(code_revealed_at),COUNT(handed_off_at),
+         (SELECT COUNT(*) FROM market_voucher_events WHERE action IN('reveal','handoff')),
+         (SELECT COUNT(*) FROM market_voucher_receipts) FROM market_voucher_cards",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (4, 4, 2, 1));
+    assert_eq!(
+        outgoing_units_tx(&c, &seller.user_id, confirmed).unwrap(),
+        units_from_minor(40_000).unwrap()
+    );
+
+    c.execute("INSERT INTO market_password_confirmations(id,user_id,session_id,binding,risk,created_at,completed_at,expires_at)
+        VALUES('step',?1,?2,?3,'immediate',?4,?4,'2026-11-30T00:00:00Z')",
+        params![seller.user_id,seller.session_id,digest(second.join(",")),confirmed]).unwrap();
+    assert!(matches!(
+        submit(first, "wrong-cards", Some("step"), confirmed),
+        Err(AppError::Coded {
+            code: "FINANCIAL_STEPUP_INVALID",
+            ..
+        })
+    ));
+    submit(second, "confirmed-400", Some("step"), confirmed).unwrap();
+    assert_eq!(
+        outgoing_units_tx(&c, &seller.user_id, confirmed).unwrap(),
+        units_from_minor(80_000).unwrap()
+    );
+    assert_eq!(reveal_free(&c, &seller, next), 50_000);
+    // A first view at the same instant in another offset is covered too.
+    let same = "2026-11-30T07:55:00.100000001+08:00";
+    reveal(&c, &seller, &cards[8..9], same).unwrap();
+    assert_eq!(reveal_free(&c, &seller, next), 50_000);
+    assert_eq!(reveal_risk(&c, &seller, &cards[9..10], next), Risk::None);
+    reveal(&c, &seller, &cards[9..10], next).unwrap();
+    assert_eq!(reveal_free(&c, &seller, next), 40_000);
+    assert_eq!(reveal_risk(&c, &seller, &cards[9..13], next), Risk::None);
+    assert_eq!(
+        reveal_risk(&c, &seller, &cards[10..], next),
+        Risk::Immediate
+    );
+}
+
+#[test]
+fn reveal_threshold_counts_distinct_cards_and_only_new_value_against_the_window() {
+    let (c, seller, _) = fixture(50_000);
+    let mut cards = hundreds(&c, &seller, 4);
+    for face in [5000, 2000, 2000].into_iter().chain([100; 10]) {
+        cards.push(issue(&c, &seller, face));
+    }
+    let last = cards.len() - 1;
+    let risk = |ids: &[String]| reveal_risk(&c, &seller, ids, MIDNIGHT);
+    assert_eq!(risk(&[&cards[..4], &cards[..1]].concat()), Risk::None);
+    assert_eq!(risk(&cards[..last]), Risk::None); // $499
+    assert_eq!(risk(&cards), Risk::Immediate); // $500
+    reveal(&c, &seller, &cards[..4], AT).unwrap();
+    assert_eq!(risk(&[cards[4].clone(), cards[4].clone()]), Risk::None);
+    assert_eq!(risk(&cards[..last]), Risk::None);
+    assert_eq!(risk(&cards[4..last]), Risk::None);
+    assert_eq!(risk(&cards[4..]), Risk::Immediate);
+    reveal(&c, &seller, &cards[4..last], MIDNIGHT).unwrap();
+    assert_eq!(reveal_free(&c, &seller, MIDNIGHT), 100);
+    assert_eq!(risk(&cards[last..]), Risk::Immediate);
+    assert_eq!(risk(&cards[..4]), Risk::None);
+}
+
+#[test]
+fn rewatching_does_not_extend_the_exact_24_hour_window() {
+    let (c, seller, _) = fixture(50_000);
+    let cards = hundreds(&c, &seller, 5);
+    reveal(&c, &seller, &cards[..4], AT).unwrap();
+    reveal(&c, &seller, &cards[..4], MIDNIGHT).unwrap();
+    let risk = |time| reveal_risk(&c, &seller, &cards[4..], time);
+    assert_eq!(risk("2026-12-01T07:54:59.999999999+08:00"), Risk::Immediate);
+    assert_eq!(risk("2026-12-01T07:55:00+08:00"), Risk::None);
+    assert_eq!(risk("2026-11-30T23:55:01Z"), Risk::None);
+}
+
+#[test]
+fn legacy_views_at_the_limit_only_gate_new_codes_or_a_large_batch() {
+    let (c, seller, _) = fixture(70_000);
+    let cards = hundreds(&c, &seller, 6);
+    // Before the cumulative rule these could all be flipped without a password.
+    c.execute(
+        "UPDATE market_voucher_cards SET code_revealed_at=?1",
+        params![AT],
+    )
+    .unwrap();
+    let new = issue(&c, &seller, 10_000);
+    assert_eq!(reveal_free(&c, &seller, MIDNIGHT), 0);
+    assert_eq!(reveal_risk(&c, &seller, &cards[..1], MIDNIGHT), Risk::None);
+    assert_eq!(
+        reveal_risk(&c, &seller, &cards[..5], MIDNIGHT),
+        Risk::Immediate
+    );
+    assert_eq!(reveal_risk(&c, &seller, &[new], MIDNIGHT), Risk::Immediate);
+}
+
+#[test]
+fn only_live_codes_and_redemptions_by_someone_else_stay_in_the_holders_window() {
+    let (c, seller, buyer) = fixture(70_000);
+    let cards = hundreds(&c, &seller, 7);
+    let codes = reveal(&c, &seller, &cards[..4], AT).unwrap();
+    let free = || reveal_free(&c, &seller, MIDNIGHT);
+    listing(&c, &seller, &cards[0]);
+    listings::unlist_cards(&c, &seller, &cards[..1], AT).unwrap();
+    assert_eq!(free(), 20_000);
+    redeem_own(&c, &seller, &cards[1], AT).unwrap();
+    assert_eq!(free(), 30_000);
+    redeem_code(&c, &buyer, &codes[2], AT).unwrap();
+    assert_eq!(free(), 30_000);
+    assert_eq!(reveal_free(&c, &buyer, MIDNIGHT), 50_000);
+    let other = [issue(&c, &buyer, 10_000)];
+    assert_eq!(
+        reveal_risk(&c, &seller, &[&cards[4..6], &other].concat(), AT),
+        Risk::None
+    );
+    reveal(&c, &buyer, &other, AT).unwrap();
+    assert_eq!(free(), 30_000);
+    assert_eq!(
+        reveal_risk(&c, &seller, &cards[4..], MIDNIGHT),
+        Risk::Immediate
+    );
+}
+
+#[test]
+fn recent_views_do_not_change_issue_delivery_reclaim_or_handoff_review_risk() {
+    let (c, seller, _) = fixture(50_100);
+    let cards = hundreds(&c, &seller, 5);
+    let listing = listing(&c, &seller, &issue(&c, &seller, 100));
+    reveal(&c, &seller, &cards[..4], AT).unwrap();
+    for (n, expected) in [(4, Risk::None), (5, Risk::Immediate)] {
+        let order_id = format!("{n:048x}");
+        c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,state,created_at,deadline,paid_at,created_ip)
+            VALUES(?1,?2,1,'issuer','buyer',10000,?3,5000,'USD','Bank','account','paid',?4,?4,?4,'ip')",
+            params![order_id,listing,n,AT]).unwrap();
+        let card_ids = cards[5 - n as usize..].to_vec();
+        for action in [
+            Action::Issue {
+                face_minor: 10_000,
+                quantity: n,
+                list_multiplier_bps: None,
+            },
+            Action::Order {
+                order_id,
+                version: 1,
+                operation: orders::Operation::Deliver,
+                note: None,
+            },
+            Action::ReclaimCards {
+                card_ids: card_ids.clone(),
+            },
+            Action::ResolveHandoff {
+                card_ids,
+                handed_off: false,
+            },
+        ] {
+            assert_eq!(action.risk(&c, &seller, MIDNIGHT).unwrap(), expected);
+        }
+    }
+}
+
 #[test]
 fn a_shown_code_redeems_for_anyone_and_a_replay_never_repeats_it() {
     let (c, seller, buyer) = fixture(100);
@@ -2073,7 +2332,7 @@ fn a_reclaimed_card_lists_again_with_a_new_code() {
     let action = Action::ReclaimCards {
         card_ids: vec![card.clone()],
     };
-    assert!(matches!(action.risk(&c, &seller).unwrap(), Risk::None));
+    assert!(matches!(action.risk(&c, &seller, AT).unwrap(), Risk::None));
     // Listing now replaces the code: the third party's copy stops working.
     listing(&c, &seller, &card);
     assert_eq!(state(&c, &card), "listed");
@@ -2533,7 +2792,7 @@ fn codes_shown_before_the_upgrade_wait_for_the_holder_to_say_where_they_went() {
         card_ids: vec![shown[1].clone()],
         handed_off: false,
     };
-    assert!(matches!(action.risk(&c, &seller).unwrap(), Risk::None));
+    assert!(matches!(action.risk(&c, &seller, AT).unwrap(), Risk::None));
     assert_eq!(audit::audit_tx(&c, AT).unwrap(), 0);
 }
 

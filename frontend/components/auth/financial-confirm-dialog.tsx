@@ -25,8 +25,6 @@ export function FinancialConfirmDialog({ onPasswordRequired }: { onPasswordRequi
 
   React.useEffect(() => registerFinancialConfirmHost({
     askPassword: (request) => new Promise<string | null>((resolve) => {
-      // A newer request replaces an unanswered one, which counts as cancelled.
-      pendingRef.current?.resolve(null);
       const next = { ...request, resolve };
       pendingRef.current = next;
       setPassword("");
