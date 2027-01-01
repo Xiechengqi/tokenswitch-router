@@ -577,7 +577,7 @@ pub(super) async fn direct_reply(state: &ServerState, peer: SocketAddr, req: Req
     let agent = request_display_agent(state, &parts);
     let response = Box::pin(proxy_request(state.clone(), peer, &mut parts, body, agent)).await;
     let response = Box::pin(refusals::finish(state, peer, response)).await;
-    tool_refusal::tag(response, agent, &parts.method, parts.uri.path())
+    tool_refusal::tag_request(response, agent, &parts)
 }
 
 pub(super) async fn run(

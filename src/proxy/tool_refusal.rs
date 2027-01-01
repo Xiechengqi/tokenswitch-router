@@ -7,6 +7,8 @@ use axum::http::{Method, request::Parts};
 enum Endpoint {
     Responses,
     Inference,
+    Gemini,
+    Handshake,
     Socket,
     Market,
 }
@@ -86,8 +88,11 @@ fn rewrite(
     }
     match (agent, endpoint, status) {
         (Codex, Endpoint::Responses, _) => Some(Rewrite::Text),
+        (Codex, Endpoint::Handshake, 401 | 403 | 429) => Some(Rewrite::Text),
         (Codex, Endpoint::Socket, _) => Some(Rewrite::Event),
-        (OpenCode, Endpoint::Responses | Endpoint::Inference, 429 | 503) => Some(Rewrite::Json),
+        (OpenCode, Endpoint::Responses | Endpoint::Inference | Endpoint::Gemini, 429 | 503) => {
+            Some(Rewrite::Json)
+        }
         _ => None,
     }
 }
@@ -96,20 +101,44 @@ fn responses(method: &Method, path: &str) -> bool {
     method == Method::POST && matches!(path, "/v1/responses" | "/v1/responses/compact")
 }
 
-// Carry the existing detection only on errors. A forwarded response can contain
-// every public Router header, but cannot carry any of these local extensions.
-pub(super) fn tag(
-    mut r: Response,
-    agent: Option<AgentKey>,
-    method: &Method,
-    path: &str,
-) -> Response {
+// Only the internal auth probe may opt a GET into the Responses refusal policy.
+pub(super) fn tag_request(r: Response, agent: Option<AgentKey>, parts: &Parts) -> Response {
+    if r.status().is_success() {
+        return r;
+    }
+    if parts.method == Method::GET
+        && agent == Some(AgentKey::Codex)
+        && parts.extensions.get::<responses_ws::Probe>().is_some()
+    {
+        return tag_local(r, Client(AgentKey::Codex, Endpoint::Handshake));
+    }
+    tag(r, agent, &parts.method, parts.uri.path())
+}
+
+pub(super) fn tag(r: Response, agent: Option<AgentKey>, method: &Method, path: &str) -> Response {
     if r.status().is_success() {
         return r;
     }
     let Some(agent @ (AgentKey::Codex | AgentKey::OpenCode)) = agent else {
         return r;
     };
+    let endpoint = if responses(method, path) {
+        Endpoint::Responses
+    } else if agent == AgentKey::OpenCode && is_inference(method, path) {
+        if infer_share_request_app(path).as_deref() == Some("gemini") {
+            Endpoint::Gemini
+        } else {
+            Endpoint::Inference
+        }
+    } else {
+        return r;
+    };
+    tag_local(r, Client(agent, endpoint))
+}
+
+// A forwarded response can contain every public Router header, but cannot
+// carry any of these local extensions.
+fn tag_local(mut r: Response, client: Client) -> Response {
     let ext = r.extensions();
     if ext.get::<refusals::RouterRefusal>().is_none()
         && ext.get::<KeyError>().is_none()
@@ -119,13 +148,7 @@ pub(super) fn tag(
     {
         return r;
     }
-    if responses(method, path) {
-        r.extensions_mut()
-            .insert(Client(agent, Endpoint::Responses));
-    } else if agent == AgentKey::OpenCode && is_inference(method, path) {
-        r.extensions_mut()
-            .insert(Client(agent, Endpoint::Inference));
-    }
+    r.extensions_mut().insert(client);
     r
 }
 
@@ -136,6 +159,25 @@ fn message(body: &Value) -> Option<&str> {
         return None;
     }
     Some(text)
+}
+
+// OpenCode retries a rate_limit_error even on HTTP 400. Only change the
+// protocol's error classification, keeping the Router's code and details.
+fn invalid_request(mut body: Value, endpoint: Endpoint, status: StatusCode) -> Option<Body> {
+    let error = body.get_mut("error")?.as_object_mut()?;
+    if let Some(kind) = error.get_mut("type") {
+        kind.as_str()?;
+        *kind = "invalid_request_error".into();
+    } else if endpoint == Endpoint::Gemini
+        && error.get("status")?.is_string()
+        && error.get("code")?.as_u64()? == u64::from(status.as_u16())
+    {
+        error["status"] = "INVALID_ARGUMENT".into();
+        error["code"] = StatusCode::BAD_REQUEST.as_u16().into();
+    } else {
+        return None;
+    }
+    Some(Body::from(body.to_string()))
 }
 
 pub(super) async fn http(r: Response) -> Response {
@@ -171,21 +213,31 @@ async fn send(mut r: Response, client: Client) -> Response {
     else {
         return r;
     };
-    // Restore the known length for JSON and for any parsing failure.
-    let body = serde_json::from_slice::<Value>(&raw).ok();
+    // Restore the original bytes and length before validating the envelope.
+    let body = serde_json::from_slice::<Value>(&raw);
     *r.body_mut() = Body::from(raw);
-    let Some(text) = body.as_ref().and_then(message) else {
+    let Ok(body) = body else { return r };
+    let Some(text) = message(&body) else {
         return r;
     };
-    if format == Rewrite::Text {
-        *r.body_mut() = Body::from(text.to_owned());
-        r.headers_mut().remove(header::CONTENT_LENGTH);
-        r.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-    }
+    *r.body_mut() = match format {
+        Rewrite::Text => {
+            r.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            Body::from(text.to_owned())
+        }
+        Rewrite::Json => {
+            let Some(json) = invalid_request(body, client.1, r.status()) else {
+                return r;
+            };
+            json
+        }
+        Rewrite::Event => return r,
+    };
     *r.status_mut() = StatusCode::BAD_REQUEST;
+    r.headers_mut().remove(header::CONTENT_LENGTH);
     r.headers_mut().remove(header::RETRY_AFTER);
     r
 }

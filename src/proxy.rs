@@ -3303,11 +3303,10 @@ pub(crate) async fn user_model_proxy_handler_inner_unboxed(
         Ok(identity) => identity,
         Err(response) => {
             // Authentication failed before the gateway's normal detection.
-            return tool_refusal::tag(
+            return tool_refusal::tag_request(
                 response,
                 request_display_agent(&state, &parts),
-                &method,
-                &path,
+                &parts,
             );
         }
     };

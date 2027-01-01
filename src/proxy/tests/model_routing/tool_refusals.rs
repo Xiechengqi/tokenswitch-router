@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_detect::policy::DetectionMode;
-use crate::proxy::tool_refusal::tests::codex;
+use crate::proxy::tool_refusal::tests::{codex, fixture};
 
 const PATH: &str = "/v1/responses";
 const ID: &str = "queue-0";
@@ -32,6 +32,14 @@ fn call(
         )))
         .unwrap();
     *req.headers_mut() = h;
+    dispatch(f, host, req)
+}
+
+fn dispatch(
+    f: &QueueFixture,
+    host: &str,
+    req: Request,
+) -> futures_util::future::BoxFuture<'static, Response> {
     let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
     if host == "api" {
         user_model_proxy_handler(State(f.state.clone()), peer, req)
@@ -44,6 +52,14 @@ async fn bytes(r: Response) -> Bytes {
     axum::body::to_bytes(r.into_body(), 16384).await.unwrap()
 }
 
+fn detection(f: &QueueFixture, mode: DetectionMode) {
+    let runtime = &f.state.store.agent_detect;
+    let mut policy = runtime.policy();
+    policy.version += 1;
+    policy.mode = mode;
+    runtime.install(policy);
+}
+
 #[tokio::test]
 async fn auth_failures_use_native_headers_without_counting_or_routing_them() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
@@ -54,10 +70,7 @@ async fn auth_failures_use_native_headers_without_counting_or_routing_them() {
         DetectionMode::Observe,
         DetectionMode::Off,
     ] {
-        let mut policy = runtime.policy();
-        policy.version += 1;
-        policy.mode = mode;
-        runtime.install(policy);
+        detection(&f, mode);
         for host in ["api", ID] {
             let r = call(&f, host, codex(), false, false).await;
             assert_eq!(r.headers()["x-tokenswitch-error-code"], "api_key_missing");
@@ -89,6 +102,136 @@ async fn auth_failures_use_native_headers_without_counting_or_routing_them() {
     }
     assert_eq!(before, runtime.counters().total);
     assert_eq!(f.counts(), [0; 6]);
+}
+
+// Exercise Axum's full HTTP handshake, without opening a client socket. The
+// returned OnUpgrade has no stream, so the session ends after the 101.
+async fn responses_get(
+    f: &QueueFixture,
+    host: &str,
+    key: &str,
+    headers: HeaderMap,
+    websocket: bool,
+) -> (u16, HeaderMap, Bytes) {
+    let mut req = Request::builder().uri(PATH);
+    *req.headers_mut().unwrap() = headers;
+    req = req
+        .header(header::HOST, format!("{host}.{}", f.config.tunnel_domain))
+        .header(header::AUTHORIZATION, format!("Bearer {key}"));
+    if websocket {
+        req = req
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+    }
+    let mut req = req.body(Body::empty()).unwrap();
+    if websocket {
+        let upgrade = hyper::upgrade::on(&mut req);
+        req.extensions_mut().insert(upgrade);
+    }
+    let mut r = dispatch(f, host, req).await;
+    // Only the per-request ingress UUID differs between otherwise identical calls.
+    assert!(
+        r.headers_mut()
+            .remove("x-tokenswitch-ingress-request-id")
+            .is_some()
+    );
+    (r.status().as_u16(), r.headers().clone(), bytes(r).await)
+}
+
+#[tokio::test]
+async fn only_codex_handshake_auth_refusals_return_the_original_message_as_text() {
+    let f = QueueFixture::new([true, false, true, true, true, true], [StatusCode::OK; 6]).await;
+    let capped = subscription_key(&f, true).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "INSERT INTO share_key_days SELECT id,unixepoch()/86400,1,daily_limit_picos
+           FROM user_api_tokens WHERE name='Codex';
+         UPDATE shares SET owner_email='seller@example.org' WHERE share_id='queue-2';",
+        )
+        .unwrap();
+
+    for (host, key, status, code) in [
+        (ID, "bad-key", 401, "api_key_invalid"),
+        ("api", "bad-key", 401, "api_key_invalid"),
+        ("queue-2", f.token.as_str(), 403, "share_not_purchased"),
+        (ID, &capped, 429, "api_key_daily_limit"),
+        ("api", &capped, 429, "api_key_daily_limit"),
+        ("queue-1", &f.token, 503, overflow::OFFLINE),
+        (ID, &f.token, 101, ""),
+        ("api", &f.token, 101, ""),
+    ] {
+        let handshake = |headers| responses_get(&f, host, key, headers, true);
+        let original = handshake(HeaderMap::new()).await;
+        assert_eq!(original.0, status, "{host} {code}");
+        if status == 101 {
+            assert_eq!(
+                original.1[header::SEC_WEBSOCKET_ACCEPT],
+                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            );
+            assert!(original.2.is_empty());
+        } else {
+            assert_eq!(original.1["x-tokenswitch-error-code"], code);
+            assert_eq!(original.1[header::CONTENT_TYPE], "application/json");
+        }
+        if status == 503 {
+            assert_eq!(original.1[header::RETRY_AFTER], "5");
+        }
+        for other in [
+            fixture("negative/2026-11-30.json", 1),
+            fixture("negative/2026-11-30.json", 3),
+            fixture("opencode/1.19.6.json", 1),
+            fixture("claude-code/2.1.329.json", 0),
+        ] {
+            assert_eq!(handshake(other).await, original);
+        }
+        detection(&f, DetectionMode::Off);
+        assert_eq!(handshake(codex()).await, original);
+        detection(&f, DetectionMode::Route);
+        let actual = handshake(codex()).await;
+        if matches!(status, 101 | 503) {
+            assert_eq!(actual, original);
+            continue;
+        }
+        assert_eq!(responses_get(&f, host, key, codex(), false).await, original);
+        let body: Value = serde_json::from_slice(&original.2).unwrap();
+        assert_eq!(body["code"], code);
+        let mut expected = original.1;
+        expected.insert(
+            header::CONTENT_TYPE,
+            "text/plain; charset=utf-8".parse().unwrap(),
+        );
+        expected.remove(header::CONTENT_LENGTH);
+        expected.remove(header::RETRY_AFTER);
+        assert_eq!(actual.0, 400);
+        assert_eq!(actual.1, expected);
+        assert_eq!(actual.2, body["message"].as_str().unwrap());
+    }
+    assert_eq!(f.counts(), [0; 6]);
+}
+
+#[tokio::test]
+async fn codex_at_the_socket_connection_limit_still_gets_an_empty_429() {
+    let mut f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    f.state.config.proxy_stream.responses_ws_max_connections = 1;
+    let _slot = f
+        .state
+        .proxy
+        .responses_ws_limiter
+        .try_acquire("global", 1)
+        .await
+        .unwrap();
+    let original = responses_get(&f, ID, &f.token, HeaderMap::new(), true).await;
+    assert_eq!(original, (429, HeaderMap::new(), Bytes::new()));
+    assert_eq!(
+        responses_get(&f, ID, &f.token, codex(), true).await,
+        original
+    );
 }
 
 #[tokio::test]
