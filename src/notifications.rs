@@ -1782,7 +1782,17 @@ pub(crate) async fn send_resend_frozen_email_to(
     envelope: FrozenEmailEnvelope<'_>,
     platform_email: &PlatformEmail,
 ) -> Result<String, DeliveryFailure> {
-    let unreachable = || platform_email.record(Outcome::Failed(Reason::Unreachable));
+    let record = |outcome| {
+        if envelope
+            .idempotency_key
+            .starts_with(crate::user_notification_health::EMAIL_TEST_PREFIX)
+        {
+            platform_email.record_setup(outcome);
+        } else {
+            platform_email.record(outcome);
+        }
+    };
+    let unreachable = || record(Outcome::Failed(Reason::Unreachable));
     let response = http
         .post(platform_email.endpoint())
         .bearer_auth(api_key)
@@ -1861,7 +1871,7 @@ pub(crate) async fn send_resend_frozen_email_to(
                 failure_hint: None,
                 failure_details: None,
             });
-        platform_email.record(if id.is_ok() {
+        record(if id.is_ok() {
             Outcome::Accepted
         } else {
             Outcome::Failed(Reason::Unreachable)
@@ -1882,7 +1892,7 @@ pub(crate) async fn send_resend_frozen_email_to(
         outcome,
         Outcome::Failed(Reason::Credentials | Reason::Domain | Reason::Quota)
     );
-    platform_email.record(outcome);
+    record(outcome);
     let error_name = error_name.map(|name| sanitize_delivery_error(&name));
     let retryable = status.as_u16() == 408
         || status.as_u16() == 425

@@ -120,6 +120,8 @@ wget https://github.com/xiechengqi/tokenswitch-router/releases/download/latest/t
 tokenswitch-router        # 配置: $HOME/.tokenswitch-router/.env
 ```
 
+用站长账号登录首页，按[开站检查](docs/operations/setup-check.md)确认网站、Share 与 API、Client 端口、登录邮件和第一台 Client。
+
 前端资源编译期内嵌,自行构建须先 `(cd frontend && npm ci && npm run build)`。`tokenswitch-router build-info` 输出版本信息而不启动服务。
 
 **Router 日志**保存在 `$TOKENSWITCH_ROUTER_DATA_DIR/router-log/`，默认目录为 `$HOME/.tokenswitch-router/router-log/`。请让服务用户能写入数据目录。使用 systemd、nohup 或直接启动时，站长都能在「运维 → Router 日志」搜索错误编号、实时查看和下载。标准输出仍交给启动程序处理。
