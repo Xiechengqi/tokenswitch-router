@@ -2996,9 +2996,33 @@ pub struct UsageShareRow {
     pub models: Vec<AccountUsageModel>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWait {
+    pub total_ms: u64,
+    pub first_ms: u64,
+    pub output_ms: u64,
+    pub unknown_ms: u64,
+    pub slow_first: u64,
+    pub slow_output: u64,
+    pub slow_unknown: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCacheMiss {
+    pub count: u64,
+    pub extra_usd_micros: Option<String>,
+    pub unpriced: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountUsageResponse {
+    #[serde(default)]
+    pub wait: UsageWait,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss: Option<UsageCacheMiss>,
     pub period: String,
     pub bucket_granularity: String,
     pub days: u32,

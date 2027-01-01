@@ -178,7 +178,7 @@ impl Drop for Waiter<'_> {
 impl DatabaseLock {
     pub(crate) fn new(conn: Connection) -> Self {
         Self {
-            reader_source: conn.file_backed.then(|| conn.clone()),
+            reader_source: conn.local_path.is_some().then(|| conn.clone()),
             #[cfg(test)]
             reader_wait: Default::default(),
             readers: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -189,6 +189,23 @@ impl DatabaseLock {
         }
     }
 
+    /// Unlike open_reader, an open error must never become a writer fallback.
+    pub(crate) fn open_read_only(&self) -> crate::db::Result<Option<Connection>> {
+        match self
+            .reader_source
+            .as_ref()
+            .and_then(|c| c.local_path.clone())
+        {
+            Some(path) => Connection::open_read_only(path).map(Some),
+            #[cfg(test)]
+            None => Ok(None),
+            #[cfg(not(test))]
+            None => Err(crate::db::Error::Unavailable(
+                "No local usage database".into(),
+            )),
+        }
+    }
+
     pub(crate) fn open_reader(&self) -> Option<Connection> {
         let source = self.reader_source.as_ref()?;
         #[cfg(test)]
@@ -196,7 +213,8 @@ impl DatabaseLock {
             let source = current.clone();
             drop(current);
             return source
-                .file_backed
+                .local_path
+                .is_some()
                 .then(|| source.open_reader().ok())
                 .flatten();
         }

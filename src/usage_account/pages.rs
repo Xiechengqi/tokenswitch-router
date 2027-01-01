@@ -9,6 +9,13 @@ pub(super) const PAGE_SIZE: usize = 512;
 #[derive(Default)]
 pub(super) struct Request {
     pub at: i64,
+    pub session: String,
+    pub agent_key: Option<String>,
+    pub client_family: Option<String>,
+    pub latency_ms: u64,
+    pub first_token_ms: Option<u64>,
+    pub started_at_ms: Option<i64>,
+    pub status_code: i64,
     pub installation: String,
     pub share: String,
     pub name: String,
@@ -58,6 +65,8 @@ impl Order {
 #[derive(Clone, Copy)]
 pub(super) enum LogScope {
     Consumer,
+    Conversation,
+    Card,
     Global,
     Provider,
 }
@@ -66,7 +75,7 @@ pub(super) fn log_sql(scope: LogScope) -> String {
     // capacity_request_observations is Gateway-only, with NULL user_email.
     // Such requests belong in the provider view, never under a buyer identity.
     let (index, filter, skip) = match scope {
-        LogScope::Consumer => (
+        LogScope::Consumer | LogScope::Conversation | LogScope::Card => (
             "idx_share_request_logs_user_email_created",
             "l.user_email=?1",
             "EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
@@ -87,6 +96,16 @@ pub(super) fn log_sql(scope: LogScope) -> String {
         ),
         _ => ("(l.created_at,l.rowid)<(?3,?4)", "DESC", "''"),
     };
+    let session = match scope {
+        LogScope::Conversation => "AND trim(coalesce(l.session_id,''),?6)=?5",
+        _ => "",
+    };
+    let extra = match scope {
+        LogScope::Consumer | LogScope::Conversation => {
+            ",l.session_id,l.agent_key,l.client_family,l.latency_ms,l.first_token_ms,l.started_at_ms"
+        }
+        _ => "",
+    };
     format!(
         "SELECT l.created_at,l.rowid,
              {skip} OR EXISTS(SELECT 1 FROM gateway_request_observations g
@@ -95,10 +114,10 @@ pub(super) fn log_sql(scope: LogScope) -> String {
              coalesce(nullif(trim(l.actual_model),''),nullif(trim(l.model),''),'unknown'),
              l.app_type,l.price_supplier,{tier},l.status_code,
              l.input_tokens,l.output_tokens,l.cache_read_tokens,l.cache_creation_tokens,
-             coalesce(l.cache_creation_5m_tokens,0),coalesce(l.cache_creation_1h_tokens,0),{caller}
+             coalesce(l.cache_creation_5m_tokens,0),coalesce(l.cache_creation_1h_tokens,0),{caller}{extra}
          FROM share_request_logs l INDEXED BY {index}
          LEFT JOIN shares s ON s.share_id=l.share_id
-         WHERE {filter} AND l.is_health_check=0 AND l.created_at>=?2 AND {cursor}
+         WHERE {filter} AND l.is_health_check=0 AND l.created_at>=?2 AND {cursor} {session}
          ORDER BY l.created_at DESC,l.rowid {order} LIMIT {PAGE_SIZE}",
         tier = service_tier_sql!("l")
     )
@@ -164,6 +183,27 @@ fn log_row(r: &Row<'_>) -> crate::db::Result<PageRow> {
     ))
 }
 
+fn consumer_row(row: &Row<'_>, filter: Option<&str>) -> crate::db::Result<PageRow> {
+    let session = row.get::<_, Option<String>>(19)?.unwrap_or_default();
+    if filter.is_some_and(|id| conversations::conversation_id(&session) != id) {
+        return Ok(((row.get(0)?, row.get(1)?), None));
+    }
+    let (cursor, mut request) = log_row(row)?;
+    if let Some(r) = &mut request {
+        r.status_code = row.get(11)?;
+        r.session = session;
+        r.agent_key = row.get(20)?;
+        r.client_family = row.get(21)?;
+        r.latency_ms = row.get::<_, i64>(22)?.max(0) as u64;
+        r.first_token_ms = row
+            .get::<_, Option<i64>>(23)?
+            .and_then(|n| u64::try_from(n).ok())
+            .map(|n| n.min(r.latency_ms));
+        r.started_at_ms = row.get(24)?;
+    }
+    Ok((cursor, request))
+}
+
 fn order_row(r: &Row<'_>) -> crate::db::Result<PageRow> {
     let cursor: Cursor = (r.get(0)?, r.get(1)?);
     if r.get::<_, bool>(2)? {
@@ -198,7 +238,7 @@ impl Usage {
         window: &AccountUsagePeriodWindow,
     ) -> Result<(), AppError> {
         let scope = if email.is_some() {
-            LogScope::Consumer
+            LogScope::Card
         } else {
             LogScope::Global
         };
@@ -273,7 +313,12 @@ impl Usage {
                 count += 1;
                 cursor = next;
                 if let Some(request) = request {
-                    self.record(store, request).await;
+                    if let Some(prices) = &mut self.prices
+                        && (!request.tokens.is_empty() || request.order.is_some())
+                    {
+                        prices.load(store, &request).await;
+                    }
+                    self.record(request);
                 }
             }
             if count < PAGE_SIZE {
@@ -325,4 +370,112 @@ fn gateway_row(r: &Row<'_>) -> crate::db::Result<PageRow> {
         }
     }
     Ok(((r.get(19)?, id), request))
+}
+
+pub(crate) fn consumer_log_sql(detail: bool) -> String {
+    log_sql(if detail {
+        LogScope::Conversation
+    } else {
+        LogScope::Consumer
+    })
+}
+
+// SQLite trim defaults to ASCII space. Match the Unicode White_Space set
+// used by str::trim so a session cannot disappear on its way to detail.
+const SPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+fn walk_snapshot(
+    c: &Connection,
+    sql: &str,
+    email: &str,
+    start: i64,
+    mut cursor: Cursor,
+    session: Option<&str>,
+    map: impl Fn(&Row<'_>) -> crate::db::Result<PageRow>,
+    mut visit: impl FnMut(Request),
+) -> Result<(), AppError> {
+    let mut stmt = c.prepare(sql)?;
+    loop {
+        let mut count = 0;
+        let args = match session {
+            Some(id) => params![email, start, cursor.0, cursor.1, id, SPACE],
+            None => params![email, start, cursor.0, cursor.1],
+        };
+        for row in stmt.query_map(args, &map)? {
+            let (next, request) = row?;
+            cursor = next;
+            count += 1;
+            if let Some(r) = request {
+                visit(r);
+            }
+        }
+        if count < PAGE_SIZE {
+            return Ok(());
+        }
+    }
+}
+
+impl Usage {
+    pub(super) fn scan(
+        &mut self,
+        c: &Connection,
+        catalog: &Arc<crate::model_price_catalog::PricingCatalog>,
+        email: &str,
+        start: i64,
+        end: i64,
+        filter: Option<&str>,
+    ) -> Result<(), AppError> {
+        // A rowid reflects sync order. Sort ties by the actual start, including
+        // a second split over two pages, before comparing adjacent requests.
+        let mut second = Vec::<Request>::new();
+        let mut flush = |rows: &mut Vec<Request>| {
+            rows.sort_by_key(|r| std::cmp::Reverse(r.start_ms()));
+            for row in rows.drain(..) {
+                self.record_snapshot(c, catalog, row);
+            }
+        };
+        // Opaque ids only carry a digest. For those, check the original
+        // locally within the same indexed time bounds.
+        let session = match filter {
+            Some("none") => Some(""),
+            Some(id) if !id.starts_with("s:~") => id.strip_prefix("s:"),
+            _ => None,
+        };
+        walk_snapshot(
+            c,
+            &consumer_log_sql(session.is_some()),
+            email,
+            start,
+            (Value::Integer(end), i64::MAX),
+            session,
+            |row| consumer_row(row, filter),
+            |r| {
+                if second.first().is_some_and(|prev| prev.at != r.at) {
+                    flush(&mut second);
+                }
+                second.push(r);
+            },
+        )?;
+        flush(&mut second);
+        Ok(())
+    }
+
+    pub(super) fn scan_orders(
+        &mut self,
+        c: &Connection,
+        catalog: &Arc<crate::model_price_catalog::PricingCatalog>,
+        email: &str,
+        window: &AccountUsagePeriodWindow,
+    ) -> Result<(), AppError> {
+        walk_snapshot(
+            c,
+            &orders_sql(),
+            email,
+            window.start_at.timestamp_millis(),
+            (Value::Integer(window.end.timestamp_millis()), 0),
+            None,
+            order_row,
+            |r| self.record_snapshot(c, catalog, r),
+        )
+    }
 }

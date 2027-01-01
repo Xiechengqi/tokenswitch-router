@@ -51,5 +51,6 @@ pub(crate) struct Cache {
     pub(super) card: ViewCache<PublicUsageResponse>,
     pub(super) global: ViewCache<GlobalUsageResponse>,
     pub(super) provider: ViewCache<ProviderUsageResponse>,
-    pub(super) consumer: ViewCache<AccountUsageResponse>,
+    pub(super) detail: ViewCache<detail::Detail>,
+    pub(super) consumer: ViewCache<Arc<ConsumerView>>,
 }
