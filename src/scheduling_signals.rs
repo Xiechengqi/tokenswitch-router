@@ -18,7 +18,28 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ShareSignals, ShareUpstreamQuota};
+use crate::models::{ShareSignals, ShareUpstreamQuota, ShareUpstreamQuotaTier};
+
+pub(crate) mod expiry;
+
+pub(crate) fn matches_family(model: &str, family: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let family = family.trim().to_ascii_lowercase();
+    model == family
+        || model
+            .strip_prefix(&family)
+            .is_some_and(|suffix| suffix.starts_with('-') || suffix.starts_with(':'))
+}
+
+fn matches_model(tier: &ShareUpstreamQuotaTier, requested_model: Option<&str>) -> bool {
+    match tier.scope.as_deref() {
+        None | Some("account") => true,
+        Some("model_family") => requested_model
+            .zip(tier.model_family.as_deref())
+            .is_some_and(|(model, family)| matches_family(model, family)),
+        _ => false,
+    }
+}
 
 /// Minimum number of seconds a quota window must have left before we treat its
 /// utilization as a meaningful health signal. Windows that reset within an hour
@@ -103,22 +124,7 @@ pub fn compute_quota_health_for_model(
 
     let mut contributions: Vec<f64> = Vec::new();
     for tier in &q.tiers {
-        let scope = tier.scope.as_deref().unwrap_or("account");
-        if scope == "model_family" {
-            let matches_model = requested_model.is_some_and(|model| {
-                tier.model_family.as_deref().is_some_and(|family| {
-                    let model = model.trim().to_ascii_lowercase();
-                    let family = family.trim().to_ascii_lowercase();
-                    model == family
-                        || model.strip_prefix(&family).is_some_and(|suffix| {
-                            suffix.starts_with('-') || suffix.starts_with(':')
-                        })
-                })
-            });
-            if !matches_model {
-                continue;
-            }
-        } else if scope != "account" {
+        if !matches_model(tier, requested_model) {
             continue;
         }
         let Some(ttl_s) = tier_ttl_secs(tier.resets_at.as_deref(), now) else {

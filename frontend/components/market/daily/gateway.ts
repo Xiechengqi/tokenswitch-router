@@ -144,7 +144,9 @@ export function gatewayAlternative(s: Subscription, plan: Plan, rows: ReturnType
   const from = plan.saved.indexOf(s.shareId);
   const to = plan.saved.indexOf(first.id);
   if (from < 0 || to < 0) return { name: first.name, automatic: false };
-  if (from < to && (plan.route?.strategy !== "balanced" || ready.filter(r => plan.saved.includes(r.id)).length === 1)) {
+  // A wildcard with model-specific quotas can pick a different Share per request.
+  const onlyChoice = ready.filter(r => plan.saved.includes(r.id)).length === 1;
+  if (plan.route?.strategy === "expiring" ? onlyChoice : from < to && (plan.route?.strategy !== "balanced" || onlyChoice)) {
     return { name: first.name, automatic: true };
   }
 }

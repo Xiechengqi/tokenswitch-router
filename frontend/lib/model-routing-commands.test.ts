@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyModelRouteCommand, diffModelRoutes, modelRoutesDraftFingerprint, type DraftModelRoute } from "./model-routing";
+import { applyModelRouteCommand, canonicalModelRoutes, diffModelRoutes, modelRouteTargets, modelRoutesDraftFingerprint, type DraftModelRoute } from "./model-routing";
 import type { UserModelRoutingShare } from "./types";
 const saved: DraftModelRoute[] = [{ clientId: "r", appType: "codex", requestedModel: "model", targetShareId: "a", candidates: ["b", "c"] }];
 const shares: UserModelRoutingShare[] = ["a", "b", "c"].map(shareId => ({ shareId, shareName: shareId, subdomain: shareId, apps: ["codex"], access: "owner", directApiUrl: "", freeAccess: false, isOnline: shareId !== "b" }));
@@ -178,4 +178,21 @@ test("strategy is its own restorable change and is dropped with a single target"
   assert.equal(single.routes[0].strategy, undefined);
   const refused = applyModelRouteCommand(single.routes, { kind: "set_strategy", clientId: "r", strategy: "balanced" }, context);
   assert.equal(refused.changed, false);
+});
+
+test("switching all three strategies preserves the manual order and can restore expiring", () => {
+  const change = (routes: DraftModelRoute[], strategy: "priority" | "balanced" | "expiring") =>
+    applyModelRouteCommand(routes, { kind: "set_strategy", clientId: "r", strategy }, context).routes;
+  const balanced = change(saved, "balanced");
+  const expiring = change(balanced, "expiring");
+  assert.equal(canonicalModelRoutes(expiring)[0].strategy, "expiring");
+  assert.deepEqual(diffModelRoutes(balanced, expiring).map(item => item.kind), ["strategy"]);
+  assert.notEqual(modelRoutesDraftFingerprint(balanced), modelRoutesDraftFingerprint(expiring));
+  const manual = change(expiring, "priority");
+  assert.deepEqual(modelRouteTargets(manual[0]), ["a", "b", "c"]);
+  assert.deepEqual(canonicalModelRoutes(manual), canonicalModelRoutes(saved));
+  const [edit] = diffModelRoutes(expiring, manual);
+  const undo = applyModelRouteCommand(manual, { kind: "restore_change", changeId: edit.changeId, baseRevision: 1,
+    draftFingerprint: modelRoutesDraftFingerprint(manual) }, { ...context, savedRoutes: expiring });
+  assert.deepEqual(undo.routes, expiring);
 });

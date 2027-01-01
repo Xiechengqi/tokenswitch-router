@@ -406,7 +406,7 @@ pub struct UserApiTokenResetResponse {
     pub token: UserApiTokenStatus,
 }
 
-/// How a route queue picks the target for a new client session. Either way a
+/// How a route queue picks the target for a new client session. A
 /// session stays on the target that last answered it, and the rest of the
 /// queue is the failover order.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -417,6 +417,8 @@ pub enum ModelRouteStrategy {
     Priority,
     /// Start from the healthy target with the fewest live sessions.
     Balanced,
+    /// Use the quota that will expire first, including on failover.
+    Expiring,
 }
 
 impl ModelRouteStrategy {
@@ -424,6 +426,7 @@ impl ModelRouteStrategy {
         match self {
             Self::Priority => "priority",
             Self::Balanced => "balanced",
+            Self::Expiring => "expiring",
         }
     }
 
@@ -431,6 +434,7 @@ impl ModelRouteStrategy {
         match value {
             "priority" => Some(Self::Priority),
             "balanced" => Some(Self::Balanced),
+            "expiring" => Some(Self::Expiring),
             _ => None,
         }
     }
@@ -489,6 +493,8 @@ pub struct ModelRouteQuota {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserModelRoutingShareView {
+    #[serde(skip_serializing_if = "is_false")]
+    pub maintenance: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub my_quota: Option<ModelRouteQuota>,
     pub allow_web_search: bool,
@@ -513,6 +519,8 @@ pub struct UserModelRoutingShareView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserModelRoutingShareCapability {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) expiries: BTreeMap<String, ModelRouteExpiry>,
     pub app: String,
     /// Per-App Zen binding used to pin an authenticated CLI catalog lookup.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -545,6 +553,15 @@ pub struct UserModelRoutingShareCapability {
     pub models: Vec<ShareUpstreamModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<ShareUpstreamQuota>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ModelRouteExpiry {
+    pub known: bool,
+    /// Ordinal only. Equal scores tie and a missing observation has rank zero.
+    pub rank: i32,
+    #[serde(flatten)]
+    pub details: Option<crate::scheduling_signals::expiry::QuotaExpiry>,
 }
 
 #[derive(Debug, Clone, Serialize)]

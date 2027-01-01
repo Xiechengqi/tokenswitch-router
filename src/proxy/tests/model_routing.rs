@@ -8,6 +8,7 @@ mod base_paths;
 mod codex_catalog;
 mod concurrency;
 mod daily_queue;
+mod expiring;
 mod final_failure;
 mod last_resort;
 mod limit_replies;

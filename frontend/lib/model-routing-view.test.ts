@@ -385,3 +385,22 @@ test("overload notes use the actual retry count and keep the old explanation for
     }
   }
 });
+
+test("copying and inheriting an expiring rule use server ranks within availability groups", () => {
+  const saved = { ...rule("r", "*", "a", ["c", "b", "off", "gone"]), strategy: "expiring" as const };
+  const ranked = (id: string, rank: number, extra: Partial<UserModelRoutingShare> = {}) => share(id, {
+    appCapabilities: [{ app: "codex", expiries: { "*": { rank, known: true } } }], ...extra,
+  });
+  const data = profile([ranked("a", -1), ranked("b", -2), share("c"), ranked("off", -3, { isOnline: false })]);
+  const draft = { routes: [saved], agentLayers: [] };
+  const outlet = () => protocolOutlet(data, draft, "codex", "codex");
+  assert.equal(outlet().inherited, true);
+  assert.deepEqual(outlet().targets.map(target => target.shareId), ["b", "a", "c", "off", "gone"]);
+  const [copy] = copyRulesForLayer([saved], data.eligibleShares, () => "copy");
+  assert.deepEqual(copy, { ...rule("copy", "*", "a", ["c", "b", "off"]), strategy: "expiring" });
+  data.routeCooldowns = [{ routeId: "r", targetShareId: "b", scope: "route", reason: "unfinished", remainingSecs: 60 }];
+  assert.equal(outlet().current?.shareId, "a");
+  data.eligibleShares[0].maintenance = true;
+  assert.equal(outlet().current?.shareId, "c");
+  assert.deepEqual(saved.candidates, ["c", "b", "off", "gone"]);
+});

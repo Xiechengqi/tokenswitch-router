@@ -26,6 +26,7 @@ struct Observation {
 pub struct ModelRouteRuntime {
     pub(crate) answers: Arc<crate::route_answers::RouteAnswers>,
     pub(crate) quotas: quota::RouteQuotas,
+    pub(crate) expiry: crate::store::route_expiry::Cache,
     pub(crate) limit_hints: crate::proxy::LimitCache,
     sequence: AtomicU64,
     recent: Mutex<HashMap<String, Observation>>,

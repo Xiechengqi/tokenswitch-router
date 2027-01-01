@@ -7,7 +7,7 @@ import { Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
-import { isWildcardModel, modelRouteTargets } from "@/lib/model-routing";
+import { isWildcardModel, modelRouteStrategy, modelRouteTargets } from "@/lib/model-routing";
 import type { RoutingEdit, RoutingProblem } from "@/lib/model-routing-view";
 import { modelHubLayerName } from "./model-hub-tool-list";
 
@@ -19,11 +19,13 @@ export function routingEditText(edit: RoutingEdit, protocol: string, shareName: 
   const { kind, before, after } = edit.change;
   const route = (after || before)!;
   const model = isWildcardModel(route.requestedModel) ? t("gateway.rule.others") : route.requestedModel.trim() || t("gateway.rule.newExact");
-  const queue = modelRouteTargets(after).map(shareName).join(" › ") || t("gateway.rule.noTargets");
+  const names = modelRouteTargets(after).map(shareName);
+  const queue = after?.strategy === "expiring" && names.length
+    ? t("gateway.save.edit.expiringQueue", { shares: names.join(" · ") }) : names.join(" › ") || t("gateway.rule.noTargets");
   const text = kind === "added" ? t("gateway.save.edit.added", { queue })
     : kind === "removed" ? t("gateway.save.edit.removed")
       : kind === "model" ? t("gateway.save.edit.model", { before: before!.requestedModel })
-        : kind === "strategy" ? t(after!.strategy === "balanced" ? "gateway.save.edit.balanced" : "gateway.save.edit.priority")
+        : kind === "strategy" ? t(`gateway.save.edit.${modelRouteStrategy(after)}`)
           : modelRouteTargets(after).length ? t("gateway.save.edit.targets", { queue }) : t("gateway.save.edit.targetsEmpty");
   return { place: `${place} › ${model}`, text };
 }

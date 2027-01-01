@@ -71,10 +71,11 @@ export function valueQuotaAvailability(usedPicos?: string | null, limitMicros?: 
     basisPoints: Number(used >= limit ? 10_000n : used * 10_000n / limit)};
 }
 /** Dates in USD quota lines follow the app locale, not the browser default. */
-export function formatQuotaTime(ms: number | null | undefined, locale: string, style: "short" | "full" = "full") {
+export function formatQuotaTime(ms: number | null | undefined, locale: string, style: "short" | "full" | "date" = "full") {
   const date = new Date(ms ?? Number.NaN);
   if (!Number.isFinite(date.getTime())) return "—";
   const tag = locale === "zh-CN" ? "zh-CN" : "en-US";
+  if (style === "date") return date.toLocaleDateString(tag, {month: "short", day: "numeric"});
   return style === "short"
     ? date.toLocaleString(tag, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})
     : date.toLocaleString(tag);

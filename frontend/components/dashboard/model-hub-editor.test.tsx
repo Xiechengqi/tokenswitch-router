@@ -8,8 +8,9 @@ import { formatQuotaTime } from "@/lib/share-value-quota";
 import { DEFAULT_MODEL_ROUTING_LAYER, type DraftModelRoute } from "@/lib/model-routing";
 import { ModelRoutingSession, routingDraftIsDirty } from "@/lib/model-routing-session";
 import { gatewayToolList, protocolOutlet, routeTargetViews, routingEdits, suggestedRouteTargets, visibleLayerProtocols, type RoutingDraft } from "@/lib/model-routing-view";
-import type { ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
+import type { ModelRouteExpiry, ModelRoutingResolveResponse, UserModelRoutingResponse, UserModelRoutingShare } from "@/lib/types";
 import { OutletSentence, ResolveResult } from "./model-hub-destination";
+import { routingEditText } from "./model-hub-save-bar";
 import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
 import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
@@ -141,6 +142,38 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(html.includes("OpenAI\u00a0· Plus"));
     assert.ok(html.includes(`text-amber-700">\u00a0· ${t("gateway.queue.fixedModel", { model: "fixed-model" })}</span>`));
     assert.doesNotMatch(html, /p\*\*\*t@example\.test/);
+  });
+
+  test(`${locale}: expiry order shows local dates, hides drag controls and keeps removal`, () => {
+    const atMs = new Date(2027, 0, 19, 16).getTime();
+    const reset = new Date(2027, 0, 7, 16).getTime();
+    const item = (id: string, expiry: ModelRouteExpiry) =>
+      share(id, { appCapabilities: [{ app: "codex", expiries: { "*": expiry } }] });
+    const data = { ...profile, routeCooldowns: [], eligibleShares: [
+      item("a", { known: true, atMs, credits: 83, rank: -2 }),
+      item("b", { known: true, atMs: reset, percent: 40, rank: -3 }),
+      item("full", { known: true, nearFull: true, rank: 1 }),
+      item("private", { known: true, rank: -1 }), share("missing"),
+    ] };
+    const manual = { ...rule, candidates: ["full", "missing", "b", "private"] };
+    const route = { ...manual, strategy: "expiring" as const };
+    const targets = routeTargetViews(data, route);
+    const html = editor(route, { targets });
+    for (const strategy of ["priority", "balanced", "expiring"] as const) {
+      assert.ok(html.includes(t(`modelHub.strategy.${strategy}`)));
+    }
+    assert.ok(html.includes(t("gateway.queue.hintExpiring")));
+    assert.ok(html.includes(t("gateway.expiry.credits", { amount: 83, date: formatQuotaTime(atMs, locale, "date") })));
+    assert.ok(html.includes(t("gateway.expiry.percent", { percent: 40, date: formatQuotaTime(reset, locale, "date") })));
+    for (const key of ["nearFull", "unknown", "known"] as const) assert.ok(html.includes(t(`gateway.expiry.${key}`)));
+    assert.doesNotMatch(html, /aria-roledescription="sortable"/);
+    assert.ok(!html.includes(t("gateway.queue.drag", { name: "a-share" })));
+    assert.ok(!html.includes(t("gateway.queue.toTop", { name: "a-share" })));
+    assert.equal([...html.matchAll(/data-model-route-target=/g)].length, 5);
+    assert.deepEqual(targets.map(target => target.shareId), ["b", "a", "private", "missing", "full"]);
+    assert.deepEqual(routeTargetViews(data, manual).map(target => target.shareId), ["a", ...manual.candidates]);
+    const [edit] = routingEdits({ routes: [manual], agentLayers: [] }, { routes: [route], agentLayers: [] });
+    assert.equal(routingEditText(edit, "OpenAI", id => id, t).text, t("gateway.save.edit.expiring"));
   });
 
   test(`${locale}: a full balanced queue keeps its handles, ranks and fallback hint`, () => {
