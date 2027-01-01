@@ -65,8 +65,8 @@ export function FinancialConfirmDialog({ onPasswordRequired }: { onPasswordRequi
             }}
           >
             <Modal.Body className="grid gap-4">
-              <p className="text-sm leading-6 text-slate-600">
-                {t(pending?.risk === "immediate" ? "financialConfirm.body.immediate" : "financialConfirm.body.confirm")}
+              <p className="text-sm leading-6 text-slate-900">
+                {t(pending?.action ?? "financialConfirm.do.other")}
               </p>
               <PasswordField
                 label={t("financialConfirm.password")}
