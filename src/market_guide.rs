@@ -314,7 +314,7 @@ async fn share_stock(
     if catalog["policy"]["salesEnabled"] == true {
         Ok(share_cards(catalog, shares))
     } else {
-        Ok(seat_stock(&seats.await?))
+        Ok(seat_stock(&seats.await?, catalog["rentalsPaused"] == true))
     }
 }
 
@@ -329,7 +329,9 @@ fn share_cards(catalog: &Value, shares: &BTreeMap<String, String>) -> ShareStock
         let Some(share) = item["id"].as_str().and_then(|id| shares.get(id)) else {
             continue;
         };
-        if let Some(card) = share_card(item, share) {
+        if catalog["rentalsPaused"] != true
+            && let Some(card) = share_card(item, share)
+        {
             stock.items.push(card);
             stock.apps.extend(market_app(&item["appType"]));
         } else {
@@ -345,7 +347,7 @@ fn market_app(value: &Value) -> Option<&'static str> {
         .find(|&app| value == app)
 }
 
-fn seat_stock(catalog: &Value) -> ShareStock {
+fn seat_stock(catalog: &Value, paused: bool) -> ShareStock {
     let mut stock = ShareStock::default();
     for listing in catalog["listings"].as_array().into_iter().flatten() {
         let rentable = listing["seats"]
@@ -355,7 +357,7 @@ fn seat_stock(catalog: &Value) -> ShareStock {
             .any(|seat| {
                 seat["publiclyAvailable"] == true && seat["sellerApprovalRequired"] != true
             });
-        if rentable {
+        if rentable && !paused {
             stock.apps.extend(
                 listing["supportedApps"]
                     .as_array()
@@ -387,6 +389,9 @@ fn share_card(item: &Value, share: &str) -> Option<Value> {
 }
 
 fn share_trial(catalog: &Value) -> Option<Value> {
+    if catalog["rentalsPaused"] == true {
+        return None;
+    }
     let micros = catalog["policy"]["trialUsdMicros"].as_i64()?;
     let mut count = 0;
     let (_, id, daily) = catalog["items"]
@@ -719,6 +724,28 @@ mod tests {
             guide["listed"],
             json!(["share-d", "share-e", "share-f", "share-g"])
         );
+    }
+
+    #[tokio::test]
+    async fn a_rental_pause_leaves_listings_but_nothing_to_buy_or_try() {
+        let shares = BTreeMap::from([("a".to_owned(), "share-a".to_owned())]);
+        let mut item = daily_item(15, 90, None);
+        item["id"] = json!("a");
+        item["appType"] = json!("codex");
+        let seats = json!({"listings":[{"shareId":"share-a","supportedApps":["codex"],"seats":[{"publiclyAvailable":true}]}]});
+        for open in [true, false] {
+            let mut catalog = share_catalog(open, vec![item.clone()]);
+            catalog["policy"]["trialUsdMicros"] = json!(1_000_000);
+            for paused in [false, true] {
+                catalog["rentalsPaused"] = json!(paused);
+                let seats = async { Ok(seats.clone()) };
+                let stock = share_stock(&catalog, &shares, seats).await.unwrap();
+                assert_eq!(stock.items.is_empty(), paused || !open);
+                assert_eq!(stock.apps.is_empty(), paused);
+                assert_eq!(stock.listed.contains("share-a"), paused);
+                assert_eq!(share_trial(&catalog).is_none(), paused);
+            }
+        }
     }
 
     #[tokio::test]
