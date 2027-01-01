@@ -219,6 +219,18 @@ export function fixedAnswerModel(share: UserModelRoutingShare | undefined, app: 
   return model && model !== requestedModel.trim() ? model : null;
 }
 
+/** Map insertion order breaks ties in favour of the first Share in the draft. */
+export function mixedAnswerModels(targets: RouteTargetView[], app: ModelRoutingApp, requestedModel: string) {
+  const counts = new Map<string | null, number>();
+  for (const { share, state } of targets) {
+    if (!share || state === "unavailable") continue;
+    const model = fixedAnswerModel(share, app, requestedModel);
+    counts.set(model, (counts.get(model) ?? 0) + 1);
+  }
+  if (counts.size < 2) return null;
+  return { models: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 3), total: counts.size };
+}
+
 // ---- Starting points ----
 
 /** Up to `limit` Shares for a new rule: online ones that pass the model name
@@ -440,8 +452,11 @@ export function requestTool(event: ModelRouteTrafficEvent): AgentKey | null {
   return info.conflict ? null : info.agentKey;
 }
 
+export function requestFailed(event: ModelRouteTrafficEvent) {
+  return event.answerEnd ? answerFailed(event) : event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode);
+}
+
 /** A final refusal still counts even if no Share failed. */
 export function requestHadFailure(event: ModelRouteTrafficEvent) {
-  const failed = event.answerEnd ? answerFailed(event) : event.phase === "interrupted" || trafficEnded(event) && !is2xx(event.statusCode);
-  return failed || event.attempts.some(attempt => shareAttemptFailed(event, attempt));
+  return requestFailed(event) || event.attempts.some(attempt => shareAttemptFailed(event, attempt));
 }

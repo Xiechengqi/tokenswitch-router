@@ -3,8 +3,9 @@
 import type { useLocaleText } from "@/components/i18n/locale-provider";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { DEFAULT_MODEL_ROUTING_LAYER, modelRoutingErrorMessageKey } from "@/lib/model-routing";
-import { isRetryDue, shareDisplayName, type ProtocolOutlet } from "@/lib/model-routing-view";
-import type { ModelRoutingResolveResponse, UserModelRoutingShare } from "@/lib/types";
+import { is2xx, wasForwarded } from "@/lib/model-routing-traffic";
+import { attemptReason, fixedAnswerModel, isRetryDue, shareDisplayName, type ProtocolOutlet } from "@/lib/model-routing-view";
+import type { ModelRouteAttempt, ModelRoutingApp, ModelRoutingResolveResponse, UserModelRoutingShare } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { targetReason } from "./model-hub-share-queue";
 import { RoutingShareSummary } from "./model-hub-share-summary";
@@ -51,11 +52,16 @@ export function ResolveResult({ result, protocol, shareById, locale, t }: {
   const errorKey = result.error ? modelRoutingErrorMessageKey(result.error.code, result.error.details) : null;
   const first = result.candidates.find(candidate => candidate.status === "eligible")
     ?? result.candidates.find(candidate => candidate.status === "last_resort");
+  const selected = result.matched && first ? shareById(first.targetShareId) : undefined;
+  const fixed = fixedAnswerModel(selected, result.appType, result.model);
   return (
     <div className="grid min-w-0 gap-2.5 rounded-lg border border-slate-300 p-3.5" role="status">
       <p className="font-semibold text-slate-900 [overflow-wrap:anywhere]">
         {!result.matched ? t("modelHub.agent.resolve.unmatched") : first
-          ? t("gateway.test.goes", { name: shareDisplayName(shareById(first.targetShareId), first.targetShareId) }) : t("gateway.tools.noneReady")}</p>
+          ? t("gateway.test.goes", { name: shareDisplayName(selected, first.targetShareId) }) : t("gateway.tools.noneReady")}</p>
+      {fixed ? <p className="min-w-0 text-xs text-slate-500 [overflow-wrap:anywhere]">
+        {t("gateway.test.fixedModel", { model: fixed, requested: result.model })}
+      </p> : null}
       {result.matched ? <p className="text-xs text-slate-500 [overflow-wrap:anywhere]">{layer} › {protocol} › {rule}</p> : null}
       {result.error ? <p className="text-danger">{errorKey ? t(errorKey) : result.error.message || result.error.code}</p> : null}
       {result.candidates.length ? <ol className="grid gap-1.5" aria-label={t("modelHub.agent.resolve.candidates")}>
@@ -71,4 +77,30 @@ export function ResolveResult({ result, protocol, shareById, locale, t }: {
       </ol> : null}
     </div>
   );
+}
+
+/** Live requests and saved-rule tests both report the model recorded for this attempt. */
+export function AttemptModel({ attempt, failed, t }: { attempt: ModelRouteAttempt; failed?: boolean; t: Translate }) {
+  if (!wasForwarded(attempt) || !attempt.answerModel) return null;
+  const bad = failed || attempt.statusCode !== undefined && !is2xx(attempt.statusCode);
+  return <span className={cn("min-w-0 max-w-full truncate text-xs", bad ? "text-slate-800" : "text-slate-500")} title={attempt.answerModel}>
+    {t("gateway.why.usedModel", { model: attempt.answerModel })}
+  </span>;
+}
+
+export function TestAttempts({ attempts, app, shareById, locale, t }: {
+  attempts: ModelRouteAttempt[]; app: ModelRoutingApp; shareById: (id: string) => UserModelRoutingShare | undefined;
+  locale: AppLocale; t: Translate;
+}) {
+  return <ol className="grid min-w-0 gap-1.5" aria-label={t("gateway.why.tried")}>{attempts.map((attempt, index) => {
+    const share = shareById(attempt.targetShareId);
+    return <li key={index} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 [overflow-wrap:anywhere]">
+      <RoutingShareSummary share={share} shareId={attempt.targetShareId} app={app} showModels={false} locale={locale} t={t} />
+      {attempt.statusCode ? <span className="text-xs text-slate-500">HTTP {attempt.statusCode}</span> : null}
+      <span className="col-span-full flex min-w-0 flex-wrap gap-x-2 text-xs text-slate-500">
+        {attemptReason(attempt, index === attempts.length - 1, share, t)}
+        <AttemptModel attempt={attempt} t={t} />
+      </span>
+    </li>;
+  })}</ol>;
 }

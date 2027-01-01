@@ -81,7 +81,10 @@ test("the drawer never sends on its own and drops results when what it tests cha
   const reset = drawer.match(/React\.useEffect\(\(\) => \{\s*session\.invalidate\(\);\s*clearResolve\(\);\s*\}, \[[^\]]*\]\)/)?.[0] || "";
   for (const input of ["app", "model", "mode", "profile?.revision", "blocked", "open", "agentKey"]) assert.ok(reset.includes(` ${input}`), input);
   for (const effect of drawer.matchAll(/React\.useEffect\([\s\S]*?\]\);/g)) assert.doesNotMatch(effect[0], /session\.run|runResolve|runRequest/);
-  assert.match(drawer, /attemptReason\(attempt, index === attempts\.length - 1, /, "every tried Share says why, in the same words as the requests page");
+  // The list of tried Shares lives next to the preview, so both can be rendered in tests.
+  const attempts = readFileSync(new URL("../components/dashboard/model-hub-destination.tsx", import.meta.url), "utf8");
+  assert.match(drawer, /<TestAttempts attempts=\{result\.attempts\}/);
+  assert.match(attempts, /attemptReason\(attempt, index === attempts\.length - 1, /, "every tried Share says why, in the same words as the requests page");
   assert.match(drawer, /t\("modelHub\.test\.snapshotMismatch"\)/);
   assert.match(drawer, /session\.run\(profile, app, model, mode, agentKey\)\.then\(onComplete\)/);
 });
