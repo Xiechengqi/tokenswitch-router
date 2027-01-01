@@ -976,6 +976,7 @@ export type ModelRouteTrafficEvent = {
   answerEnd?: "upstream_error" | "timeout" | "connection_lost" | "ended_early" | "client_left" | "rejected" | "too_long";
   targetShareId?: string; position?: number; continuedSearch: boolean;
   attempts: ModelRouteAttempt[]; headersMs?: number; durationMs?: number;
+  shareNames?: Record<string, string>;
   /** Agent-aware Routers always send the fields below; older ones omit them
    * (see `normalizeTrafficEvent`). `agentKey` is set even when only observed. */
   agentKey?: AgentKey | null; variant?: string | null;
@@ -985,8 +986,17 @@ export type ModelRouteTrafficEvent = {
   observed?: boolean;
 };
 export type ModelRouteTrafficSnapshot = {
+  history?: "on" | "failing" | "off";
   instanceId: string; cursor: string; reset: boolean;
   windowSeconds: number; perUserCapacity: number; events: ModelRouteTrafficEvent[];
+};
+export type GatewayRequestPage = {
+  available: boolean;
+  events: ModelRouteTrafficEvent[];
+  next: string | null;
+  oldestAt: string | null;
+  summary?: { total: number; ended: number; succeeded: number; switched: number };
+  tools?: Partial<Record<AgentKey | "unknown", number>>;
 };
 export type ModelRouteRecentResult = {
   routeId: string; revision: number; requestSequence: string; observedAt: string;
@@ -1126,7 +1136,9 @@ export type UsageShareRow = UsageTokenTotals & {
   models?: UsageModelRow[];
 };
 
-export type UsageSummary = UsageTokenTotals & UsageAmounts & {
+export type UsageBreakdown = UsageTokenTotals & UsageAmounts;
+
+export type UsageSummary = UsageBreakdown & {
   period: AccountUsagePeriod | string;
   bucketGranularity?: "hour" | "day" | string;
   days: number;
@@ -1134,7 +1146,58 @@ export type UsageSummary = UsageTokenTotals & UsageAmounts & {
   unpricedModels?: string[];
 };
 
+export type UsageWait = {
+  totalMs: number;
+  firstMs: number;
+  outputMs: number;
+  unknownMs: number;
+  slowFirst: number;
+  slowOutput: number;
+  slowUnknown: number;
+};
+
+export type UsageCacheMiss = { count: number; extraUsdMicros: string | null; unpriced: boolean };
+export type ConversationSource = Pick<UsageShareRow, "shareId" | "shareName" | "subdomain">;
+
+export type UsageConversation = UsageBreakdown & {
+  id: string;
+  firstMs: number;
+  lastMs: number;
+  requests: number;
+  failed: number;
+  tool: string | null;
+  models: string[];
+  modelCount: number;
+  shares: ConversationSource[];
+  shareCount: number;
+  averageContext: number;
+  maxContext: number;
+  wait: UsageWait;
+  cacheMiss?: UsageCacheMiss;
+};
+
+export type UsageConversationList = {
+  items: UsageConversation[];
+  total: number;
+  rest: UsageValue & { count: number; totalTokens: number };
+};
+
+export type UsageRequest = Omit<UsageTokenTotals, "totalTokens" | keyof UsageValue> & {
+  atMs: number;
+  model: string;
+  source: ConversationSource;
+  usdMicros: string | null;
+  latencyMs: number;
+  firstTokenMs: number | null;
+  statusCode: number;
+  cacheMiss?: { extraUsdMicros: string | null; gapSeconds: number; changedShare: boolean };
+};
+
+export type UsageConversationDetail = { summary: UsageConversation; total: number; items: UsageRequest[] };
+
 export type AccountUsageResponse = UsageSummary & {
+  wait?: UsageWait;
+  cacheMiss?: UsageCacheMiss;
   tokenMarket?: UsageValue & { totalTokens: number; paidUsdMicros: string };
   models: UsageModelRow[];
   daily: UsageDailyBucket[];
@@ -1155,7 +1218,36 @@ export type ProviderInstallationUsage = UsageTokenTotals & {
   shares: ProviderShareUsage[];
 };
 
+type ProviderUsageTotals = UsageTokenTotals & {
+  requests: number;
+  failedRequests: number;
+  cancelledRequests: number;
+};
+
+type ProviderUsageGroup = ProviderUsageTotals & { count: number };
+
+export type ProviderFailureReason = "busy" | "quota" | "limited" | "denied" | "request" | "timeout" | "upstream" | "other";
+
+export type ProviderUsagePerson = ProviderUsageTotals & {
+  email: string;
+  kind?: UsageCallerRow["kind"] | "unnamed";
+  lastMs: number;
+  failureReasons: Partial<Record<ProviderFailureReason, number>>;
+  daily: (UsageValue & { date: string; totalTokens: number })[];
+  shares: (ConversationSource & UsageValue & { totalTokens: number; failedRequests: number })[];
+  sharesRest: number;
+  models: UsageModelRow[];
+  modelsRest: number;
+};
+
 export type ProviderUsageResponse = UsageSummary & {
+  // Older routers only provide the installation breakdown.
+  failedRequests?: number;
+  cancelledRequests?: number;
+  split?: Record<"owner" | "others" | "tokenMarket" | "unnamed", ProviderUsageGroup>;
+  people?: ProviderUsagePerson[];
+  peopleTotal?: number;
+  peopleRest?: ProviderUsageGroup;
   installations: ProviderInstallationUsage[];
   /** Absent from routers older than the provider trend. */
   daily?: UsageDailyBucket[];
@@ -2293,12 +2385,14 @@ export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "h
 export type RouterUpgradeIdleWait = {
   minutes: number;
   since: string | null;
+  /** The server has switched to installing at the first gap between requests. */
+  relaxedAt?: string | null;
   inFlight: number;
   lastActivityAt: string | null;
   /** Earliest install time if no request arrives; null while one runs. */
   readyAt: string | null;
   skipped: boolean;
-  /** The quiet window passed or was skipped; installation follows. */
+  /** The wait ended naturally or was skipped; installation follows. */
   finished?: boolean;
 };
 
@@ -3509,6 +3603,10 @@ export type MarketProviderDailySupply = {
   shareName: string;
   providerIdentity: PublicProviderIdentity | null;
   source?: CustomSource | null;
+  models: string[];
+  fixedModel: string | null;
+  subscriptionLevel: string | null;
+  monthlyUnits: string;
   availableDailyUsd: number;
   totalDailyUsd: number;
   minDailyUsd: number;
@@ -3519,6 +3617,11 @@ export type MarketProviderDailySupply = {
   available: boolean;
   uptimeMilli: number | null;
   steady: boolean;
+};
+
+export type MarketProviderOffers = {
+  offers: Record<string, MarketProviderDailySupply[]>;
+  modelFamilies: Record<string, string>;
 };
 
 export type MarketProviderDetail = MarketProvider & {

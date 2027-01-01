@@ -6,7 +6,7 @@ import { priceBadge } from "../token/pricing";
 import type { MarketGuideResponse } from "./compare";
 
 export function useMarketGuide(keepLast = true) {
-  const [state, setState] = React.useState<{ data?: MarketGuideResponse; settled: boolean }>({ settled: false });
+  const [state, setState] = React.useState<{ data?: MarketGuideResponse; settled: boolean; failed?: boolean }>({ settled: false });
   React.useEffect(() => {
     let active = true;
     let running = false;
@@ -22,7 +22,7 @@ export function useMarketGuide(keepLast = true) {
         if (active) setState({ data, settled: true });
       } catch {
         // The home guide keeps its last good numbers. Live alternatives must be current.
-        if (active) setState((old) => ({ data: keepLast ? old.data : undefined, settled: true }));
+        if (active) setState((old) => ({ data: keepLast ? old.data : undefined, settled: true, failed: true }));
       } finally {
         running = false;
       }

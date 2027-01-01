@@ -130,6 +130,7 @@ mod telegram;
 #[cfg(test)]
 mod test_support;
 mod token_market;
+mod tunnel_http;
 mod usage_account;
 mod user_cli;
 mod user_notification_health;
@@ -347,6 +348,9 @@ async fn run() -> Result<()> {
         &config,
         federation.clone(),
     )?;
+    // Bind before the backup, migrations and other slow startup work: callers
+    // then wait in the accept queue instead of being refused.
+    let http_listener = TcpListener::bind(config.api_addr).await?;
     let startup_config = config.clone();
     let store = tokio::task::spawn_blocking(move || AppStore::new(&startup_config))
         .await??
@@ -562,7 +566,6 @@ async fn run() -> Result<()> {
     let database_sync_enabled = config.database.mode == DatabaseMode::Turso;
     let shutdown_ip_blacklist_stats = state.ip_blacklist_stats.clone();
 
-    let http_listener = TcpListener::bind(config.api_addr).await?;
     let ssh_listener = TcpListener::bind(config.ssh_addr).await?;
     let upgrade_recovery_address = http_listener.local_addr()?;
     let upgrade_recovery_ssh_address = ssh_listener.local_addr()?;
@@ -722,8 +725,15 @@ async fn run() -> Result<()> {
             Ok(())
         },
     );
-    // Keep both writers alive through the last HTTP request.
+    // Keep the writers alive through the last HTTP request.
     let writers_stopped = background_shutdown_tx.subscribe();
+    let gateway_writer = background_task_health.spawn_loop(
+        "gateway request writer",
+        state
+            .metrics
+            .clone()
+            .run_gateway_writer(state.store.clone(), writers_stopped.clone()),
+    );
     let session_writer = background_task_health.spawn_loop(
         "gateway session writer",
         state
@@ -1263,6 +1273,7 @@ async fn run() -> Result<()> {
     let service_result = combine_service_results(result, drain.stop_http(http).await);
 
     let mut background_tasks = vec![
+        ("gateway request writer", gateway_writer),
         ("gateway session writer", session_writer),
         ("moderation event writer", moderation_writer),
         ("Router federation", federation_task),

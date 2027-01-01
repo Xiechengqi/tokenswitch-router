@@ -2629,6 +2629,8 @@ pub struct ShareRequestLogEntry {
     pub actual_model: String,
     pub actual_model_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_reasoning_effort: Option<String>,
@@ -2994,9 +2996,33 @@ pub struct UsageShareRow {
     pub models: Vec<AccountUsageModel>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWait {
+    pub total_ms: u64,
+    pub first_ms: u64,
+    pub output_ms: u64,
+    pub unknown_ms: u64,
+    pub slow_first: u64,
+    pub slow_output: u64,
+    pub slow_unknown: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCacheMiss {
+    pub count: u64,
+    pub extra_usd_micros: Option<String>,
+    pub unpriced: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountUsageResponse {
+    #[serde(default)]
+    pub wait: UsageWait,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss: Option<UsageCacheMiss>,
     pub period: String,
     pub bucket_granularity: String,
     pub days: u32,
@@ -3069,6 +3095,76 @@ pub struct ProviderInstallationUsage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderUsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    pub failed_requests: u64,
+    pub cancelled_requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageGroup {
+    pub count: usize,
+    #[serde(flatten)]
+    pub totals: ProviderUsageTotals,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageSplit {
+    pub owner: ProviderUsageGroup,
+    pub others: ProviderUsageGroup,
+    pub token_market: ProviderUsageGroup,
+    pub unnamed: ProviderUsageGroup,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPersonBucket {
+    pub date: String,
+    pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPersonShare {
+    pub share_id: String,
+    pub share_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subdomain: Option<String>,
+    pub total_tokens: u64,
+    #[serde(flatten)]
+    pub value: UsageValue,
+    pub failed_requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsagePerson {
+    pub email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub last_ms: i64,
+    #[serde(flatten)]
+    pub totals: ProviderUsageTotals,
+    pub failure_reasons: BTreeMap<String, u64>,
+    pub daily: Vec<ProviderPersonBucket>,
+    pub shares: Vec<ProviderPersonShare>,
+    pub shares_rest: usize,
+    pub models: Vec<AccountUsageModel>,
+    pub models_rest: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderUsageResponse {
     pub period: String,
     pub bucket_granularity: String,
@@ -3085,6 +3181,12 @@ pub struct ProviderUsageResponse {
     pub empty_requests: u64,
     pub unpriced_models: Vec<String>,
     pub installations: Vec<ProviderInstallationUsage>,
+    pub failed_requests: u64,
+    pub cancelled_requests: u64,
+    pub split: ProviderUsageSplit,
+    pub people: Vec<ProviderUsagePerson>,
+    pub people_total: usize,
+    pub people_rest: ProviderUsageGroup,
     /// Totals per bucket of the period, like the consumer view's trend.
     #[serde(default)]
     pub daily: Vec<AccountUsageBucket>,

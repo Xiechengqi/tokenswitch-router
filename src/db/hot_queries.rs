@@ -16,6 +16,7 @@ const HISTORY: &str = "
     market_notification_outbox market_finance_reconciliation_cases market_platform_contracts
     market_platform_periods online_client_leases share_market_subscriptions
     share_daily_offers share_daily_subscriptions share_daily_usage share_daily_settlements
+    share_daily_answers share_daily_lots
     user_api_tokens share_user_blocks share_edit_requests share_key_requests share_key_days
     share_request_logs share_request_error_snapshots request_nonces usage_observations
     share_model_probe_epochs share_model_probe_observations share_model_health_slots
@@ -87,6 +88,13 @@ const ALLOWED: &[&str] = &[
     "online_client_leases sqlite_autoindex_online_client_leases_1 (id=?)", // One bound lease.
     "share_market_subscriptions share_market_live_subscriptions (share_id=?)", // Only unreleased grants.
     "share_daily_offers uq_share_daily_offer_share (share_id=?)", // One non-closed offer.
+    "share_daily_subscriptions share_daily_paid_buyer (share_id=? AND buyer_email=? AND created_ms<?)", // Paid periods for this buyer.
+    "share_daily_subscriptions idx_share_daily_sub_share (share_id=? AND status=?)", // Active subscriptions of this Share.
+    "share_daily_lots share_daily_record_period (subscription_id=? AND <expr>>?)", // Base lots intersecting the window.
+    "share_daily_answers share_daily_answers_buyer (share_id=? AND buyer_email=? AND started_ms>? AND started_ms<?)", // Fifth report this week.
+    "share_daily_answers sqlite_autoindex_share_daily_answers_1 (request_id=?)", // Report for this revision.
+    "share_daily_answers share_daily_answers_expiry (started_ms<?)", // Expired evidence only.
+    "share_request_logs client_first_call (share_id=? AND user_email=? AND created_at>? AND created_at<?)", // This buyer's successful calls this week.
     "share_daily_subscriptions share_daily_live_whole (share_id=?)", // Non-ended whole rentals for this Share.
     "share_daily_subscriptions idx_share_daily_whole (status=?)", // Only currently active whole rentals.
     "user_api_tokens sqlite_autoindex_user_api_tokens_1 (id=?)", // Touch a single authenticated token.
@@ -228,6 +236,71 @@ impl Connection {
             bad.is_empty(),
             "unbounded or unexpected reads:\n{}",
             bad.join("\n\n")
+        );
+    }
+}
+
+#[test]
+fn consumer_overview_and_detail_seek_the_buyers_time_range() {
+    let c = crate::test_support::database().unwrap();
+    for (sql, args) in [
+        (
+            crate::usage_account::consumer_log_sql(false),
+            params!["buyer@example.org", 100, 200, i64::MAX],
+        ),
+        (
+            crate::usage_account::consumer_log_sql(true),
+            params!["buyer@example.org", 100, 200, i64::MAX, "abc", " "],
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("idx_share_request_logs_user_email_created (user_email=? AND created_at>? AND created_at<?)")
+            && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}
+
+#[test]
+fn provider_usage_seeks_each_shares_time_range() {
+    let c = crate::test_support::database().unwrap();
+    let (logs, gateway) = crate::usage_account::provider_queries();
+    for (sql, args, index) in [
+        (
+            logs,
+            params!["s", 100, 200, 0],
+            "idx_share_request_logs_share_id",
+        ),
+        (
+            gateway,
+            params![
+                "s",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                i64::MAX
+            ],
+            "idx_gateway_request_observations_share_time",
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(&format!(
+                "{index} (share_id=? AND created_at>? AND created_at<?)"
+            )) && !plan.contains("SCAN ")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
         );
     }
 }

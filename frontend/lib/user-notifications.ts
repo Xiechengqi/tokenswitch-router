@@ -13,7 +13,7 @@ import { validId as dailyId } from "@/components/market/daily/route";
 import voucherNotices from "./voucher-order-notices.json";
 import { clientMarketMineHref, clientMarketTenantHref, marketAlertHref, PROVIDER_INCOME_HREF, shareDailyHref, shareMarketHref, shareMarketTenantHref, voucherMarketHref, WALLET_SELL_HREF } from "./dashboard-nav";
 import { clientTerminationHref } from "@/lib/client-termination";
-import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH, shareCardHref } from "./dashboard-nav";
+import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, DASHBOARD_ACCOUNT_SECURITY_PATH, shareCardHref, shareLimitsHref } from "./dashboard-nav";
 
 export type UserNotification = {
   id: string;
@@ -163,7 +163,9 @@ const orderCopy: Record<string, Record<string, { zh: string[]; en: string[] }>> 
 
 export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   const lang = locale.startsWith("zh") ? "zh" : "en";
-  const action = typeof p.action === "string" ? orderCopy[p.action] : undefined;
+  const deposited = p.action === "delivered" && p.role === "buyer" &&
+    typeof p.creditedMinor === "number" && p.creditedMinor > 0;
+  const action = typeof p.action === "string" ? orderCopy[deposited ? "deposited" : p.action] : undefined;
   // A seller receipt requires an explicit seller delivery. Older rows don't say who delivered.
   const role = p.action === "delivered" && p.role === "seller" ? p.deliveredBy : p.role;
   const lines = action?.[typeof role === "string" ? role : ""]?.[lang] ?? action?.default?.[lang];
@@ -495,7 +497,7 @@ export function notificationHref(item: UserNotification): string {
     if (item.eventKind === "share_access_ended" || typeof id !== "string" || !/^[!-~]+$/.test(id) || id.includes("@")) return "/?tab=mine";
     if (ownShareLimit(item)) {
       if (id.length > 320 || isIpLiteral(id)) return "/?tab=mine";
-      return "/?" + new URLSearchParams({ limits: id });
+      return shareLimitsHref(id);
     }
     return "/?focusKind=share&focusId=" + encodeURIComponent(id);
   }

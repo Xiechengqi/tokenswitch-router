@@ -310,9 +310,12 @@ fn contacts_follow_actual_end_and_unresolved_claims() {
     let id = periods::weekly(&c, "ann", &offer, 30);
     orders::set_next(&c, &ann, &id, 0, None, sub(&c, &id).unwrap().revision, T).unwrap();
     let check = |ts, visible| {
-        let list = views::mine(&c, &ann, ts).unwrap();
-        let detail = views::buyer_detail(&c, "ann", &id, ts).unwrap();
-        for view in [&list["items"][0], &detail] {
+        let list = views::mine_page(&c, &ann, ts).unwrap();
+        let detail = views::buyer_page(&c, "ann", &id, ts).unwrap();
+        for page in [&list, &detail] {
+            assert_eq!(page.sellers.contains_key(&id), visible);
+        }
+        for view in [&list.view["items"][0], &detail.view] {
             assert_eq!(view.get("seller").is_some(), visible);
         }
     };

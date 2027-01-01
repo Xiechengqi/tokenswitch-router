@@ -1441,3 +1441,11 @@ test("the two account catalogs and the notification center bundle use the same p
     for (const key of keys) assert.equal(messages[locale][key], bundle[key]);
   }
 });
+
+test("a credited delivery changes only the buyer's bell notice", () => {
+  const p = { ...voucher, role: "buyer", action: "delivered", creditedMinor: 2000 };
+  assert.deepEqual(voucherOrderNotice(p, "zh-CN"), { title: "卡密已存入余额", summary: "2 张 $10 卡密" });
+  assert.deepEqual(voucherOrderNotice(p, "en"), { title: "Your vouchers were added to your balance", summary: "2 × $10 vouchers" });
+  assert.equal(voucherOrderNotice({ ...p, role: "seller" }, "en")?.title, "You delivered the vouchers");
+  assert.equal(voucherOrderNotice({ ...p, creditedMinor: 0 }, "zh-CN")?.title, "卡密已到，去兑换");
+});

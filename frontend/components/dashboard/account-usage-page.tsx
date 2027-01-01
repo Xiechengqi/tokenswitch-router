@@ -7,7 +7,6 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { AccountInlineLoading, AccountSectionError, AccountSectionHeader } from "@/components/dashboard/account-section";
 import {
   UsageModelTable,
-  FailedUsage,
   USAGE_PERIODS,
   UsageChips,
   UsageSourceTable,
@@ -15,7 +14,12 @@ import {
   UsageTokenMixBar,
   UsageTotalsStrip,
   UsageTrendChart,
+  UsageWaitBar,
 } from "@/components/dashboard/account-usage-shared";
+import { useUsageNavigation } from "./account-usage-navigation";
+import { UsageDetailPage } from "./account-usage-detail";
+import { UsageConversations } from "./account-usage-conversations";
+import { ProviderUsagePeople } from "./provider-usage-people";
 import { ProviderUsageInstallations } from "@/components/dashboard/provider-usage-installations";
 import { UsageCardSettings } from "@/components/dashboard/usage-card-settings";
 import { AccountModerationEvents } from "@/components/dashboard/account-moderation-events";
@@ -23,7 +27,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMyUsageConsumer, getMyUsageProvider } from "@/lib/api";
 import { useCachedResource } from "@/lib/cached-resource";
 import { ACCOUNT_USAGE_VIEWS, accountUsageView, type AccountUsageView } from "@/lib/dashboard-nav";
-import type { AccountUsagePeriod, AccountUsageResponse, ProviderUsageResponse } from "@/lib/types";
+import type { AccountUsageResponse, ProviderUsageResponse } from "@/lib/types";
 import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn } from "@/lib/utils";
 
@@ -33,13 +37,15 @@ import { cn } from "@/lib/utils";
  * a period still loading keeps the last numbers on screen, dimmed.
  */
 export function AccountUsagePage() {
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const { session } = useAuth();
   const searchParams = useSearchParams();
   const [view, setViewState] = React.useState(() => accountUsageView(searchParams.get("view")));
-  const [period, setPeriod] = React.useState<AccountUsagePeriod>("7d");
+  const navigation = useUsageNavigation(searchParams);
+  const { open: openConversation, setPeriod } = navigation;
+  const period = navigation.listPeriod ?? navigation.period;
   const actor = session?.user?.id || session?.user?.email || "";
-  const key = actor ? `usage:${view}:${actor}:${period}` : null;
+  const key = actor && navigation.listPeriod ? `usage:${view}:${actor}:${period}` : null;
   const fetcher = React.useCallback(
     (): Promise<AccountUsageResponse | ProviderUsageResponse> =>
       view === "provider" ? getMyUsageProvider(period) : getMyUsageConsumer(period),
@@ -54,10 +60,13 @@ export function AccountUsagePage() {
 
   const setView = (next: AccountUsageView) => {
     setViewState(next);
-    replaceCurrentSearch((params) => params.set("view", next));
+    replaceCurrentSearch((params) => {
+      params.set("view", next);
+      params.delete("conversation");
+    });
   };
 
-  return (
+  const list = (
     <div className="grid min-w-0 gap-6">
       <AccountSectionHeader
         icon={BarChart3}
@@ -90,14 +99,16 @@ export function AccountUsagePage() {
         <div className={cn("grid min-w-0 gap-6 transition-opacity", stale && "opacity-60")} aria-busy={stale}>
           <UsageTotalsStrip totals={shown} t={t} />
           <UsageTokenMixBar totals={shown} t={t} />
+          {!("installations" in shown) && <UsageWaitBar wait={shown.wait} market={!!shown.tokenMarket?.totalTokens} t={t} locale={locale} />}
           <UsageTrendChart usage={shown} t={t} />
           {"installations" in shown ? (
             <>
+              <ProviderUsagePeople key={shown.period} usage={shown} t={t} locale={locale} />
               <ProviderUsageInstallations installations={shown.installations} />
-              <FailedUsage count={shown.emptyRequests} t={t} />
             </>
           ) : (
             <>
+              {shown.wait && !stale && <UsageConversations actor={actor} period={period} usage={shown} select={openConversation} />}
               <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="usage-models">
                 <h3 id="usage-models" className={usageHeading}>{t("account.usage.models")}</h3>
                 <UsageModelTable models={shown.models} emptyRequests={shown.emptyRequests} t={t} />
@@ -111,5 +122,11 @@ export function AccountUsagePage() {
       {view === "consumer" ? <AccountModerationEvents /> : null}
       {view === "consumer" ? <UsageCardSettings /> : null}
     </div>
+  );
+  return (
+    <>
+      {navigation.id && <UsageDetailPage actor={actor} {...navigation} />}
+      <div className="min-w-0" hidden={!!navigation.id}>{navigation.listPeriod && list}</div>
+    </>
   );
 }

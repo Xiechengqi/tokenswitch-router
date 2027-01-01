@@ -368,7 +368,7 @@ fn order(n: &mut Notice, p: &Value) -> &'static str {
         "订单 / Order",
         email::field(p, "orderId").map(str::to_owned),
     );
-    match (email::field(p, "action"), email::field(p, "role")) {
+    match (email::voucher_order_action(p), email::field(p, "role")) {
         (Some("paid" | "reopened" | "overdue" | "reminder" | "late"), Some("seller")) => {
             "核对收款 / Check the payment"
         }

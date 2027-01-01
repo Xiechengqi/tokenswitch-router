@@ -1066,12 +1066,14 @@ fn build_dashboard_country_aggregation(
     (country_map_points, country_boards, country_counts)
 }
 
-type DailyCatalogEntry = Arc<tokio::sync::OnceCell<(StdInstant, serde_json::Value)>>;
-type DailyCatalog = HashMap<(i64, Option<String>), DailyCatalogEntry>;
+type DailyCatalogEntry<T = serde_json::Value> = Arc<tokio::sync::OnceCell<(StdInstant, T)>>;
+type DailyCatalog =
+    HashMap<(i64, Option<String>), DailyCatalogEntry<crate::share_daily::views::SellerPage>>;
 
 #[derive(Clone)]
 pub struct AppStore {
     pub(crate) share_daily_catalog: Arc<Mutex<DailyCatalog>>,
+    pub(crate) market_provider_offers: Arc<Mutex<DailyCatalogEntry>>,
     pub(crate) backups: Arc<crate::database_backup::Backups>,
     pub(crate) catalogs: Arc<catalog::Catalogs>,
     pub(crate) client_clock: Arc<crate::client_clock::ClientClock>,
@@ -1921,8 +1923,8 @@ impl AppStore {
             if send.is_closed() {
                 return;
             }
-            let c = reader.as_ref().or(main.as_deref()).unwrap();
-            let _ = send.send((|| {
+            let c = reader.as_deref().or(main.as_deref()).unwrap();
+            let result = (|| {
                 // Remote replicas keep the existing primary connection semantics.
                 if !c.is_local() {
                     return read(&c.page());
@@ -1931,7 +1933,10 @@ impl AppStore {
                 let value = read(&tx.page())?;
                 tx.commit()?;
                 Ok(value)
-            })());
+            })();
+            // Make the handle available before the caller can start its next read.
+            drop(reader);
+            let _ = send.send(result);
         });
         receive
             .await
@@ -2021,13 +2026,16 @@ impl AppStore {
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
+            market_provider_offers: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
-            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
+            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::new(
+                config.metrics.enabled,
+            )),
             agent_detect: Arc::new(agent_detect),
             agent_audit: Arc::new(agent_audit),
             database_health,
@@ -2316,13 +2324,14 @@ impl AppStore {
             client_clock: Default::default(),
             tunnel_gets: Default::default(),
             share_daily_catalog: Default::default(),
+            market_provider_offers: Default::default(),
             token_market_catalog: Default::default(),
             market_guide: Default::default(),
             share_daily_hourly: Default::default(),
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
-            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
+            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::new(true)),
             agent_detect: Arc::new(agent_detect),
             agent_audit: Arc::new(agent_audit),
             database_health,
@@ -3993,6 +4002,7 @@ impl AppStore {
                 // Request logs may carry the Server-recognised
                 // `clientFamily` / `clientVersion`.
                 "shareRequestClientIdentityV1".into(),
+                "shareRequestReportedModelV1".into(),
                 // `policy.dailyQuota`, `ownerPricedModels` in the tariff answer
                 // `POST /v1/shares/daily-statements` and
                 // `POST /v1/shares/daily-capacity`.
@@ -15454,20 +15464,12 @@ impl AppStore {
             .into_iter()
             .filter(|target| active_subdomains.contains(&target.subdomain))
             .collect::<Vec<_>>();
-        let client = reqwest::Client::builder()
-            .user_agent("tokenswitch-router/0.1 share-log-recovery")
-            .timeout(StdDuration::from_secs(5))
-            .build()
-            .map_err(|error| {
-                AppError::Internal(format!("build share log recovery client failed: {error}"))
-            })?;
         let results = stream::iter(targets.into_iter().map(|target| {
             let store = self.clone();
             let config = config.clone();
-            let client = client.clone();
             async move {
                 let result = store
-                    .recover_share_request_logs_for_target(&config, &client, &target)
+                    .recover_share_request_logs_for_target(&config, &target)
                     .await;
                 (target, result)
             }
@@ -15503,7 +15505,6 @@ impl AppStore {
     async fn recover_share_request_logs_for_target(
         &self,
         config: &Config,
-        client: &reqwest::Client,
         target: &ShareRouteTarget,
     ) -> Result<(usize, usize), AppError> {
         let mut cursor = self
@@ -15515,7 +15516,6 @@ impl AppStore {
             let response = fetch_share_request_logs_from_route(
                 self,
                 config,
-                client,
                 &target.subdomain,
                 &target.share_id,
                 &target.installation_id,
@@ -15574,15 +15574,9 @@ impl AppStore {
         installation: &str,
         cursor: u64,
     ) -> Result<(usize, u64, bool), AppError> {
-        let client = reqwest::Client::builder()
-            .timeout(StdDuration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
         let page = fetch_share_request_logs_from_route(
             self,
             config,
-            &client,
             subdomain,
             share,
             installation,
@@ -15789,6 +15783,7 @@ impl AppStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| AppError::Internal(format!("begin cleanup tx failed: {e}")))?;
 
+            crate::share_daily::answered::expire(&tx, now.timestamp_millis())?;
             tx.execute(
                 "DELETE FROM metrics_usage_outbox WHERE queued_at < ?1",
                 params![log_cutoff_ts],
@@ -18400,7 +18395,6 @@ pub struct AdminAuditEntry {
 async fn fetch_share_request_logs_from_route(
     store: &AppStore,
     config: &Config,
-    client: &reqwest::Client,
     subdomain: &str,
     share_id: &str,
     installation_id: &str,
@@ -18428,7 +18422,7 @@ async fn fetch_share_request_logs_from_route(
     let response = store
         .tunnel_gets
         .authorize(
-            client.get(&url),
+            crate::tunnel_http::logs(&url, image_history)?,
             &path,
             installation_id,
             &control_secret,
@@ -20964,6 +20958,9 @@ pub(crate) fn upsert_share_request_log_tx(
         .map_err(|error| {
             AppError::Internal(format!("save exact quota log provenance failed: {error}"))
         })?;
+        if let Some(reported) = log.reported_model.as_deref() {
+            crate::share_daily::answered::record(conn, &log, reported)?;
+        }
     }
     Ok(changed > 0)
 }
@@ -25234,6 +25231,7 @@ mod token_period_window_tests {
         init_schema(&conn).unwrap();
         let log = |request_id: &str, email: &str, created_at: i64, quota_tokens: u32| {
             ShareRequestLogEntry {
+                reported_model: None,
                 started_at_ms: None,
                 quota_attribution: None,
                 export_sequence: 0,
@@ -29176,6 +29174,7 @@ fn list_recent_share_request_logs(
 
 fn map_share_request_log_row(row: &crate::db::Row<'_>) -> crate::db::Result<ShareRequestLogEntry> {
     Ok(ShareRequestLogEntry {
+        reported_model: None,
         started_at_ms: row.get(46)?,
         quota_attribution: match (
             row.get::<_, Option<String>>(47)?,
@@ -43164,6 +43163,7 @@ pub(crate) mod tests {
         created_at: i64,
     ) -> ShareRequestLogEntry {
         ShareRequestLogEntry {
+            reported_model: None,
             started_at_ms: None,
             quota_attribution: None,
             export_sequence: 0,
@@ -44010,7 +44010,10 @@ pub(crate) mod tests {
             backfill.store().llm_snapshot(300).await.unwrap().tpm,
             Some(1240.)
         );
-        backfill.clear().await.unwrap();
+        backfill
+            .clear(store.model_route_traffic.clone())
+            .await
+            .unwrap();
         store
             .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 3, &[log])
             .await
@@ -62366,6 +62369,7 @@ pub(crate) mod tests {
                 &conn,
                 "inst-clean",
                 ShareRequestLogEntry {
+                    reported_model: None,
                     started_at_ms: None,
                     quota_attribution: None,
                     export_sequence: 0,
@@ -62617,6 +62621,7 @@ pub(crate) mod tests {
         insert_share(&store, "inst-logs", "share-log-1", "log-sub", "active").await;
 
         let logs = vec![ShareRequestLogEntry {
+            reported_model: None,
             started_at_ms: None,
             quota_attribution: None,
             export_sequence: 1,

@@ -28,7 +28,7 @@ import { SellerNamed, SellerNotice } from "./custom-source";
 import { accessMessage, limitWarning, shareReason, weekUptime } from "./messages";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
-import { compactSpeed, isEmptyShop, mobileStats, shareAlertCriteria, shopReminder } from "./shop-summary";
+import { answeredWarning, compactSpeed, isEmptyShop, mobileStats, shareAlertCriteria, shopReminder } from "./shop-summary";
 import { SellerHistory } from "./seller-record";
 import { Slow, SpeedDetails, SpeedLine } from "./speed";
 import { toolName, toolsFor, toolShelf, worksIn } from "./tools";
@@ -546,7 +546,7 @@ export function Shop({
               const access = !item.own && !item.subscriptionId && item.access;
               const request = access && accessMessage(access, t);
               const reason = request ? request.text : whyNot(item, wanted, w, clock.at);
-              const reminder = item === guest ? reminderFor(item) : null;
+              const reminder = item === guest || item.answered ? reminderFor(item) : null;
               const hasButton = item.subscriptionId || (!item.own && (request ? request.button : near));
               return (
                 <li key={item.id} ref={item.id === linkedOffer ? target : undefined} className={ROW}>
@@ -637,6 +637,9 @@ function More({ item, wanted, reset, lowest, trialUsd, tool, reason }: {
         {!worksIn(item, tool) && <span className="text-xs text-amber-800">{w(`用不了 ${toolName(tool)}。`, `Not for ${toolName(tool)}.`)}</span>}
         <div className="flex flex-wrap items-center gap-2 empty:hidden">
           <InterruptionTag steady={item.steady} w={w} />
+          {item.answered && <span className="text-xs font-medium text-amber-800">
+            {answeredWarning(w)} <InfoHint>{t("shareMarket.change.reportNote")}</InfoHint>
+          </span>}
           <PrivateRecord days={item.privateDays} />
           {item.speed?.slow && <Slow />}
           {refunds && <span className="text-xs font-medium text-amber-800">{refunds}</span>}
@@ -648,7 +651,7 @@ function More({ item, wanted, reset, lowest, trialUsd, tool, reason }: {
       </div>
       <SpeedDetails speed={item.speed} />
       <LimitWindows windows={item.officialLimits?.windows} />
-      <SellerHistory record={item.sellerRecord} />
+      <SellerHistory record={item.sellerRecord} profile={item.sellerProfile} />
       {!item.own && <SellerNotice source={item.source} trialUsd={trialUsd} />}
       <dl className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
         {toolsFor(item).length ? (

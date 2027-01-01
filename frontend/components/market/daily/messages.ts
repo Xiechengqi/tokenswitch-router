@@ -173,8 +173,13 @@ export function accessMessage(access: DailyAccess, t: Translate) {
 
 export function changeText(changes: ServiceChange[], t: Translate, locale: AppLocale, seller = false) {
   const category = (key: string) => providerCategoryKeyLabel(key, locale) ?? key;
-  return changes.map(({ kind, before, after }) => {
-    switch (kind) {
+  return changes.map((change) => {
+    const { before, after } = change;
+    switch (change.kind) {
+      case "answered":
+        return t(seller ? "shareMarket.change.answeredSeller" : "shareMarket.change.answered", {
+          before: modelName(before), after: modelName(after), count: change.count,
+        });
       case "provider":
         return after === "relay" ? t("shareMarket.change.relay") : t("shareMarket.change.provider", { before: category(before), after: category(after) });
       case "plan":

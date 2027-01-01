@@ -207,6 +207,8 @@ export type VoucherOrderStage =
   | "handler"
   | "late_review";
 export type OrderDetail = Order & {
+  deposit?: boolean;
+  depositedMinor?: number;
   reversalDeadline?: string | null;
   buyerRecord?: { ageDays: number; bought: number; openReversals: number };
   otherOverdue?: boolean;
@@ -324,6 +326,7 @@ export type VoucherCommand =
   | { action: "suspend"; userId: string; version: number; suspended: boolean; reason: string };
 export type VoucherBuy = {
   action: "buy";
+  deposit?: boolean;
   listingId: string;
   version: number;
   quantity: number;
@@ -491,6 +494,14 @@ export async function voucherPublicListings(face = 0, before = "", id = ""): Pro
     throw new Error("Invalid voucher page");
   return data;
 }
+/** A retry must keep the exact command, including an absent pre-upgrade flag. */
+export function voucherBuyCommand(pending: VoucherBuy | null, listing: Listing, quantity: number, deposit: boolean): VoucherBuy | null {
+  if (pending) return pending;
+  if (listing.priceMinor === null) return null;
+  return { action: "buy", listingId: listing.id, version: listing.version, quantity,
+    priceMinor: listing.priceMinor, ...(deposit ? { deposit } : {}) };
+}
+
 function pendingBuySlot(actor: string, listingId: string) {
   return `walletVoucher.buy.${actor}.${listingId}`;
 }
@@ -501,6 +512,7 @@ export function pendingVoucherBuy(actor: string, listingId: string): VoucherBuy 
     if (!stored) return null;
     const command: VoucherBuy = JSON.parse(stored);
     return command?.action === "buy" && command.listingId === listingId &&
+      (command.deposit === undefined || typeof command.deposit === "boolean") &&
       Number.isSafeInteger(command.version) && Number.isSafeInteger(command.priceMinor) &&
       Number.isSafeInteger(command.quantity) && command.quantity >= 1 && command.quantity <= voucherMaxBatch
       ? command : null;

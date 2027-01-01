@@ -1,11 +1,31 @@
 "use client";
 
+import { ArrowUpRight } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { providerRankingHref } from "@/lib/dashboard-nav";
 import { cn } from "@/lib/utils";
 import { Facts, label, sub, useWords } from "./common";
-import { duration, forcedRefundCount, forcedRefundText, type SellerRecord } from "./model";
+import { duration, forcedRefundCount, forcedRefundText, type SellerProfile, type SellerRecord } from "./model";
 
-export function SellerHistory({ record, compact, className }: { record?: SellerRecord; compact?: boolean; className?: string }) {
+export function SellerName({ profile }: { profile: SellerProfile }) {
+  const { t } = useLocaleText();
+  const name = profile.official ? t("providers.officialName") : profile.displayName;
+  return (
+    <a
+      href={providerRankingHref(profile.id)}
+      target="_blank"
+      rel="noopener"
+      title={name}
+      className="inline-flex min-w-0 max-w-full items-center gap-0.5 rounded-sm font-medium text-primary hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      <span className="truncate">{name}</span>
+      <ArrowUpRight aria-hidden className="size-3.5 shrink-0" />
+      <span className="sr-only">{t("shareMarket.record.newTab")}</span>
+    </a>
+  );
+}
+
+export function SellerHistory({ record, profile, compact, className }: { record?: SellerRecord; profile?: SellerProfile; compact?: boolean; className?: string }) {
   const { t } = useLocaleText();
   const w = useWords();
   if (!record) return null;
@@ -43,19 +63,26 @@ export function SellerHistory({ record, compact, className }: { record?: SellerR
         <h4 className={label}>{t("shareMarket.record.title")}</h4>
         <span className={sub}>{t("shareMarket.record.scope")}</span>
       </div>
+      {profile && (
+        <p className={cn(sub, "flex min-w-0 flex-wrap items-center gap-x-1")}>
+          {t("shareMarket.catalog.seller")}
+          <SellerName profile={profile} />
+          {profile.rankPosition != null && <span>· {t("shareMarket.record.rank", { rank: profile.rankPosition })}</span>}
+        </p>
+      )}
       <Facts rows={rows} />
     </section>
   );
 }
 
-export function SellerPreview({ record }: { record: SellerRecord }) {
+export function SellerPreview({ record, profile }: { record: SellerRecord; profile?: SellerProfile }) {
   const { t } = useLocaleText();
   return (
     <details className="min-w-0">
       <summary className={cn(label, "h-9 cursor-pointer rounded-lg py-2 leading-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
         {t("shareMarket.record.preview")}
       </summary>
-      <SellerHistory record={record} />
+      <SellerHistory record={record} profile={profile} />
       <p className={cn(sub, "mt-2")}>{t("shareMarket.record.method")}</p>
       <p className={sub}>{t("shareMarket.record.privacy")}</p>
     </details>

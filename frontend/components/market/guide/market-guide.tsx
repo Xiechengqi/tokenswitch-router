@@ -5,13 +5,13 @@ import Link from "next/link";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { Button } from "@heroui/react";
 import { ArrowRight, ChevronDown, Minus, Plus } from "lucide-react";
-import { useAuth } from "@/components/auth/auth-provider";
-import { choice, chosen, other, Tag, useDaily } from "@/components/market/daily/common";
+import { guideCollapsed } from "@/components/dashboard/home-mine-preview";
+import { choice, chosen, other, Tag } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
 import { tokenStat, useMarketGuide } from "./use-market-guide";
+import type { GuideTrials } from "./trials";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
-import { useLoginContextKey } from "@/lib/use-login-context";
 import { cn } from "@/lib/utils";
 import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily, type MarketGuideResponse } from "./compare";
 
@@ -30,9 +30,9 @@ const useIsomorphicLayoutEffect = typeof window === "undefined" ? React.useEffec
 
 function readCollapsed() {
   try {
-    return window.localStorage.getItem(STORAGE_KEY) === "1";
+    return window.localStorage.getItem(STORAGE_KEY);
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -117,12 +117,9 @@ function DaysStepper({ value, onChange, w }: { value: number; onChange: (days: n
   );
 }
 
-/** An owner with unused accounts sees how much; everyone else the general line.
- * `ready` is false until it is known that the guide is not collapsed. */
-function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell: string }[]; ready: boolean }) {
+function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell: string }[]; spare?: SpareSum }) {
   const w = useWords();
-  const { session } = useAuth();
-  const idle = idleAccounts(useDaily<SpareSum>(ready && session?.authenticated ? "me/spare" : null, 0, 300_000).data, w);
+  const idle = idleAccounts(spare, w);
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-1 text-sm text-slate-600">
       <span className="min-w-0 tabular-nums">{idle?.text ?? w("有闲置账号或机器？挂出来卖", "Have a spare account or machine? List it for sale.")}</span>
@@ -136,12 +133,13 @@ function SellLinks({ cards, ready }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarketGuide>) {
+export function MarketGuide({ data: guide, settled, hasMine, spare, trials }: ReturnType<typeof useMarketGuide> & {
+  hasMine: boolean; spare?: SpareSum; trials?: GuideTrials;
+}) {
   const { t } = useLocaleText();
   const w = useWords();
-  const actor = useLoginContextKey();
-  const [collapsed, setCollapsed] = React.useState(false);
-  const [hydrated, setHydrated] = React.useState(false);
+  const [saved, setSaved] = React.useState<string | null>();
+  const collapsed = saved !== undefined && guideCollapsed(saved, hasMine);
   const [daily, setDaily] = React.useState<GuideDailyAmount>(30);
   const [days, setDays] = React.useState(22);
   const [picked, setPicked] = React.useState("");
@@ -150,18 +148,17 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
   const focusPending = React.useRef(false);
 
   useIsomorphicLayoutEffect(() => {
-    setCollapsed(readCollapsed());
-    setHydrated(true);
+    setSaved(readCollapsed());
   }, []);
   React.useEffect(() => {
-    if (!hydrated || !focusPending.current) return;
+    if (!focusPending.current) return;
     focusPending.current = false;
     (collapsed ? showRef : hideRef).current?.focus();
-  }, [collapsed, hydrated]);
+  }, [collapsed]);
 
   const toggle = (next: boolean) => {
     focusPending.current = true;
-    setCollapsed(next);
+    setSaved(next ? "1" : "0");
     writeCollapsed(next);
   };
 
@@ -196,6 +193,8 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
       href: "/token-market/",
       // Opens with the prices that apply to a program's calls.
       buy: "?use=calls",
+      trialHref: trials?.token,
+      trial: trials?.token && w("新用户免费试 $0.10", "$0.10 free for new users"),
       sell: w("按量卖 Token", "Sell tokens by usage"),
       usage: w("偶尔用，或给程序调用", "Occasional use, or calls from a program"),
       description: w("按用量付费，用多少付多少。", "Pay per use, only for what you use."),
@@ -205,11 +204,12 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
     {
       key: "share",
       href: "/share-market/",
+      trial: trials?.share && w(`可免费试 ${trials.share.amount}`, `${trials.share.amount} free trial`),
       sell: w("按天卖额度", "Sell daily quota"),
       usage: w("每天都用 AI 写代码", "You code with AI every day"),
       description: t("shareMarket.term.guide"),
       market: w("Share 市场", "Share Market"),
-      stat: shareStat(guide, w),
+      stat: trials?.share && !guide?.share?.offers ? "" : shareStat(guide, w),
     },
     {
       key: "client",
@@ -272,7 +272,7 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
           {cards.map((card) => (
             <Link
               key={card.key}
-              href={card.href + (card.buy ?? "")}
+              href={card.trialHref ?? card.href + (card.buy ?? "")}
               className={cn(
                 "group flex min-h-36 min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card p-4 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50",
                 cardFocus,
@@ -280,7 +280,8 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
             >
               <span className="text-sm font-semibold leading-5 text-slate-900">{card.usage}</span>
               <span className="text-xs leading-5 text-slate-600">{card.description}</span>
-              <span className="mt-1 block min-h-10 text-xs font-medium leading-5 text-slate-700 sm:min-h-5">
+              <span className={cn("mt-1 block min-h-10 text-xs font-medium leading-5 text-slate-700 sm:min-h-5", !hasMine && "md:max-xl:min-h-10")}>
+                {card.trial && <span className="mr-1.5 [&>span]:align-top"><Tag tone="ok">{card.trial}</Tag></span>}
                 {card.stat}
               </span>
               <span className="mt-auto flex items-center justify-between gap-2 pt-1 text-xs font-semibold text-slate-500">
@@ -291,7 +292,7 @@ export function MarketGuide({ data: guide, settled }: ReturnType<typeof useMarke
           ))}
         </div>
 
-        <SellLinks key={actor} cards={cards} ready={hydrated} />
+        <SellLinks cards={cards} spare={hasMine ? undefined : spare} />
 
         {compareOpen && selected && comparison ? (
           <section aria-label={compareTitle} className="grid min-w-0 gap-3 rounded-xl border border-border bg-white p-4 shadow-sm">

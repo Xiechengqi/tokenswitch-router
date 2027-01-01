@@ -157,6 +157,10 @@ export function shareCardUrl(origin: string, shareId: string) {
   return new URL(shareCardHref(shareId), origin).href;
 }
 
+export function shareLimitsHref(shareId: string) {
+  return buildDashboardHref(DASHBOARD_CLIENTS_PATH, new URLSearchParams({ limits: shareId }));
+}
+
 export function shareLimitsId(search: string): string | null {
   const params = new URLSearchParams(search);
   const ids = params.getAll("limits");

@@ -40,9 +40,7 @@ import { searchRate } from "./search";
 import { marketSearchText } from "./setup";
 import { SetupGuide } from "./setup-guide";
 import { TrialPane } from "./trial";
-import { offerHref, otherUses, ownSource, usageEstimate, usageName, type Use, type UsageView } from "./usage-view";
-
-export const idOf = (m: Model) => m.supplier + "/" + m.model;
+import { idOf, offerHref, otherUses, ownSource, usageEstimate, usageName, type Use, type UsageView } from "./usage-view";
 
 const DOTS: Record<OfferStatus, string> = {
   ready: "bg-emerald-500",

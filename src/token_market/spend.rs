@@ -554,7 +554,29 @@ fn needed_message(available: i64, needed: i64, zh: bool, url: Option<&str>) -> S
     }
 }
 
-pub(super) fn balance_error_message(url: &str, absolute: bool) -> String {
+pub(super) fn voucher_hint(units: i64, zh: bool, url: Option<&str>) -> String {
+    let amount = units_usd(units);
+    match (zh, url) {
+        (true, Some(url)) => format!("你还有 {amount} 卡密没兑换，兑换到余额就能继续：{url}"),
+        (true, None) => format!("你还有 {amount} 卡密没兑换，兑换到余额就能继续。"),
+        (false, Some(url)) => format!(
+            " You also have {amount} in unredeemed vouchers. Redeem them to continue: {url}"
+        ),
+        (false, None) => format!(
+            " You also have {amount} in unredeemed vouchers. Redeem them in the wallet to continue."
+        ),
+    }
+}
+
+pub(super) fn balance_error_message(url: &str, absolute: bool, zh: bool) -> String {
+    if zh {
+        let target = if absolute {
+            format!(" {url} ")
+        } else {
+            "钱包".into()
+        };
+        return format!("余额不足 $0.10，Token 请求已停。到{target}充值后重试，Key 不用换。");
+    }
     if absolute {
         format!(
             "Token Market requests are stopped: the wallet has less than $0.10 available. Top up at {url} and retry; the API key stays the same."
@@ -675,7 +697,7 @@ pub(super) fn request_error(
             let available = details["availableUnits"].as_i64().unwrap_or_default();
             let needed = details["neededUnits"].as_i64().unwrap_or_default();
             let topup = absolute.then_some(url.as_str());
-            let message = match (details["trial"].as_str(), zh) {
+            let mut message = match (details["trial"].as_str(), zh) {
                 _ if code == billing::BALANCE_BUSY => busy_message(available, details["runningOrders"].as_i64().unwrap_or_default(), zh, topup),
                 _ if needed > billing::MINIMUM => needed_message(available, needed, zh, topup),
                 (Some("used"), true) => "免费试用已用完。充值后继续用，Key 和配置都不用改。".into(),
@@ -696,8 +718,19 @@ pub(super) fn request_error(
                     "The free trial excludes web search. Top up at least $0.10 to continue."
                 }
                 .into(),
-                _ => balance_error_message(&url, absolute),
+                _ => balance_error_message(&url, absolute, zh),
             };
+            if let Some(units) = details["redeemableVoucherUnits"]
+                .as_i64()
+                .filter(|n| *n > 0)
+            {
+                if zh && topup.is_some_and(|url| message.ends_with(url)) {
+                    message.push(' ');
+                }
+                let (redeem, absolute) = action_url(state, "/account/wallet/?task=redeem");
+                message.push_str(&voucher_hint(units, zh, absolute.then_some(&redeem)));
+                details["redeemUrl"] = json!(redeem);
+            }
             AppError::Coded {
                 status,
                 code,
@@ -766,6 +799,7 @@ pub(crate) async fn me(State(state): State<ServerState>, h: HeaderMap) -> Result
     };
     Ok(Json(json!({
         "trial":trial,
+        "redeemableVoucherUnits":crate::market_vouchers::redeemable_units_tx(&c, &u.user_id).to_string(),
         "level": balance.level.as_str(),
         "availableUnits": balance.available.to_string(),
         "perDayUnits": balance.per_day.to_string(),

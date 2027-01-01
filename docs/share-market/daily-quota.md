@@ -85,16 +85,37 @@ Sellers may list a Share whose API address they entered themselves. Buyers see �
 
 限额用完后要等重置。每日额度按原有停服规则自动退款。整租用完官方限额不算中断，不退款。
 
+### 工具如何显示限额
+
+下表记录 Codex CLI 0.169、0.177 和 Claude Code 2.1.353 的实测表现。
+
+| 最终响应 | Codex CLI | Claude Code |
+| --- | --- | --- |
+| 普通 429，无 `Retry-After` | 重试后只说 `exceeded retry limit` | 显示错误说明 |
+| 429 或 503，`Retry-After: 7200` | 静默等待两小时，`x-should-retry: false` 也无效 | 显示错误说明 |
+| 429，`error.type = usage_limit_reached`，带 `error.resets_at` | 立即停止，显示恢复时间 | 显示错误说明 |
+| 同上，带 `x-codex-promo-message` | 还会显示纯 ASCII 的操作提示和链接，含中文的提示会被丢弃 | 显示错误说明 |
+| 403 或 503，无 `Retry-After` | 重连几次后显示错误说明 | 显示错误说明 |
+
+因此，OpenAI Responses 协议遇到超过 60 秒或重置时间未知的限额时，Router 在最终的 HTTP 响应或 WebSocket 错误事件中使用 `usage_limit_reached`，并用英文提示给出一个链接。已知的 `resets_at` 用 Unix 秒表示，未知时省略。网关因账号官方限额返回的长等待也转成这种 429。其他 Responses 503 的 `Retry-After` 最多 60 秒。短等待、并发繁忙和已经开始传输的回答沿用原处理。
+
+直连 Share 遇到上游限流时，错误说明会点名这份 Share，给出已知恢复时间，或说明上游没有提供时间。若你还有同协议且可用的 Share，链接指向统一网关，否则指向状态页。原话脱敏后最多保留 300 个字符，放在 `details.upstreamMessage`。
+
 ### 付款后服务有变化 / Changes after purchase
 
 报价保存供应商类别、能否确认是第三方中转、账号档位和固定模型。付款前再核对一次，内容变化时返回 `DAILY_QUOTE_STALE`，请买家重看报价。次日开通也以购买时为准。扩容不覆盖本期记录。续订成功后才按新内容开始下一期。迁移 0207 之前的付费订阅在第一次能核实内容时补记，不追溯、不通知。试用除外。
 
-| 变化 | 判断依据 |
-| --- | --- |
-| `provider` | 供应商类别改变，或明确从官方账号变为第三方中转。同类换账号不算。仅有密钥或自定义地址无法判断是否中转 |
-| `plan` | 同系列的已知档位降低。升档和未识别档位不算 |
-| `model` | 从自选变为固定，或换成另一个固定模型。价目表别名、大小写和日期后缀不算变化。恢复自选不算变差 |
-| `removed` | 本期买家成功请求过的模型现在被 Share 的请求模型过滤规则拒绝。失败请求、探测和按量订单不算 |
+| 变化 / Change | 判断依据 | Evidence |
+| --- | --- | --- |
+| `provider` | 供应商类别改变，或明确从官方账号变为第三方中转。同类换账号不算。仅有密钥或自定义地址无法判断是否中转 | A different provider category or a confirmed move from an official account to a relay. Changing accounts in the same category alone does not count. |
+| `plan` | 同系列的已知档位降低。升档和未识别档位不算 | A lower known plan in the same family. |
+| `model` | 从自选变为固定，或换成另一个固定模型。价目表别名、大小写和日期后缀不算变化。恢复自选不算变差 | Model choice becomes fixed, or the fixed model changes. Aliases, case and date suffixes do not count. |
+| `removed` | 本期买家成功请求过的模型现在被 Share 的请求模型过滤规则拒绝。失败请求、探测和按量订单不算 | A filter blocks a model this buyer successfully requested this period. Failed calls, probes and Token orders are excluded. |
+| `answered` | 最近 7 天内，同一付费订阅买家的成功请求中，至少 5 次且至少 5% 的上游自报模型与发出的模型不同 | In a rolling 7 days the upstream reports a different model for at least 5 calls and at least 5% of one paid buyer’s successful calls on that subscription. |
+
+`answered` 只依据上游原始回应中的模型名。Client 仅在自报不一致且无冲突时发送 `reportedModel`。Router 用实际发出的模型比较，缺失时用请求模型。双方都须能在目录中识别。厂商前缀、大小写、日期、`-latest`、`:free`、思考强度和同一模型的别名不算差异。按请求 ID 去重，记录保留 30 天。整租也适用。试用、免费使用、探测、失败请求和 Token 订单不参与分子或分母。
+
+买家在自己的每日用量明细里可逐条看上游自报。任一买家达到门槛就提醒卖家，商店只显示提醒，不公开买家身份。门槛累计满足 30 分钟才通知该买家并允许退出。滚动统计低于门槛时关闭该项资格。没有提示不代表本站验证过模型。
 
 后台按原有节拍检查在用的付费订阅。离线、暂停或信息不全时暂停相应判断，保留已经取得的退出资格。按订阅、当期和变化类型分别累计最近 7 天的时长。首次发现就用 `share_daily_changed` 提醒卖家。卖家在「挂售」可见变化前后、受影响人数、最早可退出时间和全部退出会少收的金额。金额按每笔订单的日结退款和实际佣金计算。修改和下架照常。
 
@@ -108,7 +129,11 @@ Each quote and paid period records the provider category, any clear indication o
 
 The comparison uses what the Client reports, never the wording on the page. Older periods take the current source type as sold, without a notice. Only a recorded move from an official source to a self-entered address counts as a switch to a relay.
 
-A provider change, a switch to a relay, a lower plan, a new or different fixed model, or a filter blocking a model the buyer used successfully alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
+For `answered`, the Client sends `reportedModel` only for an unambiguous mismatch in the original upstream response. The Router compares it with the sent model, falling back to the requested model. Both names must be known. Provider prefixes, case, dates, `-latest`, `:free`, reasoning effort and aliases are ignored. Reports are deduplicated by request ID and retained for 30 days. Whole rentals count. Trials, free use, probes, failures and Token orders are excluded from both counts.
+
+Buyers can see individual reports in their own daily usage details. One qualifying buyer triggers a public warning without identifying the buyer. Falling below the threshold closes this exit option. The upstream supplies the evidence. Absence of a warning does not mean the site has verified the model.
+
+Any of these changes alerts the seller first. The listing shows the affected buyers, earliest exit time and potential loss after commission. After 30 minutes of the same change within seven days, the buyer can leave or switch with the usual downtime refund. Restoring service closes that option. Missing information pauses the clock. Whole-account renters keep immediate exit for a downgrade or confirmed private use.
 
 A change the buyer was told about stops automatic charging at expiry. One still within the 30 minutes does not: it carries over to the new period, with the same right to leave. One confirmation covers the new service and any price increase. The next paid period starts with the newly accepted service.
 
@@ -305,7 +330,9 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - **满期**取生效的基础批次（`base`，`active` 或 `closed`），按该批次 `first_day + days` 到达的 UTC 零点归入窗口。7 天和 30 天可以交替。订阅期次已推进就算续订，直接续和暂停后补续都算。等待续订结果时先不计。最后一期用 `closing` 事件时间判断是否满期，避免把晚到的撤权回执当作满期。提前退出和「换一个」的旧订阅末期不计。
 - **续订率**用已续期次除以有机会续的满期期次。买家取消、余额不足宽限期结束都算有机会续。卖家拒续、下架、涨价或服务变化未确认、服务不可用或平台原因结束，单列为「卖家不续」。满期不足 5 次只给次数。只有一位买家满期或只有一位有机会续时隐藏续订数字，同一买家跨 Share、跨期只算一人。
 - **申诉**按发起日计总数，含处理中，排除撤回。已处理的按卖家退款、站长判退、超时自动退款、驳回分列。首次回应从申诉发起算到卖家退款或不同意，升级前转交卖家的旧申诉从卖家处理窗口开始算。不同意的时间取同一事务写入的 `share_daily_claim:<id>:declined` 通知创建时间。超时算 72 小时，未回应或缺少时间的记录不参加中位数，偶数样本取中间两项的均值。
-- **公开范围**只展示汇总。只有一位买家申诉时只说明已处理或处理中。选购行的琥珀色退款数只含站长判退和超时自动退。卖家预览和买家所见一致，记录不含账号、邮箱或单笔明细。Share 名称取 `subdomain`。
+- **公开范围**中，卖家记录只展示汇总。只有一位买家申诉时只说明已处理或处理中。选购行的琥珀色退款数只含站长判退和超时自动退。卖家预览和买家所见一致，记录不含账号、邮箱或单笔明细。Share 名称取 `subdomain`，目录遇到含 `@` 的值时改用匿名名称。
+- 目录、拼团和挂售预览另带可选的 [供应商公开身份](../market/provider-ranking.md#share-商品中的卖家) `sellerProfile`。只给供应商页当前公开的编号、名称、官方标记和已有的正式名次。身份未公开或读取失败就省略，公开响应不含用户 ID、邮箱或安装编号。
+- 我的订阅仅向买家本人在 `seller` 内附上同一身份，与联系方式和 `installationId` 一起在订阅期间、结束后 14 天内或有未解决申诉时可见。「换一个 Share」只在两个公开编号都存在且相同时提示「还是现在这个卖家」，不改变筛选、顺序、默认选择或购买流程。
 
 ## 页面
 
@@ -400,7 +427,7 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 - 买家通过鉴权后，Share 返回 401，或返回 403 且 Client 当前报告绑定账号认证失败，仍须中断成立且买家已同意账号接续才能购买。身份要求、滥用拦截、入口签名错误、模型限制、内容审核、工具权限和买家额度不触发账号接续。下单时复核账号授权、专用 Key 和每日上限。此后卖家恢复不取消这一次，下一次请求先用 Share。5xx、超时、模型不可用或仅有连续失败记录不接续。
 - 有效订阅买家遇到卖家账号暂时不可用且未接上时，按协议返回 503 `share_account_unavailable`，中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅提示停用期间按时长退款。车主和被授权人保留原响应。网关冷却期间没有请求 Share，也就没有原响应，此时他们收到网关的 503，限额用完时写明预计恢复时间。
 - 网关冷却中有路由的 Share 在其他 Share 都不可用后，官方限额仍须有明确且未到的重置时间才可接续。因 `unauthorized` 冷却时，须已有中断且最近一次失败是 401，无需重置时间。该标记只在内存中，重启后不能仅凭中断记录购买。冷却结束仍先探测 Share，恢复且买家有剩余额度时自动用回包月。等待按量继续的请求不触发熔断。
-- 账号限额用完且未接上时，有效订阅的请求返回 429 `share_account_limited`。有预计恢复时间就显示，超过 60 秒时返回剩余秒数和 `x-should-retry: false`。付费按日订阅显示退款说明及 `?view=mine&daily=<id>&adjust=overflow` 设置链接。网关冷却中的 Share 有明确且未到的重置时间时也返回这一提示，包括整租和中断成立前。设了上限的 Key 和不支持接续的接口不提示打开按量继续。试用和整租不接续，整租的账号限额用完不计为中断。
+- 账号限额用完且未接上时，有效订阅的请求返回 429 `share_account_limited`。有预计恢复时间就显示，超过 60 秒时返回 `x-should-retry: false`，Responses 用 `error.resets_at` 表示恢复时间，其他协议返回剩余秒数。付费按日订阅显示退款说明及 `?view=mine&daily=<id>&adjust=overflow` 设置链接。网关冷却中的 Share 有明确且未到的重置时间时也返回这一提示，包括整租和中断成立前。设了上限的 Key 和不支持接续的接口不提示打开按量继续。试用和整租不接续，整租的账号限额用完不计为中断。
 - 统一网关先试其余可用 Share。每个请求使用 Router 固定的幂等键，最多进入一次 Token 购买流程。按原模型和协议选购，沿用市场的会话隔离、换源和结算。成功响应带 `x-tokenswitch-billing: token-market`。图片、WebSocket 和 `count_tokens` 不接续。
 - 设了上限的 Key 只用订阅额度，不会按量继续。即使这把 Key 还没到上限，订阅额度耗尽、卖家离线或隧道在响应头前断开时也不能从钱包扣款，直连返回 403。卖家账号限额用完时仍返回 429。网关仍可尝试范围内的其他 Share。
 - 未设上限的 Key 在没有授权、模型未售、余额或限额不足时，额度用完仍返回 403 `value_quota_exhausted`，断线推理请求按协议返回 503 `share_offline` 和 `Retry-After: 5`。仅有效订阅者看到按分钟退款说明。单份订阅的断线或卖家账号用不了的通知可通过 `?view=mine&daily=<id>&adjust=overflow` 打开设置。

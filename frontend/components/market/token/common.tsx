@@ -5,6 +5,7 @@ import * as React from "react";
 import { Alert, Button, Modal } from "@heroui/react";
 import { Check, ChevronRight, Copy, Eye, EyeOff, TriangleAlert } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { useMarketWalletBalance } from "../market-wallet-balance-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { formatWalletUnits, roundWalletUnits, suggestedTokenTopupUnits, walletTopupHref } from "@/lib/market-wallet-money";
@@ -158,6 +159,7 @@ export type Supply = {
   passthrough: boolean;
 };
 export type Spend = {
+  redeemableVoucherUnits?: string;
   trial?: { remainingUnits: string; expiresMs: number | null; used: boolean } | null;
   level: "ok" | "low" | "busy" | "out";
   availableUnits: string;
@@ -752,6 +754,16 @@ export function LowBalance({
   shortfall?: string;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
+  const { wallet, unavailable } = useMarketWalletBalance();
+  const vouchers = spend?.redeemableVoucherUnits ?? (unavailable ? undefined : wallet?.redeemableVoucherUnits);
+  const redeem = vouchers && /^[1-9]\d*$/.test(vouchers) ? (
+    <> {t("marketWallet.unredeemed", { amount: money2(vouchers) })}
+      <a className="underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" href="/account/wallet/?task=redeem">
+        {t("marketWallet.redeemVouchers")}
+      </a>
+    </>
+  ) : null;
   const amount = spend ? suggestedTokenTopupUnits(spend.availableUnits, spend.perDayUnits) : shortfall;
   const href = walletTopupHref(amount, "/token-market/?view=" + view);
   const topupLink = (label: string) => (
@@ -764,7 +776,7 @@ export function LowBalance({
     return (
       <Alert status={spend.trial.used ? "warning" : "accent"}>
         <span className="text-sm leading-5">
-          {trialText(w, spend.trial)} {spend.trial.used ? topup : null}
+          {trialText(w, spend.trial)} {spend.trial.used ? <>{topup}{redeem}</> : null}
         </span>
       </Alert>
     );
@@ -790,7 +802,7 @@ export function LowBalance({
             "Less than $0.10 available. Wait for pending orders to settle or ",
           )}
           {topupLink(w("充值", "top up"))}
-          {w("。", ".")}
+          {w("。", ".")}{redeem}
         </span>
       </Alert>
     );
@@ -798,7 +810,7 @@ export function LowBalance({
   return (
     <Alert status={spend?.level === "out" ? "danger" : "warning"}>
       <span className="text-sm leading-5">
-        {text} {topup}
+        {text} {topup}{redeem}
       </span>
     </Alert>
   );

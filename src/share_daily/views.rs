@@ -4,6 +4,7 @@ use crate::market_access::{self, AccessState};
 use crate::market_provider_contacts::{CONTACT_WINDOW, provider_contacts};
 use crate::share_market::daily;
 use crate::token_market::usage_check::Burns;
+use std::collections::HashMap;
 
 /// Below this the offer is marked as often interrupted and sorted last.
 pub(super) const STEADY: i64 = 950;
@@ -40,6 +41,19 @@ pub(super) fn fixed_model(cap: &crate::share_market::ShareMarketAppCapability) -
         .filter(|_| cap.model_mode == "fixed")
 }
 
+pub(super) fn offer_models(
+    capability: Option<&crate::share_market::ShareMarketAppCapability>,
+) -> (Vec<String>, Option<String>) {
+    let mut models: Vec<String> = capability
+        .iter()
+        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
+        .cloned()
+        .collect();
+    models.dedup();
+    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    (models, fixed_model)
+}
+
 fn shown(c: &Connection, share: &str, ts: i64) -> Result<Shown> {
     shown_from(c, share, daily::share_tx(c, share)?.as_ref(), ts)
 }
@@ -62,13 +76,7 @@ fn shown_from(
     let (identity, capability) = bound.map_or((Value::Null, None), |share| {
         (json!(share.identity()), share.capability.as_ref())
     });
-    let mut models: Vec<String> = capability
-        .iter()
-        .flat_map(|capability| capability.upstream_model.iter().chain(&capability.models))
-        .cloned()
-        .collect();
-    models.dedup();
-    let fixed_model = capability.and_then(fixed_model).map(str::to_owned);
+    let (models, fixed_model) = offer_models(capability);
     Ok(Shown {
         limits,
         search,
@@ -360,6 +368,13 @@ pub(super) fn real_rate(rate: i64, burn: Option<i64>) -> i64 {
     rate * burn.unwrap_or(1000)
 }
 
+/// Keep private ownership out of the JSON, even inside the anonymous cache.
+#[derive(Clone)]
+pub(crate) struct SellerPage {
+    pub(super) view: Value,
+    pub(super) sellers: HashMap<String, String>,
+}
+
 pub(crate) fn catalog(
     c: &Connection,
     buyer: Option<&orders::Buyer>,
@@ -367,7 +382,7 @@ pub(crate) fn catalog(
     provider: Option<&str>,
     ts: i64,
 ) -> Result<Value> {
-    catalog_with_models(c, buyer, wanted, provider, ts, None)
+    Ok(catalog_with_models(c, buyer, wanted, provider, ts, None)?.view)
 }
 
 pub(super) fn catalog_with_models(
@@ -377,7 +392,7 @@ pub(super) fn catalog_with_models(
     provider: Option<&str>,
     ts: i64,
     mut models: Option<&mut guidance::Capabilities>,
-) -> Result<Value> {
+) -> Result<SellerPage> {
     let policy = policy(c)?;
     let mut offers = active(c, &policy)?;
     let speeds = speed::market(c, &offers, ts)?;
@@ -397,6 +412,7 @@ pub(super) fn catalog_with_models(
     }
     let records = record::of(c, offers.iter().map(|o| o.seller.as_str()), ts)?;
     let mut items = Vec::new();
+    let mut sellers = HashMap::with_capacity(offers.len());
     let mut permissions = BuyerAccess::prepare(c, offers.iter().map(|o| o.seller.as_str()), buyer)?;
     for o in offers {
         // Only one amount can be chosen of a whole Share.
@@ -494,6 +510,9 @@ pub(super) fn catalog_with_models(
             "own": own,
             "subscriptionId": subscription,
         });
+        if !answered::changes(c, &o.share, ts)?.is_empty() {
+            item["answered"] = json!(true);
+        }
         if shown.limits.credits_used_up && blocked.as_deref() == Some("quota_blocked") {
             item["creditsUsedUp"] = json!(true);
         }
@@ -505,6 +524,7 @@ pub(super) fn catalog_with_models(
             item["capacity"] = Value::Null;
             item["source"] = source;
         }
+        sellers.insert(o.id, o.seller);
         items.push(item);
     }
     // Cheapest first; what is often down, and what cannot be bought, last.
@@ -518,7 +538,10 @@ pub(super) fn catalog_with_models(
             ),
         )
     });
-    Ok(json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}))
+    Ok(SellerPage {
+        view: json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}),
+        sellers,
+    })
 }
 
 fn summary(
@@ -746,7 +769,12 @@ pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
 }
 
 // Keep this out of summary and detail, which also feed sellers and admin evidence.
-fn attach_sellers(c: &Connection, buyer: &str, items: &mut [Value], ts: i64) -> Result<()> {
+fn attach_sellers(
+    c: &Connection,
+    buyer: &str,
+    items: &mut [Value],
+    ts: i64,
+) -> Result<HashMap<String, String>> {
     let ids = items.iter().map(|v| &v["id"]).collect::<Vec<_>>();
     let eligible = rows(
         c,
@@ -768,16 +796,25 @@ fn attach_sellers(c: &Connection, buyer: &str, items: &mut [Value], ts: i64) -> 
         },
     )?;
     let profiles = provider_contacts(c, eligible.iter().map(|(_, id, _)| id.as_str()))?;
+    let mut sellers = HashMap::new();
     for (index, seller, installation) in eligible {
         items[index]["seller"] = json!({
             "installationId": installation,
             "contacts": profiles.get(&seller).map(Vec::as_slice).unwrap_or_default(),
         });
+        if let Some(id) = items[index]["id"].as_str() {
+            sellers.insert(id.to_owned(), seller);
+        }
     }
-    Ok(())
+    Ok(sellers)
 }
 
+#[cfg(test)]
 pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Value> {
+    Ok(mine_page(c, buyer, ts)?.view)
+}
+
+pub(super) fn mine_page(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<SellerPage> {
     let subs = rows(
         c,
         &format!(
@@ -811,15 +848,22 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         .iter()
         .map(|s| summary(c, s, false, ts, plan.get(&s.id), None, speeds.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
-    attach_sellers(c, &buyer.id, &mut items, ts)?;
-    Ok(json!({"items": items, "renewalSummary": plan.summary()}))
+    let sellers = attach_sellers(c, &buyer.id, &mut items, ts)?;
+    Ok(SellerPage {
+        view: json!({"items": items, "renewalSummary": plan.summary()}),
+        sellers,
+    })
 }
 
 pub(super) fn buyer_detail(c: &Connection, user: &str, id: &str, ts: i64) -> Result<Value> {
+    Ok(buyer_page(c, user, id, ts)?.view)
+}
+
+pub(super) fn buyer_page(c: &Connection, user: &str, id: &str, ts: i64) -> Result<SellerPage> {
     let s = buyer_sub(c, user, id)?;
     let mut view = detail(c, &s, false, ts)?;
-    attach_sellers(c, user, std::slice::from_mut(&mut view), ts)?;
-    Ok(view)
+    let sellers = attach_sellers(c, user, std::slice::from_mut(&mut view), ts)?;
+    Ok(SellerPage { view, sellers })
 }
 
 pub(super) fn buyer_sub(c: &Connection, user: &str, id: &str) -> Result<Sub> {

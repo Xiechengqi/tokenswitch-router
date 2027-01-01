@@ -1,4 +1,5 @@
 pub mod collector;
+pub(crate) mod gateway_requests;
 pub(crate) mod llm_held;
 mod llm_targets;
 pub(crate) use llm_targets::label as alert_label;
@@ -7,6 +8,7 @@ pub mod market_accounts;
 pub mod market_routes;
 pub mod market_suspects;
 pub mod models;
+pub(crate) mod pool;
 pub mod store;
 mod writer;
 
@@ -154,6 +156,8 @@ pub struct MetricsRegistry {
     last_host: Mutex<Option<HostMetricsStatus>>,
     alert_router_baseline: Mutex<AlertRouterBaselineState>,
     writer: writer::Writer,
+    // Serializes only background history writes and the administrator's clear.
+    gateway_writer: Arc<Mutex<gateway_requests::NameCache>>,
     routes: market_routes::RouteLog,
     accounts: market_accounts::SignalLog,
     /// Buyers who get no further accounts, by the latest evidence.
@@ -233,6 +237,7 @@ impl MetricsRegistry {
             last_host: Mutex::new(None),
             alert_router_baseline: Mutex::new(AlertRouterBaselineState::default()),
             writer: Default::default(),
+            gateway_writer: Default::default(),
             routes: Default::default(),
             accounts: Default::default(),
             closed_buyers: Default::default(),
@@ -326,12 +331,23 @@ impl MetricsRegistry {
             .ok_or_else(|| AppError::Internal("no host sample available".into()))
     }
 
-    pub async fn clear(&self) -> Result<models::ClearMetricsResponse, AppError> {
-        let _cycle = self.sample_cycle.lock().await;
-        let cleared = self.store.clear().await?;
-        *self.last_host.lock().await = None;
-        self.wake_writer();
-        Ok(cleared)
+    pub async fn clear(
+        self: &Arc<Self>,
+        traffic: Arc<crate::model_route_traffic::ModelRouteTraffic>,
+    ) -> Result<models::ClearMetricsResponse, AppError> {
+        // Finish the handoff even if the administrator disconnects during DELETE.
+        let metrics = self.clone();
+        tokio::spawn(async move {
+            let _cycle = metrics.sample_cycle.lock().await;
+            let _writer = metrics.gateway_writer.lock().await;
+            let cleared = metrics.store.clear().await?;
+            traffic.clear_history();
+            *metrics.last_host.lock().await = None;
+            metrics.wake_writer();
+            Ok(cleared)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("metrics clear task failed: {e}")))?
     }
 
     pub async fn sample_and_store(

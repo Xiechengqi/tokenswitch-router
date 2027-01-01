@@ -53,8 +53,17 @@ async fn told(r: Response) -> Told {
     };
     let (stop, after) = (text("x-should-retry"), text("retry-after"));
     let status = r.status().as_u16();
+    if status == 429 {
+        limit_replies::promo(&r);
+    }
     let raw = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
     let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    if status == 429 {
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
+        if let Some(ms) = body["details"]["resumesAt"].as_i64() {
+            assert_eq!(body["error"]["resets_at"], ms / 1000);
+        }
+    }
     Told {
         status,
         stop: stop.as_deref() == Some("false"),
@@ -79,15 +88,18 @@ async fn owner_and_invited_caller_learn_when_the_official_limit_ends() {
     ] {
         let f = fixture(false).await;
         run(&f, &sql).await;
-        // The first answer is the Share's own and stays as it is.
+        // Keep the upstream wait as an absolute reset, without a long retry.
         let first = told(f.request().await).await;
-        assert_eq!((first.status, first.stop, first.after), (429, false, 10800));
+        assert_eq!((first.status, first.stop, first.after), (429, false, -1));
+        assert!(
+            first.body["error"]["resets_at"].as_i64().unwrap() > Utc::now().timestamp() + 10_000
+        );
         report(&f, 0, true, Some(10_800)).await;
         for turn in [None, Some(responses_ws::Turn::first())] {
             let t = told(f.stream_call(0, turn).await).await;
-            assert_eq!((t.status, &t.body["code"]), (503, &json!(CODE)));
+            assert_eq!((t.status, &t.body["code"]), (429, &json!(CODE)));
             assert!(
-                t.stop && (10_000..=10_800).contains(&t.after),
+                t.stop && t.after == -1,
                 "told to wait {} s, stop {}: {}",
                 t.after,
                 t.stop,
@@ -102,7 +114,10 @@ async fn owner_and_invited_caller_learn_when_the_official_limit_ends() {
                 assert!(t.message.contains(text), "{text}: {}", t.message);
             }
             assert!(!t.message.contains("卖家") && !t.message.contains("seller"));
-            assert_eq!(t.body["details"]["retryAfterSeconds"], t.after);
+            assert!(
+                (10_000..=10_800)
+                    .contains(&t.body["details"]["retryAfterSeconds"].as_i64().unwrap())
+            );
             assert_eq!(t.body["details"]["reason"], "breaker_open");
         }
         assert_eq!(f.counts()[0], 1);
@@ -151,13 +166,14 @@ async fn only_a_reported_limit_that_still_runs_is_named() {
     let t = told(f.request().await).await;
     assert!(!t.message.contains("限额"), "{}", t.message);
 
-    // An unknown end is a limit without a time. The gateway's own wait stays.
+    // A gateway pause is not an official reset time.
     let f = fixture(false).await;
     f.rate_limit(0, 600).await;
     report(&f, 0, true, None).await;
     let t = told(f.request().await).await;
     assert!(t.message.contains("官方限额用完") && !t.message.contains("UTC"));
-    assert!(!t.stop && (500..=600).contains(&t.after));
+    assert_eq!((t.status, t.stop, t.after), (429, false, -1));
+    assert!(t.body["error"].get("resets_at").is_none());
 }
 
 #[tokio::test]
@@ -180,7 +196,8 @@ async fn the_share_that_returns_first_sets_the_wait_and_others_are_named() {
     report(&f, 0, true, Some(18_000)).await;
     report(&f, 1, true, Some(7_200)).await;
     let t = told(f.request().await).await;
-    assert!(t.stop && (7_000..=7_200).contains(&t.after), "{}", t.after);
+    assert_eq!((t.status, t.stop, t.after), (429, true, -1));
+    assert!((7_000..=7_200).contains(&t.body["details"]["retryAfterSeconds"].as_i64().unwrap()));
     assert_eq!(t.body["details"]["targetShareId"], "queue-1");
     assert!(
         t.message
@@ -191,7 +208,8 @@ async fn the_share_that_returns_first_sets_the_wait_and_others_are_named() {
     // A backup without a limit is back sooner than the first Share.
     report(&f, 1, false, None).await;
     let t = told(f.request().await).await;
-    assert!(!t.stop && (1_000..=1_200).contains(&t.after), "{}", t.after);
+    assert_eq!((t.status, t.stop, t.after), (503, false, 60));
+    assert!((1_000..=1_200).contains(&t.body["details"]["retryAfterSeconds"].as_i64().unwrap()));
     assert_eq!(t.body["details"]["targetShareId"], "queue-1");
     assert!(
         t.message
@@ -222,7 +240,7 @@ async fn a_backup_that_can_be_retried_still_wins_over_the_limit() {
 }
 
 #[tokio::test]
-async fn native_tools_keep_the_original_429_but_see_a_known_cooldown_immediately() {
+async fn native_tools_get_the_same_responses_limit_and_keep_gateway_observations() {
     use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
     const RAW: &str = " { \"message\": \"upstream limit\" }\n";
     for (invited, client) in [
@@ -261,32 +279,29 @@ async fn native_tools_keep_the_original_429_but_see_a_known_cooldown_immediately
             .collect();
         let first = f.send_with_headers("/v1/responses", &headers).await;
         assert_eq!(first.status(), 429);
+        limit_replies::promo(&first);
         for (name, v) in &upstream {
-            assert_eq!(first.headers()[name], *v);
+            if name != header::RETRY_AFTER {
+                assert_eq!(first.headers()[name], *v);
+            }
         }
-        assert_eq!(
-            axum::body::to_bytes(first.into_body(), 4096).await.unwrap(),
-            RAW
-        );
+        let body = limit_replies::payload(first).await;
+        assert_eq!(body["details"]["upstreamMessage"], "upstream limit");
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
         let scope = f.target_scope().await;
         assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));
         report(&f, 0, true, Some(10_800)).await;
         let r = f.send_with_headers("/v1/responses", &headers).await;
-        assert_eq!(r.status(), 400);
+        assert_eq!(r.status(), 429);
+        limit_replies::promo(&r);
         assert!(!r.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(r.headers()["x-tokenswitch-error-code"], CODE);
-        let raw = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
-        let message = if invited {
-            let body: Value = serde_json::from_slice(&raw).unwrap();
-            assert_eq!(body["details"]["reason"], "breaker_open");
-            assert_eq!(body["error"]["type"], "invalid_request_error");
-            assert_eq!(body["error"]["code"], CODE);
-            assert_eq!(body["error"]["message"], body["message"]);
-            body["message"].as_str().unwrap().to_owned()
-        } else {
-            assert!(!raw.starts_with(b"{"));
-            String::from_utf8(raw.to_vec()).unwrap()
-        };
+        let body = limit_replies::payload(r).await;
+        assert_eq!(body["details"]["reason"], "breaker_open");
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
+        assert_eq!(body["error"]["code"], CODE);
+        assert_eq!(body["error"]["message"], body["message"]);
+        let message = body["message"].as_str().unwrap();
         assert!(message.contains("UTC 恢复"), "{message}");
         assert_eq!(f.counts()[0], 1);
         assert!(f.state.store.route_breakers.is_open(&scope, "queue-0"));

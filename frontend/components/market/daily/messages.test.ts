@@ -691,3 +691,17 @@ test("a buyer sees the account outage remedy once", () => {
   const notice = outageMessage("share_daily_down", payload, zh, String, { title: "Ocean", summary: detail });
   assert.deepEqual(notice, { title: "Ocean：卖家的账号暂时不可用", detail });
 });
+
+test("reported answers give each party the count, the source and the two models", () => {
+  const change = { kind: "answered", before: "gpt-6.3-astra", after: "gpt-5.4-mini", count: 5 } as const;
+  for (const locale of ["zh-CN", "en"] as const) {
+    const show = (seller: boolean) => changeText([change], (key, values) => interpolate(messages[locale][key], values), locale, seller);
+    assert.match(show(true), locale === "zh-CN"
+      ? /上游报告实际回答的是.*GPT-5.4 Mini，你卖的是 GPT-6.3 Astra，近 7 天 5 次/
+      : /upstream reported GPT-5.4 Mini for 5 requests in the last 7 days.*listed GPT-6.3 Astra/);
+    assert.match(show(false), locale === "zh-CN"
+      ? /上游报告：近 7 天有 5 次请求由 GPT-5.4 Mini 回答，不是你买的 GPT-6.3 Astra/
+      : /upstream says GPT-5.4 Mini answered 5 of your requests.*7 days.*bought GPT-6.3 Astra/);
+    assert.match(messages[locale]["shareMarket.change.reportNote"], locale === "zh-CN" ? /不代表本站验证过模型/ : /does not mean the site verified/);
+  }
+});

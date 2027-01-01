@@ -10,6 +10,7 @@ mod concurrency;
 mod daily_queue;
 mod final_failure;
 mod last_resort;
+mod limit_replies;
 mod long_answers;
 mod metric_models;
 mod model_lists;
@@ -1971,7 +1972,7 @@ fn model_route_detects_streaming_requests() {
 }
 
 #[tokio::test]
-async fn model_route_preview_and_retry_after_match_account_cooldown() {
+async fn model_route_preview_keeps_the_cooldown_but_responses_bounds_retry_after() {
     let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
     let account = f.target_scope().await;
     for i in 0..6 {
@@ -2009,12 +2010,12 @@ async fn model_route_preview_and_retry_after_match_account_cooldown() {
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert!((590..=600).contains(&wait));
+    assert_eq!(wait, 60);
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
         .unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["details"]["retryAfterSeconds"], wait);
+    assert!((590..=600).contains(&json["details"]["retryAfterSeconds"].as_u64().unwrap()));
     assert_eq!(json["details"]["cause"], "rate_limited");
     assert_eq!(json["details"]["scope"], "account");
     assert_eq!(f.counts(), vec![0; 6]);

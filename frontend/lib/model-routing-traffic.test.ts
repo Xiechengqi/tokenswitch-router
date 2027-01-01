@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import en from "./i18n-catalogs/en/gateway";
 import zh from "./i18n-catalogs/zh-CN/gateway";
@@ -15,10 +16,25 @@ import {
   TRAFFIC_WINDOW_MS,
   trafficAgentInfo,
   trafficAgentRouted,
+  wasForwarded,
 } from "./model-routing-traffic";
+import { requestHadFailure, requestTool } from "./model-routing-view";
 import type { ModelRouteTrafficEvent, ModelRouteTrafficSnapshot } from "./types";
 
 const now = Date.parse("2026-11-06T12:00:00Z");
+
+test("gateway history columns match the live requests view", () => {
+  const cases = JSON.parse(readFileSync(new URL("../../tests/fixtures/gateway-requests.json", import.meta.url), "utf8"));
+  for (const { name, event, expected } of cases) {
+    const { ended, succeeded } = protocolTrafficSummary([event]);
+    assert.deepEqual({
+      tool: requestTool(event) || "unknown",
+      trouble: requestHadFailure(event),
+      outcome: !ended ? 0 : succeeded ? 1 : 2,
+      switched: event.attempts.filter(wasForwarded).length > 1,
+    }, expected, name);
+  }
+});
 function event(sequence: number, patch: Partial<ModelRouteTrafficEvent> = {}): ModelRouteTrafficEvent {
   return {
     sequence: String(sequence), appType: "codex", requestedModel: "gpt-test", routeId: "r", revision: 1,
@@ -67,6 +83,17 @@ test("pruning keeps in-progress events, drops ended ones past the window and cap
   const capped = pruneTraffic(many, now);
   assert.equal(capped.length, TRAFFIC_CAPACITY);
   assert.equal(capped[0].sequence, String(TRAFFIC_CAPACITY + 5));
+  const live = pruneTraffic([event(0, { phase: "streaming" }), ...many], now);
+  assert.equal(live.length, TRAFFIC_CAPACITY);
+  assert.equal(live.at(-1)?.sequence, "0");
+});
+
+test("history status follows each live response even without a new event", () => {
+  let state = EMPTY_TRAFFIC;
+  for (const history of ["on", "failing", "on", "off", undefined] as const) {
+    state = applyTrafficSnapshot(state, snapshot([], { history }), now);
+    assert.equal(state.history, history);
+  }
 });
 
 test("protocol summary counts only facts the Router recorded", () => {

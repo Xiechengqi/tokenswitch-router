@@ -451,32 +451,8 @@ pub(super) fn redeem_cards(
     ids: &[String],
     time: &str,
 ) -> Result<Value, AppError> {
-    selection(ids)?;
-    safe(c, &a.user_id)?;
-    let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
-    let mut cards = c
-        .prepare(&format!(
-            "{FOUND} WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held' AND frozen=0"
-        ))
-        .storage()?
-        .query_map(params![list, a.user_id], found)
-        .storage()?
-        .map(|f| f.map(|f| (f.id.clone(), f)))
-        .collect::<crate::db::Result<std::collections::HashMap<_, _>>>()
-        .storage()?;
-    // Each credit keeps the wallet reconciled, so one check covers the batch.
-    crate::market_wallet::reconcile_wallet_tx(c, &a.user_id)?;
-    let mut credited = 0i64;
-    for card in ids {
-        let f = cards.remove(card).ok_or_else(missing)?;
-        if f.handed_off {
-            return Err(handed_off_error(card));
-        }
-        if f.review {
-            return Err(handoff_unconfirmed_error(card));
-        }
-        credited += redeem(c, a, &f, time)?;
-    }
+    let proof = a.financial_proof_id.as_deref().ok_or_else(missing)?;
+    let credited = redeem_held(c, &a.user_id, proof, ids, time)?;
     let redemption = id();
     record(
         c,
@@ -488,6 +464,42 @@ pub(super) fn redeem_cards(
         time,
     )?;
     Ok(json!({"id":redemption, "creditedMinor":credited, "quantity":ids.len()}))
+}
+
+pub(super) fn redeem_held(
+    c: &Connection,
+    user: &str,
+    proof: &str,
+    ids: &[String],
+    time: &str,
+) -> Result<i64, AppError> {
+    selection(ids)?;
+    safe(c, user)?;
+    let list = serde_json::to_string(ids).map_err(|_| invalid("Invalid card list"))?;
+    let mut cards = c
+        .prepare(&format!(
+            "{FOUND} WHERE id IN(SELECT value FROM json_each(?1)) AND holder=?2 AND state='held' AND frozen=0"
+        ))
+        .storage()?
+        .query_map(params![list, user], found)
+        .storage()?
+        .map(|f| f.map(|f| (f.id.clone(), f)))
+        .collect::<crate::db::Result<std::collections::HashMap<_, _>>>()
+        .storage()?;
+    // Each credit keeps the wallet reconciled, so one check covers the batch.
+    crate::market_wallet::reconcile_wallet_tx(c, user)?;
+    let mut credited = 0i64;
+    for card in ids {
+        let f = cards.remove(card).ok_or_else(missing)?;
+        if f.handed_off {
+            return Err(handed_off_error(card));
+        }
+        if f.review {
+            return Err(handoff_unconfirmed_error(card));
+        }
+        credited += redeem_one(c, user, proof, &f, time)?;
+    }
+    Ok(credited)
 }
 
 /// Failed code attempts in the last hour, by this account or address.
@@ -641,12 +653,27 @@ pub(super) fn redeem_code(
 /// card leaves its listing, which closes once it has nothing left to sell.
 /// The caller reconciles the caller's wallet first, once per request.
 fn redeem(c: &Connection, a: &AuthSession, f: &Found, time: &str) -> Result<i64, AppError> {
+    let proof = a.financial_proof_id.as_deref().ok_or_else(missing)?;
+    let credited = redeem_one(c, &a.user_id, proof, f, time)?;
+    if let Some(listing) = &f.listing {
+        listings::close_if_empty(c, a, listing, time)?;
+    }
+    Ok(credited)
+}
+
+fn redeem_one(
+    c: &Connection,
+    user: &str,
+    proof: &str,
+    f: &Found,
+    time: &str,
+) -> Result<i64, AppError> {
     if audit::card_broken(c, &f.id)? {
         return Err(conflict("Voucher funding needs reconciliation"));
     }
     let result = crate::market_wallet::credit_wallet_from_liability_tx(
         c,
-        &a.user_id,
+        user,
         units_from_minor(f.face)?,
         "voucher_outstanding",
         &f.id,
@@ -665,13 +692,14 @@ fn redeem(c: &Connection, a: &AuthSession, f: &Found, time: &str) -> Result<i64,
                 code_cipher=NULL, code_nonce=NULL, code_key_version=NULL, handoff_review_at=NULL,
                 version=version+1
              WHERE id=?1 AND state IN('held','listed','exported') AND frozen=0",
-            params![f.id, result.id, a.user_id, time],
+            params![f.id, result.id, user, time],
         )
         .storage()?;
     changed(redeemed, 1)?;
-    record(c, "card", &f.id, "redeem", Some(a), "", time)?;
-    if let Some(listing) = &f.listing {
-        listings::close_if_empty(c, a, listing, time)?;
-    }
+    let recorded = c.execute(
+        "INSERT INTO market_voucher_events(object_kind,object_id,action,actor,proof_id,note,created_at)
+         VALUES('card',?1,'redeem',?2,?3,'',?4)", params![f.id,user,proof,time],
+    ).storage()?;
+    changed(recorded, 1)?;
     Ok(f.face)
 }

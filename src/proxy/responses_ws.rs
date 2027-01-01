@@ -272,8 +272,13 @@ impl Session {
             req.extensions_mut().insert(turn.clone());
             let response = self.dispatch(req).await;
             turn.timing.lock().unwrap().headers_ms = Some(start.elapsed().as_millis() as u64);
-            let status = response.status();
-            if !status.is_success() {
+            if !response.status().is_success() {
+                let response = if control_sent.load(Ordering::Relaxed) {
+                    response
+                } else {
+                    limit_reply::finish(response, self.uri.path(), None).await
+                };
+                let status = response.status();
                 let (parts, body) = response.into_parts();
                 let detail = axum::body::to_bytes(body, tool_refusal::BODY_LIMIT)
                     .await
@@ -295,6 +300,15 @@ impl Session {
                     // Preserve the Client's precise error code if available.
                     event["error"]["retryable"] = json!(false);
                 }
+                if status == StatusCode::TOO_MANY_REQUESTS
+                    && event["error"]["type"] == "usage_limit_reached"
+                {
+                    for name in [limit_reply::PROMO, "retry-after", "x-should-retry"] {
+                        if let Some(value) = parts.headers.get(name).and_then(|v| v.to_str().ok()) {
+                            event["headers"][name] = json!(value);
+                        }
+                    }
+                }
                 // Only the first event can be a refusal. A control error may
                 // already have gone out while dispatch was waiting.
                 if !control_sent.load(Ordering::Relaxed) && let Some(detail) = detail {
@@ -315,6 +329,7 @@ impl Session {
                 return;
             };
             let mut scan = 0;
+            let mut first = true;
             while let Some(Ok(chunk)) = stream.next().await {
                 if buffer.append(&chunk, MAX_EVENT, memory).is_err() {
                     yield (error(503, "responses_buffer_limit").to_string(), true, None);
@@ -330,7 +345,13 @@ impl Session {
                     };
                     consumed = end + sep;
                     scan = consumed;
-                    if let Some((text, terminal, kind, id)) = event {
+                    if let Some((mut text, terminal, kind, id)) = event {
+                        if first && kind == "error" && !control_sent.load(Ordering::Relaxed)
+                            && let Some(reply) = limit_reply::first_event(&text, &self.state.config)
+                        {
+                            text = reply;
+                        }
+                        first = false;
                         {
                             let elapsed = start.elapsed().as_millis() as u64;
                             let mut timing = turn.timing.lock().unwrap();
@@ -889,6 +910,7 @@ pub(super) async fn upgrade(
         .dispatch(Request::from_parts(parts, Body::empty()))
         .await;
     if auth.status() != StatusCode::NO_CONTENT {
+        let auth = limit_reply::finish(auth, session.uri.path(), None).await;
         return tool_refusal::http(auth).await;
     }
     if !unified {

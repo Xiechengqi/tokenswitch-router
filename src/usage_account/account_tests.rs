@@ -10,6 +10,26 @@ use crate::store::{
 use serde_json::json;
 const BUYER: &str = "buyer@example.org";
 
+#[tokio::test]
+async fn private_usage_reads_in_one_read_only_transaction_and_releases_the_permit() {
+    let store = AppStore::new_in_memory_for_tests().unwrap();
+    let permits = store.conn.readers.available_permits();
+    let period = store
+        .with_usage_snapshot(
+            normalize_account_usage_period("1w").unwrap(),
+            move |c, _, window| {
+                assert!(!c.is_autocommit());
+                assert!(c.execute("DELETE FROM users WHERE 0", []).is_err());
+                Ok(window.period.clone())
+            },
+            |period, _| Ok(period),
+        )
+        .await
+        .unwrap();
+    assert_eq!(period, "7d");
+    assert_eq!(store.conn.readers.available_permits(), permits);
+}
+
 async fn market_fixture() -> AppStore {
     let store = AppStore::new_in_memory_for_tests().unwrap();
     store.reload_pricing_catalog().await.unwrap();
@@ -421,3 +441,9 @@ async fn market_page_keeps_every_order_in_the_same_millisecond() {
     assert_eq!(market.total_tokens, 4 * n as u64);
     assert_eq!(market.value.usd_micros, Some((5 * n).to_string()));
 }
+
+#[path = "conversation_tests.rs"]
+mod conversation_tests;
+
+#[path = "provider_tests.rs"]
+mod provider_tests;

@@ -164,8 +164,10 @@ impl Day {
         let mut by_key = BTreeMap::<(Option<String>, Option<String>), (i128, u64)>::new();
         let mut logs = c.prepare(&format!(
             "SELECT {USAGE_COLUMNS},client_family,status_code,t.id,t.name,k.usage_picos,
-                    x.input_count,x.output_count,x.thinking_off,l.price_supplier,l.app_type
+                    x.input_count,x.output_count,x.thinking_off,l.price_supplier,l.app_type,a.reported_model
              FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
+             LEFT JOIN share_daily_answers a ON a.request_id=l.request_id AND a.subscription_id=?8
+                  AND a.usage_revision=l.usage_revision AND a.started_ms=coalesce(l.started_at_ms,l.created_at*1000)
              LEFT JOIN usage_observations x ON x.market='share' AND x.request_id=l.request_id
                   AND x.buyer=?7 AND x.share_id=l.share_id AND x.installation=l.installation_id
              LEFT JOIN share_key_requests k ON k.request_id=l.request_id AND k.share_id=l.share_id AND k.installation_id=l.installation_id
@@ -184,7 +186,8 @@ impl Day {
                 self.sub.share,
                 self.start,
                 self.end,
-                &self.sub.buyer
+                &self.sub.buyer,
+                &self.sub.id
             ],
             |r| {
                 let (tier, tokens, writes) = usage(r)?;
@@ -209,6 +212,7 @@ impl Day {
                         .zip(r.get::<_, Option<bool>>(17)?),
                     r.get::<_, Option<String>>(18)?,
                     r.get::<_, String>(19)?,
+                    r.get::<_, Option<String>>(20)?,
                 ))
             },
         )?;
@@ -237,6 +241,7 @@ impl Day {
                 estimate,
                 stored,
                 app,
+                reported,
             ) = row?;
             let supplier = stored.as_deref().or_else(|| bindings.get(&app));
             let cached = tokens.cache_read + writes;
@@ -276,6 +281,9 @@ impl Day {
                 if let Some(((input, output), off)) = estimate {
                     row["routerEstimate"] =
                         json!({"input":input,"output":output,"thinkingOff":off});
+                }
+                if let Some(name) = &reported {
+                    row["reportedModel"] = json!(name);
                 }
                 if switched {
                     row["requested"] = json!(requested);

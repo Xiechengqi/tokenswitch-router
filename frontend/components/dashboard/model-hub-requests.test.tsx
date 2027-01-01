@@ -1,9 +1,11 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
-import type { ModelRouteAttempt, ModelRouteTrafficEvent, UserModelRoutingShare } from "@/lib/types";
-import { ModelHubRequests } from "./model-hub-requests";
+import type { GatewayRequestPage, ModelRouteAttempt, ModelRouteTrafficEvent, UserModelRoutingShare } from "@/lib/types";
+import { gatewayRequestHistory, historyRangeTools, LIVE_REQUESTS, type RequestFilters } from "@/lib/use-gateway-request-history";
+import { ModelHubRequests, ModelHubRequestView } from "./model-hub-requests";
 
 // Static markup only: no browser, screenshots or UI automation.
 function translator(locale: AppLocale) {
@@ -262,3 +264,235 @@ for (const locale of ["en", "zh-CN"] as const) {
     assert.ok(html.includes(t("gateway.requests.more", { count: 15 })));
   });
 }
+
+const savedEvent = { ...events[1], sequence: "h1", startedAt: "2026-12-31T14:23:45Z", shareNames: { a: "former-a", b: "former-b" } };
+const firstPage: GatewayRequestPage = {
+  available: true, events: [savedEvent], next: "99:1", oldestAt: savedEvent.startedAt,
+  summary: { total: 85, ended: 80, succeeded: 60, switched: 17 }, tools: { pi: 85, codex: 3 },
+};
+const weekFilters: RequestFilters = { ...LIVE_REQUESTS, range: "7d" };
+const olderPage: GatewayRequestPage = {
+  available: true, events: [{ ...savedEvent, sequence: "h0", requestedModel: "gpt-older" }], next: "88:2", oldestAt: null,
+};
+const unavailable: GatewayRequestPage = { available: false, events: [], next: null, oldestAt: null };
+type ViewProps = Parameters<typeof ModelHubRequestView>[0];
+
+for (const locale of ["en", "zh-CN"] as const) {
+  const t = translator(locale);
+  const view = (history: ViewProps["history"], filters: RequestFilters, state: Partial<ViewProps["snapshot"]>, live = events) =>
+    renderToStaticMarkup(<ModelHubRequestView events={live} shares={[shares[0]]} status="ready"
+      history={history} filters={filters} change={() => {}} initialOpen="h1"
+      snapshot={{ page: null, loading: false, state: "idle", tools: state.page?.tools, refresh: async () => {}, more: async () => {}, ...state }}
+      protocolLabel={() => "OpenAI"} ruleExists={() => true} onOpenRule={() => {}} locale={locale} t={t} />);
+  const render = (history?: ViewProps["history"], range: RequestFilters["range"] = "15m", page: GatewayRequestPage | null = null,
+    live = events) => view(history, { ...LIVE_REQUESTS, range }, { page }, live);
+
+  test(`${locale}: old and disabled Routers keep the live-only toolbar`, () => {
+    for (const mode of [undefined, "off"] as const) {
+      const html = render(mode);
+      assert.ok(html.includes(t("gateway.requests.retention")));
+      assert.ok(!html.includes(t("gateway.requests.day")));
+      assert.ok(!html.includes(t("gateway.requests.range")));
+    }
+    const empty = render("on", "15m", null, []);
+    for (const key of ["live", "day", "week", "earlier", "liveEmpty", "emptyHint", "seeDay"] as const) {
+      assert.ok(empty.includes(t(`gateway.requests.${key}`)));
+    }
+    assert.ok(!empty.includes(t("gateway.requests.retention")));
+  });
+
+  test(`${locale}: historical rows show local dates, saved names and full-range totals`, () => {
+    const time = new Date(savedEvent.startedAt).toLocaleString(locale, {
+      month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    });
+    for (const range of ["24h", "7d"] as const) {
+      const html = render("on", range, firstPage);
+      const title = t(range === "24h" ? "gateway.requests.day" : "gateway.requests.week");
+      assert.ok(html.includes(t("gateway.requests.historyTotal", { range: title, count: 85 })));
+      assert.ok(html.includes(t("gateway.requests.switched", { count: 17 })));
+      assert.ok(html.includes(t("gateway.requests.success", { rate: 75 })));
+      assert.ok(html.includes(t("gateway.requests.oldest", { time })));
+      assert.ok(html.includes(t("gateway.requests.kept")) && html.includes(t("gateway.requests.refresh")));
+      assert.ok(html.includes(t("gateway.requests.loadMore")));
+      assert.ok(html.includes(`>${time}</time>`) && !/<time[^>]*max-sm:hidden/.test(html));
+      assert.ok(html.includes("a-share") && !html.includes("former-a"));
+      assert.equal(html.split("former-b").length - 1, 2, "both the row and the expanded reason show the saved name");
+      assert.ok(!html.includes("gpt-live"));
+    }
+    const noNames = render("on", "24h", { ...firstPage, next: null, events: [{ ...savedEvent, shareNames: {} }] });
+    assert.match(noNames, />b<\/span>/);
+    assert.ok(!noNames.includes(t("gateway.requests.loadMore")));
+  });
+
+  test(`${locale}: write failures, missing history and empty snapshots have distinct states`, () => {
+    assert.ok(render("failing").includes(t("gateway.requests.failing")));
+    const readable = render("failing", "7d", firstPage);
+    assert.ok(readable.includes("gpt-pinned") && readable.includes(t("gateway.requests.behind")));
+    const fallback = render("on", "24h", unavailable);
+    assert.ok(fallback.includes(t("gateway.requests.unavailable")) && fallback.includes(t("common.retry")));
+    assert.ok(fallback.includes("gpt-live") && !fallback.includes(t("gateway.requests.retention")));
+    const empty = render("on", "7d", { ...firstPage, events: [], tools: {}, next: null, oldestAt: null,
+      summary: { total: 0, ended: 0, succeeded: 0, switched: 0 } });
+    assert.ok(empty.includes(t("gateway.requests.historyEmpty")) && !empty.includes("gpt-live"));
+    assert.ok(!empty.includes(t("gateway.requests.switched", { count: 0 })));
+  });
+
+  test(`${locale}: zero Share switches are hidden in both live and saved lists`, () => {
+    const zero = t("gateway.requests.switched", { count: 0 });
+    const live = render("on", "15m", null, [events[2]]);
+    const saved = render("on", "24h", { ...firstPage, events: [{ ...events[2], sequence: "h2" }],
+      summary: { total: 1, ended: 1, succeeded: 0, switched: 0 } });
+    for (const html of [live, saved]) {
+      assert.ok(html.includes("unknown-model") && !html.includes(zero));
+    }
+  });
+
+  test(`${locale}: paging errors keep earlier pages and retry the same cursor`, async () => {
+    const cursors: string[] = [];
+    const history = gatewayRequestHistory(weekFilters, async search => {
+      const before = search.get("before");
+      if (!before) return firstPage;
+      cursors.push(before);
+      if (cursors.length === 1) return olderPage;
+      if (cursors.length === 2) throw new Error("offline");
+      if (cursors.length === 3) return unavailable;
+      return { ...olderPage, events: [{ ...savedEvent, sequence: "h3" }], next: null };
+    });
+    await history.refresh();
+    await history.more();
+    const loaded = history.snapshot().page;
+    for (const error of ["offline", "unavailable"]) {
+      await history.more();
+      const snapshot = history.snapshot();
+      assert.equal(snapshot.page, loaded, error);
+      assert.ok(snapshot.state === "moreFailed" && !snapshot.loading);
+      const html = view("on", weekFilters, snapshot);
+      assert.ok(html.includes("gpt-pinned") && html.includes("gpt-older"));
+      assert.ok(!html.includes(t("gateway.requests.unavailable")) && !html.includes("gpt-live"));
+      assert.ok(html.includes(t("gateway.requests.loadMoreFailed")) && html.includes(t("common.retry")));
+      assert.doesNotMatch(html, /<button[^>]*\sdisabled=""/);
+    }
+    const retry = history.more();
+    assert.equal(history.snapshot().state, "loadingMore");
+    await retry;
+    assert.deepEqual(cursors, ["99:1", "88:2", "88:2", "88:2"]);
+    assert.deepEqual(history.snapshot().page?.events.map(event => event.sequence), ["h1", "h0", "h3"]);
+    assert.equal(history.snapshot().page?.next, null);
+    assert.ok(!view("on", weekFilters, history.snapshot()).includes(t("gateway.requests.loadMoreFailed")));
+  });
+
+  test(`${locale}: refresh keeps the open request and all loaded rows until page one replaces them`, async () => {
+    let result = firstPage;
+    const history = gatewayRequestHistory(weekFilters, async search => search.has("before") ? olderPage : result);
+    const html = () => view("on", weekFilters, history.snapshot());
+    await history.refresh();
+    await history.more();
+    const loaded = history.snapshot().page;
+    result = { ...firstPage, events: [{ ...savedEvent, sequence: "h2", requestedModel: "gpt-new" }, savedEvent] };
+    const refresh = history.refresh();
+    const busy = html();
+    assert.equal(history.snapshot().page, loaded);
+    assert.equal(history.more(), undefined);
+    assert.match(busy, /aria-busy="true"/);
+    assert.ok(busy.includes("gpt-older") && !busy.includes("gpt-new"));
+    assert.match(busy, /aria-expanded="true"[^>]*>[\s\S]*?gpt-pinned[\s\S]*?<dl\b/);
+    assert.match(busy, new RegExp(`<button[^>]* disabled=""[^>]*>${t("gateway.requests.refresh")}</button>`));
+    assert.match(busy, new RegExp(`<button[^>]* disabled=""[^>]*>${t("gateway.requests.loadMore")}</button>`));
+    await refresh;
+    const updated = html();
+    assert.match(updated, /aria-busy="false"/);
+    assert.ok(updated.includes("gpt-new") && !updated.includes("gpt-older"));
+    assert.match(updated, /aria-expanded="true"[^>]*>[\s\S]*?gpt-pinned[\s\S]*?<dl\b/);
+    result = unavailable;
+    const failing = history.refresh();
+    const pending = html();
+    assert.ok(pending.includes("gpt-new") && !pending.includes(t("gateway.requests.unavailable")));
+    await failing;
+    const fallback = html();
+    assert.ok(fallback.includes(t("gateway.requests.unavailable")) && fallback.includes("gpt-live"));
+  });
+
+  test(`${locale}: only tool counts survive filter changes within the same range and viewer`, async () => {
+    const scope = { viewerKey: "alice", range: weekFilters.range };
+    let counts = historyRangeTools(undefined, { ...scope, tools: firstPage.tools });
+    for (const filters of [{ ...weekFilters, tool: "codex" }, { ...weekFilters, tool: "codex", trouble: true }] as const) {
+      const row = { ...events[2], sequence: "h4", agentKey: "codex" as const };
+      const history = gatewayRequestHistory(filters, async () => ({ ...firstPage, events: [row], tools: { pi: 85, codex: 4 } }));
+      const pending = history.refresh();
+      const renderCurrent = () => {
+        const snapshot = history.snapshot();
+        counts = historyRangeTools(counts, { ...scope, tools: snapshot.page?.tools });
+        return view("on", filters, { ...snapshot, tools: counts.tools });
+      };
+      const busy = renderCurrent();
+      assert.match(busy, />pi<span[^>]*>85<\/span>/);
+      assert.match(busy, filters.trouble ? />Codex<span[^>]*>4<\/span>/ : />Codex<span[^>]*>3<\/span>/);
+      assert.ok(busy.includes(filters.trouble ? ">89</span>" : ">88</span>") && busy.includes(t("common.loading")));
+      assert.equal(history.snapshot().page, null);
+      assert.doesNotMatch(busy, /gpt-pinned|gpt-live|unknown-model|<ol\b/);
+      await pending;
+      const updated = renderCurrent();
+      assert.ok(updated.includes("unknown-model") && !updated.includes("gpt-pinned") && updated.includes(">89</span>"));
+    }
+    for (const changed of [{ ...scope, range: "24h" }, { ...scope, viewerKey: "bob" }] as const) {
+      const { tools } = historyRangeTools(counts, { ...changed, tools: undefined });
+      const html = view("on", { ...weekFilters, range: changed.range }, { loading: true, state: "refreshing", tools });
+      assert.equal(tools, undefined);
+      assert.doesNotMatch(html, />pi<span|>Codex<span|>89<\/span>|gpt-pinned/);
+    }
+  });
+}
+
+test("history requests send only the selected filters and keep first-page counts while paging", async () => {
+  const calls: string[] = [];
+  const fetchPage = async (search: URLSearchParams) => {
+    calls.push(search.toString());
+    return search.has("before") ? { available: true, next: null, oldestAt: null, events: [{ ...savedEvent, sequence: "h0" }] } : firstPage;
+  };
+  await gatewayRequestHistory(LIVE_REQUESTS, fetchPage).refresh();
+  assert.equal(calls.length, 0);
+  const day = gatewayRequestHistory({ ...LIVE_REQUESTS, range: "24h" }, fetchPage);
+  await day.refresh();
+  const week = gatewayRequestHistory({ range: "7d", tool: "pi", trouble: true }, fetchPage);
+  await week.refresh();
+  await week.more();
+  assert.deepEqual(calls, ["range=24h", "range=7d&tool=pi&trouble=1", "range=7d&tool=pi&trouble=1&before=99%3A1"]);
+  assert.deepEqual(week.snapshot().page?.events.map(e => e.sequence), ["h1", "h0"]);
+  assert.deepEqual(week.snapshot().page?.summary, firstPage.summary);
+  await week.refresh();
+  assert.deepEqual(week.snapshot().page, firstPage);
+});
+
+test("a late page cannot overwrite a refresh or follow an account, range or filter change", async () => {
+  let release!: (page: GatewayRequestPage) => void;
+  const late = new Promise<GatewayRequestPage>(resolve => { release = resolve; });
+  const filters = { ...LIVE_REQUESTS, range: "7d" } as const;
+  const history = gatewayRequestHistory(filters, async search => search.has("before") ? late : firstPage);
+  await history.refresh();
+  const pending = history.more();
+  assert.ok(history.snapshot().loading);
+  assert.equal(history.more(), undefined);
+  await history.refresh();
+  const old = history.more();
+  history.cancel();
+  const changed = gatewayRequestHistory({ range: "24h", tool: "codex", trouble: true }, async () => ({ ...firstPage, events: [] }));
+  assert.equal(changed.snapshot().page, null);
+  await changed.refresh();
+  release({ ...firstPage, events: [events[0]] });
+  await Promise.all([pending, old]);
+  assert.deepEqual(history.snapshot().page, firstPage);
+  assert.deepEqual(changed.snapshot().page?.events, []);
+});
+
+test("failed history reads can be retried without a live poll", async () => {
+  let failed = true;
+  const session = gatewayRequestHistory({ ...LIVE_REQUESTS, range: "7d" }, async () => {
+    if (failed) throw new Error("offline");
+    return firstPage;
+  });
+  await session.refresh();
+  assert.equal(session.snapshot().page?.available, false);
+  failed = false;
+  await session.refresh();
+  assert.deepEqual(session.snapshot().page, firstPage);
+});

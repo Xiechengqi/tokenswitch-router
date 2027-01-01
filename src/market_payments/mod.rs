@@ -843,6 +843,7 @@ async fn get_wallet(
         topup_channels_missing,
         has_wallet_activity,
         voucher_orders,
+        redeemable_voucher_units,
         finance_hold,
     ) = {
         let conn = state.store.conn.lock().await;
@@ -881,6 +882,7 @@ async fn get_wallet(
             offered && channels.is_empty(),
             has_wallet_activity,
             voucher_orders,
+            crate::market_vouchers::redeemable_units_tx(&conn, &session.user_id),
             crate::market_reconcile::finance_hold_tx(&conn, &session.user_id)?,
         )
     };
@@ -907,6 +909,7 @@ async fn get_wallet(
             "topupChannelsMissing":topup_channels_missing,
             "hasWalletActivity": has_wallet_activity,
             "pendingVoucherOrders": voucher_orders,
+            "redeemableVoucherUnits": redeemable_voucher_units.to_string(),
             "financeHold": finance_hold,
         })),
     ))

@@ -276,10 +276,11 @@ fn paid_balance_waits_without_an_absolute_wallet_url() {
 
 #[test]
 fn payment_error_wording_contains_links_and_recovery_time() {
-    let balance = spend::balance_error_message("https://router.example/account/wallet/", true);
+    let balance =
+        spend::balance_error_message("https://router.example/account/wallet/", true, false);
     assert!(balance.contains("https://router.example/account/wallet/"));
     assert!(balance.contains("API key stays the same"));
-    let relative = spend::balance_error_message("/account/wallet/", false);
+    let relative = spend::balance_error_message("/account/wallet/", false, false);
     assert!(relative.contains("Top up in the wallet"));
 
     let reset = DateTime::parse_from_rfc3339("2027-01-02T03:04:00Z")
@@ -857,4 +858,46 @@ fn list_price_rise_needs_paid_usage_and_a_live_key_but_no_new_order() {
             assert_eq!(count(&c, "token_price_up"), 1);
         }
     }
+}
+
+#[test]
+fn low_balance_uses_the_request_language_and_only_prints_absolute_links() {
+    let url = "https://router.test/account/wallet/";
+    assert_eq!(
+        spend::balance_error_message(url, true, true),
+        format!("余额不足 $0.10，Token 请求已停。到 {url} 充值后重试，Key 不用换。")
+    );
+    assert_eq!(
+        spend::balance_error_message(url, false, true),
+        "余额不足 $0.10，Token 请求已停。到钱包充值后重试，Key 不用换。"
+    );
+    assert_eq!(
+        spend::voucher_hint(units(20), true, None),
+        "你还有 $20.00 卡密没兑换，兑换到余额就能继续。"
+    );
+    assert_eq!(
+        spend::voucher_hint(units(20), false, None),
+        " You also have $20.00 in unredeemed vouchers. Redeem them in the wallet to continue."
+    );
+    assert_eq!(
+        spend::voucher_hint(units(20), false, Some(url)),
+        format!(" You also have $20.00 in unredeemed vouchers. Redeem them to continue: {url}")
+    );
+}
+
+#[tokio::test]
+async fn chinese_voucher_hint_leaves_a_space_after_the_topup_url() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use axum::http::{HeaderMap, header};
+
+    let state = proxy_test_state(&proxy_test_config("voucher-hint"), Default::default());
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_LANGUAGE, "zh-CN".parse().unwrap());
+    let mut error = trial::low(billing::MINIMUM, None, false);
+    if let AppError::Coded { details, .. } = &mut error {
+        details["neededUnits"] = json!(billing::MINIMUM + CENT);
+        details["redeemableVoucherUnits"] = json!(units(20));
+    }
+    let message = spend::request_error(&state, &headers, "key", "m", error).to_string();
+    assert!(message.contains("http://router.test/account/wallet/ 你还有 $20.00"));
 }

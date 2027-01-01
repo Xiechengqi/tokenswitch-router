@@ -786,6 +786,17 @@ pub(super) fn get(
                     AND NOT EXISTS(SELECT 1 FROM market_financial_risk_events WHERE kind='{PAYMENT_REVERSED}' AND object_id=o.id)
                     THEN strftime('%Y-%m-%dT%H:%M:%fZ',o.delivered_at,'+{} days') END)
                 FROM market_voucher_orders o WHERE {access} AND o.id=?2",order_fields("?3","?4","?5"), orders::REVERSAL_DAYS),params![user,q.id,time,resolvers.owner,resolvers.admins_json])?.into_iter().next().ok_or_else(missing)?;
+            if value["role"] != "seller" {
+                value["deposit"] = json!(orders::deposit_proof(c, &q.id)?.is_some());
+                let deposited: i64 = c.query_row(
+                    "SELECT COALESCE(SUM(v.face_minor),0) FROM market_voucher_orders o
+                     JOIN market_voucher_order_items i ON i.order_id=o.id
+                     JOIN market_voucher_cards v ON v.id=i.card_id
+                     WHERE o.id=?1 AND v.redeemed_by=o.buyer AND v.redeemed_at=o.delivered_at",
+                    params![q.id], |r| r.get(0),
+                ).storage()?;
+                value["depositedMinor"] = json!(deposited);
+            }
             if !admin {
                 orders::reopen_preview(c, &q.id, resolvers, time, &mut value)?;
                 if value["role"]=="seller" {
@@ -825,7 +836,8 @@ pub(super) fn get(
             };
             Ok(page(json_rows(c,"SELECT json_object('id',CAST(e.id AS TEXT),'action',e.action,'note',e.note,'at',e.created_at,
                 'role',CASE WHEN e.actor=o.buyer THEN 'buyer' WHEN e.actor=o.seller THEN 'seller' WHEN e.actor IS NULL THEN 'system' ELSE 'handler' END)
-                FROM market_voucher_events e JOIN market_voucher_orders o ON o.id=e.object_id WHERE e.object_kind='order' AND o.id=?1 AND e.id<?2 ORDER BY e.id DESC LIMIT 51",params![q.id,before])?))
+                FROM market_voucher_events e JOIN market_voucher_orders o ON o.id=e.object_id WHERE e.object_kind='order' AND o.id=?1 AND e.id<?2
+                AND (e.action!='depositOnDelivery' OR o.seller!=?3) ORDER BY e.id DESC LIMIT 51",params![q.id,before,user])?))
         }
         "overview" if admin => {
             let (issued,redeemed,open,frozen):(i64,i64,i64,i64)=c.query_row("SELECT COALESCE(SUM(face_minor),0),COALESCE(SUM(CASE WHEN state='redeemed' THEN face_minor END),0),COALESCE(SUM(CASE WHEN state!='redeemed' THEN face_minor END),0),COALESCE(SUM(CASE WHEN frozen THEN face_minor END),0) FROM market_voucher_cards",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).storage()?;

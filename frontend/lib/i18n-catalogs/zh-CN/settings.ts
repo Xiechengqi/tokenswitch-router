@@ -1490,6 +1490,8 @@ export default {
  "walletPage.frozen": "另有 {amount} 用于进行中的订单或转账，结束后自动回到可用余额。",
  "walletPage.ledger": "账单",
  "walletPage.nextPage": "下一页",
+ "walletPage.unredeemed": "另有 {amount} 卡密没兑换",
+ "walletPage.redeemNow": "去兑换",
  "walletPage.owed": "其中 {amount} 已留作到期的服务费用。",
  "walletPage.pageFailed": "较早的账单加载失败。",
  "walletPage.pageRange": "{from}–{to}",

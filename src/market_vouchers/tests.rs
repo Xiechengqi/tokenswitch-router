@@ -2,6 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 
+mod deposit;
 mod disputes;
 mod payments;
 mod recovery;
@@ -206,6 +207,7 @@ fn buy(c: &Connection, a: &AuthSession, listing: &str) -> String {
             1,
             1,
             price,
+            false,
             "192.0.2.7",
             AT,
         )
@@ -267,7 +269,19 @@ fn voucher_reminder_keeps_the_locked_total_and_escalation_time_across_notes_and_
     let listing = listings::list_cards(&c, vault(), &seller, &cards, 5_000, AT).unwrap();
     let item = listing["id"].as_str().unwrap();
     let r = resolvers(OWNER);
-    let bought = orders::buy(&c, &buyer, &r, item, 1, 2, unit(&c, item), "192.0.2.7", AT).unwrap();
+    let bought = orders::buy(
+        &c,
+        &buyer,
+        &r,
+        item,
+        1,
+        2,
+        unit(&c, item),
+        false,
+        "192.0.2.7",
+        AT,
+    )
+    .unwrap();
     let id = bought["id"].as_str().unwrap();
     let ordered = order_notices(&c, id, "ordered", &["seller"]);
     assert_eq!(
@@ -499,6 +513,7 @@ fn discounted_sale_reserves_across_midnight_and_credits_only_on_redemption() {
             1,
             2,
             price,
+            false,
             "192.0.2.7",
             AT
         ))
@@ -943,6 +958,7 @@ fn false_payment_correction_retains_original_evidence_and_does_not_move_money() 
             1,
             1,
             price,
+            false,
             "192.0.2.7",
             AT
         ))
@@ -1048,6 +1064,7 @@ fn owner_delegates_disputes_and_a_suspended_seller_cannot_sell() {
             1,
             1,
             price,
+            false,
             "192.0.2.7",
             AT
         ))
@@ -1633,6 +1650,7 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
             version,
             1,
             3_500,
+            false,
             "192.0.2.7",
             AT
         )),
@@ -1665,6 +1683,7 @@ fn one_payment_setup_feeds_every_listing_and_a_currency_switch_reprices() {
             version,
             1,
             3_600,
+            false,
             "192.0.2.7",
             AT
         )),
@@ -2200,6 +2219,7 @@ fn reviews_still_block_buying_listing_and_redeeming_vouchers() {
                 1,
                 1,
                 unit(tx, &listed),
+                false,
                 "192.0.2.7",
                 AT,
             )
@@ -2257,6 +2277,7 @@ fn checkout_and_buy_share_the_wallet_limits_of_both_parties() {
                 1,
                 quantity,
                 unit(&c, &item),
+                false,
                 "192.0.2.7",
                 AT,
             )
@@ -2538,6 +2559,7 @@ fn an_order_needs_someone_independent_to_settle_a_dispute() {
                 1,
                 1,
                 price,
+                false,
                 "192.0.2.7",
                 AT,
             )

@@ -35,6 +35,12 @@ export type Policy = {
 };
 /** What the account behind a Share can roughly serve. A hint for the seller. */
 export type Capacity = { dailyUsd: number; windowDays: number; usedMilli: number; observedMs: number };
+export type SellerProfile = {
+  id: string;
+  displayName: string;
+  official: boolean;
+  rankPosition?: number;
+};
 export type SellerRecord = {
   sellingDays: number | null;
   deliveredDays: number;
@@ -97,6 +103,7 @@ export type Item = Offered & {
   creditsUsedUp?: boolean;
   webSearchPricePicos?: string | null;
   sellerRecord?: SellerRecord;
+  sellerProfile?: SellerProfile;
   allowSevenDays: boolean;
   usageComparison?: import("../usage-comparison").UsageComparison | null;
   burnMilli?: Burn;
@@ -119,6 +126,7 @@ export type Item = Offered & {
   uptimeMilli: number | null;
   uptimeDays: (number | null)[];
   steady: boolean;
+  answered?: boolean;
   access?: DailyAccess;
   blockedReason: string | null;
   trial: boolean;
@@ -186,10 +194,13 @@ type Overflow = { revision: number; outage?: boolean; account?: boolean; account
 type RecentUsage = { days: number; peakPicos: string; usedPicos: string[] };
 type QuotaFit = Pick<RecentUsage, "days" | "peakPicos"> &
   ({ unused: true } | { unused: false; dailyUsd: number; savingUnits: string });
-export type ServiceChange = { kind: "provider" | "plan" | "model" | "removed"; before: string; after: string };
+export type ServiceChange = { before: string; after: string } & (
+  | { kind: "provider" | "plan" | "model" | "removed" }
+  | { kind: "answered"; count: number }
+);
 export type Subscription = Offered & {
   ownLimits?: number;
-  seller?: SellerContact;
+  seller?: SellerContact & { sellerProfile?: SellerProfile };
   allowWebSearch?: boolean;
   /** Null while the seller's account cannot search. */
   webSearchPricePicos?: string | null;
@@ -405,6 +416,7 @@ export type Plan = { id: string; subscriptionLevel: string; appType: string; cat
  * them have come. */
 export type Pool = {
   sellerRecord?: SellerRecord;
+  sellerProfile?: SellerProfile;
   id: string;
   plan: string;
   subscriptionLevel: string;
@@ -716,13 +728,13 @@ export function sorted(items: Item[], by: Sort) {
 export const actualRate = (item: Pick<Item, "rateMilli" | "burnMilli">) => actual(item.rateMilli, item.burnMilli);
 /** Whose price may count as the lowest, as `views::comparable` on the Router:
  * without a usage finding and not often down, unless that leaves nobody. */
-export function comparable(items: Item[]) {
+export function comparable<T extends Pick<Item, "burnMilli" | "steady">>(items: T[]) {
   const kept = honest(items);
   const steady = kept.filter((item) => item.steady);
   return steady.length ? steady : kept;
 }
 /** The cheapest offers of those, or none when there is nothing to compare. */
-export function cheapest(items: Item[]) {
+export function cheapest<T extends Pick<Item, "burnMilli" | "steady" | "rateMilli">>(items: T[]) {
   const pool = comparable(items);
   const low = Math.min(...pool.map(actualRate));
   return pool.filter((item) => actualRate(item) === low);

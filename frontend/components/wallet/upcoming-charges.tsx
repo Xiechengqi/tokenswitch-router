@@ -47,7 +47,12 @@ export function SpendWarning({ amount }: { amount: bigint }) {
   );
 }
 
-export function WalletUpcomingCharges({ plan, onTopup }: { plan: UpcomingCharges | null; onTopup: (shortfallUnits: string) => void }) {
+export function WalletUpcomingCharges({ plan, onTopup, redeemableVoucherUnits, onRedeem }: {
+  plan: UpcomingCharges | null;
+  onTopup: (shortfallUnits: string) => void;
+  redeemableVoucherUnits?: string;
+  onRedeem: () => void;
+}) {
   const { t, locale } = useLocaleText();
   const [expanded, setExpanded] = React.useState(false);
   useHashScroll(WALLET_UPCOMING_ID, !!plan);
@@ -65,6 +70,11 @@ export function WalletUpcomingCharges({ plan, onTopup }: { plan: UpcomingCharges
           {t(status.key, firstShortfallMs == null ? undefined : { date: day(locale, firstShortfallMs), amount: money(plan.shortfallUnits) })}
         </span>
         {status.showTopup && <Button variant="primary" size="sm" className="h-9 shrink-0" onPress={() => onTopup(plan.shortfallUnits)}>{t("walletPage.topupLabel")}</Button>}
+        {status.showTopup && redeemableVoucherUnits && /^[1-9]\d*$/.test(redeemableVoucherUnits) ? (
+          <Button variant="outline" size="sm" className="h-9 max-w-full whitespace-normal border-slate-300" onPress={onRedeem}>
+            {t("marketWallet.upcoming.redeem", { amount: money(redeemableVoucherUnits) })}
+          </Button>
+        ) : null}
       </div>
       <ol className="min-w-0 divide-y divide-slate-200 border-t border-slate-200">
         {(expanded ? items : items.slice(0, VISIBLE)).map((item, index) => {

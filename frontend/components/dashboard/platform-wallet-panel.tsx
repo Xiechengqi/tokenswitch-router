@@ -42,6 +42,7 @@ import { issueCapacity, money, voucherSellQuote, type VoucherAccess } from "@/li
 import { getMarketWalletTopup, recheckMarketWalletTopup, type MarketWallet, type MarketWalletTopup } from "@/lib/market-wallet-api";
 import { safeMarketReturnPath } from "@/lib/market-wallet-money";
 import { linkedTopupUnits, walletAmountPath, walletTopupNeeds } from "@/lib/wallet-topup";
+import { walletTaskTab } from "@/lib/wallet-view";
 import { pendingTransferQuote } from "@/lib/wallet-policy-api";
 
 export { WalletActionButton } from "@/components/market/wallet-topup-form";
@@ -51,10 +52,11 @@ type WalletTab = "topup" | "redeem" | "send" | "sell";
 const TABS_ID = "wallet-actions";
 
 /** Brings the action card into view; links, the navbar and the ledger land here. */
-const focusActions = () => {
+const focusActions = (tab?: WalletTab) => {
   const card = document.getElementById(WALLET_ACTIONS_ID);
   card?.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-  card?.focus({ preventScroll: true });
+  const target = tab ? document.getElementById(`${TABS_ID}-tab-${tab}`) : card;
+  target?.focus({ preventScroll: true });
 };
 
 function WalletSellPanel({ version }: { version: number }) {
@@ -109,7 +111,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
   const errandState = useBalanceErrandState(wallet.availableUnits, upcoming);
 
   const linkedTask = params.get("task");
-  const linkedTab = linkedTask === "transfer" ? "send" : linkedTask === "sell" ? "sell" : null;
+  const linkedTab = walletTaskTab(linkedTask);
   // After a reload, a transfer whose result is still unknown comes first.
   const [unsettled] = React.useState(() => !!actorId && !!pendingTransferQuote(actorId));
   const [tab, setTab] = React.useState<WalletTab>(linkedTab ?? (unsettled ? "send" : "topup"));
@@ -122,7 +124,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
   React.useEffect(() => { if (unsettled) focusActions(); }, [unsettled]);
   // Links from notifications and other pages land on the matching card.
   React.useEffect(() => {
-    if (linkedTab) { setTab(linkedTab); focusActions(); }
+    if (linkedTab) { setTab(linkedTab); focusActions(linkedTab === "redeem" ? linkedTab : undefined); }
     if (linkedTask === "audit" && isOwner) document.getElementById(WALLET_AUDIT_ID)?.scrollIntoView({ block: "start" });
   }, [linkedTask, linkedTab, isOwner]);
 
@@ -228,6 +230,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
     ? returnedTopup.buyerView?.state ?? (credited ? "credited" : ["expired", "cancelled"].includes(returnedTopup.status) ? "closed" : "confirming")
     : null;
   const showReturned = returnedState !== null && returnedState !== "closed";
+  const onRedeem = () => { setTab("redeem"); focusActions("redeem"); };
   const tabs = [
     { id: "topup" as const, label: t("walletPage.topupLabel") },
     { id: "redeem" as const, label: t("walletPage.tab.redeem") },
@@ -277,8 +280,9 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
 
       <div className="grid min-w-0 gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
         <div className="grid min-w-0 gap-6">
-          <WalletBalanceHero wallet={wallet} />
-          <WalletUpcomingCharges plan={upcoming.plan} onTopup={(shortfallUnits) => {
+          <WalletBalanceHero wallet={wallet} onRedeem={onRedeem} />
+          <WalletUpcomingCharges plan={upcoming.plan} redeemableVoucherUnits={wallet.redeemableVoucherUnits}
+            onRedeem={onRedeem} onTopup={(shortfallUnits) => {
             setGoal((prev) => ({ request: prev.request + 1, shortfall: BigInt(shortfallUnits), target: null }));
             setTab("topup");
             focusActions();

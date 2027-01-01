@@ -29,7 +29,7 @@ import {
 } from "./common";
 import { apiIds, apiNames, offersByApi } from "./endpoints";
 import { openingOffer, trialOffer } from "./first-call";
-import { CopyId, Discount, estimates, HourBars, idOf, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
+import { CopyId, Discount, estimates, HourBars, ModelDrawer, StatusDot, Supplier } from "./model-drawer";
 import { drawerDialogClassName } from "@/components/dashboard/share-dashboard-utils";
 import { cn } from "@/lib/utils";
 import { AlertButton } from "@/components/market/alerts/alert-button";
@@ -40,7 +40,7 @@ import { actualCost } from "./pricing";
 import { BurnNote } from "../usage-comparison";
 import { firstToken, outputRate } from "./speed";
 import { Recovery } from "./trial";
-import { usageHint, usageName, type Use, type UsageView } from "./usage-view";
+import { idOf, usageHint, usageName, type Use, type UsageView } from "./usage-view";
 
 export function Models({
   data,

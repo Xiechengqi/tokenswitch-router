@@ -36,10 +36,12 @@ const DATABASE_SANITY_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the idle wait re-reads request activity.
 const IDLE_POLL: Duration = Duration::from_secs(5);
+const IDLE_RELAX_AFTER: Duration = Duration::from_secs(10 * 60);
+const RELAXED_IDLE_POLL: Duration = Duration::from_millis(250);
 /// Minimum spacing of idle-wait snapshot writes while requests keep coming.
 const IDLE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Hold installation until no AI request has run for `minutes`.
+/// Prefer a quiet window of `minutes` before installation.
 pub struct IdleGate {
     pub minutes: u32,
     pub activity: Arc<ServiceActivity>,
@@ -646,24 +648,44 @@ async fn run_upgrade(
     Ok(())
 }
 
-fn rfc3339_after(snapshot: &ActivitySnapshot, wait: Duration) -> String {
-    (snapshot.last_activity_at() + chrono::Duration::from_std(wait).unwrap_or_default())
-        .to_rfc3339()
-}
-
-/// Publish the activity a browser shows while waiting. `busy` and `ready_at`
-/// are what the UI needs; the in-flight count alone is not worth a write.
+/// Publish activity and any change of wait state in the same journal write.
 async fn publish_idle_wait(
     handle: &UpgradeHandle,
     activity: ActivitySnapshot,
-    window: Duration,
+    ready_in: Option<Duration>,
+    relax_now: bool,
 ) -> Result<(), AppError> {
     handle
         .update(|next| {
-            if let Some(wait) = next.idle_wait.as_mut() {
-                wait.in_flight = activity.in_flight;
-                wait.last_activity_at = Some(activity.last_activity_at().to_rfc3339());
-                wait.ready_at = (activity.in_flight == 0).then(|| rfc3339_after(&activity, window));
+            if next.status == UpgradeStatus::Cancelling {
+                return Err(cancelled_error());
+            }
+            let Some(wait) = next.idle_wait.as_mut().filter(|wait| !wait.finished) else {
+                return Ok(());
+            };
+            wait.in_flight = activity.in_flight;
+            wait.last_activity_at = Some(activity.last_activity_at().to_rfc3339());
+            wait.ready_at = ready_in.map(|delay| {
+                (chrono::Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default())
+                    .to_rfc3339()
+            });
+            wait.finished = ready_in == Some(Duration::ZERO);
+            let reason = wait.finished.then(|| {
+                if relax_now || wait.relaxed_at.is_some() {
+                    "no AI requests currently in flight".to_owned()
+                } else {
+                    format!("no AI request for {} minute(s)", wait.minutes)
+                }
+            });
+            if relax_now {
+                wait.relaxed_at = Some(chrono::Utc::now().to_rfc3339());
+                next.append_log(
+                    UpgradeLogLevel::Info,
+                    "idle wait relaxed; waiting only for running AI requests to finish",
+                );
+            }
+            if let Some(reason) = reason {
+                next.append_log(UpgradeLogLevel::Info, format!("{reason}; installing now"));
             }
             Ok(())
         })
@@ -671,11 +693,11 @@ async fn publish_idle_wait(
         .map(|_| ())
 }
 
-/// Wait with the verified binary staged until no AI request has started or
-/// ended for the window and none is running. Stays cancellable; an
-/// administrator may also skip the wait. There is deliberately no deadline.
+/// Prefer the full quiet window, then take the first gap between requests.
+/// The wait stays cancellable and skippable, with no installation deadline.
 async fn wait_for_idle(handle: &UpgradeHandle, gate: &IdleGate) -> Result<(), AppError> {
     let window = Duration::from_secs(u64::from(gate.minutes) * 60);
+    let relax_at = tokio::time::Instant::now() + window.max(IDLE_RELAX_AFTER);
     handle
         .update(|next| {
             if next.status == UpgradeStatus::Cancelling || handle.cancel.is_cancelled() {
@@ -683,20 +705,14 @@ async fn wait_for_idle(handle: &UpgradeHandle, gate: &IdleGate) -> Result<(), Ap
             }
             next.phase = UpgradePhase::WaitingIdle;
             next.progress = None;
-            let wait = next.idle_wait.get_or_insert(UpgradeIdleWait {
-                minutes: gate.minutes,
-                since: None,
-                in_flight: 0,
-                last_activity_at: None,
-                ready_at: None,
-                skipped: false,
-                finished: false,
-            });
+            let wait = next
+                .idle_wait
+                .get_or_insert_with(|| UpgradeIdleWait::new(gate.minutes));
             wait.since = Some(chrono::Utc::now().to_rfc3339());
             next.append_log(
                 UpgradeLogLevel::Info,
                 format!(
-                    "new binary is ready; installing after no AI request for {} minute(s)",
+                    "new binary is ready; waiting for {} minute(s) without AI requests",
                     gate.minutes
                 ),
             );
@@ -706,54 +722,52 @@ async fn wait_for_idle(handle: &UpgradeHandle, gate: &IdleGate) -> Result<(), Ap
     // (busy, last activity mark) last written, and when.
     let mut published: Option<(bool, u64)> = None;
     let mut published_at = tokio::time::Instant::now();
+    let mut relaxed = false;
     loop {
         handle.check_cancelled()?;
         if handle.skip_idle.is_cancelled() {
             return Ok(());
         }
+        let now = tokio::time::Instant::now();
         let activity = gate.activity.snapshot();
         let remaining = activity.remaining(window);
-        if remaining == Some(Duration::ZERO) {
-            handle
-                .update(|next| {
-                    if let Some(wait) = next.idle_wait.as_mut() {
-                        wait.finished = true;
-                    }
-                    next.append_log(
-                        UpgradeLogLevel::Info,
-                        format!(
-                            "no AI request for {} minute(s); installing now",
-                            gate.minutes
-                        ),
-                    );
-                    Ok(())
-                })
-                .await?;
-            return Ok(());
-        }
         let busy = remaining.is_none();
+        // Give a full quiet window priority if it ends exactly at the threshold.
+        let relax_in = relax_at.saturating_duration_since(now);
+        let relax_now = !relaxed && relax_in.is_zero() && remaining != Some(Duration::ZERO);
+        relaxed |= relax_now;
+        // A running request has no ETA, even after relaxing.
+        let ready_in = remaining.map(|quiet_in| quiet_in.min(relax_in));
+        let finished = ready_in == Some(Duration::ZERO);
         let key = (busy, activity.last_activity_mark);
         let changed = published != Some(key);
         let busy_flipped = published.is_some_and(|(was_busy, _)| was_busy != busy);
         // While quiet, a change means a short request moved the ready time:
         // publish it so the panel never shows a time that already passed.
         // While busy, the mark moves constantly, so writes are spaced out.
-        if changed
+        let publish_activity = changed
             && (published.is_none()
                 || !busy
                 || busy_flipped
-                || published_at.elapsed() >= IDLE_PUBLISH_INTERVAL)
-        {
-            publish_idle_wait(handle, activity, window).await?;
+                || published_at.elapsed() >= IDLE_PUBLISH_INTERVAL);
+        if relax_now || finished || publish_activity {
+            publish_idle_wait(handle, activity, ready_in, relax_now).await?;
+            if finished {
+                return Ok(());
+            }
             published = Some(key);
             published_at = tokio::time::Instant::now();
         }
-        let pause = remaining.unwrap_or(IDLE_POLL).min(IDLE_POLL);
+        let pause = if relaxed {
+            RELAXED_IDLE_POLL
+        } else {
+            remaining.unwrap_or(IDLE_POLL).min(IDLE_POLL).min(relax_in)
+        };
         tokio::select! {
             biased;
             _ = handle.cancel.cancelled() => return Err(cancelled_error()),
             _ = handle.skip_idle.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(pause) => {}
+            _ = tokio::time::sleep_until(now + pause) => {}
         }
     }
 }
@@ -1020,6 +1034,7 @@ pub(super) fn write_test_program(path: &Path, script: &str) {
 mod tests {
     use super::*;
     use crate::test_support::TestDirectory;
+    use futures_util::poll;
 
     const NEWER: &str = "database schema version 231 is newer than this binary supports";
     const HISTORY: &str = "unsupported database migration history: expected version 2, found 3";
@@ -1200,7 +1215,7 @@ mod tests {
         let activity = gate.activity.clone();
         let worker = handle.clone();
         let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
         assert!(!wait.is_finished());
         let snapshot = handle.snapshot().await;
         assert_eq!(snapshot.phase, UpgradePhase::WaitingIdle);
@@ -1215,17 +1230,18 @@ mod tests {
         // A short request restarts the quiet window.
         activity.begin();
         activity.end();
-        tokio::time::sleep(Duration::from_secs(50)).await;
+        tokio::time::sleep(Duration::from_secs(59)).await;
         assert!(!wait.is_finished());
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        wait.await.unwrap().unwrap();
-        assert!(
-            handle
-                .snapshot()
-                .await
-                .logs
-                .iter()
-                .any(|line| line.message.contains("installing now"))
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let snapshot = handle.snapshot().await;
+        assert!(snapshot.idle_wait.unwrap().relaxed_at.is_none());
+        assert_eq!(
+            snapshot.logs.last().unwrap().message,
+            "no AI request for 1 minute(s); installing now"
         );
         // The phase is still waiting until installation takes the task lock;
         // a late "upgrade now" must not claim this install for an admin.
@@ -1237,38 +1253,116 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_wait_can_be_skipped_or_cancelled() {
-        let (handle, gate) = idle_task(30);
-        gate.activity.begin();
-        let worker = handle.clone();
-        let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let skipped = handle.skip_idle_wait("operator").await.unwrap();
-        assert!(skipped.idle_wait.unwrap().skipped);
-        wait.await.unwrap().unwrap();
+    async fn idle_wait_relaxes_once_and_takes_the_first_gap_after_overlapping_requests() {
+        for (minutes, threshold) in [(1, 600), (30, 1800)] {
+            let (handle, gate) = idle_task(minutes);
+            gate.activity.begin();
+            let mut wait = std::pin::pin!(wait_for_idle(&handle, &gate));
+            assert!(poll!(&mut wait).is_pending());
+            tokio::time::sleep(Duration::from_secs(threshold - 1)).await;
+            gate.activity.begin();
+            assert!(poll!(&mut wait).is_pending());
+            let before = handle.snapshot().await.idle_wait.unwrap();
+            assert!(before.relaxed_at.is_none());
+            assert_eq!(before.in_flight, 2);
 
-        let (handle, gate) = idle_task(30);
-        gate.activity.begin();
-        let worker = handle.clone();
-        let wait = tokio::spawn(async move { wait_for_idle(&worker, &gate).await });
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        handle.cancel().await.unwrap();
-        assert!(wait.await.unwrap().is_err());
-        handle
-            .finish(UpgradeStatus::Cancelled, None, "cancelled")
-            .await;
-        // Older binaries cannot parse the waiting phase in a finished journal.
-        let finished = handle.snapshot().await;
-        assert_eq!(finished.phase, UpgradePhase::Validating);
-        assert!(
-            !serde_json::to_string(&finished)
+            gate.activity.end();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(poll!(&mut wait).is_pending());
+            let idle = handle.snapshot().await.idle_wait.unwrap();
+            assert!(idle.relaxed_at.is_some());
+            assert_eq!(idle.in_flight, 1);
+            assert!(!idle.finished);
+
+            // More traffic cannot restart the original quiet window.
+            gate.activity.begin();
+            gate.activity.end();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(poll!(&mut wait).is_pending());
+            gate.activity.end();
+            tokio::time::timeout(Duration::from_millis(300), wait)
+                .await
                 .unwrap()
-                .contains("waiting_idle")
-        );
-        assert_eq!(
-            handle.skip_idle_wait("operator").await.unwrap_err().code(),
-            Some("UPGRADE_NOT_WAITING")
-        );
+                .unwrap();
+            let snapshot = handle.snapshot().await;
+            let done = snapshot.idle_wait.unwrap();
+            assert_eq!(done.relaxed_at, idle.relaxed_at);
+            assert!(done.finished && !done.skipped);
+            assert_eq!(done.in_flight, 0);
+            assert_eq!(
+                snapshot
+                    .logs
+                    .iter()
+                    .filter(|line| line.message.contains("idle wait relaxed"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                snapshot.logs.last().unwrap().message,
+                "no AI requests currently in flight; installing now"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_at_threshold_prefers_a_full_window_but_accepts_a_short_gap() {
+        for recent_request in [false, true] {
+            let (handle, gate) = idle_task(10);
+            let mut wait = std::pin::pin!(wait_for_idle(&handle, &gate));
+            assert!(poll!(&mut wait).is_pending());
+            tokio::time::sleep(Duration::from_secs(599)).await;
+            if recent_request {
+                gate.activity.begin();
+                gate.activity.end();
+            }
+            assert!(poll!(&mut wait).is_pending());
+            tokio::time::timeout(Duration::from_millis(1100), wait)
+                .await
+                .unwrap()
+                .unwrap();
+            let idle = handle.snapshot().await.idle_wait.unwrap();
+            assert_eq!(idle.relaxed_at.is_some(), recent_request);
+            assert!(idle.finished);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_can_be_skipped_or_cancelled_before_and_after_relaxing() {
+        for seconds in [10, 601] {
+            for skip in [true, false] {
+                let (handle, gate) = idle_task(1);
+                gate.activity.begin();
+                let mut wait = std::pin::pin!(wait_for_idle(&handle, &gate));
+                assert!(poll!(&mut wait).is_pending());
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                assert!(poll!(&mut wait).is_pending());
+                let idle = handle.snapshot().await.idle_wait.unwrap();
+                assert_eq!(idle.relaxed_at.is_some(), seconds >= 600);
+                if skip {
+                    let skipped = handle.skip_idle_wait("operator").await.unwrap();
+                    assert!(skipped.idle_wait.unwrap().skipped);
+                    wait.await.unwrap();
+                    continue;
+                }
+                handle.cancel().await.unwrap();
+                assert!(wait.await.is_err());
+                handle
+                    .finish(UpgradeStatus::Cancelled, None, "cancelled")
+                    .await;
+                // Older binaries cannot parse the waiting phase in a finished journal.
+                let finished = handle.snapshot().await;
+                assert_eq!(finished.phase, UpgradePhase::Validating);
+                assert!(
+                    !serde_json::to_string(&finished)
+                        .unwrap()
+                        .contains("waiting_idle")
+                );
+                assert_eq!(
+                    handle.skip_idle_wait("operator").await.unwrap_err().code(),
+                    Some("UPGRADE_NOT_WAITING")
+                );
+            }
+        }
     }
 
     #[tokio::test]

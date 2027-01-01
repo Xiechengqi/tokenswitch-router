@@ -1,6 +1,8 @@
 use super::*;
 use content_notices::{current_tx, scan};
 
+mod answered_model;
+
 const NOTICE: &str = "share_daily_changed";
 const WAIT: i64 = 30 * MINUTE_MS;
 const OLD: &str = "claude-opus-5-6";

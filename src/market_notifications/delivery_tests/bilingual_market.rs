@@ -639,3 +639,16 @@ fn readable_text_is_trimmed_escaped_and_bounded_without_relaxing_identifiers() {
         }
     }
 }
+
+#[test]
+fn deposited_vouchers_link_to_the_order_in_mail_and_push() {
+    let mut payload = json!({"role":"buyer","action":"delivered","orderId":"order","quantity":2,
+        "faceMinor":1000,"creditedMinor":2000,"deliveredBy":"handler"});
+    let text = check("voucher_order_updated", payload.clone());
+    assert!(text.starts_with("卡密已存入余额 / Your vouchers were added to your balance"));
+    assert!(text.contains("2 x $10") && text.contains("查看订单 / View order"));
+    assert!(!text.contains("Redeem now"));
+    payload["creditedMinor"] = json!(0);
+    let old = check("voucher_order_updated", payload);
+    assert!(old.contains("卡密已到，去兑换") && old.contains("立即兑换 / Redeem now"));
+}

@@ -35,6 +35,17 @@ const FACES: [i64; 5] = [100, 1000, 2000, 5000, 10000];
 const MAX_BATCH: usize = 100;
 const USER_ACTIONS: &str = "/v1/market-wallet/vouchers/actions";
 
+const REDEEMABLE_UNITS: &str = "SELECT COALESCE(SUM(face_minor),0) FROM market_voucher_cards
+    WHERE holder=?1 AND state='held' AND frozen=0 AND handed_off_at IS NULL AND handoff_review_at IS NULL";
+
+/// Same eligibility as voucherCardRedeemable. This hint never authorizes spending.
+pub(crate) fn redeemable_units_tx(c: &Connection, user: &str) -> i64 {
+    c.query_row(REDEEMABLE_UNITS, params![user], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|minor| minor.checked_mul(crate::market_common::MONEY_UNITS_PER_MINOR))
+        .unwrap_or_default()
+}
+
 trait Storage<T> {
     fn storage(self) -> Result<T, AppError>;
 }
@@ -192,6 +203,8 @@ enum Action {
         version: i64,
         quantity: i64,
         price_minor: i64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deposit: bool,
     },
     Order {
         order_id: String,

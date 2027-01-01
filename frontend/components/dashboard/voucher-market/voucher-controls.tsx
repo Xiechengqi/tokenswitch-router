@@ -696,7 +696,9 @@ const statuses: Record<string, [string, string]> = {
 };
 export function useStatus() {
   const t = useVText();
-  return (value: string) => (statuses[value] ? t(...statuses[value]) : value);
+  const { t: translate } = useLocaleText();
+  return (value: string) => value === "depositOnDelivery" ? translate("walletVoucher.deposit.event")
+    : statuses[value] ? t(...statuses[value]) : value;
 }
 
 /** One signed read (not a list), refetched after every write and, silently, on each pulse. */

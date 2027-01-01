@@ -5,6 +5,9 @@ import { lazyModule } from "@/components/common/lazy-module";
 const clients = ["clients"] as const;
 const share = ["clients", "market", "share-market", "gateway", "other"] as const;
 
+export const [HomeMine] = lazyModule(
+  async () => (await import("./home-mine")).HomeMine, { quiet: true, regions: share },
+);
 export const [BoardDrawers, preloadDrawers] = lazyModule(
   async () => (await import("./board-drawers")).BoardDrawers, { regions: [...share, "client-market"] },
 );

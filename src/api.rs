@@ -218,6 +218,12 @@ struct AccountUsageQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct UsageConversationQuery {
+    period: Option<String>,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicUsageQuery {
     period: Option<String>,
@@ -564,6 +570,10 @@ pub fn router(state: ServerState) -> Router {
             get(get_my_model_routing_traffic),
         )
         .route(
+            "/v1/me/model-routing/requests",
+            get(get_my_gateway_requests),
+        )
+        .route(
             "/v1/me/usage-card",
             get(get_my_usage_card_settings).patch(update_my_usage_card_settings),
         )
@@ -597,6 +607,8 @@ pub fn router(state: ServerState) -> Router {
             post(telegram_webhook),
         )
         .route("/v1/me/usage/consumer", get(my_usage_consumer))
+        .route("/v1/me/usage/conversations", get(my_usage_conversations))
+        .route("/v1/me/usage/conversation", get(my_usage_conversation))
         .route("/v1/me/usage/provider", get(my_usage_provider))
         .route("/v1/me/shares", get(my_shares))
         .route("/v1/tunnels/lease", post(issue_lease))
@@ -4394,6 +4406,31 @@ async fn my_usage_consumer(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
 }
 
+async fn my_usage_conversations(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountUsageQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    let period = query.period.as_deref().unwrap_or("7d");
+    let usage = state.store.usage_conversations(&email, period).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
+}
+
+async fn my_usage_conversation(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageConversationQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    let period = query.period.as_deref().unwrap_or("7d");
+    let usage = state
+        .store
+        .usage_conversation(&email, period, &query.id)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
+}
+
 async fn my_usage_provider(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -4651,6 +4688,22 @@ pub(crate) async fn get_my_model_routing_traffic(
                 .await?,
         ),
     ))
+}
+
+async fn get_my_gateway_requests(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<crate::metrics::gateway_requests::RequestQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let session = resolve_router_session(&state, &headers)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("session not found".into()))?;
+    state.store.check_non_market_email(&session.email)?;
+    let page = state
+        .metrics
+        .gateway_requests(session.user_id, query)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)))
 }
 
 pub(crate) async fn replace_my_model_routing(
@@ -5452,6 +5505,69 @@ mod tests {
         }
         let query = Query::<RouterLogQuery>::try_from_uri(&"/".parse().unwrap()).unwrap();
         assert_eq!(query.scope, LogScope::Problems);
+    }
+
+    #[tokio::test]
+    async fn gateway_history_is_session_only_even_for_administrators() {
+        use crate::metrics::gateway_requests::RequestQuery;
+        let (_dir, state) = llm_metrics_state().await;
+        let query =
+            |s: &str| Query::<RequestQuery>::try_from_uri(&format!("/?{s}").parse().unwrap());
+        for name in ["user", "userId", "user_id", "email"] {
+            assert!(query(&format!("range=7d&{name}=visitor")).is_err());
+        }
+        let get = async |headers, s: &str| {
+            get_my_gateway_requests(State(state.clone()), headers, query(s).unwrap())
+                .await
+                .into_response()
+        };
+        // Debug builds sign in a developer when no credentials are sent at all.
+        let unknown =
+            HeaderMap::from_iter([(header::AUTHORIZATION, "Bearer unknown".parse().unwrap())]);
+        assert_eq!(
+            get(unknown, "range=24h").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.store.model_route_traffic.rejected(
+            "visitor",
+            1,
+            crate::model_route_traffic::tests::start(None),
+            404,
+            "missing",
+        );
+        state
+            .metrics
+            .flush_gateway_requests(&state.store)
+            .await
+            .unwrap();
+        for (actor, expected) in [("operator", 0), ("visitor", 1)] {
+            let headers = HeaderMap::from_iter([(
+                header::AUTHORIZATION,
+                format!("Bearer {actor}").parse().unwrap(),
+            )]);
+            let response = get(headers.clone(), "range=7d").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["summary"]["total"], expected);
+            for invalid in [
+                "range=1d",
+                "range=24h&limit=0",
+                "range=7d&limit=101",
+                "range=7d&before=1:0",
+                "range=7d&before=1:2%20OR%201",
+                "range=7d&tool=not-a-tool",
+                "range=7d&trouble=yes",
+            ] {
+                assert_eq!(
+                    get(headers.clone(), invalid).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -6554,6 +6670,62 @@ mod tests {
         assert!(missing.headers().get("X-UI-Asset").is_none());
     }
 
+    #[tokio::test]
+    async fn usage_conversations_require_a_private_session_even_for_admins() {
+        let (_dir, state) = llm_metrics_state().await;
+        let detail = || {
+            Query(UsageConversationQuery {
+                period: None,
+                id: "s:mine".into(),
+            })
+        };
+        let list = || Query(AccountUsageQuery { period: None });
+        let mut r =
+            crate::store::tests::test_share_request_log_entry("r", "s", Utc::now().timestamp());
+        r.session_id = Some("mine".into());
+        r.user_email = Some("visitor@example.test".into());
+        crate::store::upsert_share_request_log_tx(&*state.store.conn.lock().await, "inst", r)
+            .unwrap();
+        if !dev_auth_bypass_enabled() {
+            assert!(matches!(
+                my_usage_conversations(State(state.clone()), HeaderMap::new(), list()).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            assert!(matches!(
+                my_usage_conversation(State(state.clone()), HeaderMap::new(), detail()).await,
+                Err(AppError::Unauthorized(_))
+            ));
+        } else {
+            assert!(
+                my_usage_conversation(State(state.clone()), HeaderMap::new(), detail())
+                    .await
+                    .is_err()
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer operator".parse().unwrap());
+        assert!(matches!(
+            my_usage_conversation(State(state.clone()), headers.clone(), detail()).await,
+            Err(AppError::NotFound(_))
+        ));
+        headers.insert(header::AUTHORIZATION, "Bearer visitor".parse().unwrap());
+        for response in [
+            my_usage_conversations(State(state.clone()), headers.clone(), list())
+                .await
+                .unwrap()
+                .into_response(),
+            my_usage_conversation(State(state), headers, detail())
+                .await
+                .unwrap()
+                .into_response(),
+        ] {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
+    }
+
     #[test]
     fn personal_usage_cards_are_never_cached() {
         let response = svg_usage_response("<svg/>".to_string(), USER_USAGE_CARD_CACHE_CONTROL);
@@ -7589,6 +7761,7 @@ mod tests {
 
     fn share_log(request_id: &str, created_at: i64) -> crate::models::ShareRequestLogEntry {
         crate::models::ShareRequestLogEntry {
+            reported_model: None,
             started_at_ms: None,
             quota_attribution: None,
             export_sequence: 0,
@@ -9879,11 +10052,7 @@ async fn refresh_share_runtime(
         )));
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("tokenswitch-router/0.1 share-runtime-refresh")
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| AppError::Internal(format!("create runtime refresh client failed: {e}")))?;
+    let client = crate::tunnel_http::runtime()?;
     let snapshot = crate::store::fetch_share_runtime_snapshot_from_route(
         &state.store,
         &state.config,
@@ -11775,7 +11944,10 @@ async fn admin_metrics_clear(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Result<Json<crate::metrics::models::ClearMetricsResponse>, AppError> {
     let session = require_admin_session(&state, &headers).await?;
-    let result = state.metrics.clear().await?;
+    let result = state
+        .metrics
+        .clear(state.store.model_route_traffic.clone())
+        .await?;
     let payload =
         serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({ "ok": true }));
     let metadata = extract_client_metadata(&headers, addr);
