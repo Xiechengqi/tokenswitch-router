@@ -103,7 +103,7 @@ fn mixed_attempts_match_the_previous_load_queries() {
                 (SELECT count(*)>=12 AND (sum(effect='model')*4>=count(*) OR
                     (count(output_ms)>=12 AND sum(output_ms-started_ms>15000)*2>count(output_ms)))
                  FROM (SELECT effect,output_ms,started_ms,decision_json FROM token_market_attempts
-                    WHERE pool=?1 AND model=?2 AND coalesce(binding->>'api','responses')=?4 ORDER BY seq DESC LIMIT 32)
+                    WHERE pool=?1 AND model=?2 AND coalesce(json_extract(binding,'$.api'),'responses')=?4 ORDER BY seq DESC LIMIT 32)
                  WHERE started_ms>?5-900000 AND effect IN ('success','model') AND decision_json->>'class'='short')",
                 params![o.pool,model,o.share,o.binding.api.id(),T],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)?>=o.concurrency,r.get(3)?,r.get(4)?))).unwrap();
             assert_eq!(
