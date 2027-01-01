@@ -244,7 +244,7 @@ export function ShareConnectionTestRow({
   isCurrentActor: () => boolean;
   accountId: string;
 }) {
-  const { t } = useLocaleText();
+  const { locale, t } = useLocaleText();
   const { refresh: refreshDashboard, imageTests, rememberImageTest } = useDashboardData();
   const [testState, setTestState] = React.useState<TestState>("idle");
   const [result, setResult] = React.useState<ShareConnectionTestResponse | null>(null);
@@ -743,7 +743,7 @@ export function ShareConnectionTestRow({
       ) : null}
       {localOpenFailed && !localDialogOpen ? <p role="alert" className="text-xs text-danger">{t("dashboard.connectDialog.localTest.openFailed")}</p> : null}
 
-      {authenticated && canExecute && <ShareGatewayCooldown items={share.gatewayCooldowns} app={app} t={t} />}
+      {authenticated && canExecute && <ShareGatewayCooldown items={share.gatewayCooldowns} app={app} locale={locale} t={t} />}
       {operation === "text" && probe ? (
         <p className="text-xs leading-5 text-slate-500">
           {modelPolicyDescription(runtime, t)}{" "}

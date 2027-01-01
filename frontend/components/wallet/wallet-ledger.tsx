@@ -11,6 +11,7 @@ import {
   ledgerFilters,
   ledgerHref,
   ledgerTime,
+  shareRefundSubtitle,
   type LedgerFilter,
 } from "@/lib/wallet-ledger";
 import type { MarketTopupBuyerState, MarketWalletTopup, MarketWalletTransaction } from "@/lib/market-wallet-api";
@@ -41,7 +42,8 @@ function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransactio
   const email = entry.counterpartyEmail;
   const reversal = order && topupReversalText(order, t);
   const status = order && !reversal && binanceStatus(order);
-  const subtitle = [
+  const refund = shareRefundSubtitle(entry, locale, t);
+  const subtitle = refund ?? [
     reversal ?? (status && t(status)),
     entry.title,
     dailyUsd != null && t("walletPage.dailyUsd", { amount: dailyUsd }),
@@ -51,9 +53,11 @@ function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransactio
   ].filter(Boolean).join(" · ");
   const content = (
     <>
-      <div className="grid min-w-0 flex-1 gap-0.5">
-        <p className="truncate text-sm font-medium">{t(ledgerEntryKey(entry.kind))}</p>
-        <p className="truncate text-xs text-muted-foreground" title={subtitle}>{subtitle}</p>
+      <div className={cn("grid min-w-0 flex-1 gap-0.5", refund && "max-sm:contents")}>
+        <p className={cn("truncate text-sm font-medium", refund && "max-sm:flex-1")}>{t(ledgerEntryKey(entry.kind))}</p>
+        <p className={cn("text-xs text-muted-foreground", refund
+          ? "line-clamp-2 [overflow-wrap:anywhere] max-sm:order-last max-sm:basis-full"
+          : "truncate")} title={subtitle}>{subtitle}</p>
       </div>
       {entry.kind === "transfer_in" && email ? (
         <button
@@ -85,6 +89,7 @@ function LedgerRow({ entry, order, onSendBack }: { entry: MarketWalletTransactio
         href={href}
         className={cn(
           ROW, "rounded-lg transition-colors hover:bg-slate-50 hover:text-accent",
+          refund && "max-sm:flex-wrap max-sm:content-center max-sm:gap-y-0.5",
           "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         )}
       >

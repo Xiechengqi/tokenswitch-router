@@ -860,6 +860,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/admin/announcement", patch(admin_announcement_update))
         .route("/v1/admin/version", get(admin_version))
         .route(
+            "/v1/admin/setup-check",
+            get(crate::entry_health::setup::handle).post(crate::entry_health::setup::handle),
+        )
+        .route(
             "/v1/admin/database-backup",
             get(crate::database_backup::get).post(crate::database_backup::post),
         )

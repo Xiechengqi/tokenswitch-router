@@ -152,6 +152,24 @@ test("an account cooldown covers every rule of its protocol, a route cooldown on
   assert.equal(targetCooldown(at("account"), "claude", "new:1", "a"), undefined);
   assert.equal(targetCooldown(at("route"), "codex", "new:1", "a"), undefined);
   assert.ok(targetCooldown(at("route"), "codex", "r", "a"));
+  const held = { routeId: "r", targetShareId: "a", remainingSecs: 1800, scope: "account", reason: "rate_limited", resetsAtMs: 1_800_000_000_000 } as const;
+  assert.equal(targetCooldown({ ...at("account"), routeCooldowns: [held] }, "codex", "new:1", "a")?.resetsAtMs, held.resetsAtMs);
+  assert.equal(targetCooldown(at("account"), "codex", "r", "a")?.resetsAtMs, undefined);
+});
+
+test("upstream limits distinguish a skipped Share, an old pause and a forwarded 429", () => {
+  const old = { targetShareId: "a", position: 0, outcome: "breaker_open", durationMs: 0 } as const;
+  const skipped = { ...old, reason: "rate_limited" } as const;
+  const response = { ...old, outcome: "response", statusCode: 429 } as const;
+  for (const locale of ["en", "zh-CN"] as const) {
+    const t = (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+    assert.equal(attemptReason(skipped, false, undefined, t), locale === "en" ? "Still at the upstream limit, skipped" : "上游限额还没恢复，跳过");
+    assert.equal(attemptReason(old, true, undefined, t), t("gateway.why.skip.breaker_open"));
+    assert.equal(attemptReason(response, true, undefined, t), locale === "en" ? "Upstream limit reached" : "达到上游限额");
+    assert.equal(attemptReason({ ...response, reason: "busy" }, true, undefined, t), t("gateway.why.skip.busy"));
+  }
+  assert.equal(requestHadFailure(event({ attempts: [skipped] })), false);
+  assert.equal(requestHadFailure(event({ attempts: [response] })), true);
 });
 
 test("a tool follows the default rules per API until it has its own", () => {

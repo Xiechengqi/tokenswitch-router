@@ -98,6 +98,7 @@
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [ci-build-performance.md](operations/ci-build-performance.md) | 权威 | CI 任务划分与构建性能 |
+| [setup-check.md](operations/setup-check.md) | 权威 | 站长检查公网地址、登录邮件与首台 Client |
 | [router-upgrade-progress-and-cancellation.md](operations/router-upgrade-progress-and-cancellation.md) | 权威 | Router 升级进度与取消 |
 | [runbook-bark-notifications.md](operations/runbook-bark-notifications.md) | 权威 | Bark 通知运维手册 |
 | [runbook-binance-pay.md](operations/runbook-binance-pay.md) | 权威 | Binance Pay 充值渠道运维 |

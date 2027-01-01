@@ -84,8 +84,8 @@ export function ModelHubShareOptions({ options, selected, app, model, disabled =
                 <RoutingShareLine account={account} details={provider}
                   fixed={fixed && t("gateway.queue.fixedModel", { model: fixed })} warn={model !== "*"} />
               </span>
-              <span className={cn("max-w-32 text-right text-xs tabular-nums", option.state === "cooling" || option.state === "exhausted" ? "text-amber-700" : "text-slate-500")}>
-                {option.state === "cooling" ? cooldownText(option.cooldown!, t) : option.state !== "ready" ? targetReason(option, t)
+              <span className={cn("min-w-0 max-w-32 whitespace-normal text-right text-xs tabular-nums [overflow-wrap:anywhere]", option.state === "cooling" || option.state === "exhausted" ? "text-amber-700" : "text-slate-500")}>
+                {option.state === "cooling" ? cooldownText(option.cooldown!, t, locale) : option.state !== "ready" ? targetReason(option, t, locale)
                   : daily ? t("gateway.quota.left", { amount: daily.amount, limit: daily.limit })
                     : meter ? `${meter.label} ${t("gateway.queue.left", { percent: meter.remaining })}` : ""}
               </span>

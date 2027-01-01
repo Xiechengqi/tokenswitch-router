@@ -400,7 +400,7 @@ export const ShareCard = React.memo(function ShareCard({
 
         <ShareProviderStatusPanel view={providerPanelView} wrapPrimaryLine />
         {!standalone && <ShareAccountForecast share={share} locale={locale} onEdit={() => onEdit(share, true)} />}
-        <ShareGatewayCooldown items={share.gatewayCooldowns} t={t} />
+        <ShareGatewayCooldown items={share.gatewayCooldowns} locale={locale} t={t} />
 
         <div className="grid content-start gap-2 text-[11px]">
           <div className="grid grid-cols-2 gap-2">

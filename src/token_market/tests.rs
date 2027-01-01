@@ -1,6 +1,7 @@
 mod balance;
 pub(crate) use balance::running_paid_request;
 mod conversation_usage;
+mod fallback;
 mod hot_queries;
 mod restart;
 mod trials;

@@ -171,27 +171,7 @@ async fn paid_order_query_plans_through_worker_verification() {
     server.abort();
 
     let mut c = state.store.conn.lock().await;
-    let (attempt, share, provider): (String, String, String) = c
-        .query_row(
-            "SELECT a.id,a.share_id,a.binding->>'provider' FROM token_market_attempts a
-         JOIN token_market_orders o ON a.id=o.attempt_id WHERE o.id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    let mut log = crate::store::tests::test_share_request_log_entry(&attempt, &share, now() / 1000);
-    log.provider_id = provider;
-    log.user_email = Some(state.store.market_email.as_ref().clone());
-    log.model = "astra".into();
-    log.request_model = log.model.clone();
-    log.actual_model = log.model.clone();
-    log.market_observed = Some(7);
-    log.usage_revision = 1;
-    evidence::record_receipt(&c, "i", &log).unwrap();
-    assert_eq!(
-        worker::settle_and_verify(&c, now() + 900_000).unwrap(),
-        (1, 1)
-    );
+    settle_astra(&state, &c, &id);
     c.assert_request_plans(&[
         "k.key_hash",
         "INSERT INTO token_market_orders",
@@ -211,5 +191,29 @@ async fn paid_order_query_plans_through_worker_verification() {
             |r| r.get::<_, bool>(0)
         )
         .unwrap()
+    );
+}
+
+pub(super) fn settle_astra(state: &crate::ServerState, c: &Connection, id: &str) {
+    let (attempt, share, provider): (String, String, String) = c
+        .query_row(
+            "SELECT a.id,a.share_id,a.binding->>'provider' FROM token_market_attempts a
+         JOIN token_market_orders o ON a.id=o.attempt_id WHERE o.id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let mut log = crate::store::tests::test_share_request_log_entry(&attempt, &share, now() / 1000);
+    log.provider_id = provider;
+    log.user_email = Some(state.store.market_email.as_ref().clone());
+    log.model = "astra".into();
+    log.request_model = log.model.clone();
+    log.actual_model = log.model.clone();
+    log.market_observed = Some(7);
+    log.usage_revision = 1;
+    evidence::record_receipt(c, "i", &log).unwrap();
+    assert_eq!(
+        worker::settle_and_verify(c, now() + 900_000).unwrap(),
+        (1, 1)
     );
 }
