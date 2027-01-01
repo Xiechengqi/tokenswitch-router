@@ -596,9 +596,13 @@ fn notify(
     let name = subscription_name(c, &s.id, views::share_name(c, &s.share)?)?;
     let mut payload =
         json!({"share": notice_label(name), "subscriptionId": s.id, "role": audience});
-    if (audience == "provider" && matches!(kind, "share_daily_sold" | "share_daily_claim"))
-        || matches!(kind, "share_daily_ended" | "share_daily_exit_available")
-    {
+    let include_share_id = match (audience, kind) {
+        ("provider", "share_daily_sold" | "share_daily_claim" | "share_daily_ended")
+        | ("buyer", "share_daily_exit_available") => true,
+        ("buyer", "share_daily_ended") => !s.trial && detail["reason"] != "exit",
+        _ => false,
+    };
+    if include_share_id {
         payload["shareId"] = json!(s.share);
     }
     if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {
