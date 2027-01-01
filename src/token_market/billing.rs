@@ -255,16 +255,26 @@ pub(super) fn replay_tx(
     }
 }
 
-/// Recheck operator switches on every dispatch. Reconciliation must not
-/// interrupt paid API calls. Trials and payouts have their own checks.
-pub(super) fn buyer_open_tx(c: &Connection, buyer: &str) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT s.enabled AND NOT EXISTS(
+/// Share one lookup across a buyer's subscription page. Dispatch transactions
+/// read the switches afresh. Never select the operator's private note.
+pub(crate) fn buyer_pause_tx(c: &Connection, buyer: &str) -> Result<Option<&'static str>> {
+    let (enabled, blocked): (bool, bool) = c.cached_row(
+        "SELECT s.enabled, EXISTS(
         SELECT 1 FROM token_market_blocks WHERE kind='buyer' AND subject=?1)
         FROM token_market_settings s WHERE s.id=1",
         params![buyer],
-        |r| r.get(0),
-    )?)
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if !enabled {
+        Some("market_closed")
+    } else {
+        blocked.then_some("buyer_paused")
+    })
+}
+
+/// Reconciliation must not interrupt paid API calls. Trials and payouts have their own checks.
+pub(super) fn buyer_open_tx(c: &Connection, buyer: &str) -> Result<bool> {
+    Ok(buyer_pause_tx(c, buyer)?.is_none())
 }
 
 pub(super) fn require_buyer_tx(c: &Connection, buyer: &str) -> Result<()> {

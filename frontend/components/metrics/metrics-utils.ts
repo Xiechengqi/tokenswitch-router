@@ -67,6 +67,7 @@ export function formatShareFailures(service: Pick<LlmServiceWindow, "failed" | "
 }
 
 export function metricsRefreshMs(tab: string, range: string, live = false) {
+  if (tab === "users") return 60_000;
   if (live || (tab !== "llm" && tab !== "overview")) return 5_000;
   return range === "7d" ? 60_000 : range === "24h" ? 30_000 : 5_000;
 }

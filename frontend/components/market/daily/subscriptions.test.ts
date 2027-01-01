@@ -11,6 +11,7 @@ import { Adjust } from "./adjust";
 import { DailyBuyer } from "./common";
 import { DAY, HOUR, replacements, subscriptionDetailPath, type Claim, type Item, type Subscription } from "./model";
 import { Subscriptions } from "./subscriptions";
+import { OverflowSettings } from "./overflow";
 import { Switch } from "./switch";
 import { RentalPauseNotice } from "./workspace";
 
@@ -37,14 +38,41 @@ function renderBuyer(children: ReactNode, value: ContextType<typeof DailyBuyer>)
   return renderToStaticMarkup(createElement(LocaleProvider, { children: auth }));
 }
 
-function cards(items: Subscription[], focus?: string, autoAdjust?: string) {
+function cards(items: Subscription[], focus?: string, autoAdjust?: string, tokenPaused?: ContextType<typeof DailyBuyer>["tokenPaused"]) {
   const noop = () => {};
   const list = createElement(Subscriptions, { loading: false, offers: [], changed: noop, open: noop, shop: noop, buy: noop, focus, autoAdjust });
-  const html = renderBuyer(list, { items });
+  const html = renderBuyer(list, { items, tokenPaused });
   const articles = html.match(/<article\b[\s\S]*?<\/article>/g);
   assert.ok(articles);
   return articles;
 }
+
+test("a Token pause keeps limits and quota actions without suggesting funding or activation", () => {
+  const overflow = { revision: 1, limitUsd: 5, outOfBalance: true, outage: true };
+  const down: Subscription = { ...paid, outage: true, outageReason: "offline", overflow };
+  const used = { ...paid, usedTodayPicos: "30000000000000" };
+  for (const tokenPaused of ["market_closed", "buyer_paused"] as const) {
+    const render = (s: Subscription) => cards([s], undefined, undefined, tokenPaused)[0];
+    const why = messages.en[`shareMarket.overflow.why.${tokenPaused}`];
+    const normal = render({ ...paid, overflow });
+    assert.ok(normal.includes(why));
+    assert.match(normal, /\$5/);
+    const offline = render(down);
+    assert.ok(offline.includes(why));
+    assert.match(offline, /Seller offline.*Requests will fail/);
+    const exhausted = render({ ...used, overflow, expansion: { availableDailyUsd: 45, rateMilli: 100, days: 29 } });
+    assert.match(exhausted, /Requests stopped.*Add quota, starts now.*See where it went/);
+    for (const card of [normal, offline, exhausted, render(used), render({ ...down, overflow: null }),
+      render({ ...down, overflow: { ...overflow, outage: false } })]) {
+      assert.doesNotMatch(card, /href="\/token-market\/"|Top up|Turn on|Continue pay-as-you-go|Set up automatic pay-as-you-go|paying as you go/i);
+    }
+    const dialog = renderBuyer(createElement(OverflowSettings, { s: down, close: () => {}, done: () => {} }), { tokenPaused });
+    assert.ok(dialog.includes(why));
+    assert.match(dialog, /<button[^>]*disabled[^>]*>Save<\/button>/);
+    assert.doesNotMatch(dialog, /Top up/);
+  }
+  assert.match(cards([{ ...down, overflow: { ...overflow, outOfBalance: false } }])[0], /Seller offline, paying as you go/);
+});
 
 test("My subscriptions explains a rental pause only when the list has entries", () => {
   const notice = createElement(RentalPauseNotice, { view: "mine" });

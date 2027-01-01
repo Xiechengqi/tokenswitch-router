@@ -175,6 +175,77 @@ fn key_thresholds_and_periods_are_read_once() {
 }
 
 #[test]
+fn paused_buyers_skip_only_balance_notices_until_a_new_trigger() {
+    for pause in [
+        "UPDATE token_market_settings SET enabled=0",
+        "INSERT INTO token_market_blocks VALUES('buyer','b','private owner note')",
+    ] {
+        for (cents, event) in [(5, "token_balance_out"), (105, "token_balance_low")] {
+            let c = memory(cents);
+            daily(&c, "buyer", "b", T / DAY, units(1));
+            key(&c, "k", units(10), "total");
+            daily(&c, "key", "k", T / DAY, units(8));
+            c.execute(pause, []).unwrap();
+            let rejected = vec![("b".into(), "k".into())];
+            scan_tx(&c, 0, rejected.clone(), T).unwrap();
+            assert_eq!(count(&c, "token_balance_out"), 0);
+            assert_eq!(count(&c, "token_balance_low"), 0);
+            assert_eq!(count(&c, "token_key_limit_low"), i64::from(cents == 105));
+
+            c.execute_batch(
+                "UPDATE token_market_settings SET enabled=1;
+                 DELETE FROM token_market_blocks WHERE kind='buyer' AND subject='b';",
+            )
+            .unwrap();
+            scan_tx(&c, 0, rejected, T + 1).unwrap();
+            assert_eq!(count(&c, event), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn spend_reports_only_the_public_pause_reason_market_first() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use axum::{extract::State, http::HeaderMap};
+
+    let state = proxy_test_state(&proxy_test_config("spend-pause"), Default::default());
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer buyer".parse().unwrap());
+    {
+        let c = state.store.conn.lock().await;
+        let session = crate::market_finance_auth::test_session(&c, "buyer");
+        c.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE id=?2",
+            params![crate::store::hash_token("buyer"), session.session_id],
+        )
+        .unwrap();
+    }
+    for (sql, paused) in [
+        ("UPDATE token_market_settings SET enabled=1", Value::Null),
+        (
+            "INSERT INTO token_market_blocks VALUES('buyer','buyer','private owner note')",
+            json!("buyer_paused"),
+        ),
+        (
+            "UPDATE token_market_settings SET enabled=0",
+            json!("market_closed"),
+        ),
+        (
+            "DELETE FROM token_market_blocks WHERE kind='buyer'",
+            json!("market_closed"),
+        ),
+    ] {
+        state.store.conn.lock().await.execute(sql, []).unwrap();
+        let body = spend::me(State(state.clone()), headers.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body.get("paused"), Some(&paused));
+        assert!(!body.to_string().contains("private owner note"));
+    }
+}
+
+#[test]
 fn notice_sequences_dedupe_and_reopen_after_real_recovery() {
     let c = memory(5);
     let today = T / DAY;

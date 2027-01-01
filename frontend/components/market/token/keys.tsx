@@ -260,6 +260,7 @@ export function AccountLimits({ limits, w }: { limits?: BuyerLimits; w: Words })
 
 export function Keys({
   catalog,
+  pause,
   warn,
   spend,
   version,
@@ -267,6 +268,7 @@ export function Keys({
   openUsage,
 }: {
   catalog: Catalog;
+  pause?: { text: string; keyLabel: string };
   warn: boolean;
   spend?: Spend;
   version: number;
@@ -327,7 +329,7 @@ export function Keys({
           </Button>
         </div>
       </div>
-      {warn ? <LowBalance view="keys" spend={spend} /> : null}
+      {pause ? <Alert status="warning">{pause.text}</Alert> : warn ? <LowBalance view="keys" spend={spend} /> : null}
       {items.length >= KEY_LIMIT && <Alert status="warning">{limitMessage(w)}</Alert>}
       {keys.error ? <Alert status="danger">{keys.error}</Alert> : null}
       {catalog.baseUrl ? (
@@ -355,7 +357,7 @@ export function Keys({
               k={k}
               nowMs={nowMs}
               catalog={catalog}
-              walletOut={spend?.level === "out" && !spend.trial}
+              activeWarning={pause?.keyLabel ?? (spend?.level === "out" && !spend.trial ? w("余额不足", "Low balance") : undefined)}
               show={() => view(k)}
               edit={() => edit(k)}
               usage={() => openUsage(k.id)}
@@ -592,7 +594,7 @@ function Row({
   k,
   nowMs,
   catalog,
-  walletOut,
+  activeWarning,
   show,
   edit,
   usage,
@@ -600,7 +602,7 @@ function Row({
   k: KeyInfo;
   nowMs: number;
   catalog: Catalog;
-  walletOut?: boolean;
+  activeWarning?: string;
   show: () => void;
   edit: () => void;
   usage: () => void;
@@ -630,8 +632,8 @@ function Row({
           <h4 className="truncate text-sm font-semibold text-slate-900" title={k.label}>
             {k.label}
           </h4>
-          <StatusChip tone={walletOut && k.state === "active" ? "warn" : TONES[k.state]}>
-            {walletOut && k.state === "active" ? w("余额不足", "Low balance") : stateText(w, k.state)}
+          <StatusChip tone={activeWarning && k.state === "active" ? "warn" : TONES[k.state]}>
+            {activeWarning && k.state === "active" ? activeWarning : stateText(w, k.state)}
           </StatusChip>
         </div>
         <p className={muted}>

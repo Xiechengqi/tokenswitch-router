@@ -369,6 +369,10 @@ export function continuationMessage(s: Subscription, state: Exclude<ReturnType<t
     : t(`shareMarket.overflow.${kind}Halt`, { ...values, reason: t(`shareMarket.overflow.halt.${state}`) });
   const reset = kind === "account" && s.outageResetMs ? w(`预计 ${at(s.outageResetMs)} 恢复。`, `Service should resume at ${at(s.outageResetMs)}. `) : "";
   const detail = kind !== "offline" ? reset + w("停用期间按时长退款。", "You'll be refunded for downtime.") : "";
+  if (state === "market_closed" || state === "buyer_paused") {
+    const why = t(`shareMarket.overflow.why.${state}`);
+    return { title, detail: detail ? detail + w("", " ") + why : why };
+  }
   return { title, detail };
 }
 

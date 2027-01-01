@@ -74,7 +74,7 @@ pub(super) enum LogScope {
 
 // Only failed provider rows need these fields. Keep JSON operations inside
 // the CASE so a normal request never touches the terminal document.
-fn failure_columns(status: &str, stream: &str, message: &str) -> String {
+pub(super) fn failure_columns(status: &str, stream: &str, message: &str) -> String {
     format!(
         ",CASE WHEN {status}>=400 THEN CASE WHEN json_valid(l.service_terminal_json)
                   THEN CAST(l.service_terminal_json->>'failureKind' AS TEXT) END END,

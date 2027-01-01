@@ -317,7 +317,7 @@ fn balance_notice_tx(
     balance: &Balance,
     now: i64,
 ) -> Result<()> {
-    if !balance_funding_tx(c, buyer, kind)? {
+    if !billing::buyer_open_tx(c, buyer)? || !balance_funding_tx(c, buyer, kind)? {
         return Ok(());
     }
     let mut payload = json!({
@@ -798,6 +798,7 @@ pub(crate) async fn me(State(state): State<ServerState>, h: HeaderMap) -> Result
         Value::Null
     };
     Ok(Json(json!({
+        "paused": buyer_pause_tx(&c, &u.user_id)?,
         "trial":trial,
         "redeemableVoucherUnits":crate::market_vouchers::redeemable_units_tx(&c, &u.user_id).to_string(),
         "level": balance.level.as_str(),

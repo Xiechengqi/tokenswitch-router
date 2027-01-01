@@ -6,6 +6,7 @@ import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
 import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
+import { subscriptionState } from "./subscription-state";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -490,6 +491,34 @@ test("seller disconnect notices distinguish quota-only and outage consent", () =
   assert.match(outageMessage("share_daily_down", p, zh)!.detail, /打开按量继续，断线时程序不停/);
   assert.match(outageMessage("share_daily_down", p, en)!.detail, /Turn on pay-as-you-go/);
   assert.doesNotMatch(outageMessage("share_daily_back", p, zh)!.detail, /按量继续/);
+});
+
+test("a paused fallback stops for both an outage and an exhausted quota and keeps the refund detail", () => {
+  const overflow = { revision: 1, limitUsd: 5, spentUnits: "8640000", outage: true, account: true };
+  const s = { ...active, models: ["m"], overflow };
+  const at = () => "15:00";
+  for (const locale of ["zh-CN", "en"] as const) {
+    const w = locale === "zh-CN" ? zh : en;
+    const t: Parameters<typeof continuationMessage>[2] = (key, values) => interpolate(messages[locale][key], values);
+    for (const paused of ["market_closed", "buyer_paused"] as const) {
+      const down = subscriptionState(s, HOUR, "normal", w, t, at, ["m"], paused);
+      assert.equal(down.fallback, paused);
+      assert.equal(down.continuing, false);
+      assert.equal(down.state.tone, "danger");
+      const notice = continuationMessage(s, paused, t, w, at);
+      assert.ok(notice.title.includes(t(`shareMarket.overflow.halt.${paused}`)));
+      assert.match(notice.title, /请求会失败|Requests will fail/);
+      const why = t(`shareMarket.overflow.why.${paused}`);
+      assert.equal(notice.detail, why);
+      const account = { ...s, outageResetMs: 1, overflow: { ...overflow, accountLimited: true } };
+      const before = continuationMessage(account, "running", t, w, at).detail;
+      assert.equal(continuationMessage(account, paused, t, w, at).detail, before + w("", " ") + why);
+      const used = subscriptionState({ ...s, outage: false }, HOUR, "exhausted", w, t, at, [], paused);
+      assert.equal(used.continuing, false);
+      assert.deepEqual(used.state, { tone: "danger", text: t(`shareMarket.overflow.halt.${paused}`) });
+    }
+    assert.equal(subscriptionState(s, HOUR, "normal", w, t, at).continuing, true);
+  }
 });
 
 test("account limit cards and notices show the recovery, refund and actual consent in both languages", () => {
