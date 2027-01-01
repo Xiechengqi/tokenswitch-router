@@ -381,7 +381,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
         <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" isDisabled={busy} onPress={() => void controller.refresh()}>{t("common.reload")}</Button>
       </div> : null}
 
-      {view === "requests" ? <ModelHubRequests key={controller.actorKey} events={events} shares={profile.eligibleShares} status={trafficStatus} captureUntil={profile.agentCapture?.until ?? null}
+      {view === "requests" ? <ModelHubRequests key={controller.actorKey} viewerKey={controller.actorKey} history={traffic.history}
+        events={events} shares={profile.eligibleShares} status={trafficStatus} captureUntil={profile.agentCapture?.until ?? null}
         protocolLabel={protocolLabel} ruleExists={id => !!findRuleLayer(draft, id)} onOpenRule={id => {
           const found = findRuleLayer(draft, id);
           if (found) openRule(found.layer, found.route.appType, id);

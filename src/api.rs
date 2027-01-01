@@ -570,6 +570,10 @@ pub fn router(state: ServerState) -> Router {
             get(get_my_model_routing_traffic),
         )
         .route(
+            "/v1/me/model-routing/requests",
+            get(get_my_gateway_requests),
+        )
+        .route(
             "/v1/me/usage-card",
             get(get_my_usage_card_settings).patch(update_my_usage_card_settings),
         )
@@ -4686,6 +4690,22 @@ pub(crate) async fn get_my_model_routing_traffic(
     ))
 }
 
+async fn get_my_gateway_requests(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<crate::metrics::gateway_requests::RequestQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let session = resolve_router_session(&state, &headers)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("session not found".into()))?;
+    state.store.check_non_market_email(&session.email)?;
+    let page = state
+        .metrics
+        .gateway_requests(session.user_id, query)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)))
+}
+
 pub(crate) async fn replace_my_model_routing(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -5485,6 +5505,69 @@ mod tests {
         }
         let query = Query::<RouterLogQuery>::try_from_uri(&"/".parse().unwrap()).unwrap();
         assert_eq!(query.scope, LogScope::Problems);
+    }
+
+    #[tokio::test]
+    async fn gateway_history_is_session_only_even_for_administrators() {
+        use crate::metrics::gateway_requests::RequestQuery;
+        let (_dir, state) = llm_metrics_state().await;
+        let query =
+            |s: &str| Query::<RequestQuery>::try_from_uri(&format!("/?{s}").parse().unwrap());
+        for name in ["user", "userId", "user_id", "email"] {
+            assert!(query(&format!("range=7d&{name}=visitor")).is_err());
+        }
+        let get = async |headers, s: &str| {
+            get_my_gateway_requests(State(state.clone()), headers, query(s).unwrap())
+                .await
+                .into_response()
+        };
+        // Debug builds sign in a developer when no credentials are sent at all.
+        let unknown =
+            HeaderMap::from_iter([(header::AUTHORIZATION, "Bearer unknown".parse().unwrap())]);
+        assert_eq!(
+            get(unknown, "range=24h").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.store.model_route_traffic.rejected(
+            "visitor",
+            1,
+            crate::model_route_traffic::tests::start(None),
+            404,
+            "missing",
+        );
+        state
+            .metrics
+            .flush_gateway_requests(&state.store)
+            .await
+            .unwrap();
+        for (actor, expected) in [("operator", 0), ("visitor", 1)] {
+            let headers = HeaderMap::from_iter([(
+                header::AUTHORIZATION,
+                format!("Bearer {actor}").parse().unwrap(),
+            )]);
+            let response = get(headers.clone(), "range=7d").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["summary"]["total"], expected);
+            for invalid in [
+                "range=1d",
+                "range=24h&limit=0",
+                "range=7d&limit=101",
+                "range=7d&before=1:0",
+                "range=7d&before=1:2%20OR%201",
+                "range=7d&tool=not-a-tool",
+                "range=7d&trouble=yes",
+            ] {
+                assert_eq!(
+                    get(headers.clone(), invalid).await.status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -11865,7 +11948,10 @@ async fn admin_metrics_clear(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Result<Json<crate::metrics::models::ClearMetricsResponse>, AppError> {
     let session = require_admin_session(&state, &headers).await?;
-    let result = state.metrics.clear().await?;
+    let result = state
+        .metrics
+        .clear(state.store.model_route_traffic.clone())
+        .await?;
     let payload =
         serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({ "ok": true }));
     let metadata = extract_client_metadata(&headers, addr);

@@ -1,12 +1,12 @@
-//! Bounded, process-local record of each user's unified-API route executions
-//! (plan P5-1). Facts the executor already computed: matched rule, attempts,
-//! final target and stream phase. No credentials, bodies, IPs or emails, and no
-//! schema: a restart or another Router instance starts empty.
+//! Live unified-API executions and the bounded handoff of ended events to
+//! metrics. Only routing facts, never credentials, bodies, IPs or emails.
+mod history;
 use crate::agent_detect::{AGENT_DETECT_RULESET, AgentDetection, AgentKey};
 use crate::models::ModelRouteAttempt;
 use crate::route_answers::{AnswerEnd, RouteAnswer};
 use axum::body::{Body, Bytes};
 use chrono::{DateTime, Utc};
+pub(crate) use history::Pending;
 use http_body::{Body as _, Frame, SizeHint};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -83,6 +83,7 @@ pub struct ModelRouteTrafficSnapshot {
     pub reset: bool,
     pub window_seconds: u64,
     pub per_user_capacity: usize,
+    pub history: &'static str,
     pub events: Vec<ModelRouteTrafficEvent>,
 }
 
@@ -193,6 +194,13 @@ struct UserLog {
 }
 
 impl UserLog {
+    fn find(&mut self, sequence: u64) -> Option<&mut Entry> {
+        self.entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.sequence == sequence)
+    }
+
     /// Drops what the window no longer retains; returns how many entries went.
     fn sweep(&mut self, now: Instant, version: &mut u64) -> usize {
         let before = self.entries.len();
@@ -212,6 +220,7 @@ impl UserLog {
 
 #[derive(Debug, Default)]
 struct State {
+    history: Option<history::Queue>,
     users: HashMap<String, UserLog>,
     total: usize,
     version: u64,
@@ -229,9 +238,18 @@ pub struct ModelRouteTraffic {
 
 impl Default for ModelRouteTraffic {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl ModelRouteTraffic {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             instance_id: Uuid::new_v4().to_string(),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                history: enabled.then(history::Queue::default),
+                ..Default::default()
+            }),
         }
     }
 }
@@ -267,18 +285,18 @@ impl State {
         self.total = total;
         self.removed_version = removed;
     }
-    fn evict_front(&mut self, user: &str) {
-        if let Some(log) = self.users.get_mut(user) {
-            if let Some(entry) = log.entries.pop_front() {
-                let needed = if entry.ended.is_some() {
-                    entry.version
-                } else {
-                    self.version += 1;
-                    self.version
-                };
-                log.evicted_version = log.evicted_version.max(needed);
-                self.total -= 1;
-            }
+    fn evict(&mut self, user: &str, index: usize) {
+        if let Some(log) = self.users.get_mut(user)
+            && let Some(entry) = log.entries.remove(index)
+        {
+            let needed = if entry.ended.is_some() {
+                entry.version
+            } else {
+                self.version += 1;
+                self.version
+            };
+            log.evicted_version = log.evicted_version.max(needed);
+            self.total -= 1;
         }
     }
     fn reset_before(&self, user: &str) -> u64 {
@@ -287,12 +305,7 @@ impl State {
             .map_or(self.removed_version, |log| log.evicted_version)
     }
     fn find(&mut self, user: &str, sequence: u64) -> Option<&mut Entry> {
-        self.users
-            .get_mut(user)?
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.sequence == sequence)
+        self.users.get_mut(user)?.find(sequence)
     }
 }
 
@@ -310,6 +323,9 @@ impl ModelRouteTraffic {
         ended: bool,
     ) -> bool {
         let mut state = self.lock();
+        if ended && let Some(queue) = &mut state.history {
+            queue.push(user, &event);
+        }
         if !state.users.contains_key(user) && state.users.len() >= MAX_USERS {
             state.sweep(now);
             if state.users.len() >= MAX_USERS {
@@ -317,12 +333,15 @@ impl ModelRouteTraffic {
             }
         }
         state.sweep_user(user, now);
-        if state
-            .users
-            .get(user)
-            .is_some_and(|log| log.entries.len() >= PER_USER_CAPACITY)
+        if let Some(log) = state.users.get(user)
+            && log.entries.len() >= PER_USER_CAPACITY
         {
-            state.evict_front(user);
+            let index = log
+                .entries
+                .iter()
+                .position(|e| e.ended.is_some())
+                .unwrap_or(0);
+            state.evict(user, index);
         }
         if state.total >= GLOBAL_CAPACITY {
             state.sweep(now);
@@ -333,7 +352,7 @@ impl ModelRouteTraffic {
                     .max_by_key(|(_, log)| log.entries.len())
                     .map(|(id, _)| id.clone());
                 if let Some(id) = heaviest {
-                    state.evict_front(&id);
+                    state.evict(&id, 0);
                 }
             }
         }
@@ -465,7 +484,8 @@ impl ModelRouteTraffic {
     ) {
         let mut state = self.lock();
         let version = state.version + 1;
-        let Some(entry) = state.find(user, sequence) else {
+        let State { users, history, .. } = &mut *state;
+        let Some(entry) = users.get_mut(user).and_then(|log| log.find(sequence)) else {
             return;
         };
         // Phases only move forward; a late signal never reopens or rewrites an end.
@@ -478,6 +498,9 @@ impl ModelRouteTraffic {
         entry.event.duration_ms = Some(elapsed.as_millis() as u64);
         entry.ended = Some(Instant::now());
         entry.version = version;
+        if let Some(queue) = history {
+            queue.push(user, &entry.event);
+        }
         state.version = version;
     }
 
@@ -510,6 +533,7 @@ impl ModelRouteTraffic {
             reset,
             window_seconds: WINDOW.as_secs(),
             per_user_capacity: PER_USER_CAPACITY,
+            history: state.history.as_ref().map_or("off", history::Queue::status),
             events,
         }
     }
@@ -689,11 +713,11 @@ impl Drop for TrafficBody {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use http_body_util::BodyExt;
 
-    fn start(route: Option<&str>) -> ModelRouteTrafficStart {
+    pub(crate) fn start(route: Option<&str>) -> ModelRouteTrafficStart {
         ModelRouteTrafficStart {
             app_type: "codex".into(),
             requested_model: "gpt-test".into(),
@@ -704,7 +728,7 @@ mod tests {
             agent: ModelRouteTrafficAgent::default(),
         }
     }
-    fn headers(status: u16) -> ModelRouteTrafficHeaders {
+    pub(crate) fn headers(status: u16) -> ModelRouteTrafficHeaders {
         ModelRouteTrafficHeaders {
             status_code: status,
             target_share_id: Some("b".into()),
@@ -896,8 +920,9 @@ mod tests {
         // An unfinished one will never be updated, so even an up-to-date
         // reader must drop it.
         let unfinished = Arc::new(ModelRouteTraffic::default());
-        let guard = unfinished.begin("u", 1, start(Some("r"))).unwrap();
-        fill(&unfinished, 2..=cap);
+        let guards: Vec<_> = (1..=cap)
+            .map(|n| unfinished.begin("u", n, start(Some("r"))).unwrap())
+            .collect();
         let seen = unfinished.snapshot("u", None, None);
         fill(&unfinished, cap + 1..=cap + 1);
         let next = unfinished.snapshot("u", Some(&seen.cursor), Some(&seen.instance_id));
@@ -909,7 +934,68 @@ mod tests {
         assert!(next.events.iter().all(|event| event.sequence != "1"));
         let after = unfinished.snapshot("u", Some(&next.cursor), Some(&next.instance_id));
         assert!(!after.reset, "the reset cursor covers the eviction");
-        drop(guard);
+        drop(guards);
+    }
+
+    #[test]
+    fn history_preserves_long_answers_and_only_queues_real_ends() {
+        let off = Arc::new(ModelRouteTraffic::new(false));
+        off.rejected("u", 1, start(None), 404, "missing");
+        assert_eq!(off.snapshot("u", None, None).history, "off");
+        assert!(off.take_history().is_none());
+
+        let traffic = Arc::new(ModelRouteTraffic::new(true));
+        let guard = traffic.begin("u", 1, start(Some("r"))).unwrap();
+        guard.headers(headers(200));
+        assert!(traffic.take_history().is_none());
+        for n in 2..=PER_USER_CAPACITY as u64 + 1 {
+            traffic.rejected("u", n, start(None), 404, "missing");
+        }
+        let events = traffic.snapshot("u", None, None).events;
+        assert_eq!(events[0].sequence, "1");
+        assert_eq!(events[1].sequence, "3");
+        guard.finish(ModelRouteTrafficPhase::Complete);
+        for n in [1, 2] {
+            traffic.finish(
+                "u",
+                n,
+                ModelRouteTrafficPhase::Interrupted,
+                Duration::ZERO,
+                None,
+            );
+        }
+        let batch = traffic.take_history().unwrap();
+        assert_eq!(batch.items.len(), PER_USER_CAPACITY + 1);
+        assert_eq!(batch.items[0].event.error_code, Some("missing"));
+        assert_eq!(batch.items.last().unwrap().event.sequence, "1");
+        batch.committed();
+        assert!(traffic.take_history().is_none());
+    }
+
+    #[test]
+    fn failed_batch_returns_to_front_and_shares_the_capacity_limit() {
+        let traffic = Arc::new(ModelRouteTraffic::new(true));
+        for n in 1..=4098 {
+            traffic.rejected("u", n, start(None), 404, "missing");
+        }
+        assert_eq!(traffic.history_drops(), 2);
+        let batch = traffic.take_history().unwrap();
+        assert_eq!(batch.items.len(), 500);
+        assert_eq!(batch.items[0].event.sequence, "3");
+        traffic.rejected("u", 4099, start(None), 404, "missing");
+        drop(batch);
+        assert_eq!(traffic.history_drops(), 3);
+        assert_eq!(traffic.snapshot("u", None, None).history, "failing");
+        let mut seq = 4;
+        while let Some(batch) = traffic.take_history() {
+            for item in &batch.items {
+                assert_eq!(item.event.sequence, seq.to_string());
+                seq += 1;
+            }
+            batch.committed();
+        }
+        assert_eq!(seq, 4100);
+        assert_eq!(traffic.snapshot("u", None, None).history, "on");
     }
 
     #[test]

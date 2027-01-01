@@ -2029,7 +2029,9 @@ impl AppStore {
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
-            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
+            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::new(
+                config.metrics.enabled,
+            )),
             agent_detect: Arc::new(agent_detect),
             agent_audit: Arc::new(agent_audit),
             database_health,
@@ -2325,7 +2327,7 @@ impl AppStore {
             token_market_estimates: Default::default(),
             token_market_speed: Default::default(),
             model_route_runtime: Arc::new(crate::model_route_runtime::ModelRouteRuntime::default()),
-            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::default()),
+            model_route_traffic: Arc::new(crate::model_route_traffic::ModelRouteTraffic::new(true)),
             agent_detect: Arc::new(agent_detect),
             agent_audit: Arc::new(agent_audit),
             database_health,
@@ -43979,7 +43981,10 @@ pub(crate) mod tests {
             backfill.store().llm_snapshot(300).await.unwrap().tpm,
             Some(1240.)
         );
-        backfill.clear().await.unwrap();
+        backfill
+            .clear(store.model_route_traffic.clone())
+            .await
+            .unwrap();
         store
             .persist_share_request_log_recovery_page("inst-logs", "share-log-1", 3, &[log])
             .await

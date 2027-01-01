@@ -40,6 +40,7 @@ import type {
   ShareKey,
   ShareKeyRules,
   UserModelRoutingResponse,
+  GatewayRequestPage,
   UserModelRoutingTestRequest,
   UserModelRoutingTestResponse,
   ReplaceUserModelRoutingRequest,
@@ -744,6 +745,15 @@ export async function getUserModelRoutingTraffic(cursor: { after?: string; insta
   return parseJson<unknown>(
     await authFetch(`/v1/me/model-routing/traffic${query ? `?${query}` : ""}`, { cache: "no-store", signal }),
   );
+}
+
+export async function getGatewayRequestHistory(search: URLSearchParams, signal: AbortSignal) {
+  const started = readAuthState();
+  const result = await parseJson<GatewayRequestPage>(
+    await authFetch(`/v1/me/model-routing/requests?${search}`, { cache: "no-store", signal }, started),
+  );
+  assertCurrentLoginContext(started, signal);
+  return result;
 }
 
 /** `agentLayers` replaces every Agent layer, so the caller includes it only
