@@ -7105,7 +7105,8 @@ mod tests {
             events: vec![other],
             country_counts: HashMap::new(),
         };
-        let events = own_request_events(snapshot, &[ticker_share(vec![])], &[log], "me@example.com");
+        let events =
+            own_request_events(snapshot, &[ticker_share(vec![])], &[log], "me@example.com");
         let text = serde_json::to_string(&events).unwrap();
         assert!(text.contains("me@example.com"));
         assert!(!text.contains("other@example.com"));
