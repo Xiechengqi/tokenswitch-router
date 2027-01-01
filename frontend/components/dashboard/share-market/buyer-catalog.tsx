@@ -2,6 +2,7 @@
 import { MaintenanceLine } from "@/components/market/maintenance";
 
 import { SellerRequestNotice } from "@/components/market/seller-request-notice";
+import { MarketNetwork } from "@/components/market/guide/market-network";
 import { PublicItemList } from "@/components/market/public-item-list";
 import { useBuddyCreditClock } from "@/lib/use-buddy-credit-clock";
 import { ShareAvailabilityMetric } from "@/components/dashboard/share-availability-metric";
@@ -487,6 +488,7 @@ export function ShareMarketBuyerCatalog({
           <ShareRentalHistory model={leases} onChanged={() => { rentals.retry(); return onChanged(); }} />
         </>}
       </DashboardDataProvider>
+      {!mine && !catalog.listings.length && !catalog.error && <MarketNetwork market="share" />}
       {mine ? null : paged.items.length ? (
         <>
           <p aria-live="polite" className="text-xs tabular-nums text-slate-600">{t("shareMarket.catalog.listingCount", { count: paged.total })}</p>
@@ -499,7 +501,7 @@ export function ShareMarketBuyerCatalog({
         </>
       ) : (
         <div className="grid justify-items-center gap-2 rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-600">
-          <p>{t("shareMarket.catalog.empty")}</p>
+          <p>{t(catalog.listings.length ? "shareMarket.catalog.empty" : "shareMarket.catalog.none")}</p>
           {rentableOnly ? <Button size="sm" variant="outline" className="h-9" onPress={() => { setRentableOnly(false); setPage(1); }}>{t("shareMarket.catalog.availability.all")}</Button> : null}
         </div>
       )}

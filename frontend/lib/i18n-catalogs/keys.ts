@@ -8023,6 +8023,7 @@ export type MessageKey =
   | "shareMarket.catalog.coverageInsufficient"
   | "shareMarket.catalog.details"
   | "shareMarket.catalog.empty"
+  | "shareMarket.catalog.none"
   | "shareMarket.catalog.enabledApps"
   | "shareMarket.catalog.familyCountHint"
   | "shareMarket.catalog.familyFilter"
