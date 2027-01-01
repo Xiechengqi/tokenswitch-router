@@ -6,7 +6,7 @@ import * as React from "react";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
-import { isRouterUpgradeTerminal } from "@/lib/router-upgrade";
+import { isRouterUpgradeTerminal, upgradeIdleWaitText } from "@/lib/router-upgrade";
 import type { RouterUpgradePhase, RouterUpgradeTask } from "@/lib/types";
 
 const PHASE_KEYS: Record<RouterUpgradePhase, MessageKey> = {
@@ -59,7 +59,6 @@ export function UpgradeProgressPanel({
     && !idleWait?.skipped && !idleWait?.finished;
   const [confirmSkip, setConfirmSkip] = React.useState(false);
   React.useEffect(() => { if (!waitingIdle) setConfirmSkip(false); }, [waitingIdle]);
-  const clock = (at: string | null | undefined) => at ? new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "--";
 
   React.useEffect(() => {
     following.current = true;
@@ -108,10 +107,8 @@ export function UpgradeProgressPanel({
           </div>
         ) : null}
         {waitingIdle && idleWait && !disconnected ? (
-          <p className="mt-2 text-xs text-foreground" aria-live="polite">
-            {idleWait.readyAt
-              ? t("version.upgradeWaitingIdleReady", { last: clock(idleWait.lastActivityAt), ready: clock(idleWait.readyAt) })
-              : t("version.upgradeWaitingIdleBusy", { count: idleWait.inFlight, minutes: idleWait.minutes })}
+          <p className="mt-2 break-words text-xs text-foreground" aria-live="polite">
+            {upgradeIdleWaitText(idleWait, Date.now(), locale, t)}
           </p>
         ) : null}
       </div>

@@ -5,7 +5,7 @@ import { Button } from "@heroui/react";
 import { CompactSelect } from "@/components/common/compact-select";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { MAX_UPGRADE_IDLE_MINUTES, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes } from "@/lib/router-upgrade";
+import { MAX_UPGRADE_IDLE_MINUTES, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes, upgradeIdleRelaxMinutes } from "@/lib/router-upgrade";
 import type { RouterUpgradeOptions, RouterUpgradeSettings } from "@/lib/types";
 import { useRouterUpgradeSettings } from "./use-router-upgrade-settings";
 
@@ -70,7 +70,9 @@ export function RouterUpgradeDialog({ disabled, onClose, onStart }: {
                 {t("version.upgradeInvalidIdle", { max: MAX_UPGRADE_IDLE_MINUTES })}
               </p>
             ) : (
-              <p id={id + "-idle-hint"} className="text-xs text-muted-foreground">{t("version.upgradeIdleHint")}</p>
+              <p id={id + "-idle-hint"} className="text-xs text-muted-foreground">
+                {t("version.upgradeIdleHint", { after: upgradeIdleRelaxMinutes(idleMinutes) })}
+              </p>
             )}
           </div>
         ) : null}

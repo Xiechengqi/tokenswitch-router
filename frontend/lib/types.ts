@@ -2385,12 +2385,14 @@ export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "h
 export type RouterUpgradeIdleWait = {
   minutes: number;
   since: string | null;
+  /** The server has switched to installing at the first gap between requests. */
+  relaxedAt?: string | null;
   inFlight: number;
   lastActivityAt: string | null;
   /** Earliest install time if no request arrives; null while one runs. */
   readyAt: string | null;
   skipped: boolean;
-  /** The quiet window passed or was skipped; installation follows. */
+  /** The wait ended naturally or was skipped; installation follows. */
   finished?: boolean;
 };
 
