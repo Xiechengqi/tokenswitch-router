@@ -906,6 +906,15 @@ export type UserModelRoutingAgentLayerInput = {
   routes: UserModelRouteInput[];
 };
 
+export type ModelRoutingVersion = {
+  revision: number;
+  createdAt: string;
+  routes: UserModelRouteInput[];
+  agentLayers: UserModelRoutingAgentLayerInput[];
+};
+
+export type ModelRoutingHistoryPage = { versions: ModelRoutingVersion[]; next: number | null };
+
 export type ReplaceUserModelRoutingRequest = {
   expectedRevision: number;
   routes: UserModelRouteInput[];

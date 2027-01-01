@@ -1239,11 +1239,19 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 
 右侧编辑所选层。每条规则最多 20 个 Share（1 个首选和 19 个备选）。从可搜索的清单添加 Share，移出首项由下一项递补。「按顺序」和「均衡分配」都能调整队列。桌面可拖动行内非控件区域，触屏用把手，键盘聚焦把手后按上下方向键。点名次可移到最前。均衡时新会话优先分给会话最少的可用 Share，失败后按保存顺序尝试其余 Share。
 
+保存过规则后，可在「测试」旁打开「改动记录」，只恢复当前工具或默认规则，也可选择全部工具，核对草稿差异并点击保存后生效。
+
 Agent 层按协议选择「沿用默认规则」或「单独设置」，切到单独设置时复制当前默认规则作为起点（不带入已失去权限的 Share），切回即删除本层该协议的规则；沿用时只读显示默认规则。页面显示的「现在走哪个 Share」由已配置队列、在线状态、`routeCooldowns[]` 和 `myQuota` 在浏览器内推算，不发起请求。离线和熔断原因优先显示。队列里没有可用目标时，页面会说明仍会试哪份 Share。它必须在线、额度未用完，且只因规则失败或账号登录失败而冷却。额度用完的 Share 不标为当前使用，扩容链接打开本人订阅。推荐队列按个人额度和官方窗口中最低的剩余比例比较，用完的排最后。规则变更留在草稿中，显式保存后生效，保存前可逐条撤销；可配置有权限但离线的 Share，不按健康颜色自动重排。后台只在页面可见时每 15 秒刷新授权元数据，焦点恢复和路由测试完成也触发刷新；它不重新取 API Key、不覆盖未保存草稿。远端 revision 变动时阻止旧草稿保存并要求显式重新加载；切换账号或权限失效立即清空该会话缓存。页面只展示 Router 的识别结果（见 9.6），不提供任何手动声明 Agent 的入口，接入说明一律使用标准入口。
 
 `PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。每条 route 可选 `strategy: "priority" | "balanced"`，缺省为 `priority`（迁移 0175，回包同样省略缺省值）。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
 
 **Agent 层**——`PUT` body 可选携带 `agentLayers: [{agentKey, routes}]`。携带时整体替换全部 Agent 层（每个 `agentKey` 至多出现一次，未出现的 Agent 视为无规则；层对象带其他字段（如旧版的 `enabled`、`strict`）返回 400），与默认层在同一事务内保存；不携带时只替换默认层，Agent 层的规则、route ID 与熔断状态原样保留。每层规则沿用默认层的键、校验和 `*` 语义，每层最多 100 条，所有层合计最多 500 条。未知或重复的 `agentKey` 返回 `400 model_routing_agent_invalid` `{agentKey}`，超过上限返回 `400 model_routing_layer_limit` `{agentKey, limit}`（合计超限时 `agentKey` 为 null）。审计快照在存在 Agent 层时记录 `{routes, agentLayers}`，否则仍是旧的 routes 数组。
+
+**规则改动记录** 使用 `GET /v1/me/model-routing/history`。只接受 Router 用户 Session，管理员也只能读取本人最近 100 份快照。未登录或使用普通 API Key 返回 401。唯一可选参数 `before` 为正整数版本号，只取更早的记录，非法、重复或未知参数返回 400。响应带 `Cache-Control: no-store`。
+
+响应为 `{versions: [{revision, createdAt, routes, agentLayers}], next}`，按 `revision` 倒序返回保存后的完整规则。`routes` 和 `agentLayers` 沿用 PUT 的输入格式，只含 Share 编号，不含 Share 名称或用户邮箱。旧数组快照视为默认规则，`agentLayers` 为空数组。损坏的快照会跳过。每页最多 100 份，快照合计约 2 MiB，单份超限也会返回一份。还有更早的记录时，`next` 为本页最后一个版本号，下一页传 `before=<next>`，否则为 `null`。
+
+恢复前须保存或撤销未保存的改动。页面从当前 `eligibleShares` 取名称，按接口过滤失效目标，允许保留同一条规则中已有的目标，但失效的备选不能升为首选。整条队列都无法恢复时保留该规则的现状。保存仍用当前 `expectedRevision` 提交 PUT。
 
 `POST /v1/me/model-routing/resolve` 是只读演练：body `{agentKey?, appType, model}`，按 9.2 的同一套分层规则返回 `{agentKey, appType, model, revision, strict, matched, matchedLayer, inherited, routeId, ruleModel, matchedWildcard, candidates[], error}`，`strict` 为 true 表示该 Agent 层在此协议下有自己的规则、不使用默认层。`candidates[]` 给出每个目标的 `position` 与 `status`（`eligible` / `last_resort` / `offline` / `circuit_open` / `missing` / `app_unavailable` / `unauthorized`）；未命中时 `error` 为对应 9.3 错误（如 `user_model_route_not_configured`）。预览同时检查账号级与规则级熔断。仍在冷却或探测已被占用时一般返回 `circuit_open`。队列没有 `eligible` 时，只因规则级 `failure` 或账号级 `unauthorized` 而被跳过的在线目标返回 `last_resort`，试算标题显示其中第一份。任一级限流或离线都不适用。它不转发、不登记最近结果、不领取半开探测，也不触发 fail-closed 错误。`POST /v1/me/model-routing/test` 可选携带 `agentKey`，测试该 Agent 请求实际命中的规则，响应附 `agentKey`、`matchedLayer`、`inherited`。
 

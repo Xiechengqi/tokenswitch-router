@@ -5,7 +5,6 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Check, Loader2 } from "lucide-react";
-import { useLocaleText } from "@/components/i18n/locale-provider";
 import type { MessageKey } from "@/lib/i18n";
 import { isWildcardModel, modelRouteTargets } from "@/lib/model-routing";
 import type { RoutingEdit, RoutingProblem } from "@/lib/model-routing-view";
@@ -28,13 +27,14 @@ export function routingEditText(edit: RoutingEdit, protocol: string, shareName: 
   return { place: `${place} › ${model}`, text };
 }
 
-export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protocolLabel, shareName, onUndo, onUndoAll, onSave, onFix, onReload }: {
+export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protocolLabel, shareName, onUndo, onUndoAll, onSave, onFix, onReload, restored, t }: {
+  restored: boolean; t: T;
   edits: RoutingEdit[]; problem: RoutingProblem | null; error: string; conflict: boolean; busy: boolean;
   protocolLabel: (app: RoutingEdit["app"]) => string; shareName: (id: string) => string;
   onUndo: (edit: RoutingEdit) => void; onUndoAll: () => void; onSave: () => void; onFix: (problem: RoutingProblem) => void; onReload: () => void;
 }) {
-  const { t } = useLocaleText();
-  const [open, setOpen] = React.useState(false);
+  const [expanded, setExpanded] = React.useState<boolean>();
+  const open = expanded ?? restored;
   const listId = React.useId();
   return (
     <div className="pointer-events-none app-bottom-bar fixed inset-x-0 lg:bottom-[calc(var(--app-footer-h,0px)+0.75rem)] z-30 flex justify-center px-4">
@@ -68,7 +68,7 @@ export function ModelHubSaveBar({ edits, problem, error, conflict, busy, protoco
           </p>
           <div className="flex min-w-0 gap-2 max-sm:w-full max-sm:[&>*]:flex-1">
             <Button size="sm" variant="ghost" className="h-9 pointer-coarse:h-11" aria-expanded={open} aria-controls={open ? listId : undefined}
-              onPress={() => setOpen(value => !value)}>{t(open ? "gateway.save.hide" : "gateway.save.show")}</Button>
+              onPress={() => setExpanded(!open)}>{t(open ? "gateway.save.hide" : "gateway.save.show")}</Button>
             <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" isDisabled={busy} onPress={onUndoAll}>{t("gateway.save.undoAll")}</Button>
             <Button size="sm" variant="primary" className="h-9 pointer-coarse:h-11" isDisabled={busy || conflict || !!problem} onPress={onSave}>
               {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : <Check className="size-4" aria-hidden />}{t("common.save")}

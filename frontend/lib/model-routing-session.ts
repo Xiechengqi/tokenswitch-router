@@ -1,4 +1,4 @@
-import type { ReplaceUserModelRoutingRequest, UserModelRoutingResponse } from "@/lib/types";
+import type { ReplaceUserModelRoutingRequest, UserModelRouteInput, UserModelRoutingResponse } from "@/lib/types";
 import type { AgentKey } from "@/lib/types";
 import {
   canonicalModelRoutes, hasNewUnavailableRouteTarget,
@@ -41,7 +41,7 @@ function emptyState(): ModelRoutingSessionState {
   };
 }
 
-export function routingDrafts(profile: UserModelRoutingResponse): DraftModelRoute[] {
+export function routingDrafts(profile: { routes: (UserModelRouteInput & { id: string })[] }): DraftModelRoute[] {
   return profile.routes.map(route => ({
     clientId: route.id, appType: route.appType, requestedModel: route.requestedModel,
     targetShareId: route.targetShareId, candidates: route.candidates || [],
@@ -229,6 +229,20 @@ export class ModelRoutingSession {
   edit = (update: (routes: DraftModelRoute[]) => DraftModelRoute[]) => {
     if (!this.active || !this.visible || !this.state.profile || this.state.busy || this.state.loading) return;
     this.patch({ routes: update(this.state.routes), error: "", validation: null });
+  };
+  /** Replace the whole preview in one publication, only against the exact
+   * profile (including Share access) used to build it. Saving is separate. */
+  restoreDraft = (profile: UserModelRoutingResponse, draft: Pick<ModelRoutingSessionState, "routes" | "agentLayers">) => {
+    if (!this.active || !this.visible || this.state.busy || this.state.loading || this.state.conflict
+      || profile !== this.state.profile || routingDraftIsDirty(this.state)) return false;
+    const { routes, agentLayers } = draft;
+    if (totalModelRouteCount(routes, agentLayers) > MAX_TOTAL_MODEL_ROUTES) {
+      this.patch({ commandError: "too_many_total_routes", error: "", validation: null });
+      return false;
+    }
+    if (!routingDraftIsDirty({ profile, routes, agentLayers })) return false;
+    this.patch({ routes, agentLayers, error: "", validation: null, validationLayer: null, commandError: null });
+    return true;
   };
   /** Applies an editor command to one layer; other layers keep their drafts. */
   command = (command: ModelRouteCommand, layer: ModelRoutingLayer = DEFAULT_MODEL_ROUTING_LAYER) => {

@@ -6,15 +6,16 @@ import { dailyQuotaState, usageText } from "@/components/market/daily/model";
 import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quota";
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
-  DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
+  DEFAULT_MODEL_ROUTING_LAYER, MAX_TOTAL_MODEL_ROUTES, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, draftAgentLayers, effectiveModelRoutes,
   agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteDeepLinkShareId, modelRouteStrategy, modelRouteTargets,
-  modelRoutingShareAccountView, moveModelRouteTarget, sharesForProtocol,
+  modelRoutingShareAccountView, moveModelRouteTarget, sharesForProtocol, totalModelRouteCount,
   type DraftAgentLayer, type DraftModelRoute, type GatewayRuleFocus, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
+import { routingDrafts } from "@/lib/model-routing-session";
 import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
 import type {
   AgentKey, ModelRouteAttempt, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
-  UserModelRoutingShareCapability,
+  ModelRoutingHistoryPage, ModelRoutingVersion, UserModelRouteInput, UserModelRoutingShareCapability,
 } from "@/lib/types";
 
 export type RoutingDraft = { routes: DraftModelRoute[]; agentLayers: DraftAgentLayer[] | null };
@@ -283,6 +284,79 @@ export function requestedModelSuggestions(
   const used = new Set(taken.map(model => model.trim()));
   return [...seen].filter(([model]) => model && !model.includes(WILDCARD_MODEL) && !used.has(model))
     .sort((a, b) => b[1] - a[1]).slice(0, limit).map(([model]) => model);
+}
+
+// ---- Saved versions ----
+
+export type HistoryScope = ModelRoutingLayer | "all";
+const ruleKey = (rule: UserModelRouteInput) => `${rule.appType}:${rule.requestedModel}`;
+
+/** Snapshots lack database IDs. Stable keys let consecutive saves use the
+ * same diff and strategy conversion as the editor, including legacy arrays. */
+export function routingHistoryDraft(version: Pick<ModelRoutingVersion, "routes" | "agentLayers">): RoutingDraft {
+  const withIds = (layer: ModelRoutingLayer, rules: UserModelRouteInput[]) =>
+    rules.map(rule => ({ ...rule, id: `new:history:${layer}:${ruleKey(rule)}` }));
+  return {
+    routes: routingDrafts({ routes: withIds(DEFAULT_MODEL_ROUTING_LAYER, version.routes) }),
+    agentLayers: draftAgentLayers({ agentLayers: version.agentLayers.map(({ agentKey, routes }) =>
+      ({ agentKey, routes: withIds(agentKey, routes) })) }),
+  };
+}
+
+/** Compare adjacent saves before filtering. The last row of a partial page
+ * needs its predecessor from the next page before we know what changed. */
+export function routingHistoryRows({ versions, next }: ModelRoutingHistoryPage, scope: HistoryScope) {
+  const drafts = versions.map(routingHistoryDraft);
+  const rows = [];
+  for (const [i, { revision, createdAt }] of versions.entries()) {
+    const previous = drafts.at(i + 1) ?? (revision === 1 ? { routes: [], agentLayers: [] } : null);
+    if (!previous && next !== null) continue;
+    const edits = previous ? routingEdits(previous, drafts[i]).filter(edit => scope === "all" || edit.layer === scope) : [];
+    if (previous && !edits.length) continue;
+    const current: boolean = rows.length === 0;
+    rows.push({ revision, createdAt, current, edits, target: current ? previous : drafts[i] });
+  }
+  return rows;
+}
+
+export function restoreRoutingVersion(
+  saved: RoutingDraft, shares: UserModelRoutingShare[], version: RoutingDraft, scope: HistoryScope,
+) {
+  const dropped = new Set<string>();
+  let skippedRules = 0, restoredRules = 0;
+  const eligible = new Map(MODEL_ROUTING_PROTOCOLS.map(app =>
+    [app, new Set(sharesForProtocol(shares, app).map(share => share.shareId))]));
+  const restore = (layer: ModelRoutingLayer, current: DraftModelRoute[]) => {
+    if (scope !== "all" && scope !== layer) return current;
+    const existing = new Map(current.map(rule => [ruleKey(rule), rule]));
+    return layerModelRoutes(version.routes, version.agentLayers, layer).flatMap(rule => {
+      const previous = existing.get(ruleKey(rule));
+      const targets: string[] = [];
+      for (const id of modelRouteTargets(rule)) {
+        // PUT allows an unavailable primary to stay or move down, but never
+        // promotes an unavailable backup, even when earlier Shares vanished.
+        if (eligible.get(rule.appType)?.has(id) || previous?.targetShareId === id
+          || (targets.length && previous?.candidates?.includes(id))) targets.push(id);
+        else dropped.add(id);
+      }
+      if (!targets.length) {
+        skippedRules++;
+        return previous ? [previous] : [];
+      }
+      restoredRules++;
+      const [targetShareId, ...candidates] = targets;
+      return [{ ...rule, clientId: previous?.clientId ?? rule.clientId, targetShareId, candidates }];
+    });
+  };
+  const routes = restore(DEFAULT_MODEL_ROUTING_LAYER, saved.routes);
+  const agentLayers = saved.agentLayers?.map(layer => ({ ...layer, routes: restore(layer.agentKey, layer.routes) })) ?? null;
+  const allUnavailable = skippedRules > 0 && !restoredRules;
+  const draft = allUnavailable ? saved : { routes, agentLayers };
+  return {
+    draft, droppedShares: dropped.size, skippedRules, allUnavailable,
+    changed: diffModelRoutingLayers(saved, draft).length > 0,
+    tooMany: totalModelRouteCount(draft.routes, draft.agentLayers) > MAX_TOTAL_MODEL_ROUTES,
+  };
 }
 
 // ---- Pending edits ----

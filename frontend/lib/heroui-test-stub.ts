@@ -30,7 +30,7 @@ function part(tag: string): unknown {
 
 const stub = {
   Alert: part("div"), AlertDialog: part("div"), Button: part("button"), Card: part("div"), Checkbox: part("div"), Chip: part("span"),
-  Input: part("div"), ListBox: part("div"), Modal: part("div"), ProgressBar: part("div"), Select: part("div"), Tabs: part("div"),
+  Drawer: part("div"), Input: part("div"), ListBox: part("div"), Modal: part("div"), ProgressBar: part("div"), Select: part("div"), Tabs: part("div"),
   TextArea: part("div"), Tooltip: part("div"),
   toast: { success() {}, danger() {}, warning() {} },
 };
