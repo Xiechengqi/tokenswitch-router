@@ -130,6 +130,7 @@ mod telegram;
 #[cfg(test)]
 mod test_support;
 mod token_market;
+mod tunnel_http;
 mod usage_account;
 mod user_cli;
 mod user_notification_health;

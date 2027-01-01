@@ -2,13 +2,13 @@
 //! orders and attempts; this keeps the Shares that were passed over, and the
 //! requests that never became an order. It lives with the other observations so
 //! that it never competes with orders for the one market database.
+use super::pool::run;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::task::spawn_blocking;
 
 use super::store::{MetricsStore, metrics_error, parse_duration_to_secs, window_end};
 use crate::error::AppError;
@@ -326,8 +326,7 @@ impl MetricsStore {
         &self,
         task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || task(&mut store.open()?).map_err(metrics_error))
+        run(&self.pool, move |conn| task(conn).map_err(metrics_error))
             .await
             .map_err(|err| AppError::Internal(format!("market route task failed: {err}")))?
     }
@@ -402,19 +401,27 @@ impl MetricsStore {
         limit: Duration,
         task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, AppError> {
-        let (send, handle) = tokio::sync::oneshot::channel();
-        let query = self.routes(move |c| {
-            let _ = send.send(c.get_interrupt_handle());
-            task(c)
+        let timed_out = || AppError::ServiceUnavailable("metrics read timed out".into());
+        let (send, mut handle) = tokio::sync::oneshot::channel();
+        let query = run(&self.pool, move |c| {
+            let active = Arc::new(Mutex::new(Some(c.get_interrupt_handle())));
+            send.send(active.clone()).map_err(|_| timed_out())?;
+            let result = task(c);
+            // Revoke the interrupt before the next borrower can run SQL.
+            active.lock().unwrap().take();
+            result.map_err(metrics_error)
         });
-        tokio::pin!(query);
-        if let Ok(result) = tokio::time::timeout(limit, &mut query).await {
-            return result;
+        if let Ok(result) = tokio::time::timeout(limit, query).await {
+            return result
+                .map_err(|e| AppError::Internal(format!("metrics read task failed: {e}")))?;
         }
-        if let Ok(handle) = handle.await {
+        handle.close(); // A worker still waiting for open() must skip the query.
+        if let Ok(active) = handle.try_recv()
+            && let Some(handle) = active.lock().unwrap().as_ref()
+        {
             handle.interrupt();
         }
-        query.await
+        Err(timed_out())
     }
 
     pub(super) async fn supply_window(&self, end: i64) -> Result<Vec<ModelRefusal>, AppError> {
