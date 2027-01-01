@@ -1490,6 +1490,8 @@ export default {
  "walletPage.frozen": "{amount} more is reserved for orders or transfers in progress and returns automatically when they end.",
  "walletPage.ledger": "Activity",
  "walletPage.nextPage": "Next page",
+ "walletPage.unredeemed": "{amount} in unredeemed vouchers",
+ "walletPage.redeemNow": "Redeem",
  "walletPage.owed": "{amount} of it is set aside for service fees that are due.",
  "walletPage.pageFailed": "Could not load older activity.",
  "walletPage.pageRange": "{from}–{to}",

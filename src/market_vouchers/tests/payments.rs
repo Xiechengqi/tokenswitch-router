@@ -329,10 +329,22 @@ fn reserve(
         version: 1,
         quantity: n,
         price_minor: price,
+        deposit: false,
     };
     transaction(c, |tx| {
         http::apply_once(tx, b, key, "user", &cmd, &at(minutes), |tx, t| {
-            orders::buy(tx, b, &resolvers(OWNER), item, 1, n, price, "192.0.2.7", t)
+            orders::buy(
+                tx,
+                b,
+                &resolvers(OWNER),
+                item,
+                1,
+                n,
+                price,
+                false,
+                "192.0.2.7",
+                t,
+            )
         })
     })
 }

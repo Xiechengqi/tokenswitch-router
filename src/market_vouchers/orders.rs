@@ -90,6 +90,7 @@ fn notice(
     o: &Order,
     event: &str,
     actor: Option<&str>,
+    credited: i64,
     time: &str,
 ) -> Result<(), AppError> {
     let action = match event {
@@ -128,7 +129,11 @@ fn notice(
         }
         _ => {}
     }
-    let mut send = |user: &str, role: &str| {
+    let send = |user: &str, role: &str| {
+        let mut payload = payload.clone();
+        if role == "buyer" && credited > 0 {
+            payload["creditedMinor"] = json!(credited);
+        }
         payload["role"] = json!(role);
         let key = match (event, role) {
             ("overdue", _) => format!("{OVERDUE_KEY}{}:{role}", o.id),
@@ -145,7 +150,7 @@ fn notice(
             "voucher_order",
             &o.id,
             &key,
-            payload.clone(),
+            payload,
             time,
         )
     };
@@ -210,6 +215,45 @@ fn case_signal(
         resolved,
     )
 }
+fn order_cards(c: &Connection, id: &str) -> Result<Vec<String>, AppError> {
+    c.prepare("SELECT card_id FROM market_voucher_order_items WHERE order_id=?1")
+        .storage()?
+        .query_map(params![id], |r| r.get(0))
+        .storage()?
+        .collect::<crate::db::Result<Vec<_>>>()
+        .storage()
+}
+
+// The delivery event must already exist for the card custody audit. Keep it
+// outside the savepoint so any failed credit leaves the entire order held.
+fn deposit_on_delivery(c: &Connection, o: &Order, time: &str) -> Result<i64, AppError> {
+    if let Err(error) = c.execute_batch("SAVEPOINT voucher_deposit") {
+        tracing::warn!(order_id = %o.id, %error, "Voucher deposit unavailable");
+        return Ok(0);
+    }
+    let result = (|| {
+        let Some(proof) = deposit_proof(c, &o.id)? else {
+            return Ok(0);
+        };
+        let ids = order_cards(c, &o.id)?;
+        changed(ids.len(), o.quantity)?;
+        cards::redeem_held(c, &o.buyer, &proof, &ids, time)
+    })()
+    .and_then(|amount| {
+        c.execute_batch("RELEASE voucher_deposit").storage()?;
+        Ok(amount)
+    });
+    match result {
+        Ok(amount) => Ok(amount),
+        Err(error) => {
+            tracing::warn!(order_id = %o.id, %error, "Voucher deposit failed");
+            c.execute_batch("ROLLBACK TO voucher_deposit; RELEASE voucher_deposit")
+                .storage()?;
+            Ok(0)
+        }
+    }
+}
+
 fn updated(
     c: &Connection,
     id: &str,
@@ -219,13 +263,13 @@ fn updated(
     time: &str,
 ) -> Result<Value, AppError> {
     record(c, "order", id, event, a, note, time)?;
-    notice(
-        c,
-        &order(c, id)?,
-        event,
-        a.map(|a| a.user_id.as_str()),
-        time,
-    )?;
+    let o = order(c, id)?;
+    let credited = if event == "delivered" {
+        deposit_on_delivery(c, &o, time)?
+    } else {
+        0
+    };
+    notice(c, &o, event, a.map(|a| a.user_id.as_str()), credited, time)?;
     Ok(json!({"id":id}))
 }
 /// The financial and account limits shared by the checkout and reservation.
@@ -276,6 +320,7 @@ pub(super) fn buy(
     version: i64,
     quantity: i64,
     price_minor: i64,
+    deposit: bool,
     ip: &str,
     time: &str,
 ) -> Result<Value, AppError> {
@@ -310,6 +355,9 @@ pub(super) fn buy(
     c.execute("INSERT INTO market_voucher_orders(id,listing_id,listing_version,seller,buyer,face_minor,quantity,price_minor,currency,method,instructions,qr,state,created_at,deadline,created_ip,multiplier_bps,fx_rate_micros)
        SELECT ?1,id,version,seller,?2,face_minor,?3,?8,currency,method,instructions,qr,'awaiting_payment',?4,?5,?7,?9,?10 FROM market_voucher_listings WHERE id=?6",params![oid,a.user_id,quantity,time,after(time,policy.payment_minutes)?,listing,ip,unit,effective,rate]).storage()?;
     lock_cards(c, &oid, quantity as usize)?;
+    if deposit {
+        record(c, "order", &oid, "depositOnDelivery", Some(a), "", time)?;
+    }
     updated(c, &oid, "ordered", Some(a), "", time)
 }
 
@@ -429,6 +477,19 @@ pub(super) fn reopen_preview(
     Ok(())
 }
 
+pub(super) fn deposit_proof(c: &Connection, id: &str) -> Result<Option<String>, AppError> {
+    c.query_row(
+        "SELECT e.proof_id FROM market_voucher_events e
+         JOIN market_voucher_orders o ON o.id=e.object_id AND o.buyer=e.actor
+         JOIN market_financial_request_proofs p ON p.id=e.proof_id AND p.user_id=o.buyer
+         WHERE e.object_kind='order' AND e.object_id=?1 AND e.action='depositOnDelivery'",
+        params![id],
+        |r| r.get(0),
+    )
+    .optional()
+    .storage()
+}
+
 /// Reserve fresh cards without changing the original payment or its sealed
 /// inventory. Both paths run inside the same immediate transaction as act.
 fn reopen(
@@ -466,7 +527,11 @@ fn reopen(
         WHERE o.id=?4 AND NOT EXISTS(SELECT 1 FROM market_voucher_orders WHERE reopened_from=o.id)",
         params![oid,time,listing,o.id]).storage()?,1)?;
     lock_cards(c, &oid, o.quantity)?;
-    for (action, text) in [("ordered", ""), ("paid", evidence.as_str())] {
+    let deposit = deposit_proof(c, &o.id)?.map(|_| ("depositOnDelivery", ""));
+    for (action, text) in deposit
+        .into_iter()
+        .chain([("ordered", ""), ("paid", evidence.as_str())])
+    {
         changed(c.execute("INSERT INTO market_voucher_events(object_kind,object_id,action,actor,proof_id,note,created_at)
             SELECT 'order',?1,?2,user_id,id,?3,?4 FROM market_financial_request_proofs WHERE id=?5 AND user_id=?6",
             params![oid,action,text,time,proof,o.buyer]).storage()?,1)?;
@@ -480,7 +545,7 @@ fn reopen(
         case_signal(c, o, "reopened", time, true)?;
         return updated(c, &oid, "delivered", Some(a), "", time);
     }
-    notice(c, &new, "reopened", Some(&o.buyer), time)?;
+    notice(c, &new, "reopened", Some(&o.buyer), 0, time)?;
     Ok(json!({"id":oid}))
 }
 /// Who closes an order, which decides the checks `finish` repeats.
@@ -500,14 +565,7 @@ fn finish(c: &Connection, o: &Order, next: &str, by: Closer, time: &str) -> Resu
         return Err(conflict("Order inventory needs reconciliation"));
     }
     if next == "delivered" {
-        let ids = c
-            .prepare("SELECT card_id FROM market_voucher_order_items WHERE order_id=?1")
-            .storage()?
-            .query_map(params![o.id], |r| r.get::<_, String>(0))
-            .storage()?
-            .collect::<crate::db::Result<Vec<_>>>()
-            .storage()?;
-        for id in ids {
+        for id in order_cards(c, &o.id)? {
             if audit::card_broken(c, &id)? {
                 return Err(conflict("Card funding or custody needs reconciliation"));
             }
@@ -944,7 +1002,7 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
         .collect::<crate::db::Result<Vec<_>>>()
         .storage()?;
     for id in due {
-        notice(c, &order(c, &id)?, "paymentReminder", None, time)?;
+        notice(c, &order(c, &id)?, "paymentReminder", None, 0, time)?;
     }
     let ids=c.prepare("SELECT id FROM market_voucher_orders o WHERE state='awaiting_payment' AND julianday(deadline)<julianday(?1)-2.0/1440 AND NOT EXISTS(SELECT 1 FROM market_finance_reconciliation_cases f WHERE f.status='open' AND f.code='voucher_order_mismatch' AND f.object_id=o.id) ORDER BY deadline LIMIT 100").storage()?.query_map(params![time],|r|r.get::<_,String>(0)).storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
     for id in ids {
@@ -976,7 +1034,7 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
     )).storage()?.query_map(params![time,reminder_cutoff,OVERDUE_KEY],|r|r.get::<_,String>(0))
         .storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
     for id in overdue {
-        notice(c, &order(c, &id)?, "overdue", None, time)?;
+        notice(c, &order(c, &id)?, "overdue", None, 0, time)?;
     }
     // Skip already reminded orders before the batch limit, but always escalate overdue ones.
     let paid = c.prepare(
@@ -991,7 +1049,7 @@ pub(super) fn expire_orders(c: &Connection, time: &str) -> Result<(), AppError> 
     ).storage()?.collect::<crate::db::Result<Vec<_>>>().storage()?;
     for (id, overdue) in paid {
         if !overdue {
-            notice(c, &order(c, &id)?, "reminder", None, time)?;
+            notice(c, &order(c, &id)?, "reminder", None, 0, time)?;
             continue;
         }
         // A missing seller cannot release cards or forfeit the buyer's claim.

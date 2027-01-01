@@ -30,6 +30,11 @@ export function financeHoldKey(hold: MarketWallet["financeHold"]) {
   return hold.earningsOnly ? "marketWallet.hold.earnings" : "marketWallet.hold.account";
 }
 
+export function walletTaskTab(task: string | null) {
+  if (task === "transfer") return "send";
+  return task === "sell" || task === "redeem" ? task : null;
+}
+
 export function upcomingStatus(firstShortfallMs: number | null) {
   if (firstShortfallMs != null) return { key: "marketWallet.upcoming.short", showTopup: true } as const;
   return { key: "marketWallet.upcoming.covered", showTopup: false } as const;

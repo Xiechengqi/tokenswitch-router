@@ -282,6 +282,7 @@ async fn user_write(
                     version,
                     quantity,
                     price_minor,
+                    deposit,
                 } => orders::buy(
                     c,
                     &a,
@@ -290,6 +291,7 @@ async fn user_write(
                     *version,
                     *quantity,
                     *price_minor,
+                    *deposit,
                     &ip,
                     t,
                 ),

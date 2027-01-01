@@ -53,6 +53,12 @@
       "en": ["Still waiting for your cards", "Deliver after confirming receipt of {pay} or open a dispute if it has not arrived. Your listings take no new orders until then", "The order goes into dispute at {dueAt}"]
     }
   },
+  "deposited": {
+    "buyer": {
+      "zh": ["卡密已存入余额", "{cards}"],
+      "en": ["Your vouchers were added to your balance", "{cards}"]
+    }
+  },
   "delivered": {
     "buyer": {
       "zh": ["卡密已到，去兑换", "{cards}"],
