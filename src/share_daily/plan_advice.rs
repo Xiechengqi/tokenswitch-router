@@ -94,8 +94,8 @@ fn candidates(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Vec<Cand
         let Some(amounts) = views::catalog_choices(item) else {
             continue;
         };
-        let share = item["shareId"].as_str().unwrap_or_default();
-        if let Some(serves) = daily::share_tx(c, share)?.and_then(|share| share.capability) {
+        let share = offer(c, item["id"].as_str().unwrap_or_default())?.share;
+        if let Some(serves) = daily::share_tx(c, &share)?.and_then(|share| share.capability) {
             out.push(Candidate {
                 serves,
                 amounts,

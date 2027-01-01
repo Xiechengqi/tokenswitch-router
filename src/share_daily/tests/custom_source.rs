@@ -169,6 +169,10 @@ fn a_page_reads_the_checks_once_and_shows_only_the_public_part() {
         }
         assert!(!text.contains("shareId"));
     }
+    let owners = views::offer_shares(&c).unwrap();
+    assert_eq!(owners[&offers[0]], SHARE);
+    assert_eq!(owners[&offers[1]], "share-0");
+    assert_eq!(owners.len(), offers.len());
 
     // Gone the moment it runs out, is withdrawn or the source changes: both
     // of the latter retire the row in the same transaction.
