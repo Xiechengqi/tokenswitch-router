@@ -436,8 +436,13 @@ async fn wallet_spend_and_rejected_key_show_the_same_unredeemed_cards() {
     for failed_query in [false, true] {
         if failed_query {
             let c = state.store.conn.lock().await;
-            c.execute_batch("CREATE TEMP VIEW market_voucher_cards AS SELECT 1 AS invalid")
-                .unwrap();
+            // Preserve voucher_card_mismatch during admission and fail only REDEEMABLE_UNITS.
+            c.execute_batch(
+                "CREATE TEMP VIEW market_voucher_cards AS
+                 SELECT id, batch_id, holder, redeemed_by, redeemed_from
+                 FROM main.market_voucher_cards",
+            )
+            .unwrap();
         }
         let response = inference::handle(state.clone(), request()).await;
         assert_eq!(response.status(), 402);
