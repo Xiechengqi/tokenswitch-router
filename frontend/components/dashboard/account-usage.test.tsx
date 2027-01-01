@@ -155,6 +155,17 @@ const request: UsageRequest = {
   latencyMs: 30000, firstTokenMs: 15000, usdMicros: "290000",
 };
 
+test("untimed requests remain in recent details but never rank as slow", () => {
+  const restart = { ...request, latencyMs: 0, statusCode: 0, atMs: 3 };
+  assert.deepEqual(rankUsage([restart, request], "slow"), [request]);
+  assert.equal(rankUsage([restart, request], "recent")[0], restart);
+  const unmeasured = { ...conversation(1), wait: { ...conversation(1).wait, totalMs: 0 } };
+  assert.deepEqual(rankUsage([unmeasured], "slow"), []);
+  const html = renderToStaticMarkup(<ConversationDetail
+    detail={{ summary: unmeasured, items: [restart], total: 1 }} period="24h" locale="en" t={t} />);
+  assert.match(html, />—</);
+});
+
 test("details show facts only when the source data supports them", () => {
   const row = { ...conversation(1), cacheReadUsdMicros: "20000", outputUsdMicros: "10000" };
   assert.match(costFact(row, t, "en"), /context/);

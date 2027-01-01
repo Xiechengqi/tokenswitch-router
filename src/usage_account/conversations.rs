@@ -57,6 +57,9 @@ impl Request {
 impl UsageWait {
     fn add(&mut self, r: &Request) {
         let ms = r.latency_ms;
+        if ms == 0 {
+            return;
+        }
         self.total_ms = self.total_ms.saturating_add(ms);
         let slow = ms >= 30_000;
         if let Some(first) = r.first_token_ms {
@@ -284,6 +287,9 @@ pub(super) fn top_indices(keys: &[(Option<i128>, i64, u64)]) -> Vec<bool> {
     let mut included = vec![false; keys.len()];
     let mut indices = (0..keys.len()).collect::<Vec<_>>();
     for dimension in 0..3 {
+        if dimension == 2 {
+            indices.retain(|&i| keys[i].2 > 0);
+        }
         let rank = |i: &usize| {
             let (value, at, wait) = keys[*i];
             let key = match dimension {

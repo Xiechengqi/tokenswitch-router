@@ -64,6 +64,7 @@ fn group_sql(by: GroupBy<'_>) -> String {
     let mut join = "";
     let mut filter = "";
     let mut order = "k";
+    let mut eligible = "";
     let (start_group, end_group) = match by {
         GroupBy::All => ("'all'".into(), "'all'".into()),
         GroupBy::Time(step) => (
@@ -73,7 +74,10 @@ fn group_sql(by: GroupBy<'_>) -> String {
         GroupBy::Top(by) => {
             order = match by {
                 "errors" => "errors DESC",
-                "latency" => "p95_latency_ms DESC",
+                "latency" => {
+                    eligible = "WHERE p95_latency_ms IS NOT NULL";
+                    "p95_latency_ms DESC"
+                }
                 "requests" => "requests DESC",
                 "share-performance" => {
                     "ttft_sample_count>0 DESC, average_ttft_ms DESC, requests DESC"
@@ -104,6 +108,7 @@ fn group_sql(by: GroupBy<'_>) -> String {
         start_group = start_group,
         end_group = end_group,
         filter = filter,
+        eligible = eligible,
         order = order
     )
 }

@@ -551,6 +551,38 @@ pub struct LlmRequestMetric {
 }
 
 impl LlmRequestMetric {
+    pub(super) fn timing(&self) -> (Option<u64>, Option<i64>) {
+        let mut end = self.evidence.ended_at;
+        if !crate::models::missing_request_end(
+            self.http_status,
+            self.evidence.failure_kind.as_deref(),
+            &[
+                self.usage_state.as_deref(),
+                self.stream_status.as_deref(),
+                self.evidence.outcome.as_deref(),
+                self.error_kind.as_deref(),
+            ],
+        ) {
+            return (self.latency_ms, end);
+        }
+        // Preserve the existing service_time bucket when an old sender had no terminal.
+        if end.is_none()
+            && self.usage_state.as_deref().is_some_and(|s| s != "pending")
+            && let Some(ms) = self.latency_ms.filter(|ms| *ms > 0)
+        {
+            end = Some(
+                self.timestamp
+                    .saturating_add((ms.min(i64::MAX as u64) / 1000) as i64),
+            );
+        }
+        (Some(0), end)
+    }
+
+    pub(super) fn with_measured_latency(mut self) -> Self {
+        (self.latency_ms, self.evidence.ended_at) = self.timing();
+        self
+    }
+
     pub fn evidence_rank(&self) -> u8 {
         if self.evidence.outcome.as_deref() == Some("not_inference") {
             return 0;

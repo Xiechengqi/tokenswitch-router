@@ -17,7 +17,7 @@
     WHERE service_time >= ?1 AND service_time < ?2 {filter} LIMIT -1
 ), completed AS MATERIALIZED (
     SELECT k, service_time, service_reason, service_ok, coverage, limitation,
-        CASE WHEN service_reason!='pending' THEN latency_ms END AS latency,
+        CASE WHEN service_reason!='pending' AND latency_ms>0 THEN latency_ms END AS latency,
         CASE WHEN service_reason='success' AND stream_started AND stream_completed AND ttft_ms>0 THEN ttft_ms END AS ttft,
         CASE WHEN coverage='confirmed' THEN total_tokens END AS tokens,
         CASE WHEN coverage='confirmed' THEN input_tokens END AS input,
@@ -60,4 +60,4 @@ SELECT k, COALESCE(requests,0) AS requests, models, shares, last_start,
     p95_latency_ms, p95_ttft_ms, average_ttft_ms, average_tps,
     ttft_sample_count, tps_sample_count, confirmed, pending, estimated, missing, unknown, breakdown, history
 FROM keys LEFT JOIN starts USING(k) LEFT JOIN totals USING(k) LEFT JOIN services USING(k) LEFT JOIN percentiles USING(k)
-ORDER BY {order}, k LIMIT ?3
+{eligible} ORDER BY {order}, k LIMIT ?3

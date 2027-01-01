@@ -22,7 +22,7 @@ export function rankUsage<T extends Ranked>(items: T[], sort: UsageSort | "faile
   const time = (r: Ranked) => "lastMs" in r ? r.lastMs : r.atMs;
   const key = (r: Ranked) => sort === "cost" ? parseUsdMicros(r.usdMicros) ?? -1n
     : sort === "recent" ? time(r) : "failedRequests" in r ? r.failedRequests : "wait" in r ? r.wait.totalMs : r.latencyMs;
-  return [...items].sort((a, b) => {
+  return items.filter(r => sort !== "slow" || key(r) > 0).sort((a, b) => {
     const left = key(a);
     const right = key(b);
     return left === right ? time(b) - time(a) : left > right ? -1 : 1;
@@ -91,7 +91,7 @@ export function ConversationList({ list, usage, locale, t, select }: {
             const amount = parseUsdMicros(row.usdMicros);
             const source = row.shares[0];
             const requests = t("account.usage.requestCount", { n: formatNumber(row.requests, locale) });
-            const duration = usageDuration(row.wait.totalMs, locale);
+            const duration = row.wait.totalMs > 0 ? usageDuration(row.wait.totalMs, locale) : "—";
             return (
               <li key={row.id}>
                 <button type="button" id={"usage-conversation-" + row.id} className={historyRow + " rounded-lg md:items-center"}
