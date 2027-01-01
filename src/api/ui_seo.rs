@@ -515,7 +515,15 @@ fn render_token_market_body(models: &[Value]) -> String {
         let name = escape_html(row["model"].as_str().unwrap_or("Model"));
         let mut facts = Vec::new();
         if let Some(supplier) = row["supplier"].as_str() {
-            facts.push(escape_html(supplier));
+            let (zh, en) = crate::secret_protection::supplier_name(supplier);
+            // The display helper falls back to the internal ID for unknown suppliers.
+            if en != supplier {
+                facts.push(if zh == en {
+                    escape_html(&en)
+                } else {
+                    bilingual_text(&en, &zh)
+                });
+            }
         }
         // Display the published multiplier only when the UI has a base tariff.
         // Never copy a quote, account address or the raw JSON into a document.
@@ -593,7 +601,11 @@ fn render_daily_body(catalog: &Value) -> Option<String> {
         names.push(name);
     }
     if names.is_empty() {
-        return None;
+        // A different amount may still be available on a listed Share.
+        return (!items.is_empty()).then(|| format!("<p>{}</p>", bilingual_text(
+            "No offers match this quota right now. Try another amount or set a stock alert.",
+            "暂时没有符合当前额度的挂售，可以换个额度或设有货提醒。",
+        )));
     }
     out.push_str("</ul>");
     out.push_str(&item_list(&names));
@@ -613,6 +625,34 @@ fn item_list(names: &[String]) -> String {
     )
 }
 
+fn empty_share_body(token_open: bool) -> String {
+    let (en, zh) = if token_open {
+        (
+            r#" or pay as you go on the <a href="/token-market/">Token Market</a>"#,
+            r#"，或在 <a href="/token-market/">Token 市场</a>按用量付费"#,
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        r#"<p><span class="i18n-en">Nobody is renting out daily quota right now. You can set a stock alert{en}.</span><span class="i18n-zh">现在没有人出租每日额度，可以设有货提醒{zh}。</span></p>"#
+    )
+}
+
+// Public listings include occupied seats. Filter before limiting the rows
+// and building the ItemList, so both previews describe the same offers.
+fn available_seats(mut catalog: Value) -> Option<String> {
+    let listings = catalog["listings"].as_array_mut()?;
+    listings.retain_mut(|listing| {
+        let Some(seats) = listing["seats"].as_array_mut() else {
+            return false;
+        };
+        seats.retain(|seat| seat["publiclyAvailable"] == true);
+        !seats.is_empty()
+    });
+    (!listings.is_empty()).then(|| render_catalog(&catalog, Market::Share))
+}
+
 fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
     let mut out = String::new();
     let trial_hours = catalog
@@ -627,15 +667,6 @@ fn render_share_market_body(catalog: &Value, listings: &[Value]) -> String {
                     "Paid seats include a {trial_hours}-hour healthy-service free trial by default."
                 ),
                 &format!("付费座位默认含 {trial_hours} 小时健康服务试用。"),
-            )
-        ));
-    }
-    if listings.is_empty() {
-        out.push_str(&format!(
-            "<p>{}</p>",
-            bilingual_text(
-                "No seats are listed right now — new capacity appears as providers come online.",
-                "暂时没有在售座位，新容量会在供应商上线后出现。"
             )
         ));
     }
@@ -1144,17 +1175,21 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
             {
                 let c = state.store.conn.lock().await;
                 let now = chrono::Utc::now().timestamp_millis();
-                if let Ok(catalog) = share_daily::views::catalog(&c, None, 30, None, now)
-                    && let Some(body) = render_daily_body(&catalog)
-                {
+                let catalog = share_daily::views::catalog(&c, None, 30, None, now).ok()?;
+                if let Some(body) = render_daily_body(&catalog) {
                     return Some(body);
                 }
             }
-            // Nothing on daily sale: the page shows the seats, so show them here.
             let catalog = crate::share_market::public_catalog_value(state)
                 .await
                 .ok()?;
-            Some(render_catalog(&catalog, Market::Share))
+            if let Some(body) = available_seats(catalog) {
+                return Some(body);
+            }
+            let token_open = crate::token_market::control::cached_catalog(state)
+                .await
+                .is_ok_and(|token| token["enabled"] == true && token["open"] == true);
+            Some(empty_share_body(token_open))
         }
         "/client-market/" => {
             let catalog = crate::online_client_market::public_listings_value(state)
@@ -1661,7 +1696,62 @@ mod tests {
         assert!(out.contains("每天 $30，30 天 $45.00") && out.contains("0.5 折"));
         assert_eq!(out.matches("<article>").count(), 1);
         assert!(!out.contains("private") && !out.contains("20x"));
+        let blocked =
+            render_daily_body(&json!({"items":[{"rateMilli":50,"blockedReason":"remainder"}]}))
+                .unwrap();
+        assert!(blocked.contains("换个额度") && !blocked.contains("现在没有人出租"));
+    }
+
+    #[test]
+    fn empty_share_snapshot_offers_alerts_and_only_links_an_open_token_market() {
         assert!(render_daily_body(&json!({"dailyUsd":30,"items":[]})).is_none());
+        for listings in [
+            json!([]),
+            json!([{"seats":[{"publiclyAvailable":false,"status":"occupied"}]}]),
+        ] {
+            assert!(available_seats(json!({"trialHours":2,"listings":listings})).is_none());
+        }
+        for open in [false, true] {
+            let body = empty_share_body(open);
+            assert!(
+                body.contains("现在没有人出租每日额度，可以设有货提醒")
+                    && body.contains("stock alert")
+            );
+            assert!(!body.contains("座位") && !body.to_lowercase().contains("seat"));
+            assert_eq!(body.contains(r#"href="/token-market/""#), open);
+            assert_eq!(body.contains("按用量付费"), open);
+            assert_eq!(body.contains("pay as you go"), open);
+        }
+    }
+
+    #[test]
+    fn legacy_share_snapshot_only_lists_publicly_available_seats() {
+        let body = available_seats(json!({"trialHours":2,"listings":[
+            {"shareName":"Full","seats":[{"publiclyAvailable":false}]},
+            {"shareName":"Sunny","seats":[
+                {"publiclyAvailable":false,"status":"reserved"},
+                {"publiclyAvailable":true,"status":"available","cyclePriceMinor":1200}
+            ]}
+        ]}))
+        .unwrap();
+        assert!(body.contains("Sunny") && body.contains("12.00") && body.contains("付费座位"));
+        assert!(body.contains(r#""numberOfItems":1"#));
+        assert!(!body.contains("Full") && !body.contains("reserved"));
+    }
+
+    #[test]
+    fn token_snapshot_uses_shop_names_and_omits_unknown_suppliers() {
+        let body = render_token_market_body(&[
+            json!({"supplier":"codex_oauth"}),
+            json!({"supplier":"codex"}),
+            json!({"supplier":"router_verified"}),
+            json!({"supplier":"internal_id"}),
+        ]);
+        assert!(body.contains("OpenAI OAuth") && body.contains("OpenAI API Key"));
+        assert!(body.contains("Custom source") && body.contains("自定义来源"));
+        for id in ["codex", "router_verified", "internal_id"] {
+            assert!(!body.contains(id));
+        }
     }
 
     #[test]

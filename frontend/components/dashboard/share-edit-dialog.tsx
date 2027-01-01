@@ -13,6 +13,7 @@ import { ShareRecentErrorsPanel } from "@/components/dashboard/share-edit/share-
 import { ShareModerationEvents } from "@/components/dashboard/share-moderation-events";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PolicyEditorContext, useSharePolicyEditors, type PolicyClient } from "./share-edit/share-policy-editors";
+import { scrollInModalBody } from "@/lib/scroll-in-modal";
 import type { ShareView } from "@/lib/types";
 
 export { FieldGroup } from "@/components/dashboard/share-edit/share-edit-shared";
@@ -41,8 +42,9 @@ function ShareSettingsDialog({ share, focusLimits, policyClient, onClose, onSave
     if (!limitsReady) return;
     const frame = requestAnimationFrame(() => {
       const heading = body.current?.querySelector<HTMLElement>("[data-user-limits]");
-      heading?.focus({ preventScroll: true });
-      heading?.scrollIntoView({ block: "start" });
+      if (!heading) return;
+      heading.focus({ preventScroll: true });
+      scrollInModalBody(heading);
     });
     return () => cancelAnimationFrame(frame);
   }, [limitsReady]);

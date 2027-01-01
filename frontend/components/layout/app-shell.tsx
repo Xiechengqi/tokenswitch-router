@@ -328,8 +328,9 @@ function AccountMenu({
 
 function Topbar({ active }: { active: DashboardShellActive }) {
   const headerRef = useBarHeight("--app-header-h");
+  const navBar = React.useRef<HTMLDivElement>(null);
   const { session, loading, pendingEmail, passwordSettingsOpen } = useAuth();
-  const { t } = useLocaleText();
+  const { t, locale } = useLocaleText();
   const controls = useBrowserAccounts(!loading);
   const [accountsOpen, setAccountsOpen] = React.useState<"choose" | "all" | null>(null);
   const [accountsMounted, setAccountsMounted] = React.useState(false);
@@ -360,6 +361,17 @@ function Topbar({ active }: { active: DashboardShellActive }) {
   const authed = !!session?.authenticated;
   const displayEmail = session?.user?.email || "";
   const showDashboardNav = DASHBOARD_NAV_PAGES.includes(active);
+
+  React.useLayoutEffect(() => {
+    const bar = navBar.current;
+    const tab = bar?.querySelector('[aria-current="page"]');
+    if (!bar || !tab || bar.scrollWidth <= bar.clientWidth) return;
+    const bounds = bar.getBoundingClientRect();
+    const current = tab.getBoundingClientRect();
+    // scrollIntoView could also move the page underneath the sticky header.
+    if (current.left < bounds.left || current.right > bounds.right)
+      bar.scrollLeft += (current.left + current.right - bounds.left - bounds.right) / 2;
+  }, [active, authed, locale]);
 
   React.useEffect(() => {
     if (!authed) return;
@@ -438,7 +450,7 @@ function Topbar({ active }: { active: DashboardShellActive }) {
           </Link>
 
           {showDashboardNav ? (
-            <div className="col-span-2 row-start-2 min-w-0 max-w-full overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] xl:col-span-1 xl:col-start-2 xl:row-start-1 [&::-webkit-scrollbar]:hidden">
+            <div ref={navBar} className="col-span-2 row-start-2 min-w-0 max-w-full overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] xl:col-span-1 xl:col-start-2 xl:row-start-1 [&::-webkit-scrollbar]:hidden">
               <DashboardNav active={active} authed={authed} />
             </div>
           ) : null}

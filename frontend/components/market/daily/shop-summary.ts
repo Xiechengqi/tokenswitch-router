@@ -1,5 +1,28 @@
 import { firstToken, seconds } from "../token/speed";
-import { forcedRefundCount, percent, type Item, type Words } from "./model";
+import { forcedRefundCount, percent, type Catalog, type Item, type Words } from "./model";
+
+/** A poll keeps the last catalog while it loads, so loading must not bring the normal shop back for a moment. */
+export function isEmptyShop({ data, error }: { data?: Catalog; error?: string }) {
+  return !error && data?.items.length === 0;
+}
+
+/** The worker matches a purchasable amount and the same family key as the shop. */
+export function shareAlertCriteria(wanted: number, whole: boolean, provider: string) {
+  const family = provider ? { provider } : {};
+  return whole ? { ...family, whole: true } as const : { ...family, whole: false, dailyUsd: wanted } as const;
+}
+
+export function shareAlertText(criteria: ReturnType<typeof shareAlertCriteria>, name: (key: string) => string, w: Words) {
+  const provider = criteria.provider ? ` ${name(criteria.provider)} ` : "";
+  if (criteria.whole) return w(
+    `能整租${provider}时通知一次`,
+    `Notify me once when I can rent a whole${provider || " "}Share.`,
+  );
+  return w(
+    `能买到每天 $${criteria.dailyUsd} 的${provider}额度时通知一次`,
+    `Notify me once when I can buy $${criteria.dailyUsd} of${provider || " "}quota per day.`,
+  );
+}
 
 /** Only count warnings that have something to say in the shop. */
 export function shopReminder(

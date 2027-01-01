@@ -287,15 +287,7 @@ fn health(c: &Connection, s: &ShareDescriptor, now: DateTime<Utc>) -> Result<Hea
         now,
         &canonical,
     )?;
-    if live.stale_at.is_some_and(|x| x > now.timestamp())
-        && (live.state == "healthy"
-            || matches!(
-                live.reason_code.as_str(),
-                "manual_probe_verified" | "probe_recovering"
-            )
-            || (live.source.as_deref() == Some("periodic")
-                && live.recent_results.first().is_some_and(|v| v == "success")))
-    {
+    if live.stale_at.is_some_and(|x| x > now.timestamp()) && model_health::answered(&live) {
         return Ok(Health::Good);
     }
     let failed = if model_health::limited(&live) {

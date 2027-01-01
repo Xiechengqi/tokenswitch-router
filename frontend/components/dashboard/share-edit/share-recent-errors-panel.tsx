@@ -7,6 +7,7 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { ApiError, getShareRecentErrors } from "@/lib/api";
 import type { ShareRecentError, ShareRecentErrorsResponse } from "@/lib/types";
 import { formatDateTime } from "@/lib/utils";
+import { scrollInModalBody } from "@/lib/scroll-in-modal";
 import type { TFn } from "@/components/dashboard/share-dashboard-utils";
 import { EmptyBlock } from "@/components/dashboard/drawer-panels";
 import { ShareEditSection } from "./share-edit-section";
@@ -190,7 +191,7 @@ function ErrorPanel({ shareId, t }: PanelProps) {
     setNav(history ? { previous: [], statusCode, limit: size } : { previous: [] });
   }
   function navigate(cursor: string, previous: string[]) {
-    list.current?.scrollIntoView({ block: "start" });
+    if (list.current) scrollInModalBody(list.current);
     setNav({ ...nav, limit, cursor, previous });
   }
 
@@ -213,7 +214,7 @@ function ErrorPanel({ shareId, t }: PanelProps) {
           <span className="text-xs text-slate-600">{t("dashboard.shareRecentErrors.retention", { days: page.retentionDays ?? 3 })}</span>
         </div>
       )}
-      <div ref={list} aria-busy={loading} className="min-w-0 scroll-mt-20">
+      <div ref={list} aria-busy={loading} className="min-w-0">
         {error ? <Alert status="danger">{error}</Alert> : loading ? (
           <EmptyBlock>
             <span className="inline-flex items-center gap-2" role="status">

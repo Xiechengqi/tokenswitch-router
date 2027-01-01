@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SellerRecord, Words } from "./model";
-import { shopReminder } from "./shop-summary";
+import { familyKeyName, WHOLE, type SellerRecord, type Words } from "./model";
+import { shareAlertCriteria, shareAlertText, shopReminder } from "./shop-summary";
 
 const zh: Words = (text) => text;
 const en: Words = (_, text) => text;
@@ -10,6 +10,24 @@ const sellerRecord: SellerRecord = {
   claims: { total: 4, sellerRefunds: 1, adminRefunds: 1, timeouts: 1, rejected: 1, medianResponseMs: null },
 };
 const offer = { steady: true, privateDays: 0, sellerRecord };
+
+test("both shops send the exact condition described by the one-time alert", () => {
+  for (const [family, daily, whole] of [
+    ["anthropic", "能买到每天 $30 的 Claude 额度时通知一次", "能整租 Claude 时通知一次"],
+    ["", "能买到每天 $30 的额度时通知一次", "能整租时通知一次"],
+  ] as const) {
+    const provider = family ? { provider: family } : {};
+    const quota = shareAlertCriteria(30, false, family);
+    const rent = shareAlertCriteria(WHOLE, true, family);
+    assert.deepEqual(quota, { whole: false, dailyUsd: 30, ...provider });
+    assert.deepEqual(rent, { whole: true, ...provider });
+    assert.equal(shareAlertText(quota, familyKeyName, zh), daily);
+    assert.equal(shareAlertText(rent, familyKeyName, zh), whole);
+    const name = family ? "Claude " : "";
+    assert.equal(shareAlertText(quota, familyKeyName, en), `Notify me once when I can buy $30 of ${name}quota per day.`);
+    assert.equal(shareAlertText(rent, familyKeyName, en), `Notify me once when I can rent a whole ${name}Share.`);
+  }
+});
 
 test("an incompatible tool comes before all six other warnings on a shared offer", () => {
   const all = { ...offer, steady: false, privateDays: 3 };
