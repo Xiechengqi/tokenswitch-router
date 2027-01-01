@@ -297,6 +297,9 @@ pub(crate) struct Account<'a> {
     provider_ids: BTreeSet<String>,
     pub consistent: bool,
     pub quota: Option<&'a ShareUpstreamQuota>,
+    /// Other Apps sampled at the same time. Only personal limit notices
+    /// need to check for conflicting readings at the latest timestamp.
+    pub simultaneous: Vec<&'a ShareUpstreamQuota>,
 }
 
 impl Account<'_> {
@@ -374,6 +377,12 @@ pub(crate) fn accounts<'a>(
             same.consistent &= consistent;
             if quota.and_then(|q| q.queried_at) > same.quota.and_then(|q| q.queried_at) {
                 same.quota = quota;
+                same.simultaneous.clear();
+            } else if let Some(q) = quota
+                && q.queried_at.is_some()
+                && q.queried_at == same.quota.and_then(|q| q.queried_at)
+            {
+                same.simultaneous.push(q);
             }
         } else {
             found.push(Account {
@@ -384,6 +393,7 @@ pub(crate) fn accounts<'a>(
                 provider_ids: BTreeSet::from([id.clone()]),
                 consistent,
                 quota,
+                simultaneous: Vec::new(),
             });
         }
     }

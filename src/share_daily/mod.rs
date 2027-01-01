@@ -31,7 +31,7 @@ pub(crate) mod ending;
 mod fit;
 mod guidance;
 mod limits;
-pub(crate) use limits::{Forecast, forecast};
+pub(crate) use limits::{Forecast, account_window, forecast};
 mod listing_advice;
 pub(crate) mod listing_notices;
 mod load;

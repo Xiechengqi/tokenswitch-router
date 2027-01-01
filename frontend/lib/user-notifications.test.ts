@@ -1104,6 +1104,89 @@ test("only manual quota notices use the dashboard, truncating USD and respecting
   }
 });
 
+const legacyQuota = { id: "a/b&c", name: "alpha", unit: "picos", used: "80000000000000",
+  limit: "100000000000000", resetsAtMs: 2000 };
+
+test("legacy Share quota notices without own keep the exact grantee copy, button and link", () => {
+  for (const kind of ["share_quota_low", "share_quota_exhausted"]) {
+    const low = kind === "share_quota_low";
+    const entry = accessBell(kind, [legacyQuota]);
+    assert.equal(notificationCategoryKey(entry), "notificationCenter.category.shareAccess");
+    assert.equal(notificationHref(entry), "/?focusKind=share&focusId=a%2Fb%26c");
+    const local = (ms: number) => "local-" + ms;
+    assert.deepEqual(localizedNotice(entry, "zh-CN", local), {
+      title: low ? "alpha 的额度剩余不足 20%" : "alpha 的额度已用完",
+      summary: low ? "已用 $80.00 / $100，local-2000 重置。用完后新的请求会被拒绝。需要更多额度，请联系主人。"
+        : "已用完 $100，新的请求会被拒绝，local-2000 恢复。想提前恢复，请联系主人。",
+    });
+    assert.deepEqual(localizedNotice(entry, "en", local), {
+      title: low ? "Less than 20% of your allowance on alpha is left" : "Your allowance on alpha is used up",
+      summary: low ? "$80.00 of $100 used. Resets local-2000. New requests are refused once it runs out. Ask the owner if you need more."
+        : "$100 used. New requests are refused until local-2000. Ask the owner if you need more sooner.",
+    });
+    assert.equal(messages["zh-CN"][shareAccessActionKey(entry)], "查看用量");
+    assert.equal(messages.en[shareAccessActionKey(entry)], "View usage");
+  }
+});
+
+test("false or malformed own flags keep both Share quota notices in the grantee view", () => {
+  for (const kind of ["share_quota_low", "share_quota_exhausted"]) {
+    const legacy = accessBell(kind, [legacyQuota]);
+    for (const own of ["true", 1, null, false]) {
+      const entry = accessBell(kind, [{ ...legacyQuota, own, accountWindow: "seven_day", remainingPercent: 23, observedMs: 1000 }]);
+      for (const locale of ["en", "zh-CN"]) {
+        assert.deepEqual(localizedNotice(entry, locale), localizedNotice(legacy, locale));
+      }
+      assert.equal(notificationCategoryKey(entry), notificationCategoryKey(legacy));
+      assert.equal(shareAccessActionKey(entry), shareAccessActionKey(legacy));
+      assert.equal(notificationHref(entry), notificationHref(legacy));
+    }
+  }
+});
+
+test("own Share limits use local reading and reset times and open the limit editor", () => {
+  const base = { ...legacyQuota, own: true, name: "demo-share" };
+  for (const eventKind of ["share_quota_low", "share_quota_exhausted"]) {
+    const low = eventKind === "share_quota_low";
+    const share = { ...base, used: low ? base.used : base.limit };
+    for (const id of [null, 1, "", "a b", "a\nb", "owner@example.com", "192.0.2.1", "::1", "a".repeat(321)]) {
+      assert.equal(notificationHref(accessBell(eventKind, [{ ...share, id }])), "/?tab=mine");
+    }
+    for (const locale of ["en", "zh-CN"] as const) {
+      const zh = locale === "zh-CN";
+      const local = (ms: number) => "local-" + ms;
+      for (const accountWindow of ["seven_day", "30_day"]) {
+        const entry = accessBell(eventKind, [{ ...share, accountWindow, observedMs: 1000, remainingPercent: 23 }]);
+        const copy = localizedNotice(entry, locale, local)!;
+        assert.equal(notificationHref(entry), "/?limits=a%2Fb%26c");
+        assert.equal(messages[locale][shareAccessActionKey(entry)], zh ? "调整我的额度" : "Adjust my limit");
+        assert.equal(messages[locale][notificationCategoryKey(entry)], zh ? "我的 Share 额度" : "My Share limit");
+        assert.match(copy.title!, zh ? /demo-share：你给自己设的额度/ : /demo-share: .*limit you set for yourself/);
+        assert.ok(copy.summary!.includes(accountWindow === "seven_day" ? (zh ? "本周" : "weekly") : (zh ? "本期" : "current 30-day")));
+        assert.match(copy.summary!, /local-2000.*23%.*local-1000/);
+        assert.match(copy.summary!, zh ? /别处和其他人的用量/ : /elsewhere and by other people/);
+        assert.match(copy.summary!, low ? /\$80.00.*\$100/ : /马上能继续用|continue right away/);
+        assert.doesNotMatch(copy.summary!, /联系主人|owner/i);
+        const rental = { ...entry, objectKind: "share_subscription" };
+        assert.equal(shareAccessActionKey(rental), "notificationCenter.view");
+        assert.equal(notificationHref(rental), "/share-market/?scope=mine&subscriptionId=a%2Fb%26c");
+      }
+      const unknown = localizedNotice(accessBell(eventKind, [{ ...share, accountWindow: null }]), locale, local)!;
+      assert.match(unknown.summary!, zh ? /账号余量暂时读不到/ : /can't be read right now/);
+      assert.doesNotMatch(unknown.summary!, /%|马上|right away/);
+      const reading = { ...share, accountWindow: "seven_day", observedMs: 1000 };
+      const nearFull = accessBell(eventKind, [{ ...reading, remainingPercent: 1 }]);
+      assert.match(localizedNotice(nearFull, locale, local)!.summary!, zh ? /还剩约 1%/ : /About 1%/);
+      const zero = accessBell(eventKind, [{ ...reading, remainingPercent: 0 }]);
+      assert.deepEqual(localizedNotice(zero, locale, local), unknown);
+      const total = localizedNotice(accessBell(eventKind, [{ ...share, unit: "tokens", limit: "1000000",
+        used: "900000", resetsAtMs: null }]), locale, local)!;
+      assert.doesNotMatch(total.summary!, /账号|account|local-|恢复|until/);
+      if (low) assert.match(total.summary!, /tokens/);
+    }
+  }
+});
+
 test("broken manual access payloads never leak contact data or throw in the bell", () => {
   for (const shares of [null, 1, [], [null], ["x"], [{ name:"guest@example.test", id:"guest@example.test" }],
     [{ name:"alpha", id:"a", unit:"picos", used:"bad", limit:"-1", period:"constructor", expiresAtMs: 1e45, resetsAtMs: 1e45 }]]) {

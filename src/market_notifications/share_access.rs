@@ -1,4 +1,4 @@
-//! Manual grants and previous free use. The Client's grant map stays private.
+//! Personal limits, manual grants and previous free use. The grant map stays private.
 use super::*;
 use crate::models::{ShareGrantManager, ShareTokenPeriod, ShareUserGrant};
 use crate::share_account_identity::{is_share_owner, viewer_has_share_access};
@@ -22,6 +22,7 @@ struct Access {
     installation: String,
     synced: String,
     free: bool,
+    own: bool,
     grant: ShareUserGrant,
     usable: bool,
 }
@@ -87,11 +88,26 @@ fn scan_tx(c: &Connection, now: i64, shares: Option<&Value>) -> Result<Vec<Acces
         }
         let name = name(&label);
         for (email, grant) in &grants {
-            if grant.role != "shareto"
-                || grant.manager != ShareGrantManager::Manual
-                || !email.eq_ignore_ascii_case(&grant.email)
-                || is_share_owner(owner.as_deref(), Some(email))
-            {
+            if !email.eq_ignore_ascii_case(&grant.email) {
+                continue;
+            }
+            let own = is_share_owner(owner.as_deref(), Some(email));
+            if own {
+                // Public access doesn't remove an explicit personal limit.
+                if grant.role != "owner"
+                    || grant.manager != ShareGrantManager::Owner
+                    || !grant.active
+                    || grant.policy.expires_at.is_some_and(|t| t <= now)
+                    || grant
+                        .pending_value_quota
+                        .as_ref()
+                        .is_some_and(|p| !p.retain_access)
+                    || (grant.policy.value_quota.is_none()
+                        && grant.policy.token_limit.unwrap_or(0) == 0)
+                {
+                    continue;
+                }
+            } else if grant.role != "shareto" || grant.manager != ShareGrantManager::Manual {
                 continue;
             }
             let user = c
@@ -101,12 +117,19 @@ fn scan_tx(c: &Connection, now: i64, shares: Option<&Value>) -> Result<Vec<Acces
                     params![email],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?;
+                .optional();
+            let user = match user {
+                Err(_) if own => {
+                    invalid = true;
+                    continue;
+                }
+                user => user?,
+            };
             let Some(user) = user.filter(|s| safe_id(s)) else {
                 continue;
             };
             // Free access is independent of the manual grant being measured.
-            let usable = viewer_has_share_access(None, false, &grants, Some(email), now);
+            let usable = own || viewer_has_share_access(None, false, &grants, Some(email), now);
             access.push(Access {
                 user,
                 id: id.clone(),
@@ -114,6 +137,7 @@ fn scan_tx(c: &Connection, now: i64, shares: Option<&Value>) -> Result<Vec<Acces
                 installation: installation.clone(),
                 synced: synced.clone(),
                 free,
+                own,
                 grant: grant.clone(),
                 usable,
             });
@@ -156,7 +180,7 @@ impl Monitor {
         self.observe_states(
             access
                 .iter()
-                .filter(|a| !a.free)
+                .filter(|a| !a.free && !a.own)
                 .map(|a| (a.key(), a.usable)),
             now,
         );
@@ -298,12 +322,24 @@ impl Monitor {
             return Ok(());
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let history = history_tx(&tx, now)?;
+        let history = if self.seen.is_empty() {
+            BTreeMap::new()
+        } else {
+            history_tx(&tx, now)?
+        };
         let mut groups = Groups::new();
+        let mut failed = false;
         for a in &access {
-            if let Some(quota) = a.quota_tx(&tx, at)? {
-                quota.enqueue_tx(&tx, a, at)?;
+            let result = a
+                .quota_tx(&tx, at, None)
+                .and_then(|q| q.map_or(Ok(()), |q| q.enqueue_tx(&tx, a, at)));
+            if a.own {
+                // One missing projection or unreadable descriptor must not
+                // roll back other recipients' notifications.
+                failed |= result.is_err();
+                continue;
             }
+            result?;
             if let Some(since) = self.stable_since(a, now)
                 && a.due(history.get(&a.key()), since)
             {
@@ -313,6 +349,9 @@ impl Monitor {
                     .or_default()
                     .push(a.change(now));
             }
+        }
+        if failed {
+            tracing::warn!("Share owner limit notice check deferred");
         }
         enqueue_groups_tx(&tx, groups, at)?;
         tx.commit()?;
@@ -355,6 +394,44 @@ struct Quota {
 }
 
 impl Access {
+    // Limits are decimal i128 values. Compare them losslessly from the key,
+    // without decoding historical bell snapshots or using SQLite REAL.
+    fn already_notified_tx(
+        &self,
+        c: &Connection,
+        scope: &str,
+        kind: &str,
+        limit: i128,
+        recheck: Option<&Claimed>,
+    ) -> Result<bool, AppError> {
+        // Exhaustion also covers the low warning up to that same limit.
+        let mut stmt = c.prepare(
+            "SELECT dedupe_key FROM market_notification_outbox m
+             INDEXED BY idx_market_notification_outbox_service
+             WHERE object_kind='share_access' AND object_id=?1 AND recipient_user_id=?2
+               AND event_kind IN (?3,'share_quota_exhausted') AND instr(dedupe_key,?4)=1
+               AND m.id IS NOT ?5
+               AND (delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL
+                    OR m.status='sent' OR sent_at IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM market_notification_deliveries d
+                              WHERE d.event_id=m.id AND d.status='sent'))",
+        )?;
+        for row in stmt.query_map(
+            params![self.id, self.user, kind, scope, recheck.map(|i| &i.id)],
+            |r| r.get::<_, String>(0),
+        )? {
+            if row?
+                .strip_prefix(scope)
+                .and_then(|s| s.split_once(':'))
+                .and_then(|(v, _)| v.parse::<i128>().ok())
+                .is_none_or(|v| v >= limit)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn limit(&self) -> Option<(&'static str, i128)> {
         let policy = &self.grant.policy;
         if let Some(usd) = &policy.value_quota {
@@ -364,7 +441,12 @@ impl Access {
         }
     }
 
-    fn quota_tx(&self, c: &Connection, at: DateTime<Utc>) -> Result<Option<Quota>, AppError> {
+    fn quota_tx(
+        &self,
+        c: &Connection,
+        at: DateTime<Utc>,
+        recheck: Option<&Claimed>,
+    ) -> Result<Option<Quota>, AppError> {
         let Some((unit, limit)) = self.limit().filter(|_| self.usable) else {
             return Ok(None);
         };
@@ -385,7 +467,16 @@ impl Access {
         if !(0..=FIVE_MINUTES).contains(&at.timestamp_millis().saturating_sub(usage.synced)) {
             return Ok(None);
         }
-        let Some(kind) = crate::share_market::rentals::quota_notice_kind(usage.used, limit) else {
+        let kind = crate::share_market::rentals::quota_notice_kind(usage.used, limit);
+        let kind = if self.own
+            && recheck.is_some_and(|item| item.event_kind == LOW)
+            && usage.used >= limit - limit / 4
+            && usage.used < limit
+        {
+            LOW
+        } else if let Some(kind) = kind {
+            kind
+        } else {
             return Ok(None);
         };
         if kind == LOW && g.policy.token_period == ShareTokenPeriod::Day {
@@ -393,6 +484,21 @@ impl Access {
         }
         // Account window ids may contain private provider references.
         let window = hex::encode(Sha256::digest(&usage.window_id));
+        if self.own {
+            let scope = format!("{OBJECT}:own:{}:{}:{unit}:{window}:", self.user, self.id);
+            let key = format!("{scope}{limit}:{kind}");
+            if recheck.is_some_and(|i| i.payload["notificationEventKey"] != key)
+                || self.already_notified_tx(c, &scope, kind, limit, recheck)?
+            {
+                return Ok(None);
+            }
+            let mut share = json!({"id":self.id, "name":self.name, "own":true, "unit":unit,
+                "limit":limit.to_string(), "used":usage.used.to_string(), "resetsAtMs":usage.end});
+            if !account_available_tx(c, &self.id, at.timestamp_millis(), &mut share)? {
+                return Ok(None);
+            }
+            return Ok(Some(Quota { kind, key, share }));
+        }
         let key = format!("{OBJECT}:{}:{}:{unit}:{limit}:{window}", self.user, self.id);
         if kind == LOW && c.query_row(
             "SELECT EXISTS(SELECT 1 FROM market_notification_outbox INDEXED BY idx_market_notification_outbox_service
@@ -413,6 +519,67 @@ impl Access {
     }
 }
 
+// Only read metadata for a new warning or a live delivery. Missing window
+// denotes a source without account quotas, null denotes an unreadable quota.
+fn account_available_tx(
+    c: &Connection,
+    id: &str,
+    now: i64,
+    share: &mut Value,
+) -> Result<bool, AppError> {
+    let (bindings, runtimes, providers, source) = c.query_row(
+        "SELECT coalesce(bindings_json,'{}'),coalesce(app_runtimes_json,'{}'),
+                coalesce(app_providers_json,'{}'),market_source_json FROM shares WHERE share_id=?1",
+        params![id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )?;
+    let (Ok(bindings), Ok(runtimes), Ok(providers), Ok(source)) = (
+        serde_json::from_str(&bindings),
+        serde_json::from_str(&runtimes),
+        serde_json::from_str(&providers),
+        source.as_deref().map(serde_json::from_str).transpose(),
+    ) else {
+        return Err(AppError::Internal("invalid Share quota metadata".into()));
+    };
+    if crate::provider_presentation::is_custom(&bindings, &providers, source.as_ref()) {
+        return Ok(true);
+    }
+    let accounts = crate::subscription_usage::accounts(&bindings, &runtimes, &providers);
+    if let [a] = accounts.as_slice() {
+        if a.provider_type.starts_with("codebuddy")
+            || a.quota.is_some_and(|q| q.provider_usage.is_some())
+        {
+            return Ok(true);
+        }
+        if a.consistent
+            && a.apps.len() == bindings.values().filter(|id| !id.trim().is_empty()).count()
+            && let Some(q) = a.quota
+            && let Some(w) = crate::share_daily::account_window(q, now)
+            && a.simultaneous
+                .iter()
+                .all(|other| crate::share_daily::account_window(other, now) == Some(w))
+        {
+            if w.used_percent >= 100.0 {
+                return Ok(false);
+            }
+            share["accountWindow"] = json!(w.name);
+            share["remainingPercent"] = json!((100.0 - w.used_percent).round().max(1.0) as i64);
+            share["observedMs"] = json!(w.observed_ms);
+            share["accountResetsAtMs"] = json!(w.resets_at_ms);
+            return Ok(true);
+        }
+    }
+    share["accountWindow"] = Value::Null;
+    Ok(true)
+}
+
 impl Quota {
     fn enqueue_tx(&self, c: &Connection, a: &Access, at: DateTime<Utc>) -> Result<(), AppError> {
         // Release only an unseen, superseded event's unique key. Its delivery
@@ -425,7 +592,7 @@ impl Quota {
         )?;
         enqueue_user_notification_tx(
             c,
-            "buyer",
+            if a.own { "provider" } else { "buyer" },
             &a.user,
             self.kind,
             OBJECT,
@@ -440,6 +607,14 @@ impl Quota {
 // claim_tx supplies this from the outbox, overwriting any payload field.
 pub(super) fn is_notice(item: &Claimed) -> bool {
     item.payload["notificationObjectKind"] == OBJECT
+}
+
+pub(super) fn is_own(item: &Claimed) -> bool {
+    is_notice(item)
+        && matches!(item.event_kind.as_str(), LOW | FULL)
+        && item.payload["shares"]
+            .as_array()
+            .is_some_and(|shares| shares.len() == 1 && shares[0]["own"].as_bool() == Some(true))
 }
 
 pub(super) fn is_rental_quota(item: &Claimed) -> bool {
@@ -480,7 +655,13 @@ pub(super) fn current_tx(
     let live = if free_notice {
         free::current_tx(c, item, old, now)?
     } else {
-        current_grants_tx(c, item, old, at)?
+        match current_grants_tx(c, item, old, at) {
+            Err(_) if is_own(item) => {
+                tracing::warn!("Share owner limit notice recheck failed");
+                return Ok(None);
+            }
+            result => result?,
+        }
     };
     if live.is_empty() {
         return Ok(None);
@@ -515,11 +696,12 @@ fn current_grants_tx(
             continue;
         }
         match item.event_kind.as_str() {
-            GRANTED | ENDED if !a.free && a.usable == (item.event_kind == GRANTED) => {
+            GRANTED | ENDED if !a.own && !a.free && a.usable == (item.event_kind == GRANTED) => {
                 live.push(a.change(now));
             }
             LOW | FULL => {
-                if let Some(q) = a.quota_tx(c, at)?
+                if a.own == is_own(item)
+                    && let Some(q) = a.quota_tx(c, at, Some(item))?
                     && q.kind == item.event_kind
                     && item.payload["notificationEventKey"] == q.key
                 {
