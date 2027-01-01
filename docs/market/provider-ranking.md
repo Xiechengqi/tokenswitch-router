@@ -72,11 +72,13 @@ Share 检测、观测日和速度共用同一组半开区间，含开始秒，�
 
 ## 卖家记录
 
-供应商页和 Share 商店共用[卖家记录](../../src/share_daily/record.rs)。按卖家合并所有 Share 的每日额度付费订阅，排除试用和自买。交付、续订和申诉统计含今天的近 90 个 UTC 日。销售天数从首次结算算起，不足 7 天显示“新卖家”。记录只供参考，不影响评分、入榜或名次。这里不统计 Token 和 Client 申诉。
+供应商页和 Share 商店共用[卖家记录](../../src/share_daily/record.rs)。按卖家合并所有 Share 的每日额度付费订阅，排除试用和自买。交付、续订和申诉统计含今天的近 90 个 UTC 日。销售天数从首次结算算起，不足 7 天显示“新卖家”。记录只供参考，不影响评分、入榜或名次。Share 的申诉统计不含 Token 和 Client 申诉。
 
 - 列表发布时用 `record::of` 一次查完所有卖家，将站长判退和超时退款的次数之和写入本代 `metrics_json`，通过 `quality.forcedRefunds` 返回。卖家主动退款不计。正式排名和收集中的卖家都只在次数大于 0 时显示。“我的排名”使用同一快照，并链接到 Share 市场挂售页。
 - 详情现查 `sellerRecord`，与商店同一时刻的记录一致，可能比排名快照新。没有在售的每日挂售，且窗口内没有交付和申诉时省略整个字段。
 - 撤回的申诉不计。只有一位买家申诉时，详情仅返回 `claims.pending` 表示正在处理或已处理，快照不写退款次数。旧代次缺少次数时也不显示。只有一位买家满期或只有一位有机会续订时隐藏续订数字。可续满期不足 5 次不显示续订率。记录不含买家身份、申诉原因、金额或单笔日期。
+
+有 Client 在挂时，供应商详情也显示 Client 市场的[卖家出租记录](../client-market/client-market-online-client-leasing-plan.md#卖家出租记录)，不影响评分或名次。近 90 天中途收回至少 2 次且占已结束租约的三分之一或以上时，列表和“我的排名”显示收回次数和出租总次数，后者包含仍在出租的租约。
 
 ## 发布与查询
 
@@ -98,7 +100,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 |---|---|
 | `GET /v1/market-providers` | 最新已发布代次、供应商排名、各项分数和库存快照 |
 | `GET /v1/market-providers/offers` | 最新已发布榜单中公开供应商的实时每日挂售，按供应商公开编号分组 |
-| `GET /v1/market-providers/:id` | 单个供应商详情、实时库存和 Share 卖家记录 |
+| `GET /v1/market-providers/:id` | 单个供应商详情、实时库存、Share 卖家记录和 Client 出租记录 |
 | `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次、门槛和中断明细 |
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
 
@@ -107,6 +109,7 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 - `inventory.tokenReadyCount` 是在售 Token Share 中能接单的个数。Router 每分钟采样，同一 Share 只要有一个报价为 `ready` 或 `busy` 就计一次。其他状态和未采到的挂售都不计。市场未开放或暂停接新单时，采样结果为空，能接单数为 0。只公开数量，不公开 Share 标识或停单原因。
 - 采样结果只保存在内存中，采样失败保留上一次结果。发布时将数量写入 `metrics_json` 供列表使用，详情按请求时的在售挂售和最近采样统计。读取采样时还没有结果或结果已超过 5 分钟，就省略该字段。旧代次也省略。字段缺省时页面沿用挂售数，已知为 0 时列表显示灰点。Token 筛选始终按是否有挂售判断。
 - 列表和详情的 `quality.shareServiceSeconds`、`quality.shareDownSeconds` 是该代次的付费服务和卖家断线秒数。累计不足 24 小时或旧代次缺少字段时两者都为 0。此时不显示可用率，正式排名行仍显示服务质量。v5 只和 v5 比较名次升降。
+- 发布排名时一次读取所有在挂 Client 卖家的出租记录，仅在 `frequentReclaims` 为真时把 `clientReclaims` 写入 `metrics_json`，列表和“我的排名”共用快照中的 `quality.clientReclaims`（`reclaimed`、`rentals`）。详情按实时挂售现查 `clientRecord`，与 Client 市场的 `rentalRecord` 相同，没挂售或读取失败时省略。
 - `/offers` 只查该代次中状态为 `active` 或 `paused` 的供应商。`offers` 对象的键为公开编号，值与该供应商详情的 `dailySupply` 相同。没有每日挂售的供应商可省略，关闭每日销售时返回空分组。尚未发布排名时，两个接口均返回 `provider_rank_not_ready`。`modelFamilies` 按公开模型编号返回市场指南能识别的系列，供别名搜索使用。
 - `dailySupply` 每行提供挂售 `id`、`shareName`、`providerIdentity`、`availableDailyUsd`、`totalDailyUsd`、`minDailyUsd`、`rateMilli`、`burnMilli`、`whole` 和 `available`，按实际价格排序。自定义来源另带 [`source`](../share-market/daily-quota.md#自定义来源--custom-sources)，保留公开核验信息。
 - `models`、`fixedModel` 和 `subscriptionLevel` 取自商店同一份模型清单、固定模型和套餐信息。`monthlyUnits` 是商店首次打开时的 30 天总价，以账本单位的十进制字符串表示。按天额度默认取最低额度，若买完会留下不足下一份最低额度的零头，就取全部剩余。整租按整份计算。

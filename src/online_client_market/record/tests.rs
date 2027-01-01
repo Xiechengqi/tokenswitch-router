@@ -2,6 +2,7 @@
 //! written directly to set up a rental, never to say how it ended.
 use super::*;
 use crate::client_market_termination::accept_tx;
+use crate::market_provider_rank as rank;
 
 const DAY: i64 = 86_400;
 const HOUR: i64 = 3_600;
@@ -621,6 +622,203 @@ fn sellers_are_read_together_and_kept_apart_through_the_index() {
             "{plan:?}"
         );
     }
+}
+
+#[test]
+fn provider_reclaims_leave_v5_scores_and_tied_positions_unchanged() {
+    let c = crate::test_support::database().unwrap();
+    let now = rank::tests::tied_sellers(&c);
+    for seller in ["a", "b"] {
+        crate::test_support::online_listing(
+            &c,
+            &format!("listed-{seller}"),
+            seller,
+            &format!("{seller}@example.com"),
+        );
+    }
+    let publish = |second, reads| {
+        READS.set(0);
+        assert_eq!(
+            rank::generate_conn(&c, now + Duration::seconds(second), None).unwrap(),
+            2
+        );
+        assert_eq!(READS.get(), reads);
+        rank::latest_rank_projections(&c).unwrap()
+    };
+    let before = publish(0, 1);
+    assert_eq!(rank::ALGORITHM_VERSION, "provider-rank-v5");
+    assert!(before["mp_a"].score_bps.is_some());
+    assert_eq!(before["mp_a"].rank_position, Some(1));
+    assert_eq!(before["mp_b"].rank_position, Some(2));
+
+    // Only the ending is recent. Keep new orders and changes to current stock
+    // out of the comparison so that the only new signal is the rental record.
+    for lease in ["past-1", "past-2"] {
+        rent(&c, lease, "a", Kind::Open, now.timestamp() - 91 * DAY);
+        reclaim(&c, lease, "immediate", now.timestamp());
+    }
+    c.execute("UPDATE online_client_listings SET state='unlisted' WHERE installation_id LIKE 'host-past-%'", []).unwrap();
+    let summary = || {
+        let metrics = text(
+            &c,
+            "SELECT metrics_json FROM market_provider_rank_entries e
+            JOIN market_provider_rank_generations g ON g.id=e.generation_id
+            WHERE market_provider_id=?1 ORDER BY g.published_at DESC LIMIT 1",
+            "mp_a",
+        );
+        serde_json::from_str::<Value>(&metrics).unwrap()
+    };
+    assert_eq!(publish(1, 1), before);
+    assert_eq!(
+        summary()["clientReclaims"],
+        json!({"reclaimed":2,"rentals":2})
+    );
+    // Both sellers still list Shares, but neither lists a Client.
+    c.execute("UPDATE online_client_listings SET state='unlisted'", [])
+        .unwrap();
+    publish(2, 0);
+    assert!(summary().get("clientReclaims").is_none());
+}
+
+async fn provider_json(state: &ServerState, path: &str) -> Value {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let mut request = Request::builder().uri(path);
+    if path.starts_with("/v1/account/") {
+        request = request.header("authorization", "Bearer seller-token");
+    }
+    let response = crate::market_providers::router()
+        .with_state(state.clone())
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn providers_publish_only_frequent_reclaims_and_read_the_live_catalog_record_in_detail() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    let state = proxy_test_state(
+        &proxy_test_config("provider-client-record"),
+        Default::default(),
+    );
+    let now = Utc::now();
+    let ts = now.timestamp();
+    let expected = json!({"reclaimed":7,"rentals":12});
+    {
+        let c = state.store.conn.lock().await;
+        inventory_tests::paid_client_fixture(&c, "private-host", "private-owner");
+        c.execute(
+            "UPDATE market_provider_profiles SET id='mp_live' WHERE user_id='private-owner'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE user_sessions SET access_token_hash=?1 WHERE user_id='private-owner'",
+            params![crate::store::hash_token("seller-token")],
+        )
+        .unwrap();
+        for (profile, seller, rentals, taken) in [
+            ("mp_live", "private-owner", 12, 7),
+            ("mp_once", "private-once", 1, 1),
+            ("mp_low", "private-low", 7, 2),
+            ("mp_new", "private-new", 0, 0),
+        ] {
+            if profile != "mp_live" {
+                rank::tests::insert_profile(&c, profile, Some(seller));
+                crate::test_support::online_listing(
+                    &c,
+                    profile,
+                    seller,
+                    &format!("{seller}@example.com"),
+                );
+            }
+            for i in 0..rentals {
+                let lease = format!("lease-{profile}-{i}");
+                rent(&c, &lease, seller, Kind::Open, ts - 9 * HOUR);
+                if i < taken {
+                    reclaim(&c, &lease, "immediate", ts);
+                } else {
+                    leave(&c, &lease, ts);
+                }
+            }
+        }
+        READS.set(0);
+        assert_eq!(rank::generate_conn(&c, now, None).unwrap(), 4);
+        assert_eq!(READS.get(), 1);
+    }
+    let list = provider_json(&state, "/v1/market-providers").await;
+    let mine = provider_json(&state, "/v1/account/market-provider").await;
+    assert_eq!(mine["standing"]["quality"]["clientReclaims"], expected);
+    assert_eq!(READS.get(), 1);
+    {
+        let c = state.store.conn.lock().await;
+        for row in list["providers"].as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            let metrics: Value = serde_json::from_str(&text(
+                &c,
+                "SELECT metrics_json FROM market_provider_rank_entries WHERE market_provider_id=?1",
+                id,
+            ))
+            .unwrap();
+            assert_eq!(
+                metrics.get("clientReclaims"),
+                (id == "mp_live").then_some(&expected)
+            );
+            assert_eq!(
+                row["quality"].get("clientReclaims"),
+                metrics.get("clientReclaims")
+            );
+            assert!(row.get("clientRecord").is_none());
+        }
+        rent(&c, "lease-latest", "private-owner", Kind::Open, ts - HOUR);
+        reclaim(&c, "lease-latest", "immediate", ts);
+    }
+    let detail = provider_json(&state, "/v1/market-providers/mp_live").await;
+    let catalog = public_listings_value(&state).await.unwrap();
+    assert_eq!(
+        detail["clientRecord"],
+        catalog["listings"][0]["rentalRecord"]
+    );
+    assert_eq!(detail["clientRecord"]["reclaimed"], 8);
+    assert_eq!(detail["quality"]["clientReclaims"], expected);
+    for body in [list.to_string(), detail.to_string()] {
+        for secret in [
+            "@", "private-", "userId", "buyer-", "lease-", "leaseId", NOTE,
+        ] {
+            assert!(!body.contains(secret), "{secret}");
+        }
+    }
+
+    // A failed history read leaves both the detail and a new generation usable.
+    {
+        let c = state.store.conn.lock().await;
+        c.execute_batch("CREATE TEMP VIEW market_platform_periods AS SELECT 1 AS missing")
+            .unwrap();
+        assert_eq!(
+            rank::generate_conn(&c, now + Duration::seconds(1), None).unwrap(),
+            4
+        );
+    }
+    let partial = provider_json(&state, "/v1/market-providers/mp_live").await;
+    assert!(partial.get("clientRecord").is_none());
+    assert!(partial["quality"].get("clientReclaims").is_none());
+    {
+        let c = state.store.conn.lock().await;
+        c.execute_batch(
+            "DROP VIEW temp.market_platform_periods;
+            UPDATE online_client_listings SET state='unlisted' WHERE seller_id='private-owner'",
+        )
+        .unwrap();
+    }
+    READS.set(0);
+    let gone = provider_json(&state, "/v1/market-providers/mp_live").await;
+    assert!(gone.get("clientRecord").is_none());
+    assert_eq!(READS.get(), 0);
 }
 
 #[tokio::test]
