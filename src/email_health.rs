@@ -13,7 +13,7 @@ pub(crate) enum Reason {
     Unreachable,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Accepted,
     Failed(Reason),
@@ -92,6 +92,8 @@ impl EmailHealth {
 #[derive(Default)]
 pub(crate) struct PlatformEmail {
     health: Mutex<EmailHealth>,
+    // Only login codes and explicit email tests count toward site setup.
+    setup: Mutex<Option<Outcome>>,
     unconfigured: bool,
     #[cfg(test)]
     mock_endpoint: Option<String>,
@@ -111,11 +113,24 @@ impl PlatformEmail {
         }
     }
 
-    pub(crate) fn record_login<T>(&self, result: &Result<T, resend_rs::Error>) {
-        self.record(match result {
+    pub(crate) fn record_login<T>(&self, result: &Result<T, resend_rs::Error>) -> Outcome {
+        let outcome = match result {
             Ok(_) => Outcome::Accepted,
             Err(error) => Outcome::login_error(error),
-        });
+        };
+        self.record_setup(outcome);
+        outcome
+    }
+
+    pub(crate) fn record_setup(&self, outcome: Outcome) {
+        if let Ok(mut latest) = self.setup.lock() {
+            *latest = Some(outcome);
+        }
+        self.record(outcome);
+    }
+
+    pub(crate) fn setup_result(&self) -> Option<Outcome> {
+        self.setup.lock().ok().and_then(|latest| *latest)
     }
 
     /// Continue the streak of an alert that a restart left open. `firing` stays

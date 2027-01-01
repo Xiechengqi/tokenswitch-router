@@ -4,6 +4,7 @@ import { BellRing, FileClock, Fingerprint, Landmark, ScrollText, ServerCog, Shie
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { InfoHint } from "@/components/common/info-hint";
+import { SetupCheck } from "@/components/dashboard/setup-check";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { AdminAuditPanel } from "@/components/settings/admin-audit-panel";
 import { AgentDetectionPanel } from "@/components/settings/agent-detection-panel";
@@ -90,7 +91,7 @@ export function OperationsPage() {
           </nav>
         </aside>
         <div className="min-w-0">
-          {active === "service" ? <VersionPanel isAdmin /> : null}
+          {active === "service" ? <><SetupCheck session={session} /><VersionPanel isAdmin /></> : null}
           {active === "finance" ? <MarketFinanceDesk key={session.user?.id ?? "admin"} /> : null}
           {active === "logs" ? <LogsPanel /> : null}
           {active === "deliveries" ? <ClientNotificationDeliveriesPanel /> : null}

@@ -1064,7 +1064,15 @@ export function ClientBoard({
     }
   }, [focus, selectedShareId]);
   const openEditShare = React.useCallback((share: ShareView, focusLimits?: boolean) => setEditingShare({ share, focusLimits }), []);
-  const limits = useSearchParams().get("limits");
+  const params = useSearchParams();
+  const limits = params.get("limits");
+  React.useEffect(() => {
+    if (!authed || params.get("install") !== "client") return;
+    setInstallOpen(true);
+    const url = new URL(location.href);
+    url.searchParams.delete("install");
+    history.replaceState(history.state, "", url);
+  }, [authed, params]);
   const { data, stale } = useDashboardData();
   React.useEffect(() => {
     if (!limits) return;
