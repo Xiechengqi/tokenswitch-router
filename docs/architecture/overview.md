@@ -288,7 +288,9 @@ Router 默认邮箱验证码登录，可选密码登录。`store::password_auth`
 
 请求体体积不是速率限制。`proxy_request_body.rs` 为统一 API、Share、Gateway 和图片/模型封禁前置检查提供一次读取、共享缓存及全局内存准入。三档大小由 `TOKENSWITCH_ROUTER_PROXY_{,MEDIA_,IMAGE_}REQUEST_BODY_LIMIT_MB` 配置；默认首字节/有效数据空闲/上传硬时限为 30/30/300 秒，有进度的长历史上传可以超过 30 秒。旧 `REQUEST_BODY_TIMEOUT_SECS` 保持总时限别名语义，新 `REQUEST_BODY_MAX_DURATION_SECS` 优先。
 
-请求体读取与有界 JSON 检查发生在 Share 并发准入之前，大小超限 413、读取/长度错误 400、超时 408、内存或解压容量不足 503，不能据此给账号记故障或换账号。缓冲容量、扩容复制、解压工作集、JSON scratch 和图片重写结果受共享预算约束；lease 跟随 `Bytes` 的最后一个副本及转发生命周期释放。JSON 路由仅检查有界解压视图，常规转发/签名仍使用原始 wire bytes，HTTP/1.x 未读完 body 时显式关闭连接，HTTP/2 仅隔离当前流。Responses 请求入口各阶段和隧道流的首块、结束耗时以 DEBUG 级别记录为 `Responses ingress timing`。配置迁移与验收见 [运行手册](../operations/runbook-ingress-body-timeouts.md)。
+请求体读取与有界 JSON 检查发生在 Share 并发准入之前，大小超限 413、读取/长度错误 400、超时 408、内存或解压容量不足 503，不能据此给账号记故障或换账号。缓冲容量、扩容复制、解压工作集、JSON scratch 和图片重写结果受共享预算约束；lease 跟随 `Bytes` 的最后一个副本及转发生命周期释放。JSON 路由仅检查有界解压视图，常规转发/签名仍使用原始 wire bytes。Responses 请求入口各阶段和隧道流的首块、结束耗时以 DEBUG 级别记录为 `Responses ingress timing`。配置迁移与验收见 [运行手册](../operations/runbook-ingress-body-timeouts.md)。
+
+普通 HTTP/1 请求提前返回时，`src/http_listener.rs` 会在发送响应前逐块读完并丢弃处理函数已放弃的请求体，避免前置代理仍在上传时因连接重置而丢失原始错误。每次最多丢弃 64 MiB，块间最多等 5 秒，总计最多 30 秒，全站最多同时处理 256 个，未能读完或遇到尚未开始读取的 `Expect: 100-continue` 时会加上 `Connection: close`。入口保留代理层已有的关闭指示，不接管其他任务仍在读取的请求体，也不干预 HTTP/2、101 升级和成功的 CONNECT。
 
 Router 转发到 Client 时,会在签名头旁再写一个**不参与签名**的 `x-tokenswitch-ingress-body-limit`(十进制字节,值 = 该请求命中的档位),Client 取 `min(本地上限, 声明值)` 作为本次 ingress 的生效上限。因此:
 

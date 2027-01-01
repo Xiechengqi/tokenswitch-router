@@ -1,4 +1,5 @@
 import type { MessageKey, MessageValues } from "@/lib/i18n";
+import type { TokenPause } from "../token/common";
 import { startWaitNotice, subscriptionOutage } from "./messages";
 import { DAY, duration, outageContinuation, overflowHalt, type DailyQuotaState, type Policy, type Subscription, type Words } from "./model";
 
@@ -15,13 +16,14 @@ export function subscriptionLimit(s: Subscription, policy?: Pick<Policy, "trialU
 export function subscriptionState(
   s: Subscription, now: number, quota: DailyQuotaState, w: Words,
   t: (key: MessageKey, values?: MessageValues) => string, at: (ms: number) => string, unsold: string[] = [],
+  tokenPaused?: TokenPause | null,
 ) {
   const changedService = !!s.exit?.changes?.length;
   const downMs = s.outageSinceMs == null ? s.exit?.continuousMs : now - s.outageSinceMs;
   const overflow = s.status === "active" && !s.whole ? s.overflow : null;
   const outage = quota !== "exhausted" && subscriptionOutage(s, w, at);
   const paid = quota === "exhausted" && !!overflow?.limitUsd;
-  const halt = overflowHalt(overflow, s.models, unsold);
+  const halt = overflowHalt(overflow, s.models, unsold, tokenPaused);
   const fallback = outageContinuation(s, halt);
   const continuing = (paid && !halt) || fallback === "running";
   const waiting = startWaitNotice(s, now, w, at);

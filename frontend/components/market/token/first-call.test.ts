@@ -3,7 +3,41 @@ import test from "node:test";
 import type { KeyInfo, Model, Spend } from "./common";
 import { offersByApi } from "./endpoints";
 import { messages } from "@/lib/i18n-all";
-import { firstCall, firstKeyOffer, keyHint, openingOffer, pauseText, trialOffer } from "./first-call";
+import { firstCall, firstKeyOffer, keyHint, openingOffer, pauseNotice, pauseText, trialOffer } from "./first-call";
+
+test("buyer pages prefer a market pause, including for guests, without assuming a failed catalog is closed", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  const paid: Spend = { level: "ok", availableUnits: "8640000", perDayUnits: "0", hoursLeft: null };
+  const blocked: Spend = { ...paid, paused: "buyer_paused" };
+  assert.equal(pauseNotice(zh, undefined), undefined);
+  assert.equal(pauseNotice(zh, true, { ...paid, paused: null }), undefined);
+  assert.equal(pauseNotice(zh, false)?.text, messages["zh-CN"]["market.token.closedNotice"]);
+  assert.equal(pauseNotice(en, false, blocked)?.keyLabel, "Market paused");
+  assert.equal(pauseNotice(zh, false, blocked)?.text, messages["zh-CN"]["market.token.closedNotice"]);
+  assert.equal(pauseNotice(zh, true, { ...paid, paused: "market_closed" })?.keyLabel, "市场暂停");
+  assert.equal(pauseNotice(zh, undefined, blocked)?.keyLabel, "调用已暂停");
+  assert.equal(pauseNotice(en, true, blocked)?.keyLabel, "Requests paused");
+  assert.equal(pauseNotice(en, true, blocked)?.text, messages.en["market.token.buyerPausedNotice"]);
+});
+
+test("one pause notice replaces funding advice only adding the warning for a low wallet", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  const low: Spend = { level: "out", availableUnits: "1", perDayUnits: "0", hoursLeft: null };
+  const buyer = "站长暂停了你的 Token 市场付费调用，请联系站长。恢复后 Key 照常可用。";
+  assert.equal(pauseNotice(zh, true, low), undefined);
+  assert.equal(pauseNotice(zh, true, low, "token_market_buyer_paused")?.reason, pauseText(zh, "token_market_buyer_paused"));
+  const paused = pauseNotice(zh, true, { ...low, paused: "buyer_paused" }, "token_market_buyer_paused");
+  assert.equal(paused?.reason, buyer);
+  assert.equal(paused?.text, buyer + "恢复前充值也不能调用。");
+  assert.equal(pauseNotice(zh, false, low, "token_market_buyer_paused")?.text,
+    messages["zh-CN"]["market.token.closedNotice"] + "恢复前充值也不能调用。");
+  assert.equal(pauseNotice(en, true, { ...low, level: "low", paused: "market_closed" })?.text,
+    messages.en["market.token.closedNotice"] + " Topping up won't help until then.");
+  assert.equal(pauseNotice(zh, true, { ...eligible, paused: "buyer_paused" })?.text, buyer);
+  assert.equal(pauseNotice(en, true, undefined, "market_closed")?.text, pauseText(en, "market_closed"));
+});
 
 test("only a refused first call mentions that the buyer was not charged", () => {
   const zh = (text: string) => text;

@@ -5,7 +5,8 @@
 ## 判定口径
 
 - Router 以 `MINIMUM = $0.10` 为一次新请求的最低可用余额。
-- `GET /v1/token-market/me/spend` 返回 `{level,availableUnits,perDayUnits,hoursLeft,trial}`，只读，权限与 Key 列表相同。`trial` 为空或包含 `remainingUnits`、`expiresMs`、`used`。
+- `GET /v1/token-market/me/spend` 返回 `{level,availableUnits,perDayUnits,hoursLeft,trial,redeemableVoucherUnits,paused}`，只读，权限与 Key 列表相同。`trial` 为空或包含 `remainingUnits`、`expiresMs`、`used`。
+- `paused` 与余额状态分开判断。Token 市场暂停接单时为 `market_closed`，站长暂停该买家的付费调用时为 `buyer_paused`，两者都没有时为 `null`。两者同时发生时以市场暂停为准。接口不返回站长备注。
 - `perDayUnits` 是最近七个 UTC 日（含今天）中，买家 `token_market_daily` 净实付最高的一天；退款已经按净额减少当日金额。
 - 余额状态：
   - `out`：可用余额低于 $0.10，且没有占用余额的在途订单；
@@ -29,6 +30,8 @@
 
 1. 本地结算序号游标之后已结算订单的去重 `(buyer,key_id)`；
 2. 请求准入因 `token_market_balance_low` 或 `token_market_key_limit` 被拒时，进程内记录的去重 `(buyer,key)`。该集合最多 10,000 项，后台取出即清空；进程重启丢失时，下一次拒绝会重新加入。
+
+市场或买家暂停时，扫描跳过该买家的 `token_balance_low` 和 `token_balance_out`。恢复后有新结算或拒绝时再判断。Key 额度通知仍按原规则处理，已经入队的通知和投递前的复查不变。
 
 每个买家每轮只计算一次余额；同一对象每轮只发送当前最高级别通知。余额 `out` 时不再发送该买家的 Key 通知。持续处于同一状态不会重复通知。通知去重键绑定最近一次真实入账（充值或卖家收益入账等）；冻结释放不是入账。余额通知的 dedupe_key 为 `{kind}:{buyer}:{UTC 日期}`；此外，从上一条同类通知之后必须有新的入账才会再发。因此每个充值周期 low、out 各最多一条，每天各最多一条。提高 Key 额度或进入新周期会改变 Key 去重键，因此旧的 low/used 不会压制新周期告警。
 
@@ -60,4 +63,8 @@
 
 前端每 20 秒只在 workspace 读取一次 spend 状态，模型广场、API Key 和用量页共享该结果。接口失败时回退到原来的钱包可用余额阈值逻辑，页面不报错。已停止、按近 7 天最高日用量估算的低余额、等待在途订单结算这三种状态共用一条 Alert。充值链接统一走 `walletTopupHref`，建议到账金额按“近 7 天最高日用量乘以 7，减去当前余额”向上取整为整美元，至少 $1，最多 $1,000。例如建议到账 $6，维护费率为 5% 时，支持按分付款的渠道预填 $6.32。
 
-钱包 `out` 且没有剩余试用时，原本可用的 Key 在列表中显示“余额不足 / Balance unavailable”。额度用尽的 Key 明确说明新请求正在被拒绝；日/月额度说明重置可恢复且提高额度可立即恢复，累计额度说明提高额度即可恢复。页面保留唯一的“管理 / Manage”入口，不新增按钮。
+目录返回 `open: false` 或 spend 报告市场暂停时，模型广场（含访客）、API Key 和我的用量都显示市场暂停。单个买家被暂停时，这三页说明站长暂停了付费调用。两种情况都只显示一条黄色提示，替代新手引导、充值和兑换卡密提示。原本会显示余额警告时，末尾加上“恢复前充值也不能调用。”
+
+暂停期间，模型抽屉停用发送按钮，已发出的请求仍可查看结果。挂售、收入和管理页不显示暂停提示。
+
+暂停时，列表中状态为 `active` 的 Key 显示“市场暂停”或“调用已暂停”。没有暂停、钱包 `out` 且没有剩余试用时，原本可用的 Key 显示“余额不足 / Low balance”。额度用尽的 Key 明确说明新请求正在被拒绝；日/月额度说明重置可恢复且提高额度可立即恢复，累计额度说明提高额度即可恢复。页面保留唯一的“管理 / Manage”入口，不新增按钮。

@@ -43,6 +43,48 @@ fn compare(c: &Connection) {
 }
 
 #[test]
+fn subscriptions_share_one_public_token_pause_lookup_per_page() {
+    let (mut c, offer) = market();
+    let who = buyer("ann");
+    let id = subscribed(&c, &who, &offer, 30, T);
+    share(&c, "another");
+    let second = offers::create(&c, &seller(), "another", &TERMS, T).unwrap();
+    subscribed(&c, &who, &second, 30, T);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    c.query_log = Some(log.clone());
+    for (sql, paused) in [
+        ("UPDATE token_market_settings SET enabled=1", Value::Null),
+        (
+            "INSERT INTO token_market_blocks VALUES('buyer','ann','private owner note')",
+            json!("buyer_paused"),
+        ),
+        (
+            "UPDATE token_market_settings SET enabled=0",
+            json!("market_closed"),
+        ),
+    ] {
+        c.execute(sql, []).unwrap();
+        log.lock().unwrap().clear();
+        let page = views::mine(&c.page(), &who, T).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page.get("tokenPaused"), Some(&paused));
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|sql| sql.contains("token_market_blocks")
+                    && sql.contains("token_market_settings"))
+                .count(),
+            1
+        );
+        let detail = views::buyer_detail(&c, "ann", &id, T).unwrap();
+        for body in [page, detail] {
+            assert!(!body.to_string().contains("private owner note"));
+        }
+    }
+}
+
+#[test]
 fn page_rows_keep_the_same_owners_trials_access_and_history() {
     let (c, whole, _) = whole_share::rented();
     let original = views::active(&c, &policy(&c).unwrap())

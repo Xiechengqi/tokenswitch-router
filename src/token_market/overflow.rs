@@ -195,6 +195,33 @@ fn live_limit(
      )?.into_iter().find_map(|(limit,rev,id)| (id.as_deref()==Some(sub)).then_some((limit,rev))))
 }
 
+fn configured_limit(
+    c: &Connection,
+    buyer: &str,
+    sub: &str,
+    key: Option<&str>,
+) -> Result<Option<(i64, i64)>> {
+    match key {
+        Some(key) => live_limit(c, buyer, sub, key, None),
+        None => Ok(None),
+    }
+}
+
+/// None omits pay-as-you-go entirely. Zero offers it to a buyer who can enable it.
+pub(crate) fn notice_limit(
+    c: &Connection,
+    buyer: &str,
+    sub: &str,
+    key: Option<&str>,
+) -> Result<Option<i64>> {
+    if !billing::buyer_open_tx(c, buyer)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        configured_limit(c, buyer, sub, key)?.map_or(0, |(limit, _)| limit / USD),
+    ))
+}
+
 pub(crate) fn view(
     c: &Connection,
     buyer: &str,
@@ -202,15 +229,12 @@ pub(crate) fn view(
     key: Option<&str>,
     ts: i64,
 ) -> Result<Value> {
-    if !enabled(c)? {
+    let setting = configured_limit(c, buyer, sub, key)?;
+    if setting.is_none() && !billing::buyer_open_tx(c, buyer)? {
         return Ok(Value::Null);
     }
     let empty = spend::admission_level_tx(c, buyer)?.0 == spend::BalanceLevel::Out;
-    let Some((limit, revision)) = key
-        .map(|k| live_limit(c, buyer, sub, k, None))
-        .transpose()?
-        .flatten()
-    else {
+    let Some((limit, revision)) = setting else {
         return Ok(json!({"revision":0,"outOfBalance":empty}));
     };
     let spent = spent_tx(c, sub, keys::Period::Day.window(ts).0, None)?;

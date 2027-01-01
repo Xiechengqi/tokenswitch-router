@@ -14,6 +14,7 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { isHistorySubscription } from "@/components/dashboard/share-market/subscription-utils";
 import { lazyModule } from "@/components/common/lazy-module";
 import { DailyBuyer, loginRequested, useDaily, useWords } from "./common";
+import type { TokenPause } from "../token/common";
 import type { Buy as BuyComponent, Trial as TrialComponent } from "./checkout";
 import type { Manage as ManageComponent } from "./manage";
 import { joined, poolDeadline, poolFull, refusal, runningPool, WHOLE, type Catalog, type Item, type Pool, type Pools, type RenewalSummary, type Term, type Subscription, type Usual } from "./model";
@@ -95,7 +96,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const rentalsPaused = !!catalog.data?.rentalsPaused;
   const selling = !!catalog.data?.policy.salesEnabled;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
-  const mine = useDaily<{ items: Subscription[]; renewalSummary: RenewalSummary | null }>(authed ? "me/subscriptions" : null, version, 15_000);
+  const mine = useDaily<{ items: Subscription[]; renewalSummary: RenewalSummary | null; tokenPaused: TokenPause | null }>(authed ? "me/subscriptions" : null, version, 15_000);
   const usual = useDaily<Usual>(authed ? "me/usual" : null);
   const pools = useDaily<Pools>(authed ? "pools" : "pools?guest", version, 30_000);
   const [groupDialog, setGroupDialog] = React.useState<"start" | Pool>();
@@ -236,7 +237,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     </p>
   );
   return (
-    <DailyBuyer.Provider value={{ rentalsPaused, items: mine.data?.items, policy: catalog.data?.policy, usual: authLoading ? { loading: true } : usual, hourly: catalog.data?.hourly }}>
+    <DailyBuyer.Provider value={{ rentalsPaused, tokenPaused: mine.data?.tokenPaused, items: mine.data?.items, policy: catalog.data?.policy, usual: authLoading ? { loading: true } : usual, hourly: catalog.data?.hourly }}>
     <main className={marketPage}>
       <MarketHeader<View>
         title={w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}

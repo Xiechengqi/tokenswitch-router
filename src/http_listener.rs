@@ -11,8 +11,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, Version};
+use http::{HeaderValue, Method, Request, StatusCode, Version, header};
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -30,6 +31,13 @@ use crate::metrics::MetricsRegistry;
 use crate::shutdown;
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(60);
+
+// Bound discarded HTTP/1 uploads by remaining bytes, silence between frames,
+// total time and concurrent readers across all connections. Never queue a reply.
+const DRAIN_BYTES: usize = 64 * 1024 * 1024;
+const DRAIN_IDLE: Duration = Duration::from_secs(5);
+const DRAIN_TOTAL: Duration = Duration::from_secs(30);
+static DRAIN_SLOTS: Semaphore = Semaphore::const_new(256);
 
 pub fn connection_budget(soft_limit: u64, ceiling: usize) -> usize {
     // Other sockets (including both ends of loopback forwards), databases and
@@ -132,13 +140,16 @@ impl Activity {
         });
     }
 
-    fn start(self: &Arc<Self>) -> Arc<RequestActivity> {
+    fn start(self: &Arc<Self>, upload: Upload) -> Arc<RequestActivity> {
         self.change(|state| match state {
             Usage::Idle(_) => Usage::Active(1),
             Usage::Active(n) => Usage::Active(n + 1),
             Usage::Upgraded | Usage::Closed => state,
         });
-        Arc::new(RequestActivity(self.clone()))
+        Arc::new(RequestActivity {
+            connection: self.clone(),
+            upload: Mutex::new(upload),
+        })
     }
 }
 
@@ -148,7 +159,19 @@ impl Drop for Connection {
     }
 }
 
-struct RequestActivity(Arc<Activity>);
+struct RequestActivity {
+    connection: Arc<Activity>,
+    upload: Mutex<Upload>,
+}
+
+// Only a dropped HTTP/1 upload can hand its body back before the reply.
+// Taking the slot also disables handoff by a late streaming task.
+enum Upload {
+    Reading { expect_continue: bool },
+    Drain(Body),
+    Close,
+    Done,
+}
 
 /// Hyper runs multiplexed streams and CONNECT upgrade bridges on its executor.
 /// A CONNECT stream can outlive both HTTP bodies without taking over the TCP socket.
@@ -160,7 +183,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, future: F) {
-        let activity = self.0.start();
+        let activity = self.0.start(Upload::Done);
         tokio::spawn(self.1.stream(async move {
             let _activity = activity;
             future.await;
@@ -170,7 +193,7 @@ where
 
 impl Drop for RequestActivity {
     fn drop(&mut self) {
-        self.0.change(|state| match state {
+        self.connection.change(|state| match state {
             Usage::Active(1) => Usage::Idle(Instant::now()),
             Usage::Active(n) => Usage::Active(n - 1),
             _ => state,
@@ -186,6 +209,7 @@ impl RequestActivity {
         Body::new(TrackedBody {
             body,
             activity: Some(self.clone()),
+            polled: false,
         })
     }
 }
@@ -195,6 +219,23 @@ impl RequestActivity {
 struct TrackedBody {
     body: Body,
     activity: Option<Arc<RequestActivity>>,
+    polled: bool,
+}
+
+impl Drop for TrackedBody {
+    fn drop(&mut self) {
+        if let Some(activity) = &self.activity {
+            let mut upload = activity.upload.lock().unwrap();
+            if let Upload::Reading { expect_continue } = *upload {
+                *upload = if expect_continue && !self.polled {
+                    // Polling Incoming would ask the peer to start uploading.
+                    Upload::Close
+                } else {
+                    Upload::Drain(std::mem::take(&mut self.body))
+                };
+            }
+        }
+    }
 }
 
 impl HttpBody for TrackedBody {
@@ -205,6 +246,7 @@ impl HttpBody for TrackedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.polled = true;
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
             self.activity.take();
@@ -218,6 +260,35 @@ impl HttpBody for TrackedBody {
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
     }
+}
+
+// Hyper can close the read side after a single unsuccessful drain poll. Finish
+// the upload first so a still-writing proxy doesn't lose our response to a reset.
+async fn drain_upload(mut body: Body, mut remaining: usize) -> bool {
+    let Ok(_slot) = DRAIN_SLOTS.try_acquire() else {
+        return false;
+    };
+    let deadline = Instant::now() + DRAIN_TOTAL;
+    while !body.is_end_stream() {
+        let next = deadline.min(Instant::now() + DRAIN_IDLE);
+        let frame = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next) => return false,
+            frame = body.frame() => frame,
+        };
+        match frame {
+            None => return true,
+            Some(Err(_)) => return false,
+            Some(Ok(frame)) => {
+                let len = frame.data_ref().map_or(0, Bytes::len);
+                let Some(left) = remaining.checked_sub(len) else {
+                    return false;
+                };
+                remaining = left;
+            }
+        }
+    }
+    true
 }
 
 /// Hyper hands the transport to the application on an HTTP/1 upgrade.
@@ -316,6 +387,7 @@ async fn serve_connection(
     app: Router,
     admitted: Connection,
     draining: shutdown::Connection,
+    drain_bytes: usize,
 ) {
     let activity = admitted.activity.clone();
     let mut usage = activity.usage.subscribe();
@@ -329,7 +401,18 @@ async fn serve_connection(
     let service = service_fn(move |mut req: Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
         let http1 = matches!(req.version(), Version::HTTP_10 | Version::HTTP_11);
-        let guard = activity.start();
+        let has_upload = http1 && !req.body().is_end_stream();
+        let guard = activity.start(if has_upload {
+            Upload::Reading {
+                expect_continue: req
+                    .headers()
+                    .get_all(header::EXPECT)
+                    .iter()
+                    .any(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue")),
+            }
+        } else {
+            Upload::Done
+        });
         let request = http1.then(|| draining.request());
         if http1 {
             activity.http1.store(true, Ordering::Relaxed);
@@ -342,21 +425,36 @@ async fn serve_connection(
             // HTTP/1 holds the request through both bodies. Hyper runs each
             // HTTP/2 stream in its own scoped executor task above.
             let response = if let Some(request) = request {
-                let response = request.scope(reply).await?;
+                let mut response = request.scope(reply).await?;
+                let upload = if has_upload {
+                    std::mem::replace(&mut *guard.upload.lock().unwrap(), Upload::Done)
+                } else {
+                    Upload::Done
+                };
+                if response.status() == StatusCode::SWITCHING_PROTOCOLS
+                    || (connect && response.status().is_success())
+                {
+                    guard.connection.change(|_| Usage::Upgraded);
+                } else {
+                    let close = match upload {
+                        Upload::Drain(body) => !drain_upload(body, drain_bytes).await,
+                        Upload::Close => true,
+                        _ => false,
+                    };
+                    if close {
+                        response
+                            .headers_mut()
+                            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    }
+                }
                 if request.is_inference() {
                     // EOF can precede the last socket write.
-                    *guard.0.flushing.lock().unwrap() = Some(request);
+                    *guard.connection.flushing.lock().unwrap() = Some(request);
                 }
                 response
             } else {
                 reply.await?
             };
-            if http1
-                && (response.status() == StatusCode::SWITCHING_PROTOCOLS
-                    || (connect && response.status().is_success()))
-            {
-                guard.0.change(|_| Usage::Upgraded);
-            }
             Ok::<_, Infallible>(response.map(|body| guard.track(body)))
         }
     });
@@ -417,7 +515,7 @@ pub async fn serve(
                     backoff.reset();
                     let activity = Connection::new(metrics.http_connections.clone(), slot);
                     let conn = drain.connection();
-                    tasks.spawn(conn.run(Box::pin(serve_connection(stream, peer, app.clone(), activity, conn.clone()))));
+                    tasks.spawn(conn.run(Box::pin(serve_connection(stream, peer, app.clone(), activity, conn.clone(), DRAIN_BYTES))));
                 }
                 Err(error) => {
                     let op = ListenerOperation::HttpAccept;
@@ -434,6 +532,202 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::post;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    struct Peer {
+        socket: BufReader<TcpStream>,
+        activity: Arc<Activity>,
+        drain: Arc<shutdown::Drain>,
+        server: tokio::task::JoinHandle<Option<()>>,
+    }
+
+    impl Peer {
+        async fn connect(app: Router, limit: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let admitted = Connection::new(Default::default(), slot);
+            let activity = admitted.activity.clone();
+            let drain = Arc::new(shutdown::Drain::default());
+            let conn = drain.connection();
+            let server = tokio::spawn(conn.run(serve_connection(
+                stream,
+                peer,
+                app,
+                admitted,
+                conn.clone(),
+                limit,
+            )));
+            Self {
+                socket: BufReader::new(socket),
+                activity,
+                drain,
+                server,
+            }
+        }
+
+        async fn send(&mut self, request: &str) {
+            self.socket.write_all(request.as_bytes()).await.unwrap();
+        }
+
+        async fn active(&self) {
+            let mut usage = self.activity.usage.subscribe();
+            usage
+                .wait_for(|s| matches!(s, Usage::Active(_)))
+                .await
+                .unwrap();
+            assert_eq!(self.activity.metrics.snapshot().active, 1);
+        }
+
+        async fn expect(&mut self, status: u16, body: &str, close: bool) {
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(self.socket.read_line(&mut head).await.unwrap(), 0, "{head}");
+            }
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            assert_eq!(
+                head.to_ascii_lowercase()
+                    .contains("\r\nconnection: close\r\n"),
+                close,
+                "{head}"
+            );
+            let mut bytes = vec![0; body.len()];
+            self.socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, body.as_bytes());
+            if close {
+                assert_eq!(self.socket.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        async fn echo(&mut self) {
+            self.send("POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nping")
+                .await;
+            self.expect(200, "ping", false).await;
+        }
+    }
+
+    fn app() -> Router {
+        Router::new()
+            .route(
+                "/",
+                post(|| async { (StatusCode::UNAUTHORIZED, "invalid key") }),
+            )
+            .route("/echo", post(|body: Bytes| async move { body }))
+    }
+
+    #[tokio::test]
+    async fn early_rejection_drains_slow_upload_before_reusing_connection() {
+        let mut peer = Peer::connect(app(), DRAIN_BYTES).await;
+        peer.send("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3145728\r\n\r\n")
+            .await;
+        peer.active().await;
+        let chunk = [b'x'; 64 * 1024];
+        for _ in 0..48 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            peer.socket.write_all(&chunk).await.unwrap();
+        }
+        peer.expect(401, "invalid key", false).await;
+        assert_eq!(peer.activity.metrics.snapshot().idle, 1);
+        peer.echo().await;
+    }
+
+    #[tokio::test]
+    async fn discarded_chunks_share_one_byte_limit() {
+        let mut peer = Peer::connect(app(), 7).await;
+        peer.send("POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n").await;
+        peer.expect(401, "invalid key", true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upload_closes_after_idle_limit() {
+        let mut peer = Peer::connect(app(), DRAIN_BYTES).await;
+        peer.send("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 8\r\n\r\nhalf")
+            .await;
+        peer.active().await;
+        let start = Instant::now();
+        timeout(DRAIN_IDLE + Duration::from_millis(10), &mut peer.server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= DRAIN_IDLE);
+        peer.expect(401, "invalid key", true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_counts_inference_while_draining_but_does_not_wait_for_the_peer() {
+        let app = Router::new().route(
+            "/",
+            post(|| async {
+                shutdown::mark_inference();
+                StatusCode::UNAUTHORIZED
+            }),
+        );
+        let mut peer = Peer::connect(app, DRAIN_BYTES).await;
+        peer.send("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 8\r\n\r\nhalf")
+            .await;
+        peer.active().await;
+        peer.drain.begin();
+        assert_eq!(peer.drain.summary(), (1, false));
+        let start = Instant::now();
+        peer.server.await.unwrap().unwrap();
+        peer.drain.wait().await;
+        assert!(start.elapsed() <= DRAIN_IDLE + Duration::from_millis(10));
+        assert_eq!(peer.activity.metrics.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn untouched_expect_returns_only_the_final_response() {
+        let mut peer = Peer::connect(app(), DRAIN_BYTES).await;
+        peer.send(
+            "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 8\r\nExpect: 100-Continue\r\n\r\n",
+        )
+        .await;
+        timeout(
+            Duration::from_secs(2),
+            peer.expect(401, "invalid key", true),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn consumed_upload_needs_no_drain_budget() {
+        let mut peer = Peer::connect(app(), 0).await;
+        peer.echo().await;
+        peer.echo().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_reply_leaves_the_upload_with_its_reader() {
+        let app = app().route(
+            "/stream",
+            post(|body: Body| async move {
+                let reader = tokio::spawn(axum::body::to_bytes(body, 4));
+                let response = Body::from_stream(async_stream::stream! {
+                    yield Ok::<_, Infallible>(Bytes::from_static(b"ready"));
+                    yield Ok(reader.await.unwrap().unwrap());
+                });
+                ([(header::CONTENT_LENGTH, "9")], response)
+            }),
+        );
+        let mut peer = Peer::connect(app, 0).await;
+        peer.send("POST /stream HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\n")
+            .await;
+        timeout(Duration::from_secs(2), peer.expect(200, "ready", false))
+            .await
+            .unwrap();
+        peer.send("ping").await;
+        let mut reply = [0; 4];
+        peer.socket.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        peer.echo().await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn silent_response_and_overlapping_requests_keep_the_connection_active() {
@@ -442,8 +736,8 @@ mod tests {
         let conn = Connection::new(metrics.clone(), slots.clone().try_acquire_owned().unwrap());
         let activity = conn.activity.clone();
         let mut usage = activity.usage.subscribe();
-        let first = activity.start();
-        let other = activity.start();
+        let first = activity.start(Upload::Done);
+        let other = activity.start(Upload::Done);
         let body = first.track(Body::from_stream(futures_util::stream::pending::<
             Result<Bytes, Infallible>,
         >()));
@@ -469,7 +763,7 @@ mod tests {
                 .is_err()
         );
         drop(conn);
-        drop(activity.start()); // An outliving handler cannot retain or recreate a socket slot.
+        drop(activity.start(Upload::Done)); // An outliving handler cannot retain or recreate a socket slot.
         assert_eq!(slots.available_permits(), 1);
         assert_eq!(metrics.snapshot().upgraded, 0);
     }

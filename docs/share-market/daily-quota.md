@@ -423,10 +423,12 @@ Router 每轮判断可用性后，按 Share 检查付费且状态为 `active` �
 
 ### 额度用完或卖家用不了时
 
-生效中的付费按日订阅默认停止。Token 市场开放时，买家可选「按量继续」，首次开通时页面默认勾选「卖家断线时也继续」和「卖家的账号用不了时也继续（限额用完、登录失效）」，可分别取消。买家当日额度用完、卖家断线和卖家账号用不了共用一个每日上限，默认 $5，可选 $5、$10、$20 或自填正整数美元。按 Token 市场当时的价格从余额扣，与包月折扣无关。试用和整租不提供此选项。按量支出不进入续订预测。
+生效中的付费按日订阅默认停止。Token 市场开放且买家的付费调用未暂停时，买家可选「按量继续」，首次开通时页面默认勾选「卖家断线时也继续」和「卖家的账号用不了时也继续（限额用完、登录失效）」，可分别取消。买家当日额度用完、卖家断线和卖家账号用不了共用一个每日上限，默认 $5，可选 $5、$10、$20 或自填正整数美元。按 Token 市场当时的价格从余额扣，与包月折扣无关。试用和整租不提供此选项。按量支出不进入续订预测。
 
 换回 Share 后，如果当前账号打不开 Codex 之前的推理记录，新版 Client 会跳过这些记录再试一次，不多扣额度。旧版 Client 会提示新开对话。
 
+- `GET /v1/share-daily/me/subscriptions` 顶层的 `tokenPaused` 与 [Token 余额接口](../market/token-balance-notifications.md#判定口径)的 `paused` 相同。暂停时，没设上限的订阅不显示按量设置。已设上限的保留 `limitUsd`、`spentUnits` 和 `revision`，卡片说明暂停原因，买家仍可选「停止」并保存。买家不改设置，恢复后仍按原授权继续。
+- 额度用完或卖家中断时，原本会按量继续的订阅改用红色提示说明暂停原因，不引导充值或前往 Token 市场。暂停期间生成的中断和额度通知不带 `overflowLimitUsd`。
 - `PUT /v1/share-daily/me/subscriptions/:id/overflow` 接收 `limitUsd`、`revision`、可选布尔值 `outage`（断线）、`account`（卖家账号用不了）和首次开通的 `acceptPaidThirdParty`。订阅返回 `overflow.outage`、`overflow.account`、`overflow.accountLimited`（官方限额中断）和 `overflow.accountUnavailable`（卖家账号暂时不可用）。原有账号授权涵盖这两种情况，单独授权断线不包含这两种情况。首次开通时省略 `outage` 按 `true`，省略 `account` 按 `false`。修改时省略的项保留原值。传 `limitUsd: null` 撤销 Key 并清除两项授权。
 - 沿用创建 Token Key 的登录、来源和第三方处理授权检查，在同一事务内创建不限模型和货源的专用日限额 Key。原地址和原密钥不变。改上限更新原 Key。专用 Key 不可查看原文、换新或单独使用。在 Token「API Key」页撤销也会关闭，订阅结束自动撤销。
 - Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。扩容后有余量或 UTC 0 点重置即恢复使用 Share。

@@ -178,7 +178,7 @@ export function TrialPane({
 }) {
   const w = useWords();
   const { t } = useLocaleText();
-  const reportRefusal = React.useContext(PreviewRefusal);
+  const { reportRefusal, pauseReason } = React.useContext(PreviewRefusal);
   const [output, show] = React.useState("");
   const [order, setOrder] = React.useState("");
   const [stopping, setStopping] = React.useState(false);
@@ -233,10 +233,10 @@ export function TrialPane({
       if (!r.ok || !r.body) {
         const error = await r.json().catch(() => ({}));
         if (!id && error.code === "model_temporarily_unavailable") remember("", nonce);
-        if (error.code === "token_market_buyer_paused" || error.details?.reason === "market_closed") {
+        if (!id && (error.code === "token_market_buyer_paused" || error.details?.reason === "market_closed")) {
           const reason = error.code === "token_market_buyer_paused" ? error.code : "market_closed";
           reportRefusal(reason);
-          throw new Error(unavailableText(w, m.model, reason));
+          return;
         }
         throw new Error(
           r.status === 402
@@ -275,7 +275,7 @@ export function TrialPane({
         </Button>
       </div>
     );
-  const reason = {
+  const reason = pauseReason ?? {
     paused: t("market.token.closedNotice"),
     unpriced: w("当前供应商暂无报价，请稍后再试。", "No quote from this supplier. Try again later."),
     busy: w("当前供应商繁忙，可换一家或稍后重试。", "This supplier is busy. Pick another or try again later."),
@@ -295,7 +295,7 @@ export function TrialPane({
       ) : (
         <>
           <ThirdPartyRisk />
-          {(free || spendShowsBalanceWarning(spend)) && !busy && !finished ? <LowBalance spend={spend} /> : null}
+          {!pauseReason && (free || spendShowsBalanceWarning(spend)) && !busy && !finished ? <LowBalance spend={spend} /> : null}
           <textarea
             className={field + " min-h-28 py-2 leading-6"}
             value={prompt}

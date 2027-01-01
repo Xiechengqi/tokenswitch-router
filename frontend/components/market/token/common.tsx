@@ -159,7 +159,9 @@ export type Supply = {
   policy?: ShareUserPolicy;
   passthrough: boolean;
 };
+export type TokenPause = "market_closed" | "buyer_paused";
 export type Spend = {
+  paused?: TokenPause | null;
   redeemableVoucherUnits?: string;
   trial?: { remainingUnits: string; expiresMs: number | null; used: boolean } | null;
   level: "ok" | "low" | "busy" | "out";
