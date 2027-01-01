@@ -154,6 +154,7 @@ pub(super) fn is_new_market_metering_scope(
     share_id: &str,
     prior: &ShareUserGrant,
     next: &ShareUserGrant,
+    newer: bool,
 ) -> Result<bool, AppError> {
     use crate::models::ShareGrantManager::RouterShareMarket;
     if prior.manager != RouterShareMarket
@@ -201,6 +202,7 @@ pub(super) fn is_new_market_metering_scope(
                 previous_id,
                 next_id,
                 &next.email,
+                newer,
             )?)
     })
 }
