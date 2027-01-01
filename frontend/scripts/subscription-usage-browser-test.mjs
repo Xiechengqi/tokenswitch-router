@@ -191,6 +191,7 @@ try {
     await dialog.waitFor({ state: "detached" });
     await trigger.press("Enter");
     await dialog.waitFor();
+    await page.waitForFunction(() => document.querySelector("[role=dialog]")?.contains(document.activeElement));
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => window.opened), undefined, "subscription details must not open the listing");
