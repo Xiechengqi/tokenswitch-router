@@ -1,5 +1,5 @@
 // Run after the Next export and cargo build. Only the freshly started local
-// Router is used, with its own database, test origin and signed-out profiles.
+// Router is used, with its own database, test origin and isolated profiles.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -42,20 +42,29 @@ const exited = once(server, "exit");
 let browser;
 const errors = [];
 
-function watchPreview({ locale, mode }) {
+function watchPreview({ locale, mode, frame }) {
   localStorage.setItem("tokenswitch_router_locale_v1", locale);
   if (mode === "collapsed") localStorage.setItem("tokenswitch.market-guide.collapsed", "1");
   if (mode.endsWith("Token")) localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ [mode]: "fixture" }));
-  const trace = window.previewTrace = { seen: false, empty: false, spinner: false, visible: false, cards: false, overflow: false };
+  if (frame) localStorage.setItem("tokenswitch.home-frame", JSON.stringify(frame));
+  const trace = window.previewTrace = {
+    seen: false, empty: false, spinner: false, visible: false, cards: false, overflow: false, frame: false, login: false, blank: false,
+  };
   const visible = selector => !!document.querySelector(selector)?.getClientRects().length;
   const observe = () => {
     if (document.getElementById("main-content")) return observer.disconnect();
     const slot = document.getElementById("router-preview");
-    if (!trace.seen && !slot?.querySelector("h1")) return;
+    if (!trace.seen && !slot?.querySelector("h1, .home-frame") && !slot?.nextElementSibling) return;
     trace.seen = true;
     trace.empty ||= !slot?.textContent.trim();
     if (!getComputedStyle(document.documentElement).getPropertyValue("--router-background")) return;
-    trace.spinner ||= visible("main > .min-h-dvh[aria-busy]");
+    const spinner = visible("main > .min-h-dvh[aria-busy]");
+    const shown = visible("#router-preview .home-frame");
+    trace.spinner ||= spinner;
+    trace.frame ||= shown;
+    if (frame && slot && document.readyState !== "loading") trace.blank ||= !spinner && !shown;
+    const login = slot?.querySelector('a[href="/login/"]');
+    trace.login ||= !!login?.getClientRects().length && getComputedStyle(login).visibility === "visible";
     trace.visible ||= visible("#router-preview h1");
     trace.cards ||= visible("#router-preview .preview-guide");
     trace.overflow ||= document.documentElement.scrollWidth > innerWidth;
@@ -64,6 +73,14 @@ function watchPreview({ locale, mode }) {
   observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
   document.addEventListener("DOMContentLoaded", observe);
 }
+
+const markers = {
+  "en/core": '"common.loading":"Loading…"',
+  "zh-CN/core": '"common.loading":"加载中…"',
+  "en/clients": '"chat.archived":"Archived"',
+  "zh-CN/clients": '"chat.archived":"已归档"',
+};
+const catalog = script => Object.keys(markers).find(key => script.includes(markers[key]));
 
 const boxes = elements => elements.map(element => {
   const { top, height } = element.getBoundingClientRect();
@@ -77,14 +94,33 @@ async function checkPreview(path, locale, width, mode = "visitor") {
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(watchPreview, { locale, mode });
   await page.route("https://fonts.googleapis.com/**", route => route.abort());
-  let before, blocked;
+  let before, blocked, loginHidden;
+  const measure = path === "/" && mode === "visitor" && width === 1360;
+  const requested = [];
+  const early = Promise.withResolvers();
+  let beforeRuntime;
   if (mode === "prices") await page.route("**/v1/market-guide", route => { blocked = route; });
   await page.route("**/_next/static/chunks/*.js", async route => {
-    const path = new URL(route.request().url()).pathname;
-    const script = await readFile(new URL("../out" + path, import.meta.url), "utf8");
+    const url = new URL(route.request().url());
+    const script = await readFile(new URL("../out" + url.pathname, import.meta.url), "utf8");
+    if (measure) {
+      const id = catalog(script);
+      if (id) {
+        requested.push(id);
+        if (requested.length === 2) early.resolve();
+      }
+      if (url.pathname.includes("/turbopack-")) {
+        await Promise.race([early.promise, delay(4000)]);
+        beforeRuntime = [...requested];
+      }
+    }
     if (script.includes('"home.loadError":')) {
       await delay(800);
       before = await page.locator("#router-preview h1, #preview-guide-title, #router-preview .preview-guide > a").evaluateAll(boxes);
+      if (path === "/token-market/" && mode.endsWith("Token")) {
+        loginHidden = await page.locator('#router-preview a[href="/login/"]').evaluate(link =>
+          getComputedStyle(link).visibility === "hidden" && link.offsetWidth > 0);
+      }
       // The isolated Router has no sellers. Populate its seed before the real guide mounts.
       if (mode === "prices") await page.evaluate(() => {
         if (window.__routerMarketGuide) Object.assign(window.__routerMarketGuide, {
@@ -106,13 +142,25 @@ async function checkPreview(path, locale, width, mode = "visitor") {
     const trace = await page.evaluate(() => window.previewTrace);
     assert.ok(before && trace.seen, label + " missed the language delay or preview");
     assert.equal(before.length, path === "/" ? 5 : 1, label);
+    if (measure) {
+      const expected = [locale + "/clients", locale + "/core"];
+      assert.deepEqual(beforeRuntime?.sort(), expected, label + " catalogs must start before Turbopack runs");
+      assert.deepEqual(requested.sort(), expected, label + " one request per active catalog");
+    }
+    if (path === "/token-market/" && mode.endsWith("Token")) {
+      assert.ok(loginHidden && !trace.login && trace.visible, label);
+      return;
+    }
     if (mode.endsWith("Token")) {
       assert.ok(!trace.visible && before.every(b => !b.height), label);
+      assert.ok(trace.spinner && !trace.frame, label);
       return;
     }
     assert.ok(trace.visible && !trace.empty && !trace.spinner && !trace.overflow, label + JSON.stringify(trace));
     await page.locator("#main-content h1:visible").first().waitFor();
     assert.equal(await page.locator("#router-preview").count(), 0, label);
+    if (width === 390)
+      assert.ok(await page.locator("footer").evaluate(node => node.getBoundingClientRect().top + scrollY >= innerHeight), label + " footer below the first screen");
     if (path !== "/") return;
     assert.equal(trace.cards, mode !== "collapsed", label);
     if (mode === "collapsed") {
@@ -130,6 +178,7 @@ async function checkPreview(path, locale, width, mode = "visitor") {
         "up to 25% off · 1 model available", "$30 a day, 30 days from $12.34 · 2 available",
         "from $5.67/month · 1 machine rentable · seller approval needed",
       ]);
+      assert.equal(await page.locator('#market-guide-region > [aria-hidden="true"]').count(), 0, "no comparison placeholder to collapse later");
       return;
     }
     const after = await page.locator("#main-content h1:visible, #market-guide-title, " + cards).evaluateAll(boxes);
@@ -142,6 +191,60 @@ async function checkPreview(path, locale, width, mode = "visitor") {
     });
   } finally {
     await blocked?.abort();
+    await page.close();
+  }
+}
+
+async function checkHomeFrame(kind, locale = "en") {
+  const page = await browser.newPage({ locale, viewport: { width: 390, height: 850 } });
+  page.setDefaultTimeout(12000);
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", msg => { if (/hydration|did not match|hydrated/i.test(msg.text())) errors.push(msg.text()); });
+  const mode = locale === "en" ? "accessToken" : "refreshToken";
+  const logo = [16, 18, 32, 32];
+  const controls = [[260, 12, 70, 44]];
+  const blocks = [[16, 140, 358, 70], [16, 230, 358, 44], [16, 294, 358, 44]];
+  const frame = [kind === "width" ? 391 : 390, 4107, logo, controls, blocks];
+  if (kind === "invalid") blocks[0][2] = -1;
+  await page.addInitScript(watchPreview, { locale, mode, frame });
+  const gate = Promise.withResolvers();
+  await page.route("https://fonts.googleapis.com/**", route => route.abort());
+  await page.route("**/_next/static/chunks/*.js", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (catalog(await readFile(new URL("../out" + path, import.meta.url), "utf8"))) await gate.promise;
+    await route.continue();
+  });
+  const tenant = kind === "tenant";
+  if (tenant) await page.route("**/v1/ui/context", async route => { await gate.promise; await route.continue(); });
+  try {
+    const url = tenant ? "http://tenant." + host + "/" : base + (kind === "query" ? "/?from=test" : "/");
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await delay(800);
+    const preview = page.locator("#router-preview .home-frame");
+    const spinner = page.locator("main > .min-h-dvh[aria-busy]");
+    assert.equal(await page.evaluate(() => window.__routerUiContext?.mode), tenant ? undefined : "router", kind);
+    if (kind === "valid") {
+      assert.ok(await preview.isVisible());
+      assert.equal(await preview.getAttribute("aria-hidden"), "true");
+      assert.equal((await preview.boundingBox()).height, frame[1]);
+      assert.equal(await preview.locator("img").getAttribute("src"), "/router-logo.svg");
+      assert.deepEqual(await preview.locator(":scope > *").evaluateAll(nodes => nodes.map(node => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return [x, y, width, height];
+      })), [logo, ...controls, ...blocks]);
+      assert.equal(await page.locator('#router-preview [role="status"]').textContent(), locale === "en" ? "Loading" : "正在加载");
+    } else {
+      assert.ok(await spinner.isVisible(), kind + " must fall back to the spinner");
+    }
+    gate.resolve();
+    await page.locator(tenant ? 'main [role="alert"]' : "#main-content").waitFor();
+    const trace = await page.evaluate(() => window.previewTrace);
+    assert.equal(trace.spinner, kind !== "valid", kind + JSON.stringify(trace));
+    assert.equal(trace.frame, kind === "valid", kind);
+    assert.ok(!trace.visible && !trace.overflow && !trace.blank, kind + JSON.stringify(trace));
+    assert.equal(await page.locator("#router-preview").count(), 0, kind);
+  } finally {
+    gate.resolve();
     await page.close();
   }
 }
@@ -210,8 +313,11 @@ try {
   for (const locale of ["en", "zh-CN"]) {
     for (const width of [1360, 390]) await checkPreview("/", locale, width);
     await checkPreview("/token-market/", locale, 390);
+    await checkHomeFrame("valid", locale);
   }
   for (const mode of ["prices", "collapsed", "accessToken", "refreshToken"]) await checkPreview("/", "en", 390, mode);
+  for (const kind of ["width", "query", "tenant", "invalid"]) await checkHomeFrame(kind);
+  await checkPreview("/token-market/", "zh-CN", 390, "accessToken");
   console.log("PASS uninterrupted public previews, home layout, guide prices and returning visitors");
   for (const js of [false, true]) {
     const page = await browser.newPage({ javaScriptEnabled: js, locale: "en-US" });

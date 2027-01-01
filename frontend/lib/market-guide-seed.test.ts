@@ -21,7 +21,7 @@ test("missing and malformed home guides leave the request alone", () => {
 
 test("a public guide covers the first minute even if one market is unavailable", () => {
   const partial = { ...seed, share: null, families: [] };
-  assert.deepEqual(seededMarketGuide(loading, partial, 0), { data: partial, settled: false });
+  assert.deepEqual(seededMarketGuide(loading, partial, 0), { data: partial, settled: true });
   assert.equal(seededMarketGuide(loading, seed, 59_999).data, seed);
   assert.equal(seededMarketGuide(loading, seed, 60_000), loading);
   assert.equal(seededMarketGuide(loading, seed, 90_000), loading);
