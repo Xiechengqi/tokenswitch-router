@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
+// Left out: share_market_listings, the retired seat listings that no longer grow.
 const HISTORY: &str = "
     token_market_orders token_market_attempts token_market_audit token_market_contracts
     token_market_evidence token_market_reviews token_market_restrictions token_market_claims
@@ -13,7 +14,7 @@ const HISTORY: &str = "
     token_market_key_secrets token_market_action_receipts token_market_stop_operations
     market_wallet_accounts market_wallet_holds market_journal_transactions market_journal_postings
     market_notification_outbox market_finance_reconciliation_cases market_platform_contracts
-    market_platform_periods online_client_leases share_market_listings share_market_subscriptions
+    market_platform_periods online_client_leases share_market_subscriptions
     share_daily_offers share_daily_subscriptions share_daily_usage share_daily_settlements
     user_api_tokens share_user_blocks share_edit_requests share_key_requests share_key_days
     share_request_logs share_request_error_snapshots request_nonces usage_observations
@@ -84,9 +85,6 @@ const ALLOWED: &[&str] = &[
     "market_platform_periods sqlite_autoindex_market_platform_periods_2 (contract_id=? AND sequence=?)", // Current period only.
     "online_client_leases online_client_exclusive (installation_id=?)", // Unique unreleased lease.
     "online_client_leases sqlite_autoindex_online_client_leases_1 (id=?)", // One bound lease.
-    "share_market_listings idx_share_market_active_listing (share_id=?)", // Only the active listing.
-    "share_market_listings idx_share_market_listings_market_provider (market_provider_id=? AND status=?)", // One seller's own active listings.
-    "share_market_listings idx_share_market_listings_market_provider (market_provider_id=?)", // One seller's own listings.
     "share_market_subscriptions share_market_live_subscriptions (share_id=?)", // Only unreleased grants.
     "share_daily_offers uq_share_daily_offer_share (share_id=?)", // One non-closed offer.
     "share_daily_subscriptions share_daily_live_whole (share_id=?)", // Non-ended whole rentals for this Share.
@@ -96,6 +94,7 @@ const ALLOWED: &[&str] = &[
     "share_user_blocks viewer_share_blocks (user_id=? AND share_id=? AND released_ms=?)", // Exact active viewer block.
     "share_user_blocks active_share_user_block (share_id=? AND user_id=?)", // Unique active block.
     "share_edit_requests sqlite_autoindex_share_edit_requests_1 (id=?)", // One pending operation.
+    "share_edit_requests idx_share_edit_requests_share_status (share_id=? AND status=?)", // Only this Share's pending edits.
     "share_key_requests sqlite_autoindex_share_key_requests_1 (request_id=?)", // One metering binding.
     "share_key_days PRIMARY KEY (key_id=? AND day=?)",                         // One UTC bucket.
     "share_request_logs sqlite_autoindex_share_request_logs_1 (request_id=?)", // One receipt by request ID.
