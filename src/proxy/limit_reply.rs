@@ -23,7 +23,17 @@ impl Limit {
         };
         let mut link = clean(url);
         if link.len() > 240 {
-            link.truncate(link.find('?').unwrap_or(link.len()).min(240));
+            let end = if let Some(add) = link.find("&add=") {
+                // Keep the rule coordinates if possible. Never cut a Share name or host.
+                [Some(add), link.find('?'), link.find("/gateway/")]
+                    .into_iter()
+                    .flatten()
+                    .find(|&i| i <= 240)
+                    .unwrap_or(0)
+            } else {
+                link.find('?').unwrap_or(link.len()).min(240)
+            };
+            link.truncate(end);
         }
         let mut text = clean(english);
         text.truncate(299 - link.len());
@@ -257,4 +267,32 @@ pub(super) fn first_event(text: &str, config: &Config) -> Option<String> {
     }
     v["headers"][PROMO] = json!(promo.to_str().ok()?);
     Some(v.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn promo_keeps_a_long_share_name_whole_or_omits_only_add() {
+    let name = "s".repeat(63);
+    let page = format!(
+        "https://{}.{}.example.test/gateway/?protocol=codex&tool=codex",
+        "a".repeat(60),
+        "b".repeat(55)
+    );
+    let check = |page: &str, expected| {
+        let link = format!("{page}&add={name}");
+        let promo = Limit::new(None, &"x".repeat(300), &link).promo;
+        let promo = promo.to_str().unwrap();
+        assert!(promo.len() <= 300);
+        assert_eq!(promo.split_once(' ').map(|(_, url)| url), expected);
+    };
+    let full = format!("{page}&add={name}");
+    assert_eq!(full.len(), 240);
+    check(&page, Some(full.as_str()));
+    let longer = page.replace("example.test", "examples.test");
+    check(&longer, Some(longer.as_str()));
+    let labels = format!("{}.", "a".repeat(59)).repeat(4);
+    check(
+        &format!("https://{labels}example.test/gateway/?protocol=codex"),
+        None,
+    );
 }

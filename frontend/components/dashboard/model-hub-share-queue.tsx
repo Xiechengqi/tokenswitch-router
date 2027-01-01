@@ -114,7 +114,8 @@ function QueueRowBody({ target, index, app, model, strategy, current, traffic, a
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
   return (
-    <div className={cn("grid min-h-[3.75rem] min-w-0 items-center gap-x-2.5 gap-y-2 rounded-lg border py-2 pr-1.5 transition-[border-color,background-color,box-shadow] duration-200",
+    <div data-model-route-row={shareId} tabIndex={-1}
+      className={cn("grid min-h-[3.75rem] min-w-0 items-center gap-x-2.5 gap-y-2 rounded-lg border py-2 pr-1.5 transition-[border-color,background-color,box-shadow] duration-200", focusRing,
       "grid-cols-[auto_auto_minmax(0,1fr)_auto] pl-1 @2xl:grid-cols-[auto_auto_minmax(9.5rem,1.15fr)_minmax(0,1fr)_7rem_auto]",
       state === "unavailable" ? "border-dashed border-rose-200 bg-rose-50/50"
         : state === "cooling" || state === "exhausted" ? "border-amber-300 bg-amber-50"

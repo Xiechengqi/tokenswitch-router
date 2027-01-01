@@ -6,7 +6,7 @@ import { dailyQuotaState, usageText } from "@/components/market/daily/model";
 import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quota";
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
-  DEFAULT_MODEL_ROUTING_LAYER, MAX_TOTAL_MODEL_ROUTES, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, draftAgentLayers, effectiveModelRoutes,
+  DEFAULT_MODEL_ROUTING_LAYER, MAX_MODEL_ROUTE_TARGETS, MAX_TOTAL_MODEL_ROUTES, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, draftAgentLayers, effectiveModelRoutes,
   agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteDeepLinkShareId, modelRouteStrategy, modelRouteTargets,
   modelRoutingShareAccountView, moveModelRouteTarget, routeStrategyFields, sharesForProtocol, totalModelRouteCount,
   type DraftAgentLayer, type DraftModelRoute, type GatewayRuleFocus, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
@@ -100,15 +100,17 @@ export function targetCooldown(profile: RoutingProfile | null, app: ModelRouting
   return held.find(item => item.scope === "account" && saved.some(route => route.id === item.routeId && route.appType === app));
 }
 
+function routeTargetView(profile: RoutingProfile | null, route: DraftModelRoute, shareId: string, share?: UserModelRoutingShare): RouteTargetView {
+  if (!share) return { shareId, state: "unavailable" };
+  if (!share.isOnline) return { shareId, share, state: "offline" };
+  const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
+  if ((!cooldown || isAnswerDeferred(cooldown)) && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
+  return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
+}
+
 export function routeTargetViews(profile: RoutingProfile | null, route: DraftModelRoute): RouteTargetView[] {
-  const targets = modelRouteTargets(route).map<RouteTargetView>(shareId => {
-    const share = profile?.eligibleShares.find(item => item.shareId === shareId && item.apps.includes(route.appType));
-    if (!share) return { shareId, state: "unavailable" };
-    if (!share.isOnline) return { shareId, share, state: "offline" };
-    const cooldown = targetCooldown(profile, route.appType, route.clientId, shareId);
-    if ((!cooldown || isAnswerDeferred(cooldown)) && share.myQuota?.exhausted) return { shareId, share, state: "exhausted" };
-    return cooldown ? { shareId, share, state: "cooling", cooldown } : { shareId, share, state: "ready" };
-  });
+  const targets = modelRouteTargets(route).map(shareId => routeTargetView(profile, route, shareId,
+    profile?.eligibleShares.find(item => item.shareId === shareId && item.apps.includes(route.appType))));
   if (modelRouteStrategy(route) === "expiring") {
     // Ordinals come from the Router. No dates or amounts are needed to sort.
     const model = route.requestedModel.trim();
@@ -182,15 +184,24 @@ export function visibleLayerProtocols(draft: RoutingDraft, layer: ModelRoutingLa
 }
 
 /** Only the signed-in gateway workspace consumes these page coordinates. */
-export function gatewayDeepLink(search: string, draft: RoutingDraft | null) {
+export function gatewayDeepLink(search: string, draft: RoutingDraft | null, profile?: RoutingProfile) {
   if (!draft) return null;
   const params = new URLSearchParams(search);
-  const shareId = modelRouteDeepLinkShareId(search);
-  if (!shareId && !params.has("protocol") && !params.has("tool")) return null;
+  // A recommendation link must never invoke the Share card's add-route action.
+  const hasAdd = params.has("add");
+  const shareId = hasAdd ? null : modelRouteDeepLinkShareId(search);
+  if (!shareId && !hasAdd && !params.has("protocol") && !params.has("tool")) return null;
   const protocol = MODEL_ROUTING_PROTOCOLS.find(app => app === params.get("protocol"));
   const tool = params.get("tool");
-  const focus: GatewayRuleFocus | null = protocol && params.get("action") !== "add-route"
+  const focus: GatewayRuleFocus | null = protocol && (hasAdd || params.get("action") !== "add-route")
     ? { protocol, layer: isAgentKey(tool) && visibleLayerProtocols(draft, tool).includes(protocol) ? tool : DEFAULT_MODEL_ROUTING_LAYER } : null;
+  if (focus && hasAdd) {
+    const names = params.getAll("add");
+    // Match upstream::safe_name exactly. Only a ready candidate can use this preference.
+    if (names.length === 1 && /^[a-zA-Z0-9-]{1,63}$/.test(names[0])) focus.add = names[0];
+    if (profile) focus.expand = protocolOutlet(profile, draft, focus.layer, focus.protocol).rules
+      .filter(rule => needsBackup(routeTargetViews(profile, rule))).map(rule => rule.clientId);
+  }
   return { shareId, focus };
 }
 
@@ -250,20 +261,47 @@ export function mixedAnswerModels(targets: RouteTargetView[], app: ModelRoutingA
 
 // ---- Starting points ----
 
+function quotaLeft(share: UserModelRoutingShare, capability?: UserModelRoutingShareCapability) {
+  const remaining = quotaWindows(capability?.quota).map(tier => Math.max(0, 100 - tier.utilization!));
+  const daily = myQuotaMeter(share.myQuota);
+  if (daily) remaining.push(daily.remaining);
+  // Keep the same estimate for unknown quotas as the new-rule suggestions.
+  return remaining.length ? Math.min(100, ...remaining) : 10;
+}
+
+function needsBackup(targets: RouteTargetView[]) {
+  return targets.length > 0 && !targets.some(target => target.state === "ready" || isAnswerDeferred(target.cooldown));
+}
+
+/** A link can prefer a subdomain only among the viewer's usable alternatives. */
+export function suggestedRuleBackup(profile: RoutingProfile, rule: DraftModelRoute, add?: string, targets = routeTargetViews(profile, rule)) {
+  if (!needsBackup(targets) || targets.length >= MAX_MODEL_ROUTE_TARGETS) return;
+  const family = (share?: UserModelRoutingShare) => share?.providerIdentity?.category === "custom" ? undefined : share?.providerIdentity?.familyId;
+  const answer = (share?: UserModelRoutingShare) => fixedAnswerModel(share, rule.appType, rule.requestedModel);
+  const used = new Set(targets.map(target => target.shareId));
+  const original = targets.map(({ share }) => ({ family: family(share), model: answer(share) }));
+  const choices = sharesForProtocol(profile.eligibleShares, rule.appType).flatMap(share => {
+    const provider = family(share);
+    if (!provider || used.has(share.shareId) || share.maintenance || (share.access !== "owner" && share.access !== "shared")) return [];
+    if (!original.some(item => item.family === provider) || routeTargetView(profile, rule, share.shareId, share).state !== "ready") return [];
+    const model = answer(share);
+    const same = original.some(item => item.family === provider && item.model === model);
+    return [{ share, preferred: share.subdomain === add, same, left: quotaLeft(share, shareCapability(share, rule.appType)) }];
+  });
+  return choices.sort((a, b) => Number(b.preferred) - Number(a.preferred) || Number(b.same) - Number(a.same) || b.left - a.left
+    || a.share.subdomain.localeCompare(b.share.subdomain, "en") || a.share.shareId.localeCompare(b.share.shareId, "en"))[0]?.share;
+}
+
 /** Up to `limit` Shares for a new rule: online ones that pass the model name
  * through come first, then the ones with the most quota left. */
 export function suggestedRouteTargets(profile: RoutingProfile | null, app: ModelRoutingApp, limit = 3): string[] {
   const shares = sharesForProtocol(profile?.eligibleShares || [], app).filter(share => share.isOnline);
   const score = (share: UserModelRoutingShare) => {
     const capability = shareCapability(share, app);
-    const remaining = quotaWindows(capability?.quota).map(tier => Math.max(0, 100 - tier.utilization!));
-    const daily = myQuotaMeter(share.myQuota);
-    if (daily) remaining.push(daily.remaining);
     return {
       held: targetCooldown(profile, app, "", share.shareId) ? 1 : 0,
       fixed: capability?.modelPolicy?.mode === "single" ? 1 : 0,
-      // Without quota data it ranks behind Shares known to have some left.
-      left: remaining.length ? Math.min(100, ...remaining) : 10,
+      left: quotaLeft(share, capability),
     };
   };
   return shares.map(share => ({ id: share.shareId, ...score(share) }))
