@@ -384,6 +384,7 @@ const workspaceErrorMessages = new Map<string, MessageKey>([
   ["tenant_session_required", "lease.tenantLogin"],
   ["lease_ended", "lease.ended"],
   ["lease_starting", "lease.awaiting"],
+  ["MARKET_RENTALS_PAUSED", "market.rentalsPaused"],
   ["MARKET_ACCESS_REQUIRED", "clientMarket.shop.accessRequired"],
 ]);
 
@@ -434,22 +435,24 @@ export async function downloadWorkspaceBackup(id: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+type OnlineCatalog = { listings: OnlineListing[]; rentalsPaused: boolean };
+
 export function getOnlineListings(signal?: AbortSignal) {
-  return onlineRequest<{ listings: OnlineListing[] }>("listings?includeAvailableHours24=false", "GET", undefined, signal);
+  return onlineRequest<OnlineCatalog>("listings?includeAvailableHours24=false", "GET", undefined, signal);
 }
 
 export async function getOnlineListing(id: string, signal?: AbortSignal, auth?: AuthState) {
-  const { listings } = await onlineRequest<{ listings: OnlineListing[] }>(
+  const { listings } = await onlineRequest<OnlineCatalog>(
     `listings?includeAvailableHours24=false&installationId=${encodeURIComponent(id)}`, "GET", undefined, signal, auth,
   );
   return listings.find((listing) => listing.installationId === id) ?? null;
 }
 
 export async function getOwnedOnlineListings(signal?: AbortSignal) {
-  const { listings } = await onlineRequest<{ listings: OnlineListing[] }>(
+  const { listings, rentalsPaused } = await onlineRequest<OnlineCatalog>(
     "listings?includeAvailableHours24=false&ownedOnly=true", "GET", undefined, signal,
   );
-  return { listings: listings.filter((listing) => listing.owned) };
+  return { listings: listings.filter((listing) => listing.owned), rentalsPaused };
 }
 
 export type ListingTermsPayload = {

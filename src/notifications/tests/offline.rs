@@ -1107,6 +1107,10 @@ fn status_copy_is_bilingual_and_uses_a_safe_name_and_direct_link_on_every_channe
     client.version = Some("v<&\n1".into());
     let mail = render_client_status_email(&[client.clone()], false, DASHBOARD);
     assert!(!mail.subject.contains(['\r', '\n']));
+    assert!(mail.subject.contains("974040ee"));
+    assert!(!mail.text.contains("a<&"));
+    client.tunnel_subdomain = Some("a<&b".into());
+    let mail = render_client_status_email(&[client.clone()], false, DASHBOARD);
     for text in [&mail.html, &mail.telegram.text] {
         assert!(text.contains("a&lt;&amp;b"));
         assert!(text.contains("v&lt;&amp;1"));
@@ -1124,7 +1128,7 @@ fn status_copy_is_bilingual_and_uses_a_safe_name_and_direct_link_on_every_channe
 }
 
 #[test]
-fn recovery_uses_first_heartbeat_short_times_and_both_dates_across_midnight() {
+fn recovery_uses_first_heartbeat_and_full_utc_minutes_across_midnight() {
     let mut client = status_data("wasdelta");
     let start = client.last_heartbeat_at.unwrap();
     client.recovered_at = Some(start + Delta::minutes(47));
@@ -1135,10 +1139,10 @@ fn recovery_uses_first_heartbeat_short_times_and_both_dates_across_midnight() {
     );
     assert!(
         mail.text
-            .contains("wasdelta 已重新连上 Router，这次断开约 47 分钟（10:50 至 11:37 UTC）。")
+            .contains("wasdelta 已重新连上 Router，这次断开约 47 分钟（2026-12-30 10:50 UTC 至 2026-12-30 11:37 UTC）。")
     );
     assert!(mail.text.contains(
-        "wasdelta is connected to the Router again after about 47 minutes (10:50 to 11:37 UTC)."
+        "wasdelta is connected to the Router again after about 47 minutes (2026-12-30 10:50 UTC to 2026-12-30 11:37 UTC)."
     ));
     assert!(mail.text.contains(CLIENT_LINK));
     client.recovered_at = Some(start + Delta::minutes(125));
@@ -1149,7 +1153,7 @@ fn recovery_uses_first_heartbeat_short_times_and_both_dates_across_midnight() {
     let mail = render_client_status_email(&[client], false, DASHBOARD);
     assert!(
         mail.text
-            .contains("2026-12-30 10:50 至 2026-12-31 01:50 UTC")
+            .contains("2026-12-30 10:50 UTC 至 2026-12-31 01:50 UTC")
     );
 }
 
@@ -1163,8 +1167,8 @@ fn whole_hour_recoveries_omit_zero_minutes_in_single_messages_and_digests() {
     let single = render_client_status_email(&clients[..1], false, DASHBOARD);
     let digest = render_client_status_email(&clients, false, DASHBOARD);
     for body in [&single.text, &single.html, &single.telegram.text] {
-        assert!(body.contains("约 1 小时（10:50 至 11:50 UTC）"));
-        assert!(body.contains("about 1 h (10:50 to 11:50 UTC)"));
+        assert!(body.contains("约 1 小时（2026-12-30 10:50 UTC 至 2026-12-30 11:50 UTC）"));
+        assert!(body.contains("about 1 h (2026-12-30 10:50 UTC to 2026-12-30 11:50 UTC)"));
     }
     for body in [&digest.text, &digest.html, &digest.telegram.text] {
         assert!(body.contains("约 1 小时 / about 1 h"));

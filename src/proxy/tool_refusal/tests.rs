@@ -3,6 +3,8 @@ use crate::agent_detect::{self, AgentKey::*};
 use serde_json::json;
 
 const PATH: &str = "/v1/responses";
+const MESSAGES: &str = "/v1/messages";
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agent_detect");
 const RAW: &str = r#" { "message": "限额。\nhttps://example.org/", "error":{"type":"rate_limit_error","code":"quota","message":"限额。\nhttps://example.org/"} }
 "#;
 const TEXT: &str = "限额。\nhttps://example.org/";
@@ -10,9 +12,12 @@ const TEXT: &str = "限额。\nhttps://example.org/";
 // Use the versioned positive, SDK-only and conflict samples, including their
 // provenance. Keep client request headers separate from the refusal headers.
 pub(crate) fn fixture(file: &str, index: usize) -> HeaderMap {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent_detect");
-    let cases: Value = serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap();
-    let case = &cases[index];
+    let path = std::path::Path::new(FIXTURES).join(file);
+    let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    fixture_headers(&cases[index])
+}
+
+fn fixture_headers(case: &Value) -> HeaderMap {
     assert!(case["source"].as_str().is_some_and(|s| !s.is_empty()));
     let mut headers = HeaderMap::new();
     for pair in case["headers"].as_array().unwrap() {
@@ -90,8 +95,106 @@ async fn check(r: Response, mut h: HeaderMap, status: u16, expected: Option<Rewr
             original["error"]["type"] = json!("invalid_request_error");
             assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), original);
         }
-        Some(Rewrite::Event) => unreachable!(),
+        Some(Rewrite::Event | Rewrite::Forbidden) => unreachable!(),
     }
+}
+
+#[tokio::test]
+async fn only_unique_claude_fingerprints_change_local_messages_404s() {
+    let mut files = vec![std::path::PathBuf::from(FIXTURES)];
+    let mut changed = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        if path.extension().is_none_or(|s| s != "json") {
+            continue;
+        }
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for case in cases {
+            let headers = fixture_headers(&case);
+            let claude = case["expected"]["agent"] == "claude-code";
+            for enabled in [true, false] {
+                let d =
+                    agent_detect::detect_agent_with(Some("claude"), MESSAGES, &headers, enabled);
+                assert_eq!(d.agent == Some(ClaudeCode), enabled && claude, "{path:?}");
+                for router in [true, false] {
+                    let mut r = local(404, "share_address_unknown", true, None);
+                    if !router {
+                        // An upstream can send all the same public headers.
+                        r.extensions_mut().clear();
+                    }
+                    let h = r.headers().clone();
+                    let status = if router && enabled && claude {
+                        changed += 1;
+                        403
+                    } else {
+                        404
+                    };
+                    check(
+                        http(tag(r, d.agent, &Method::POST, MESSAGES)).await,
+                        h,
+                        status,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    assert!(changed > 0);
+}
+
+#[tokio::test]
+async fn claude_messages_only_changes_final_non_retryable_404_without_polling() {
+    for (method, path) in [
+        (Method::POST, "/v1/messages/count_tokens"),
+        (Method::POST, "/v1/unsupported"),
+        (Method::GET, MESSAGES),
+        (Method::GET, "/v1/models"),
+    ] {
+        let r = local(404, "share_address_unknown", true, None);
+        let h = r.headers().clone();
+        check(
+            http(tag(r, Some(ClaudeCode), &method, path)).await,
+            h,
+            404,
+            None,
+        )
+        .await;
+    }
+    let send = |r| http(tag(r, Some(ClaudeCode), &Method::POST, MESSAGES));
+    for name in ["x-should-retry", "x-share-router-error"] {
+        let mut r = local(404, "missing", true, None);
+        r.headers_mut().append(name, "true".parse().unwrap());
+        let h = r.headers().clone();
+        check(send(r).await, h, 404, None).await;
+    }
+    for (status, stop, delay, code) in [
+        (404, false, None, "missing"),
+        (404, true, Some("60"), "missing"),
+        (404, true, Some("oops"), "missing"),
+        (404, true, None, overflow::OFFLINE),
+        (400, true, None, "invalid"),
+        (401, true, None, "key"),
+        (402, true, None, "payment"),
+        (403, true, None, "denied"),
+        (429, true, None, "limit"),
+        (503, true, Some("120"), "unavailable"),
+    ] {
+        let r = local(status, code, stop, delay);
+        let h = r.headers().clone();
+        check(send(r).await, h, status, None).await;
+    }
+    let mut r = local(404, "user_model_route_not_configured", true, Some("61"));
+    let h = r.headers().clone();
+    *r.body_mut() = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> { panic!("polled refusal") },
+    ));
+    let r = send(r).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers(), &h);
 }
 
 #[tokio::test]
@@ -623,6 +726,14 @@ async fn key_verdicts_stop_except_the_abuse_limiter() {
 async fn market_only_changes_codex_payment_key_and_permission_refusals() {
     use crate::proxy::tests::{proxy_test_config, proxy_test_state};
     let state = proxy_test_state(&proxy_test_config("market-tools"), Arc::default());
+    let (mut parts, _) = Request::post(MESSAGES)
+        .body(Body::empty())
+        .unwrap()
+        .into_parts();
+    parts.headers = fixture("claude-code/2.1.329.json", 0);
+    let r = local(404, "share_address_unknown", true, None);
+    let h = r.headers().clone();
+    check(market(r, &state, &parts).await, h, 404, None).await;
     for (headers, codex) in [
         (codex(), true),
         (fixture("opencode/1.19.6.json", 1), false),

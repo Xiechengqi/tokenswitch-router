@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { interpolate, type MessageKey, type MessageValues } from "./i18n";
 import { messages } from "./i18n-all";
-import { moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
+import { hrefWithConsumedModelRouteDeepLink, moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
   attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, protocolOutlet, quotaMeters, requestHadFailure, requestTool,
-  gatewayToolList, moveGatewayTool, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
+  gatewayDeepLink, gatewayToolList, moveGatewayTool, requestRuleAction, requestedModelSuggestions, routingEdits, suggestedRouteTargets, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
 
@@ -74,6 +74,76 @@ const profile = (eligibleShares: UserModelRoutingShare[], extra: Partial<UserMod
   ({ enabled: true, revision: 1, apiBaseUrl: "", routes: [], agentLayers: [], eligibleShares, ...extra }) as UserModelRoutingResponse;
 const event = (extra: Partial<ModelRouteTrafficEvent>) => ({ sequence: "1", appType: "codex", requestedModel: "m", startedAt: new Date().toISOString(),
   phase: "complete", statusCode: 200, matchedWildcard: false, continuedSearch: false, attempts: [], ...extra }) as ModelRouteTrafficEvent;
+
+test("gateway links wait for login, select the protocol once and leave drafts and unrelated parameters alone", () => {
+  const draft: RoutingDraft = { routes: [rule("r", "m", "a")], agentLayers: [] };
+  const before = structuredClone(draft);
+  const search = "protocol=claude&tool=claude-code&keep=1";
+  assert.equal(gatewayDeepLink(search, null), null);
+  assert.deepEqual(gatewayDeepLink(search, draft), { shareId: null, focus: { protocol: "claude", layer: "claude-code" } });
+  for (const protocol of ["claude", "codex", "gemini"]) {
+    assert.deepEqual(gatewayDeepLink(`protocol=${protocol}`, draft)?.focus, { protocol, layer: "default" });
+  }
+  for (const tool of ["unknown", "codex"]) {
+    assert.deepEqual(gatewayDeepLink(`protocol=claude&tool=${tool}`, draft)?.focus, { protocol: "claude", layer: "default" });
+  }
+  for (const invalid of ["protocol=wrong&tool=pi", "tool=pi", "protocol="]) {
+    assert.deepEqual(gatewayDeepLink(invalid, draft), { shareId: null, focus: null });
+    assert.equal(hrefWithConsumedModelRouteDeepLink(`/gateway/?${invalid}&keep=1#requests`), "/gateway/?keep=1#requests");
+  }
+  const add = search + "&action=add-route&shareId=demo";
+  assert.deepEqual(gatewayDeepLink(add, draft), { shareId: "demo", focus: null });
+  for (const query of [search, add]) {
+    const next = hrefWithConsumedModelRouteDeepLink(`/gateway/?${query}`);
+    assert.equal(next, "/gateway/?keep=1");
+    assert.equal(gatewayDeepLink(new URL(next, "https://router.test").search, draft), null);
+  }
+  assert.deepEqual(draft, before);
+});
+
+test("a link and Set up a rule both open the missing API with or without existing default rules", () => {
+  const data = profile([share("a"), share("b", { apps: ["claude"] })]);
+  const row = event({ appType: "claude", statusCode: 404, errorCode: "user_model_route_not_configured" });
+  for (const routes of [[], [rule("codex", "*", "a")]]) {
+    const draft = { routes, agentLayers: [] };
+    const focus = gatewayDeepLink("protocol=claude", draft)?.focus;
+    assert.deepEqual(focus, { layer: "default", protocol: "claude" });
+    assert.deepEqual(requestRuleAction(row, data, draft, draft), { ...focus, clientId: undefined });
+  }
+});
+
+test("setup focuses Create rules on an empty gateway and the per-API button once a default rule exists", async () => {
+  const { readFileSync } = await import("node:fs");
+  const panel = readFileSync(new URL("../components/dashboard/model-hub-panel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /const nothingYet = !routes\.length && !agentKey;/);
+  const guide = panel.slice(panel.indexOf("nothingYet ?"), panel.indexOf('t("gateway.start.hint")'));
+  assert.match(guide, /<Button\b[^>]*id=\{RULE_SETUP_ID\}[\s\S]*?gateway\.start\.action/);
+  assert.match(panel, /gateway\.start\.hint[\s\S]*?: <>[\s\S]*?<ModelHubRuleSetup\b/);
+  assert.match(panel, /getElementById\(clientId \? modelRouteEditorId\(clientId\) : RULE_SETUP_ID\)/);
+});
+
+test("missing requests use the current per-API layer, then a case-sensitive exact match before *", () => {
+  const row = event({ errorCode: "user_model_route_not_configured", statusCode: 404, requestedModel: " Model ", agentKey: "pi" });
+  const defaults = [rule("fallback", "*", "a"), rule("exact", "Model", "a")];
+  const draft: RoutingDraft = { routes: defaults, agentLayers: [{ agentKey: "pi", routes: [rule("own", "model", "a")] }] };
+  const choose = (extra: Partial<ModelRouteTrafficEvent> = {}, mode: "route" | "observe" | "off" = "route", saved = draft) =>
+    requestRuleAction({ ...row, ...extra }, profile([share("a")], { agentDetection: { mode, ruleset: "" } }), draft, saved);
+  assert.deepEqual(choose(), { layer: "pi", protocol: "codex", clientId: undefined }, "no default fallback on a strict miss");
+  const exact = { layer: "default", protocol: "codex", clientId: "exact", saved: true };
+  for (const extra of [{ conflict: true }, { observed: true }, { agentKey: null }, { agentKey: undefined }]) {
+    assert.deepEqual(choose(extra), exact);
+  }
+  for (const mode of ["observe", "off"] as const) assert.deepEqual(choose({}, mode), exact);
+  assert.equal(choose({ errorCode: "user_model_route_unauthorized" }), null);
+  const own = draft.agentLayers![0];
+  own.routes.unshift(rule("all", "*", "a"));
+  assert.deepEqual(choose(), { layer: "pi", protocol: "codex", clientId: "all", saved: true });
+  assert.deepEqual(choose({ requestedModel: "model" }), { layer: "pi", protocol: "codex", clientId: "own", saved: true });
+  own.routes = [{ ...own.routes[0], appType: "gemini" }];
+  assert.deepEqual(choose(), exact);
+  assert.deepEqual(choose({}, "route", { routes: [], agentLayers: [] }), { ...exact, saved: false });
+  assert.deepEqual(choose({ requestedModel: "Model-X" }), { ...exact, clientId: "fallback" });
+});
 
 test("an account cooldown covers every rule of its protocol, a route cooldown only its own", () => {
   const routes = [{ id: "r", appType: "codex" as const, requestedModel: "*", targetShareId: "a", createdAt: "", updatedAt: "" }];

@@ -515,12 +515,14 @@ async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results(
             .count(),
         1
     );
+    assert_eq!(cached["rentalsPaused"], false);
     assert_eq!(cached["items"][0]["own"], false);
     assert!(cached["items"][0].get("access").is_none());
     assert!(cached["items"][0]["subscriptionId"].is_null());
     assert_eq!(page(Some("seller")).await.unwrap()["items"][0]["own"], true);
     {
         let c = store.conn.lock().await;
+        pause_rentals(&c);
         let bob = buyer("bob");
         crate::market_access::set_product_access_decision_tx(
             &c,
@@ -540,6 +542,10 @@ async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results(
         page(Some("bob")).await.unwrap()["items"][0]["access"]["status"],
         "denied"
     );
+    let live = page(Some("ann")).await.unwrap();
+    assert_eq!(live["rentalsPaused"], true);
+    assert_eq!(live["policy"]["salesEnabled"], true);
+    assert_eq!(live["items"].as_array().unwrap().len(), 1);
     assert_eq!(page(None).await.unwrap(), cached);
     {
         let c = store.conn.lock().await;
@@ -562,13 +568,17 @@ async fn anonymous_catalog_is_single_flight_and_never_contains_personal_results(
         let cell = entries.get_mut(&(30, None)).unwrap();
         Arc::get_mut(cell).unwrap().get_mut().unwrap().0 -= Duration::from_secs(5);
     }
+    assert_eq!(page(None).await.unwrap()["rentalsPaused"], true);
     assert_eq!(page(None).await.unwrap()["items"], json!([]));
     let sub = {
         let c = store.conn.lock().await;
+        c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+            .unwrap();
         offers::set_status(&c, "seller", &id, "active", T).unwrap();
         subscribed(&c, &buyer("ann"), &id, 30, T)
     };
     let buyer_view = page(Some("ann")).await.unwrap();
+    assert_eq!(buyer_view["rentalsPaused"], false);
     assert_eq!(buyer_view["items"][0]["subscriptionId"], sub);
     assert_eq!(buyer_view["items"][0]["availableDailyUsd"], 270);
     assert_eq!(page(None).await.unwrap()["items"], json!([]));

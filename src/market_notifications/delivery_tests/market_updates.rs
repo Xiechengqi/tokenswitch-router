@@ -428,10 +428,13 @@ fn email_and_telegram_use_the_same_bilingual_snapshot_and_action() {
             );
             assert!(html.contains(&link.replace('&', "&amp;")), "{event}");
             for output in [&text, &telegram] {
-                assert!(
-                    output.contains(&copy.zh) && output.contains(&copy.en),
-                    "{event}"
-                );
+                let zh = copy
+                    .zh
+                    .replace("12 月 30 日 08:00（UTC）", "2026-12-30 08:00 UTC ");
+                let en = copy
+                    .en
+                    .replace("Dec 30 at 08:00 UTC", "2026-12-30 08:00 UTC");
+                assert!(output.contains(&zh) && output.contains(&en), "{event}");
                 assert!(
                     output.contains(&format!("{root}{link}"))
                         && output.contains(updates::action(event, &n.payload).unwrap()),
@@ -519,9 +522,10 @@ fn trial_copy_and_catalog_links_agree_across_channels() {
             assert!(output.contains(&copy.zh) && output.contains(&copy.en));
             assert!(output.contains(action) && output.contains("星光"));
             assert_eq!(output.contains("$18.00"), selling);
-            for bad in ["{", "null", "evil.example", "USD 18.00", "。 "] {
+            for bad in ["{", "null", "evil.example", "USD 18.00"] {
                 assert!(!output.contains(bad), "{reason}: {bad}");
             }
+            assert!(!output.replace("。 / ", "").contains("。 "), "{reason}");
         }
         for output in [&text, &telegram] {
             assert!(output.contains(&format!("{root}{path}")));
@@ -692,12 +696,8 @@ fn group_copy_uses_deadlines_recipient_and_failure_reason() {
     for phrase in ["还剩不到 6 小时", "Less than 6 hours"] {
         assert!(title.contains(phrase));
     }
-    for phrase in [
-        "12 月 30 日 08:00（UTC）",
-        "Dec 30 at 08:00 UTC",
-        "7 天",
-        "7 days",
-    ] {
+    assert_eq!(body.matches("2026-12-30 08:00 UTC").count(), 2);
+    for phrase in ["2026-12-30 08:00 UTC 前上线", "7 天", "7 days"] {
         assert!(body.contains(phrase));
     }
     let text =
@@ -708,7 +708,7 @@ fn group_copy_uses_deadlines_recipient_and_failure_reason() {
     );
     let bound = text("share_pool_bound", "buyer", "");
     assert!(
-        bound.contains("08:00（UTC）")
+        bound.contains("2026-12-30 08:00 UTC 开始使用")
             && bound.contains("到时才扣款")
             && bound.contains("only be charged then")
     );

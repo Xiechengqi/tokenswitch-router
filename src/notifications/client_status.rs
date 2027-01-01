@@ -19,6 +19,9 @@ pub(crate) struct ClientStatusData {
 }
 
 fn clean(value: &str) -> String {
+    if value.contains('@') {
+        return String::new();
+    }
     sanitize_subject(value)
         .chars()
         .filter(|c| !c.is_control())
@@ -90,14 +93,9 @@ fn recovery(name: &str, start: Option<DateTime<Utc>>, end: DateTime<Utc>) -> Str
         return format!("{name} 已重新连上 Router。\n\n{name} is connected to the Router again.");
     };
     let (zh, en) = elapsed(start, end);
-    let fmt = if start.date_naive() == end.date_naive() {
-        "%H:%M"
-    } else {
-        "%Y-%m-%d %H:%M"
-    };
-    let (from, to) = (start.format(fmt), end.format(fmt));
+    let (from, to) = (utc(start), utc(end));
     format!(
-        "{name} 已重新连上 Router，这次断开{zh}（{from} 至 {to} UTC）。\n\n{name} is connected to the Router again after {en} ({from} to {to} UTC)."
+        "{name} 已重新连上 Router，这次断开{zh}（{from} 至 {to}）。\n\n{name} is connected to the Router again after {en} ({from} to {to})."
     )
 }
 
@@ -149,6 +147,7 @@ pub(crate) fn render_client_status_email(
         .map(|c| {
             c.tunnel_subdomain
                 .as_deref()
+                .filter(|s| !s.contains(char::is_control))
                 .map(clean)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| clean(&short_installation_id(&c.installation_id)))
@@ -182,7 +181,7 @@ pub(crate) fn render_client_status_email(
             {
                 rows.push(("版本 / Version", version));
             }
-            if let Some(url) = first.client_url.as_deref() {
+            if let Some(url) = client_address(first.client_url.as_deref()) {
                 rows.push(("Client 地址 / Client URL", url.to_owned()));
             }
             outage(&names[0], first.last_heartbeat_at, first.deadline)

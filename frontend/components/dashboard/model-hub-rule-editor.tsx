@@ -1,22 +1,52 @@
 "use client";
 
 // One rule: which model it is for, its Share queue and how new sessions pick
-// from it. Collapsed, it still says where the requests go. HeroUI controls come
-// in through `addShare`: @heroui/react cannot load in the static-markup tests.
+// from it. Collapsed, it still says where the requests go.
 import * as React from "react";
+import { Button } from "@heroui/react";
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
-import { MAX_MODEL_ROUTE_TARGETS, modelRouteStrategy, type DraftModelRoute } from "@/lib/model-routing";
+import { DEFAULT_MODEL_ROUTING_LAYER, MAX_MODEL_ROUTE_TARGETS, modelRouteStrategy, type DraftModelRoute, type ModelRoutingLayer } from "@/lib/model-routing";
 import type { ShareRouteTraffic } from "@/lib/model-routing-traffic";
-import { isAnswerDeferred, shareDisplayName, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
+import { isAnswerDeferred, shareDisplayName, type ProtocolOutlet, type RouteTargetView, type RoutingProblem } from "@/lib/model-routing-view";
 import type { ModelRouteStrategy } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import type { ModelRoutingController } from "./model-hub-controller";
 import { ModelHubShareQueue, QuotaStatus, targetReason, type QueueAction } from "./model-hub-share-queue";
 
 type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 export function modelRouteEditorId(clientId: string) { return `model-route-${encodeURIComponent(clientId)}`; }
 
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+export const RULE_SETUP_ID = "model-route-setup";
+export const emptyBox = "grid min-w-0 justify-items-center gap-3 rounded-lg border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500";
+
+export function ModelHubRuleSetup({ outlet, layer, suggested, nameOf, protocolLabel, disabled, setPassthroughTargets, t }: {
+  outlet: ProtocolOutlet; layer: ModelRoutingLayer; suggested: string[]; nameOf: (id: string) => string;
+  protocolLabel: string; disabled: boolean; setPassthroughTargets: ModelRoutingController["setPassthroughTargets"]; t: T;
+}) {
+  if (outlet.wildcard) return null;
+  const { app, inherited } = outlet;
+  const target = inherited ? DEFAULT_MODEL_ROUTING_LAYER : layer;
+  const empty = !outlet.rules.length;
+  const button = suggested.length || (!inherited && !empty) ? <Button id={RULE_SETUP_ID} size="sm"
+    variant={empty || inherited ? "primary" : "outline"} className={cn("h-9 max-w-full !outline-offset-[-2px] pointer-coarse:h-11", focusRing)}
+    isDisabled={disabled || !suggested.length} onPress={() => setPassthroughTargets(app, suggested, { layer: target, focus: false })}>
+    {t(inherited ? "gateway.rule.setDefault" : empty ? "gateway.rule.set" : "gateway.rule.setOthers")}
+  </Button> : null;
+  if (!empty) return <div role="note" className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 py-2 pl-3 pr-2 text-xs text-amber-800">
+    <span className="min-w-0 flex-1 basis-56">{t(target === DEFAULT_MODEL_ROUTING_LAYER ? "gateway.rule.missingOthers" : "gateway.rule.missingOthersOwn")}</span>
+    {button}
+  </div>;
+  return <div className={emptyBox}>
+    <p>{t(suggested.length ? "gateway.rule.emptyProtocol" : "gateway.rule.noShares", { protocol: protocolLabel })}</p>
+    {inherited && suggested.length ? <>
+      <p className="min-w-0 text-[13px] text-slate-700 [overflow-wrap:anywhere]">{t("gateway.rule.order", { shares: suggested.map(nameOf).join(" › ") })}</p>
+      <p className="text-xs text-slate-600">{t("gateway.rule.defaultScope")}</p>
+    </> : null}
+    {button}
+  </div>;
+}
 
 export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, onToggle, readOnly = false, disabled = false, problem = null, traffic, answering, suggestions = [], addShare, onAction, onStrategy, onModel, onRemove, locale, t }: {
   route: DraftModelRoute;

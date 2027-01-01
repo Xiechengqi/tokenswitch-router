@@ -35,28 +35,39 @@ pub(super) fn trial_offer(p: &Value) -> Option<(&str, i64)> {
     Some((email::field(p, "offerId")?, daily))
 }
 
-fn utc(ms: &Value) -> Option<(String, String)> {
+fn utc(ms: &Value, external: bool, compact: bool) -> Option<(String, String)> {
     let at = DateTime::from_timestamp_millis(ms.as_i64()?)?;
+    if external {
+        let time = at.format("%Y-%m-%d %H:%M UTC").to_string();
+        return Some((time.clone(), time));
+    }
     Some((
-        at.format("%-m 月 %-d 日 %H:%M（UTC）").to_string(),
+        at.format(if compact {
+            "%-m月%-d日 %H:%M（UTC）"
+        } else {
+            "%-m 月 %-d 日 %H:%M（UTC）"
+        })
+        .to_string(),
         at.format("%b %-d at %H:%M UTC").to_string(),
     ))
 }
 
-fn deadline(ms: &Value) -> Option<(String, String)> {
-    let at = DateTime::from_timestamp_millis(ms.as_i64()?)?;
-    Some((
-        at.format("%-m月%-d日 %H:%M（UTC）").to_string(),
-        at.format("%b %-d at %H:%M UTC").to_string(),
-    ))
+// Before a Chinese word, separate the bare UTC suffix from the word.
+// The bell already ends the timestamp with a closing parenthesis.
+fn utc_before_han(ms: &Value, external: bool, compact: bool) -> Option<(String, String)> {
+    let (mut zh, en) = utc(ms, external, compact)?;
+    if external {
+        zh.push(' ');
+    }
+    Some((zh, en))
 }
 
-fn source_expiry(p: &Value) -> (String, String) {
+fn source_expiry(p: &Value, external: bool) -> (String, String) {
     let name = p["share"]
         .as_str()
         .filter(|s| !s.contains('@') && !s.contains(char::is_control))
         .unwrap_or("Share");
-    let Some((zh, en)) = deadline(&p["expiresMs"]) else {
+    let Some((zh, en)) = utc(&p["expiresMs"], external, true) else {
         return (
             "来源核验快到期了。请在挂售页查看到期日。".into(),
             "Source verification expires soon. Check the date in your listings.".into(),
@@ -87,9 +98,9 @@ fn source_expiry(p: &Value) -> (String, String) {
 }
 
 /// The result of a renewal asked for while the earlier check still held.
-fn source_renewal(event: &str, p: &Value) -> Option<[(String, String); 2]> {
-    let (zh, en) = deadline(&p["validUntilMs"])?;
+fn source_renewal(event: &str, p: &Value, external: bool) -> Option<[(String, String); 2]> {
     Some(if event == "token_source_verified" {
+        let (zh, en) = utc(&p["validUntilMs"], external, true)?;
         [
             (
                 "自定义来源核验已续期".into(),
@@ -103,6 +114,7 @@ fn source_renewal(event: &str, p: &Value) -> Option<[(String, String); 2]> {
             ),
         ]
     } else {
+        let (zh, en) = utc_before_han(&p["validUntilMs"], external, true)?;
         [
             (
                 "自定义来源续期未通过".into(),
@@ -229,14 +241,14 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
     (zh, en)
 }
 
-pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+pub(super) fn copy(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
     let entry = kind(event)?;
     let mut title = (entry.subject_zh, entry.subject_en);
     let seller = p["role"] == "provider";
     let reason = p["reason"].as_str().unwrap_or_default();
     let (zh, en) = match event {
         "share_pool_reached" => {
-            let (zh, en) = utc(&p["bindByMs"]).unwrap_or_else(|| ("截止时间".into(), "the deadline".into()));
+            let (zh, en) = utc_before_han(&p["bindByMs"], external, false).unwrap_or_else(|| ("截止时间".into(), "the deadline".into()));
             if seller {
                 title = if p["reminder"] == true {
                     ("拼团上线还剩不到 6 小时", "Less than 6 hours to bring your Share online")
@@ -251,7 +263,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             }
         }
         "share_pool_bound" => {
-            let (zh, en) = utc(&p["startsMs"]).unwrap_or_else(|| ("下次每日重置时".into(), "the next daily reset".into()));
+            let (zh, en) = utc_before_han(&p["startsMs"], external, false).unwrap_or_else(|| ("下次每日重置时".into(), "the next daily reset".into()));
             (format!("Share 已上线，额度从 {zh}开始使用，到时才扣款。"),
              format!("The Share is online. Your quota starts on {en}. You will only be charged then."))
         }
@@ -327,7 +339,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             let share = daily_share(p);
             let amount = dollars(p)?;
             let n = p["count"].as_i64()?;
-            let (until, by) = deadline(&p["deadlineMs"])?;
+            let (until, by) = utc_before_han(&p["deadlineMs"], external, true)?;
             let (zh, en) = if p["offline"] == true {
                 ("Client 离线，请打开它。", "Your Client is offline. Please start it.")
             } else {
@@ -342,7 +354,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             let share = daily_share(p);
             let days = p["days"].as_i64()?;
             let amount = dollars(p)?;
-            let (zh, en) = deadline(&p["deadlineMs"]).map(|(zh,en)| (
+            let (zh, en) = utc_before_han(&p["deadlineMs"], external, true).map(|(zh,en)| (
                 format!("{zh}前没恢复就全额退回。"),
                 format!(" If service hasn’t resumed by {en}, you’ll get a full refund.")
             )).unwrap_or_default();
@@ -377,7 +389,7 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         }
         "share_daily_ended" => paid_end_body(reason, p),
         "share_daily_declined" => {
-            let end = utc(&p["atMs"]);
+            let end = utc_before_han(&p["atMs"], external, false);
             if p["declined"] != true {
                 let (zh, en) = end.unwrap_or_else(|| ("本期结束".into(), "the end of this period".into()));
                 (format!("卖家已恢复续订。请在 {zh}前查看续订设置和余额。"),
@@ -406,11 +418,11 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         "share_daily_private_use" => (
             "整租账号已记录私用。请停止使用，买家可以退款退出。".into(),
             "Personal use of the rented account was recorded. Stop using it. The buyer can leave with a refund.".into()),
-        "share_termination_updated" => termination(p),
-        "token_offer_changed" => crate::token_market::offer_changes::text(p),
-        "token_source_expiring" => source_expiry(p),
+        "share_termination_updated" => termination(p, external),
+        "token_offer_changed" => crate::token_market::offer_changes::text_for(p, external),
+        "token_source_expiring" => source_expiry(p, external),
         "token_source_verified" | "token_source_declined" => {
-            let [(title_zh, title_en), (zh, en)] = source_renewal(event, p)?;
+            let [(title_zh, title_en), (zh, en)] = source_renewal(event, p, external)?;
             return Some(LocalizedCopy {
                 title_zh,
                 title_en,
@@ -471,11 +483,11 @@ fn token(event: &str, p: &Value, seller: bool) -> (String, String) {
     )
 }
 
-fn termination(p: &Value) -> (String, String) {
+fn termination(p: &Value, external: bool) -> (String, String) {
     let stage = p["stage"].as_str().unwrap_or_default().split(':').next();
     if stage == Some("accepted")
         && p["role"] == "provider"
-        && let Some((zh, en)) = utc(&p["deadlineMs"])
+        && let Some((zh, en)) = utc_before_han(&p["deadlineMs"], external, false)
     {
         return (
             format!("买家申请退租并提出申诉。请在 {zh}前回应，逾期将免除补偿。"),

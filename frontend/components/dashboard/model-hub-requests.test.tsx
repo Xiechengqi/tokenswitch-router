@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { messages, type AppLocale, type MessageKey } from "@/lib/i18n-all";
+import { requestRuleAction, type RoutingDraft } from "@/lib/model-routing-view";
 import type { GatewayRequestPage, ModelRouteAttempt, ModelRouteTrafficEvent, UserModelRoutingShare } from "@/lib/types";
 import { gatewayRequestHistory, historyRangeTools, LIVE_REQUESTS, type RequestFilters } from "@/lib/use-gateway-request-history";
 import { ModelHubRequests, ModelHubRequestView } from "./model-hub-requests";
@@ -29,11 +30,42 @@ const events: ModelRouteTrafficEvent[] = [
     statusCode: 404, errorCode: "user_model_route_not_configured", continuedSearch: false, attempts: [], durationMs: 0 },
 ];
 
+const current: RoutingDraft = { agentLayers: [], routes: events.slice(0, 2).map(event => ({
+  appType: event.appType, clientId: event.routeId!, requestedModel: event.requestedModel, targetShareId: "a", candidates: [],
+})) };
+const actions = (draft = current, saved = draft, eligibleShares = shares) => (event: ModelRouteTrafficEvent) =>
+  requestRuleAction(event, { enabled: true, revision: 1, apiBaseUrl: "", eligibleShares, routes: [], agentDetection: { mode: "route", ruleset: "" } }, draft, saved);
+
 for (const locale of ["en", "zh-CN"] as const) {
   const t = translator(locale);
   const render = (props: Partial<Parameters<typeof ModelHubRequests>[0]> = {}) => renderToStaticMarkup(<ModelHubRequests events={events} shares={shares}
-    status="ready" protocolLabel={() => "OpenAI"} ruleExists={id => id !== "gone"} onOpenRule={() => {}} locale={locale} t={t} {...props} />).replaceAll("&#x27;", "'");
+    status="ready" protocolLabel={() => "OpenAI"} ruleAction={actions()} onOpenRule={() => {}} locale={locale} t={t} {...props} />).replaceAll("&#x27;", "'");
   const next = (reason: string) => locale === "en" ? `${reason}, trying the next one` : `${reason}，换下一个`;
+
+  test(`${locale}: a missing rule offers the current rule, setup or the Share Market only when expanded`, () => {
+    const row = { ...events[2], agentKey: "pi" as const };
+    const wildcard = { ...current.routes[0], clientId: "w", requestedModel: "*" };
+    const strict: RoutingDraft = { routes: [wildcard], agentLayers: [{ agentKey: "pi", routes: current.routes }] };
+    const open = (ruleAction = actions(), event: ModelRouteTrafficEvent = row) =>
+      render({ events: [event], initialOpen: row.sequence, ruleAction });
+    assert.ok(!render({ events: [row] }).includes(t("gateway.why.setupRule")));
+    assert.ok(open().includes(t("gateway.why.setupRule")));
+    const own = open(actions(strict));
+    assert.ok(own.includes(t("gateway.why.setupRule")) && !own.includes(t("gateway.why.openRule")));
+    const conflict = open(actions(strict), { ...row, conflict: true });
+    assert.ok(conflict.includes(t("gateway.why.ruleNow")) && conflict.includes(t("gateway.why.openRule")));
+    const draft = { ...strict, agentLayers: [{ agentKey: "pi" as const, routes: [{ ...wildcard, clientId: "new:pi" }] }] };
+    const unsaved = open(actions(draft, strict));
+    assert.ok(unsaved.includes(t("gateway.why.openRule")) && !unsaved.includes(t("gateway.why.ruleNow")));
+    assert.ok(open(actions(draft)).includes(t("gateway.why.ruleNow")));
+    for (const html of [open(actions(current, current, [])), open(actions(), { ...row, appType: "claude" })]) {
+      assert.ok(html.includes(t("gateway.tools.noneReady")) && html.includes(t("gateway.noShare.market")));
+      assert.match(html, /href="\/share-market\/?"/);
+      assert.ok(!html.includes(t("gateway.why.setupRule")));
+    }
+    const denied = open(actions(), { ...row, errorCode: "user_model_route_unauthorized" });
+    assert.ok(!denied.includes(t("gateway.why.setupRule")) && !denied.includes(t("gateway.noShare.market")));
+  });
 
   test(`${locale}: each request shows its tool and the path it really took`, () => {
     const html = render();
@@ -61,7 +93,7 @@ for (const locale of ["en", "zh-CN"] as const) {
       const text = locale === "en" ? en : zh;
       const closed = render({ events: [row] }), open = render({ events: [row], initialOpen: row.sequence });
       assert.ok(closed.includes(`>${text} ${statusCode}<`), errorCode);
-      assert.ok(open.includes(`>${text}</dd>`), errorCode);
+      assert.ok(open.includes(`>${text} <`), errorCode);
       assert.ok(!open.includes(errorCode) && !closed.includes(errorCode));
     }
   });
@@ -283,9 +315,19 @@ for (const locale of ["en", "zh-CN"] as const) {
     renderToStaticMarkup(<ModelHubRequestView events={live} shares={[shares[0]]} status="ready"
       history={history} filters={filters} change={() => {}} initialOpen="h1"
       snapshot={{ page: null, loading: false, state: "idle", tools: state.page?.tools, refresh: async () => {}, more: async () => {}, ...state }}
-      protocolLabel={() => "OpenAI"} ruleExists={() => true} onOpenRule={() => {}} locale={locale} t={t} />);
+      protocolLabel={() => "OpenAI"} ruleAction={actions()} onOpenRule={() => {}} locale={locale} t={t} />);
   const render = (history?: ViewProps["history"], range: RequestFilters["range"] = "15m", page: GatewayRequestPage | null = null,
     live = events) => view(history, { ...LIVE_REQUESTS, range }, { page }, live);
+
+  test(`${locale}: both history ranges use today's rules for a past miss`, () => {
+    for (const range of ["24h", "7d"] as const) {
+      const past = { ...events[2], sequence: "h1", startedAt: savedEvent.startedAt };
+      const show = (event: ModelRouteTrafficEvent) => render("on", range, { ...firstPage, events: [event] });
+      assert.ok(show(past).includes(t("gateway.why.setupRule")));
+      const matched = show({ ...past, requestedModel: events[0].requestedModel });
+      assert.ok(matched.includes(t("gateway.why.ruleNow")) && matched.includes(t("gateway.why.openRule")));
+    }
+  });
 
   test(`${locale}: old and disabled Routers keep the live-only toolbar`, () => {
     for (const mode of [undefined, "off"] as const) {

@@ -18,6 +18,7 @@ pub(super) struct Client(AgentKey, Endpoint);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Rewrite {
+    Forbidden,
     Text,
     Json,
     Event,
@@ -60,7 +61,7 @@ fn rewrite(
     advice: Option<Advice<'_>>,
     Client(agent, endpoint): Client,
 ) -> Option<Rewrite> {
-    use AgentKey::{Codex, OpenCode};
+    use AgentKey::{ClaudeCode, Codex, OpenCode};
     let h = advice?;
     let status = status.as_u16();
     if h.delay.is_some_and(|d| d <= refusals::RETRY_SOON) {
@@ -87,6 +88,7 @@ fn rewrite(
         return None;
     }
     match (agent, endpoint, status) {
+        (ClaudeCode, Endpoint::Inference, 404) => Some(Rewrite::Forbidden),
         (Codex, Endpoint::Responses, _) => Some(Rewrite::Text),
         (Codex, Endpoint::Handshake, 401 | 403 | 429) => Some(Rewrite::Text),
         (Codex, Endpoint::Socket, _) => Some(Rewrite::Event),
@@ -118,6 +120,13 @@ pub(super) fn tag_request(r: Response, agent: Option<AgentKey>, parts: &Parts) -
 pub(super) fn tag(r: Response, agent: Option<AgentKey>, method: &Method, path: &str) -> Response {
     if r.status().is_success() {
         return r;
+    }
+    if agent == Some(AgentKey::ClaudeCode)
+        && r.status() == StatusCode::NOT_FOUND
+        && method == Method::POST
+        && path == "/v1/messages"
+    {
+        return tag_local(r, Client(AgentKey::ClaudeCode, Endpoint::Inference));
     }
     let Some(agent @ (AgentKey::Codex | AgentKey::OpenCode)) = agent else {
         return r;
@@ -207,6 +216,12 @@ async fn send(mut r: Response, client: Client) -> Response {
     let Some(format) = rewrite(r.status(), advice(r.headers()), client) else {
         return r;
     };
+    // Claude Code hides the message on 404. Keep the original headers and
+    // stream intact, including the Anthropic not_found_error envelope.
+    if format == Rewrite::Forbidden {
+        *r.status_mut() = StatusCode::FORBIDDEN;
+        return r;
+    }
     // Drain through the original observers. peek_body restores even a partial
     // read (timeout, oversize, trailers or I/O error) before returning.
     let Some(raw) = refusals::peek_body(r.body_mut(), BODY_LIMIT, Duration::from_secs(1)).await
@@ -234,7 +249,7 @@ async fn send(mut r: Response, client: Client) -> Response {
             };
             json
         }
-        Rewrite::Event => return r,
+        Rewrite::Event | Rewrite::Forbidden => return r,
     };
     *r.status_mut() = StatusCode::BAD_REQUEST;
     r.headers_mut().remove(header::CONTENT_LENGTH);

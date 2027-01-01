@@ -164,3 +164,8 @@ test("a full account only says it sold over capacity when that is what the amoun
   assert.equal(sold(150), "快到上限，先别多卖");
   assert.equal(sold(180), "已售超过估算，先别多卖");
 });
+
+test("pausing new rentals also disables the group shortcut on the selling page", () => {
+  const selling = readFileSync(new URL("./selling.tsx", import.meta.url), "utf8");
+  assert.match(selling, /isDisabled=\{rentalsPaused\} onPress=\{startGroup\}/);
+});

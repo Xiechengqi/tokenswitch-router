@@ -539,7 +539,8 @@ pub(super) fn catalog_with_models(
         )
     });
     Ok(SellerPage {
-        view: json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items}),
+        view: json!({"policy": policy, "dailyUsd": wanted, "providers": providers, "items": items,
+            "rentalsPaused": crate::market_payments::rentals_paused_tx(c)?}),
         sellers,
     })
 }

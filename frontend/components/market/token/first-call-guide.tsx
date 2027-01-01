@@ -8,6 +8,9 @@ import { walletTopupHref } from "@/lib/market-wallet-money";
 import { muted, useData, useWords, type KeyInfo } from "./common";
 import { firstCall, keyHint, type Progress, type Step } from "./first-call";
 
+// The preview is the only place the guide can learn about an individual pause.
+export const PreviewRefusal = React.createContext<(reason?: string) => void>(() => {});
+
 const STEPS: Step[] = ["key", "funds", "connect"];
 const TRIAL_STEPS: Step[] = ["key", "connect", "funds"];
 

@@ -528,6 +528,7 @@ async fn missing_rule_points_only_to_shares_the_viewer_can_add_for_this_protocol
     assert_eq!(body["details"]["eligibleShares"], 4);
     let url = format!("{}/gateway/", f.config.web_origin());
     assert!(body["message"].as_str().unwrap().contains(&url));
+    assert_eq!(body["details"]["url"], format!("{url}?protocol=codex"));
 
     let user = store
         .ensure_user_by_email("owner@example.com")
@@ -557,6 +558,10 @@ async fn missing_rule_points_only_to_shares_the_viewer_can_add_for_this_protocol
                 message.contains("没有可用的 Claude Share") && message.contains("/share-market/")
             );
             assert!(details.get("eligibleShares").is_none());
+            assert_eq!(
+                details["url"],
+                format!("{}/share-market/", f.config.web_origin())
+            );
         }
     }
     assert_eq!(f.counts(), vec![0; 6]);

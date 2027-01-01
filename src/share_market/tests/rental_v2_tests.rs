@@ -353,6 +353,8 @@ async fn check_scheduled_renewal(funding_gap: bool) {
             .unwrap()
             .posted_units
     };
+    c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+        .unwrap();
     assert!(rentals::change_tx(&c, &owner, &id, &request(Some(&target))).is_err());
     rentals::change_tx(&c, &buyer, &id, &request(Some(&target))).unwrap();
     assert_eq!(status(&target), "reserved");

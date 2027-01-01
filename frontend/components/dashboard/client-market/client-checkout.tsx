@@ -62,12 +62,14 @@ class OfferUnavailable extends Error {}
 
 export function useClientCheckout({
   listings,
+  rentalsPaused = false,
   authenticated,
   catalog,
   onReceipt,
   onOfferChanged,
 }: {
   listings: OnlineListing[];
+  rentalsPaused?: boolean;
   authenticated: boolean;
   catalog?: {
     markets: OpenMarkets;
@@ -217,13 +219,13 @@ export function useClientCheckout({
     }
   }
   React.useEffect(() => {
-    if (!quoted || !quoteReady || !selected || pending || busy || topupOpen || topupBusy) return;
+    if (rentalsPaused || !quoted || !quoteReady || !selected || pending || busy || topupOpen || topupBusy) return;
     const timer = setTimeout(
       () => void run((isCurrent) => requote(selected, auto, isCurrent, true)),
       Math.max(0, quoted.deadline - performance.now()),
     );
     return () => clearTimeout(timer);
-  }, [quoted, quoteReady, selected, pending, busy, topupOpen, topupBusy, auto]);
+  }, [rentalsPaused, quoted, quoteReady, selected, pending, busy, topupOpen, topupBusy, auto]);
 
   function open(listing: OnlineListing) {
     if (!authenticated || flight.current) return;
@@ -258,7 +260,7 @@ export function useClientCheckout({
     return result;
   }
   async function confirm(isCurrent: IsCurrent) {
-    if (!selected || !quoted || !quoteReady || pending || !funded || !canConfirm) return;
+    if (rentalsPaused || !selected || !quoted || !quoteReady || pending || !funded || !canConfirm) return;
     if (quoted.deadline <= performance.now()) {
       await requote(selected, auto, isCurrent, true);
       return;
@@ -272,7 +274,7 @@ export function useClientCheckout({
       if (!isCurrent()) return;
       if (!hasDefiniteRejection(cause)) throw cause;
       remember(null);
-      if (cause instanceof ApiError && cause.code === "CLIENT_CONSOLE_UNREACHABLE") {
+      if (cause instanceof ApiError && (cause.code === "CLIENT_CONSOLE_UNREACHABLE" || cause.code === "MARKET_RENTALS_PAUSED")) {
         reset();
         toast.warning(onlineMarketError(cause, t));
         onOfferChanged?.();
@@ -364,6 +366,7 @@ export function useClientCheckout({
             {selected ? <ClientEgressLine listing={selected} /> : null}
           </Modal.Header>
           <Modal.Body className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain text-sm">
+            {rentalsPaused && !pending && !applying && <Alert status="warning">{t("market.rentalsPaused")}</Alert>}
             {!pending && <MaintenanceLine plan={quoteReady ? quote?.maintenance : selected?.maintenance} shop />}
             {!catalog && selected && !pending && !topupOpen && <div className="rounded-lg border border-slate-300 bg-slate-50 p-3 text-xs leading-5">
               <p>{t("workspace.setup")}</p>
@@ -627,7 +630,7 @@ export function useClientCheckout({
                     {t("marketApproval.apply")}
                   </Button>
                 ) : selected && (!quoteReady || (paid && !trialOnly && !fundingValid)) ? (
-                  <Button className="min-h-11" variant="primary" isDisabled={busy} onPress={() => void run((isCurrent) => requote(selected, auto, isCurrent, true))}>
+                  <Button className="min-h-11" variant="primary" isDisabled={busy || rentalsPaused} onPress={() => void run((isCurrent) => requote(selected, auto, isCurrent, true))}>
                     <RefreshCw className="size-4" aria-hidden />
                     {t("online.quote")}
                   </Button>
@@ -640,7 +643,7 @@ export function useClientCheckout({
                   <Button
                     className="min-h-11"
                     variant="primary"
-                    isDisabled={locked || !canConfirm}
+                    isDisabled={locked || !canConfirm || rentalsPaused}
                     onPress={() => void run(confirm)}
                   >
                     {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}

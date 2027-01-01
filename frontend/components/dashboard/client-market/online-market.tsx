@@ -12,7 +12,7 @@ import type { DashboardClient } from "@/lib/types";
 
 import * as React from "react";
 import { useSearchParams } from "next/navigation";
-import { Button, toast } from "@heroui/react";
+import { Alert, Button, toast } from "@heroui/react";
 import { CatalogRefreshButton, MarketRefreshButton } from "../market-refresh-button";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -154,6 +154,7 @@ function OnlineMarketView({
   }, [incomingQuery]);
   const params = new URLSearchParams(query);
   const authenticated = Boolean(actor);
+  const [rentalsPaused, setRentalsPaused] = React.useState(false);
   const [catalog, setCatalog] = React.useState<OnlineListing[] | null>(null);
   const [inventory, setInventory] = React.useState<SellerInventory | null>(null);
   const [reloadVersion, setReloadVersion] = React.useState(0);
@@ -191,7 +192,7 @@ function OnlineMarketView({
   const showInventory = view === "selling" && authenticated && (!guide || addOpen);
 
   React.useEffect(() => {
-    if (view !== "catalog" && !showInventory) return;
+    if (view !== "catalog" && view !== "selling") return;
     const controller = new AbortController();
     let busy = false;
     let timer: number | undefined;
@@ -202,15 +203,19 @@ function OnlineMarketView({
       busy = true;
       setLoadingView(view);
       try {
-        if (view === "catalog") {
-          const { listings } = await getOnlineListings(controller.signal);
-          if (!controller.signal.aborted) setCatalog(listings);
+        if (!showInventory) {
+          const page = await getOnlineListings(controller.signal);
+          if (controller.signal.aborted) return;
+          setRentalsPaused(page.rentalsPaused);
+          if (view === "catalog") setCatalog(page.listings);
         } else {
           const [owned, seller] = await Promise.all([
             getOwnedOnlineListings(controller.signal),
             getCurrentClientSellerInventory({ signal: controller.signal }),
           ]);
-          if (!controller.signal.aborted) setInventory({ listings: owned.listings, ...seller });
+          if (controller.signal.aborted) return;
+          setRentalsPaused(owned.rentalsPaused);
+          setInventory({ listings: owned.listings, ...seller });
         }
         if (!controller.signal.aborted) setLoadError(null);
       } catch (cause) {
@@ -323,6 +328,7 @@ function OnlineMarketView({
     return () => loginRequest.current?.abort();
   }, [actor]);
   function rent(listing: OnlineListing) {
+    if (rentalsPaused && listing.buyerAction !== "request_access") return;
     if (authenticated) setRequest({ listing });
     else {
       loginRequest.current?.abort();
@@ -330,6 +336,7 @@ function OnlineMarketView({
     }
   }
   const checkoutOptions = {
+    rentalsPaused,
     listings: available,
     authenticated,
     catalog: { markets, updateSearch, onAddAccount: (id: string) => { addAccountFor.current = id; } },
@@ -350,6 +357,9 @@ function OnlineMarketView({
   return (
     <section className="grid min-w-0 gap-5" aria-label={t("online.supply")}>
       <ClientMarketHeader authed={authenticated} hideSignIn={!!signInFor} canManage={canAudit} view={view} show={selectWorkspace} />
+      {rentalsPaused && (view === "selling" || (view === "catalog" && !mine)) && (
+        <Alert status="warning">{t(view === "selling" ? "market.rentalsPausedSeller" : "market.rentalsPaused")}</Alert>
+      )}
       {signInFor && <LazyAccountNotice signIn={signInFor} />}
       {request && <ClientCheckout {...checkoutOptions} request={request} onStatus={setCheckout} showBanner={view !== "manage"} />}
       {viewError ? (
@@ -403,6 +413,7 @@ function OnlineMarketView({
             listings={shopListings}
             loaded={mine || (catalog !== null && (!authenticated || !rentals.loading))}
             authenticated={authenticated}
+            rentalsPaused={rentalsPaused}
             busy={checkout.busy}
             onRent={rent}
             terminations={terminations}

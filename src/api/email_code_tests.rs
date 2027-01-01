@@ -191,7 +191,10 @@ async fn delivery_failures_are_private_and_allow_immediate_retry() {
     assert!(request(&state, &key, false).await.unwrap().ok);
     assert_eq!(requests.lock().await.len(), 1);
     let mail: Value = serde_json::from_slice(&requests.lock().await[0].body).unwrap();
-    assert_eq!(mail["subject"], "Your TokenSwitch verification code");
+    assert_eq!(
+        mail["subject"],
+        "TokenSwitch 登录验证码 / Your TokenSwitch verification code"
+    );
     let html = mail["html"]
         .as_str()
         .unwrap()

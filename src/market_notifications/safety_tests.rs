@@ -44,6 +44,7 @@ fn prepare(c: &Connection, i: &Claimed, time: &str, limits: &ServiceNoticeLimits
         true,
         time,
         limits,
+        |_| {},
     )
     .unwrap()
 }
@@ -284,7 +285,7 @@ fn concurrent_connections_cannot_both_claim_the_final_budget_slot() {
     }
 }
 #[test]
-fn service_mail_explains_reason_pause_start_and_original_event_time_in_english() {
+fn service_mail_explains_reason_pause_start_and_original_event_time_in_both_languages() {
     let c = crate::test_support::database().unwrap();
     let mut i = notice(&c, 0, "contract_suspended", "a", AT);
     i.payload["reason"] = json!("insufficient_funds");
@@ -292,15 +293,16 @@ fn service_mail_explains_reason_pause_start_and_original_event_time_in_english()
     let (_, html, text) = render_email(&i, "https://router.example");
     for s in [
         "Service name: My share",
-        "Insufficient available wallet balance",
-        "Pause started: 2026-10-27 00:00:00 UTC",
+        "余额不够",
+        "Your wallet balance is too low",
+        "Pause started: 2026-10-27 00:00 UTC",
         "Event occurred:",
         "Notification reference:",
     ] {
         assert!(text.contains(s), "{s}");
     }
     assert!(html.contains("<html lang=\"en\">"));
-    assert!(text.is_ascii());
+    assert!(text.contains("服务已暂停 / Service suspended"));
 }
 
 #[test]
