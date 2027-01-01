@@ -1363,7 +1363,7 @@ fn idle_copy(p: &Value) -> LocalizedCopy {
     }
 }
 
-fn ending_copy(p: &Value) -> LocalizedCopy {
+fn ending_copy(p: &Value, external: bool) -> LocalizedCopy {
     let items = p["items"].as_array().map_or(&[][..], Vec::as_slice);
     let day = |value: &Value| value.as_i64().and_then(DateTime::from_timestamp_millis);
     let has = |kind: &str| items.iter().any(|part| part["kind"] == kind);
@@ -1381,20 +1381,25 @@ fn ending_copy(p: &Value) -> LocalizedCopy {
         } else {
             (" 的账号套餐", "'s account plan")
         };
+        let utc = "%Y-%m-%d %H:%M UTC";
         zh += &format!(
-            "{name}{cn} {}（UTC）到期，{buyers} 位付费买家用到 {}。",
-            at.format("%-m月%-d日"),
-            last.format("%-m月%-d日"),
+            "{name}{cn} {}到期，{buyers} 位付费买家用到 {}。",
+            at.format(if external {
+                "%Y-%m-%d %H:%M UTC "
+            } else {
+                "%-m月%-d日（UTC）"
+            }),
+            last.format(if external { utc } else { "%-m月%-d日" }),
         );
         en += &format!(
-            "{name}{english} ends on {} (UTC). {buyers} paying {} until {}. ",
-            at.format("%b %-d"),
+            "{name}{english} ends on {}. {buyers} paying {} until {}. ",
+            at.format(if external { utc } else { "%b %-d (UTC)" }),
             if buyers == 1 {
                 "buyer is covered"
             } else {
                 "buyers are covered"
             },
-            last.format("%b %-d"),
+            last.format(if external { utc } else { "%b %-d" }),
         );
     }
     if items.len() > 5 {
@@ -1469,7 +1474,7 @@ fn outage_duration(minutes: i64, zh: bool) -> String {
 
 /// The bell, subscription cards and both delivery channels share the same
 /// allowlisted descriptions. Never interpolate a raw diagnostic into a notice.
-fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
+fn outage_copy(event: &str, payload: &Value, external: bool) -> LocalizedCopy {
     static COPY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../frontend/lib/share-daily-outage.json"))
             .expect("outage copy")
@@ -1552,7 +1557,9 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
         let recovery = |at: DateTime<Utc>| {
             COPY["quotaRecovery"][lang].as_str().unwrap().replace(
                 "{at}",
-                &at.format(if zh {
+                &at.format(if external {
+                    "%Y-%m-%d %H:%M UTC"
+                } else if zh {
                     "%-m月%-d日 %H:%M UTC"
                 } else {
                     "%b %-d %H:%M UTC"
@@ -1572,10 +1579,11 @@ fn outage_copy(event: &str, payload: &Value) -> LocalizedCopy {
                 label.push_str(&recovery(at));
             } else if seller {
                 action.push_str(
-                    &at.format(if zh {
-                        "预计 %m-%d %H:%M UTC 重置。"
-                    } else {
-                        " Expected reset: %b %d %H:%M UTC."
+                    &at.format(match (external, zh) {
+                        (true, true) => "预计 %Y-%m-%d %H:%M UTC 重置。",
+                        (true, false) => " Expected reset: %Y-%m-%d %H:%M UTC.",
+                        (false, true) => "预计 %m-%d %H:%M UTC 重置。",
+                        (false, false) => " Expected reset: %b %d %H:%M UTC.",
                     })
                     .to_string(),
                 );
@@ -1917,8 +1925,20 @@ fn claim_copy(p: &Value) -> Option<LocalizedCopy> {
 }
 
 pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+    copy_for(event, p, false)
+}
+
+// The bell keeps its compact dates. External messages include the year and UTC.
+fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
     match event {
         "voucher_seller_changed" => market_copy::voucher_rate_copy(p),
+        "topup_review_required" | "topup_payment_not_found" if external && (email::field(p, "orderId").is_none() || email::amount(p).is_none()) => {
+            let copy = &crate::notification_kinds::describe(event)?.copy;
+            Some(LocalizedCopy {
+                title_zh: copy.title_zh.into(), title_en: copy.title_en.into(),
+                zh: copy.summary_zh.into(), en: copy.summary_en.into(),
+            })
+        }
         "topup_review_required" | "topup_payment_not_found" => topup::copy(event, p),
         "topup_closed_unpaid" if p["channel"] == "perpay" => Some(LocalizedCopy {
             title_zh: "支付宝充值已关闭".into(),
@@ -2061,30 +2081,34 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
             };
             let (zh, en) = if p["source"] == "local_cli" {
                 (
-                    "由站长在服务器上修改。",
-                    "Changed by the operator on the server. ",
+                    "由站长在服务器上操作，所有登录已退出。如果你不知情，请用邮箱验证码登录并重设密码，再联系站长。",
+                    "The site owner did this on the server. All devices were signed out. If you did not expect this, sign in with an email code, reset your password and contact the site owner.",
+                )
+            } else if p["firstSet"] == true {
+                (
+                    "以后可以用邮箱加密码登录，邮箱验证码仍然可用。其他设备上的登录已退出。如果不是你设的，请立即用邮箱验证码登录并重设密码。",
+                    "You can now sign in with your email and password. Email codes still work. Other devices were signed out. If this wasn't you, sign in with an email code and reset your password now.",
                 )
             } else {
-                ("", "")
+                (
+                    "其他设备上的登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。",
+                    "Other devices were signed out. If this wasn't you, sign in with an email code and reset your password now.",
+                )
             };
             Some(LocalizedCopy {
                 title_zh: title_zh.into(),
                 title_en: title_en.into(),
-                zh: format!(
-                    "{zh}所有旧登录已退出。如果不是你改的，请立即用邮箱验证码登录并重设密码。"
-                ),
-                en: format!(
-                    "{en}All previous sessions were signed out. If this wasn't you, sign in with an email code and reset your password now."
-                ),
+                zh: zh.into(),
+                en: en.into(),
             })
         }
         "token_price_blocked" | "token_price_up" => {
-            crate::token_market::price_notices::copy(event, p)
+            crate::token_market::price_notices::copy_for(event, p, external)
         }
         "token_key_limit_low" | "token_key_limit_used" if email::field(p, "subscriptionId").is_some() => {
             Some(market_copy::overflow_limit(event, p))
         }
-        "market_maintenance" => crate::share_daily::maintenance::copy(p),
+        "market_maintenance" => crate::share_daily::maintenance::copy(p, external),
         "share_daily_down" | "client_lease_down"
             if p["overdue"] == true
                 || p["items"]
@@ -2092,21 +2116,21 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                     .is_some_and(|items| items.iter().any(|v| v["overdue"] == true)) =>
         {
             let mut copy = if event == "client_lease_down" {
-                client::copy(event, p)?
+                client::copy_for(event, p, external)?
             } else {
-                outage_copy(event, p)
+                outage_copy(event, p, external)
             };
             copy.zh.insert_str(0, "超过了计划的维护时间。");
             copy.en
                 .insert_str(0, "Maintenance has run past its scheduled end. ");
             Some(copy)
         }
-        "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p)),
+        "share_daily_down" | "share_daily_back" => Some(outage_copy(event, p, external)),
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
-        "share_daily_ending" => Some(ending_copy(p)),
-        "share_daily_order_waiting" => updates::copy(event, p),
-        "share_daily_paused" if p["waitingStart"] == true => updates::copy(event, p),
+        "share_daily_ending" => Some(ending_copy(p, external)),
+        "share_daily_order_waiting" => updates::copy(event, p, external),
+        "share_daily_paused" if p["waitingStart"] == true => updates::copy(event, p, external),
         "share_daily_order_failed" => {
             let entry = kind(event)?;
             let name = daily_share(p);
@@ -2149,7 +2173,7 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
                 },
             })
         }
-        "market_sold" | "seller_income_week" => Some(seller::copy(event, p)),
+        "market_sold" | "seller_income_week" => Some(seller::copy(event, p, external)),
         "client_lease_down"
         | "client_lease_back"
         | "client_lease_changed"
@@ -2162,8 +2186,8 @@ pub(crate) fn localized_copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
         | "client_termination_claim"
         | "client_termination_settled"
         | "contract_suspended" | "contract_terminating_soon" | "contract_resumed"
-        | "renewal_upcoming_shortfall" => client::copy(event, p),
-        _ => renewal::copy(event, p).or_else(|| updates::copy(event, p)),
+        | "renewal_upcoming_shortfall" => client::copy_for(event, p, external),
+        _ => renewal::copy(event, p).or_else(|| updates::copy(event, p, external)),
     }
 }
 
@@ -2219,164 +2243,13 @@ fn daily_action(item: &Claimed) -> Option<&'static str> {
     }
 }
 
-fn bilingual(item: &Claimed) -> Option<(String, String)> {
-    let c = localized_copy(&item.event_kind, &item.payload)?;
-    Some((
-        format!("{} / {}", c.title_zh, c.title_en),
-        format!("{}\n\n{}", c.zh, c.en),
-    ))
-}
-
 fn render(item: &Claimed, dashboard: &str) -> (String, String) {
     if item.event_kind == "owner_alert" {
         return owner_alert::telegram(item, dashboard);
     }
-    if item.event_kind == "login_password_changed" {
-        let notice = email::password_notice(item, dashboard);
-        let text = notice.text(false);
-        return (notice.title, text);
-    }
-    if let Some(notice) = market_copy::notice(item, dashboard) {
-        let text = notice.text(item.event_kind.starts_with("token_balance_"));
-        return (notice.title, text);
-    }
-    if let Some((title, body)) = bilingual(item) {
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        if let Some(action) = client::action(item) {
-            let extra = client::extra(item, &link)
-                .map(|(text, url)| format!("\n{text}\n{url}"))
-                .unwrap_or_default();
-            return (
-                title.clone(),
-                format!("{title}\n{body}\n\n{action}\n{link}{extra}"),
-            );
-        }
-        let amount = email::amount(&item.payload)
-            .filter(|_| item.event_kind != "share_daily_refunded")
-            .map(|n| format!(" · {n}"))
-            .unwrap_or_default();
-        let topup = renewal::topup(item, &link)
-            .map(|url| format!("\n去充值 / Top up\n{url}"))
-            .unwrap_or_default();
-        let action = updates::action(&item.event_kind, &item.payload)
-            .or_else(|| daily_action(item))
-            .map(|label| format!("{label}\n"))
-            .unwrap_or_default();
-        let share = market_copy::update_share(item)
-            .map(|name| format!("名称 / Share: {name}\n\n"))
-            .unwrap_or_default();
-        return (
-            title.clone(),
-            format!("{title}{amount}\n{body}\n\n{share}{action}{link}{topup}"),
-        );
-    }
-    let entry = kind(&item.event_kind);
-    let subject_en = entry.map_or("Wallet update", |entry| entry.subject_en);
-    let subject_zh = entry.map_or("钱包通知", |entry| entry.subject_zh);
-    let amount = email::amount(&item.payload);
-    let status = item
-        .payload
-        .get("status")
-        .and_then(Value::as_str)
-        .map(|status| format!(" · {status}"))
-        .unwrap_or_default();
-    let mut detail = match &amount {
-        Some(amount) => format!("{amount}{status}"),
-        None => status.trim_start_matches(" · ").to_string(),
-    };
-    if share_access::is_rental_quota(item) {
-        let name = item.payload["share"].as_str().unwrap_or("Share");
-        let id = item.payload["subscriptionId"].as_str().unwrap_or_default();
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{name} · {subject_zh} / {subject_en}\n\n{}/share-market/?scope=mine&subscriptionId={id}",
-                dashboard.trim_end_matches('/')
-            ),
-        );
-    }
-    if item.event_kind == "commission_policy_changed" {
-        let rate = item
-            .payload
-            .get("rateBps")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let effective = item
-            .payload
-            .get("effectiveAt")
-            .and_then(Value::as_str)
-            .unwrap_or("—");
-        let subject = format!("{subject_zh} / {subject_en}");
-        let body = format!(
-            "{subject_zh}：{}.{:02}%；生效时间：{effective}。仅适用于新的计费周期，已承诺周期不变；收益自动到账不再扣费。\n{subject_en}: {}.{:02}%. Effective: {effective}. Applies to new service periods only; committed periods stay unchanged. Automatic income credit has no additional service fee.\n\n{}/account/provider-settings/?tab=income",
-            rate / 100,
-            rate % 100,
-            rate / 100,
-            rate % 100,
-            dashboard.trim_end_matches('/')
-        );
-        return (subject, body);
-    }
-    if item.event_kind == "contract_terminated"
-        && item.payload.get("reason").and_then(Value::as_str) == Some("trial_completed")
-    {
-        return (
-            "试用已结束 / Trial ended".into(),
-            format!(
-                "仅试用的 Share 车位已随试用结束自动退租，未扣费。\nYour trial-only Share rental ended with its trial. Nothing was charged.\n\n{}/share-market/",
-                dashboard.trim_end_matches('/')
-            ),
-        );
-    }
-    if item.event_kind == "earnings_converted" {
-        let link = email::destination(item, dashboard).unwrap_or_default();
-        let id = item
-            .payload
-            .get("conversionId")
-            .and_then(Value::as_str)
-            .unwrap_or("—");
-        let amount = amount.as_deref().unwrap_or("—");
-        return (
-            format!("{subject_zh} / {subject_en}"),
-            format!(
-                "{subject_zh}：{amount}。余额可消费、转给他人，或在卡密市场卖给其他用户。买家直接付款给你，平台不提供提现。转换编号：{id}。\n\
-                 {subject_en}: {amount}. {EARNINGS_USAGE_EN} Reference: {id}.\n\n{link}"
-            ),
-        );
-    }
-    if matches!(
-        item.event_kind.as_str(),
-        "wallet_transfer_sent"
-            | "wallet_transfer_received"
-            | "wallet_transfer_pending"
-            | "wallet_transfer_cancelled"
-    ) {
-        let counterparty = item
-            .payload
-            .get(if item.event_kind == "wallet_transfer_received" {
-                "senderEmail"
-            } else {
-                "recipientEmail"
-            })
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        detail.push_str(&format!(" · {counterparty}"));
-    }
-    let subject = format!("{subject_zh} / {subject_en}");
-    let body = format!(
-        "{subject_zh}{}\n{subject_en}{}\n\n{dashboard}/account/wallet/",
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!("：{detail}")
-        },
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        },
-    );
-    (subject, body)
+    let notice = market_copy::outgoing(item, dashboard);
+    let text = notice.text(item.event_kind.starts_with("token_balance_"));
+    (notice.title, text)
 }
 
 fn escape_html(value: &str) -> String {
@@ -2389,10 +2262,25 @@ fn escape_html(value: &str) -> String {
 }
 
 fn render_email(item: &Claimed, dashboard: &str) -> (String, String, String) {
-    if item.event_kind == "email_check" {
-        return email_check::render();
-    }
     email::render(item, dashboard)
+}
+
+/// Old password jobs may contain only an event, with no frozen email or firstSet.
+pub(crate) fn render_legacy_password_email(
+    at: &str,
+    source: &str,
+    dashboard: &str,
+) -> (String, String, String) {
+    render_email(
+        &Claimed {
+            id: String::new(),
+            recipient_user_id: String::new(),
+            event_kind: "login_password_changed".into(),
+            payload: json!({"source":source, "notificationTime":at}),
+            attempts: 0,
+        },
+        dashboard,
+    )
 }
 
 fn voucher_seller_notice_current_tx(

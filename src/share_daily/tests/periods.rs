@@ -80,6 +80,7 @@ fn change_quota_and_term_together_then_change_back_after_lock() {
     let (c, offer) = market();
     let ann = buyer("ann");
     let id = weekly(&c, "ann", &offer, 60);
+    pause_rentals(&c);
     let s = sub(&c, &id).unwrap();
     orders::set_next(&c, &ann, &id, 30, Some(30), s.revision, T).unwrap();
     let view = views::mine(&c, &ann, T).unwrap();
@@ -223,6 +224,7 @@ fn a_new_term_releases_the_paused_retry_before_charging_again() {
     fund(&c, "cat", 11);
     let cat = buyer("cat");
     let id = weekly(&c, "cat", &offer, 30);
+    pause_rentals(&c);
     pass(&c, END - DAY_MS);
     assert_eq!(note_count(&c, "cat", "share_daily_renewal_short"), 1);
     pass(&c, END);

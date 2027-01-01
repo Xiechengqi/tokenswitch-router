@@ -1,4 +1,4 @@
-//! Consumer-only reads. A file open failure must not turn a large scan into
+//! Private usage reads. A file open failure must not turn a large scan into
 //! a writer lock. The only single-handle databases are in-memory tests.
 use super::*;
 use crate::model_price_catalog::PricingCatalog;
@@ -11,12 +11,17 @@ pub(super) struct ConsumerView {
 }
 
 impl AppStore {
-    async fn usage_snapshot<T: Send + 'static>(
+    pub(super) async fn with_usage_snapshot<R, T: Send + 'static>(
         &self,
-        email: String,
         window: AccountUsagePeriodWindow,
-        detail: Option<(String, (i64, i64))>,
-        finish: impl FnOnce(Usage, &AccountUsagePeriodWindow) -> Result<T, AppError> + Send + 'static,
+        read: impl FnOnce(
+            &Connection,
+            &Arc<PricingCatalog>,
+            &AccountUsagePeriodWindow,
+        ) -> Result<R, AppError>
+        + Send
+        + 'static,
+        finish: impl FnOnce(R, &AccountUsagePeriodWindow) -> Result<T, AppError> + Send + 'static,
     ) -> Result<T, AppError> {
         let db = self.conn.clone();
         let catalog = self.pricing_catalog();
@@ -32,30 +37,48 @@ impl AppStore {
             let memory = reader.is_none().then(|| db.blocking_lock());
             let c = reader.as_ref().or(memory.as_deref()).unwrap();
             let tx = c.transaction_with_behavior(crate::db::TransactionBehavior::ReadOnly)?;
-            let mut usage = Usage::new(&window, true);
-            usage.consumer_log = true;
-            usage.conversations.rows = detail.as_ref().map(|_| detail::Rows::default());
-            let (start, end) = detail
-                .as_ref()
-                .map(|d| d.1)
-                .unwrap_or((window.start_at.timestamp(), window.end.timestamp()));
-            usage.scan(
-                &tx,
-                &catalog,
-                &email,
-                start,
-                end,
-                detail.as_ref().map(|d| d.0.as_str()),
-            )?;
-            if detail.is_none() {
-                usage.scan_orders(&tx, &catalog, &email, &window)?;
-            }
+            let result = read(&tx, &catalog, &window)?;
             tx.commit()?;
             drop(memory);
-            finish(usage, &window)
+            finish(result, &window)
         })
         .await
         .map_err(|_| AppError::Internal("Usage read failed".into()))?
+    }
+
+    async fn usage_snapshot<T: Send + 'static>(
+        &self,
+        email: String,
+        window: AccountUsagePeriodWindow,
+        detail: Option<(String, (i64, i64))>,
+        finish: impl FnOnce(Usage, &AccountUsagePeriodWindow) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        self.with_usage_snapshot(
+            window,
+            move |tx, catalog, window| {
+                let mut usage = Usage::new(window, true);
+                usage.consumer_log = true;
+                usage.conversations.rows = detail.as_ref().map(|_| detail::Rows::default());
+                let (start, end) = detail
+                    .as_ref()
+                    .map(|d| d.1)
+                    .unwrap_or((window.start_at.timestamp(), window.end.timestamp()));
+                usage.scan(
+                    tx,
+                    catalog,
+                    &email,
+                    start,
+                    end,
+                    detail.as_ref().map(|d| d.0.as_str()),
+                )?;
+                if detail.is_none() {
+                    usage.scan_orders(tx, catalog, &email, window)?;
+                }
+                Ok(usage)
+            },
+            finish,
+        )
+        .await
     }
 
     pub(crate) async fn usage_conversations(

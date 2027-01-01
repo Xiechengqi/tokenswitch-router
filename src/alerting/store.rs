@@ -4,10 +4,11 @@ pub(crate) mod owner_alerts;
 mod settled_tests;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 
+use crate::metrics::pool::{Pool, Schema, run};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use crate::client_clock::KIND as CLIENT_ENTRY;
@@ -40,8 +41,7 @@ pub struct AlertChannelActivity {
 
 #[derive(Debug, Clone)]
 pub struct AlertStore {
-    path: PathBuf,
-    initialized: Arc<std::sync::Mutex<bool>>,
+    pool: Pool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,46 +148,17 @@ impl From<StoredIncident> for AlertIncident {
 impl AlertStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            path,
-            initialized: Arc::new(std::sync::Mutex::new(false)),
+            pool: Pool::new(path, Schema::Alerts),
         }
     }
 
-    fn open(&self) -> Result<Connection, AppError> {
-        crate::db::initialize_sqlite_runtime().map_err(|error| {
-            AppError::Internal(format!("initialize alert database runtime failed: {error}"))
-        })?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                AppError::Internal(format!("create alert database directory failed: {error}"))
-            })?;
-        }
-        let conn = Connection::open(&self.path)
-            .map_err(|error| AppError::Internal(format!("open alert database failed: {error}")))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| {
-                AppError::Internal(format!("configure alert database failed: {error}"))
-            })?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "enable alert database foreign keys failed: {error}"
-                ))
-            })?;
-        let mut initialized = self
-            .initialized
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*initialized {
-            init_alert_db(&conn)?;
-            *initialized = true;
-        }
-        Ok(conn)
+    #[cfg(test)]
+    fn open(&self) -> Result<crate::metrics::pool::Guard, AppError> {
+        self.pool.clone().open()
     }
 
     pub async fn init(&self) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || store.open().map(|_| ()))
+        run(&self.pool, |_| Ok(()))
             .await
             .map_err(|error| AppError::Internal(format!("alert init task failed: {error}")))?
     }
@@ -197,9 +168,7 @@ impl AlertStore {
     pub async fn pending_in_app_events(
         &self,
     ) -> Result<Vec<super::models::InAppAlertEvent>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let mut statement = conn.prepare(
                 "SELECT t.id, t.incident_id, t.transition, t.severity, i.title, t.occurred_at,
                     i.kind, t.details_json,
@@ -239,9 +208,7 @@ impl AlertStore {
     }
 
     pub async fn complete_in_app_events(&self, ids: Vec<String>, now: i64) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -294,9 +261,7 @@ impl AlertStore {
         delivery_policy: AlertDeliveryPolicy,
         service: Option<super::models::MetricsSample>,
     ) -> Result<Vec<AlertTransition>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -589,9 +554,7 @@ impl AlertStore {
         signal: OperatorAlertSignal,
         delivery_policy: AlertDeliveryPolicy,
     ) -> Result<Option<AlertTransition>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -666,17 +629,15 @@ impl AlertStore {
         app: &crate::store::AppStore,
         now: i64,
     ) -> Result<bool, AppError> {
-        let store = self.clone();
         let main = app.conn.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let mut ready = Vec::new();
             let mut complete = true;
             // A dropped JoinHandle does not stop a blocking worker, so it must
             // never queue for the connection. Ride out ordinary contention,
             // with one short allowance for the whole pass.
             let give_up = std::time::Instant::now() + std::time::Duration::from_millis(500);
-            for incident in load_active_incidents_for_scope_tx(&conn, "client")? {
+            for incident in load_active_incidents_for_scope_tx(conn, "client")? {
                 let done = match incident.close_rule() {
                     Rule::Manual | Rule::Signal => false,
                     Rule::Record => now.saturating_sub(incident.last_seen_at) >= 86_400,
@@ -730,9 +691,7 @@ impl AlertStore {
     ) -> Result<Vec<AlertTransition>, AppError> {
         use crate::notification_kinds::{NoticeLevel, alert_level};
 
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| AppError::Internal(format!("begin alert reminders: {e}")))?;
@@ -793,9 +752,7 @@ impl AlertStore {
         now: i64,
         delivery_policy: AlertDeliveryPolicy,
     ) -> Result<Vec<AlertTransition>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -840,9 +797,7 @@ impl AlertStore {
     /// Uncapped, including acknowledged and silenced incidents. The payment
     /// worker merges signals still in the main database's transactional outbox.
     pub(crate) async fn open_payment_alerts(&self) -> Result<HashMap<String, String>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT fingerprint,COALESCE(json_extract(details_json,'$.observedAt'),strftime('%Y-%m-%dT%H:%M:%S+00:00',started_at,'unixepoch')) FROM alert_incidents
                  WHERE resolved_at IS NULL AND (fingerprint GLOB 'market:payment_*'
@@ -854,9 +809,7 @@ impl AlertStore {
     }
 
     pub(crate) async fn open_email_failure(&self) -> Result<Option<serde_json::Value>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn.transaction().map_err(|error| {
                 AppError::Internal(format!("begin open email alert read failed: {error}"))
             })?;
@@ -871,11 +824,9 @@ impl AlertStore {
     }
 
     pub async fn incident(&self, id: String) -> Result<Option<AlertIncident>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            let stored = load_incident_by_id_tx(&conn, &id)?;
-            Ok(with_trigger_evidence(&conn, stored.into_iter().collect())?.pop())
+        run(&self.pool, move |conn| {
+            let stored = load_incident_by_id_tx(conn, &id)?;
+            Ok(with_trigger_evidence(conn, stored.into_iter().collect())?.pop())
         })
         .await
         .map_err(|e| AppError::Internal(format!("load focused incident: {e}")))?
@@ -885,16 +836,13 @@ impl AlertStore {
         &self,
         cutoffs: HashMap<String, i64>,
     ) -> Result<HashMap<String, serde_json::Value>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || trigger_evidence(&store.open()?, &cutoffs))
+        run(&self.pool, move |conn| trigger_evidence(conn, &cutoffs))
             .await
             .map_err(|e| AppError::Internal(format!("load historical alerts: {e}")))?
     }
 
     pub(super) async fn active_incidents(&self, limit: usize) -> Result<ActiveIncidents, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn.transaction().map_err(|e| AppError::Internal(format!("read active incidents: {e}")))?;
             let (firing_count, handled_count, first_handled_id) = tx.query_row(
                 &format!("SELECT COUNT(*) FILTER (WHERE status = 'firing'),
@@ -918,20 +866,16 @@ impl AlertStore {
         limit: usize,
         active_only: bool,
     ) -> Result<Vec<AlertIncident>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            load_incidents(&conn, limit.clamp(1, 10_000), active_only)
+        run(&self.pool, move |conn| {
+            load_incidents(conn, limit.clamp(1, 10_000), active_only)
         })
         .await
         .map_err(|error| AppError::Internal(format!("list alert incidents task failed: {error}")))?
     }
 
     pub async fn list_deliveries(&self, limit: usize) -> Result<Vec<AlertDelivery>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            load_deliveries(&conn, limit.clamp(1, 10_000))
+        run(&self.pool, move |conn| {
+            load_deliveries(conn, limit.clamp(1, 10_000))
         })
         .await
         .map_err(|error| {
@@ -940,9 +884,7 @@ impl AlertStore {
     }
 
     pub async fn overview_counts(&self) -> Result<AlertOverviewCounts, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let (active, critical, resolved) = conn
                 .query_row(
                     "SELECT
@@ -1037,9 +979,7 @@ impl AlertStore {
         now: i64,
         delivery_policy: AlertDeliveryPolicy,
     ) -> Result<AlertIncident, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -1086,9 +1026,7 @@ impl AlertStore {
         next_status: &'static str,
         silenced_until: Option<i64>,
     ) -> Result<AlertIncident, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -1190,9 +1128,7 @@ impl AlertStore {
         now: i64,
         lease_secs: i64,
     ) -> Result<Option<AlertDeliveryClaim>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -1281,9 +1217,7 @@ impl AlertStore {
         result: AlertDeliveryResult,
         now: i64,
     ) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -1418,9 +1352,7 @@ impl AlertStore {
     }
 
     pub async fn retry_delivery(&self, delivery_id: String, now: i64) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let updated = conn
                 .execute(
                     "UPDATE alert_deliveries
@@ -1450,9 +1382,7 @@ impl AlertStore {
         enabled_channels: HashSet<String>,
         now: i64,
     ) -> Result<u64, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let mut statement = conn
                 .prepare(
                     "SELECT id, channel FROM alert_deliveries
@@ -1501,9 +1431,7 @@ impl AlertStore {
     pub async fn channel_activity(
         &self,
     ) -> Result<HashMap<String, AlertChannelActivity>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let mut statement = conn
                 .prepare(
                     "SELECT channel, attempted_at, success_at, error_message,
@@ -1596,9 +1524,7 @@ impl AlertStore {
         failure_details: Option<serde_json::Value>,
         tested_at: i64,
     ) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             conn.execute(
                 "INSERT INTO alert_channel_checks (
                     id, channel, status, http_status, provider_message_id,
@@ -1628,9 +1554,7 @@ impl AlertStore {
     }
 
     pub async fn prune(&self, now: i64, retention_days: u32) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let cutoff = now.saturating_sub(i64::from(retention_days.max(1)) * 86_400);
             conn.execute(
                 "DELETE FROM alert_incidents
@@ -1688,7 +1612,7 @@ pub enum AlertDeliveryResult {
     },
 }
 
-fn init_alert_db(conn: &Connection) -> Result<(), AppError> {
+pub(crate) fn init_alert_db(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS alert_incidents (

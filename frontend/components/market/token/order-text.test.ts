@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { messages } from "@/lib/i18n-all";
 import { emptyRouteReason, names } from "./order-text";
 
 test("a running order can limit the remaining balance", () => {
@@ -28,4 +29,11 @@ test("unadmitted requests show which account limit was reached", () => {
     assert.ok(emptyRouteReason(zh, code)?.includes(chinese));
     assert.ok(emptyRouteReason(en, code)?.includes(english));
   }
+});
+
+test("an empty route keeps the reason for a site or buyer pause", () => {
+  const zh = names((text) => text);
+  const en = names((_, text) => text);
+  assert.equal(emptyRouteReason(zh, "market_closed"), messages["zh-CN"]["market.token.closed"]);
+  assert.equal(emptyRouteReason(en, "token_market_buyer_paused"), messages.en["market.token.buyerPaused"]);
 });

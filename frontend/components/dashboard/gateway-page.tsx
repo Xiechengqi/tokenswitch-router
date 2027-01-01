@@ -11,12 +11,13 @@ import { ModelHubPanel } from "@/components/dashboard/model-hub-panel";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ROUTER_BEFORE_NAVIGATE_EVENT, type RouterBeforeNavigateDetail } from "@/lib/dashboard-nav";
 import {
+  DEFAULT_MODEL_ROUTING_LAYER,
   MAX_USER_MODEL_ROUTES,
-  modelRouteDeepLinkShareId,
   replaceConsumedModelRouteDeepLink,
   windowSearchString,
-  type ModelRoutingProtocol,
+  type GatewayRuleFocus,
 } from "@/lib/model-routing";
+import { gatewayDeepLink } from "@/lib/model-routing-view";
 
 /**
  * The gateway: one endpoint and key for every client, and the rules that
@@ -51,39 +52,37 @@ export function GatewayPage() {
 
 function GatewayWorkspace({ controller }: { controller: ModelRoutingController }) {
   const { t } = useLocaleText();
-  const { profile, addRouteForShare } = controller;
-  const routeCount = controller.routes.length;
-  const [focusRequest, setFocusRequest] = React.useState(0);
-  const [focusProtocol, setFocusProtocol] = React.useState<ModelRoutingProtocol | null>(null);
+  const { profile, routes, agentLayers, addRouteForShare } = controller;
+  const [focus, setFocus] = React.useState<GatewayRuleFocus | null>(null);
   const consumedDeepLinkRef = React.useRef("");
 
-  // A Share card's "route to this Share" opens /gateway/?action=add-route&shareId=…
+  // Only a Share card's add-route action edits the draft.
   React.useEffect(() => {
     const searchString = windowSearchString();
-    const shareId = modelRouteDeepLinkShareId(searchString);
-    if (!shareId) {
+    const link = gatewayDeepLink(searchString, profile ? { routes, agentLayers } : null);
+    if (!link || !profile) {
       consumedDeepLinkRef.current = "";
       return;
     }
-    if (!profile) return;
-    const actionKey = `${shareId}:${searchString}`;
-    if (consumedDeepLinkRef.current === actionKey) return;
-    consumedDeepLinkRef.current = actionKey;
-    if (!profile.eligibleShares.some((share) => share.shareId === shareId)) {
+    if (consumedDeepLinkRef.current === searchString) return;
+    consumedDeepLinkRef.current = searchString;
+    const { shareId } = link;
+    if (!shareId) {
+      if (link.focus) setFocus(link.focus);
+    } else if (!profile.eligibleShares.some((share) => share.shareId === shareId)) {
       toast.danger(t("modelHub.targetUnavailable"));
-    } else if (routeCount >= MAX_USER_MODEL_ROUTES) {
+    } else if (routes.length >= MAX_USER_MODEL_ROUTES) {
       toast.danger(t("modelHub.validationTooMany"));
     } else {
-      const appType = addRouteForShare(shareId);
-      if (appType) setFocusProtocol(appType);
-      setFocusRequest((value) => value + 1);
+      const protocol = addRouteForShare(shareId);
+      if (protocol) setFocus({ protocol, layer: DEFAULT_MODEL_ROUTING_LAYER });
     }
     replaceConsumedModelRouteDeepLink();
-  }, [addRouteForShare, profile, routeCount, t]);
+  }, [addRouteForShare, agentLayers, profile, routes, t]);
 
   return (
     <>
-      <ModelHubPanel controller={controller} focusRequest={focusRequest} focusProtocol={focusProtocol} />
+      <ModelHubPanel controller={controller} focus={focus} />
       <UnsavedNavigationGuard dirty={controller.dirty} />
     </>
   );

@@ -910,7 +910,7 @@ Router Web 只把进行中的任务写入 `sessionStorage`（`tokenswitch_router
 
 管理员通过 `GET /v1/admin/upgrade/settings` 读取本机共享的升级下载设置，通过 `PATCH` 更新速率分组 `rate: {value,unit}`、代理分组 `proxy: {mode,customUrl}` 或空闲等待分组 `idle: {minutes}`（1–1440 或 `null`，单独存放在 `upgrade-idle-settings.json`，共用 revision）。弹窗固定使用十进制 MB/s，提交时将限速换算为整数 B/s，例如 1 MB/s 对应 `{"value":1000000,"unit":"B/s"}`。留空使用 `null`。两组可一起提交，校验通过后原子写入 Router 数据目录。各浏览器打开弹窗时读取最新值。
 
-带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond`、HTTPS 下载前缀 `githubProxyBaseUrl` 和空闲等待 `idleMinutes`。设置了 `idleMinutes` 时，下载和校验完成后进入可中断的 `waiting_idle` 阶段，直到 N 分钟内没有经 Router 代理的 AI 请求且无进行中请求才安装重启；没有超时，`POST /v1/admin/upgrade/skip-idle-wait {taskId}` 跳过等待（非等待阶段返回 `409 UPGRADE_NOT_WAITING`）。任务使用提交时的选项，返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
+带下载设置的 UI 使用 `POST /v1/admin/upgrade/start`，请求 JSON 接受可选正整数字段 `maxDownloadBytesPerSecond`、HTTPS 下载前缀 `githubProxyBaseUrl` 和空闲等待 `idleMinutes`。设置了 `idleMinutes` 时，下载和校验完成后进入可中断的 `waiting_idle` 阶段，优先等经 Router 代理的 AI 请求连续空闲 N 分钟再安装重启。等待满 `max(10, N)` 分钟仍未满足时，快照记入 `idleWait.relaxedAt`，此后只要没有进行中的 AI 请求就安装。等待没有总时限。`POST /v1/admin/upgrade/skip-idle-wait {taskId}` 跳过等待（非等待阶段返回 `409 UPGRADE_NOT_WAITING`）。任务使用提交时的选项，返回值、鉴权和维护锁与默认接口相同。旧 Router 不支持此路径时，前端提示版本不支持。主机和速率进入任务日志与审计。代理使用随二进制发布的 Sigstore 证明，在执行前校验发布者和暂存文件摘要。下载状态按 revision 推送，只有开始与完成产生常规下载日志。
 
 `GET /v1/admin/upgrade/stream?taskId=...&afterSeq=...` 发送 `log/state/done`，日志 `id=<taskId>:<seq>`，支持同任务的 `Last-Event-ID`。state 含 revision、不重复日志正文；广播只是唤醒，快照负责历史及 lag 补发。重启交接的 state 发出后结束旧 SSE，由浏览器轮询新进程，避免流阻塞优雅退出；仅任务终态发送 done。浏览器按 taskId、revision、seq 合并，不能让旧任务或迟到读请求回退结果。
 
@@ -1458,8 +1458,9 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 
 - Codex 调用 `POST /v1/responses` 或其 `/compact` 接口时收到 400 和原 `message` 纯文本。Responses WebSocket 握手探测（`Probe`）遇到明确拒绝的 401、403、429 时也这样返回，例如 Key 错误、没有使用权或 Key 达到每日上限。普通 GET、成功升级的 101 和连接数上限的空正文 429 照旧。升级后，只有本轮尚未发出事件时才将拒绝事件的 `status` 改为 400。
 - OpenCode 发起推理时，Router 只将带 `x-should-retry: false` 的明确拒绝 429、503 改为 400。503 还须带超过 60 秒的 `Retry-After`。Responses、Chat Completions 和 Anthropic Messages 同时将 JSON 的 `error.type` 改为 `invalid_request_error`，避免工具按原错误类型继续重试。Gemini 错误没有 `type` 时将 `error.status` 改为 `INVALID_ARGUMENT`，数字 `error.code` 改为 400。其余字段和值均保留，包括顶层 `type`、`code`、`message` 和 `details`。缺少 `error` 对象、错误类型不是字符串或缺少对应协议所需字段时，整条回复照旧。
+- Claude Code 调用 `POST /v1/messages` 时，Router 对自己生成且带 `x-should-retry: false` 的明确拒绝只把 404 改为 403，让工具显示原提示，正文和全部响应头保持原样。
 
-改写后的 HTTP 回复去掉 `Retry-After` 和旧的 `Content-Length`，保留错误码头。Token 市场只处理 Codex 买家的 401、402、403。Claude Code、指纹未知或冲突、检测关闭时的回复均保持原样。上游原始回复、60 秒以内的限流、并发占满、排队超时、离线、卖家账号登录失效及已发保活的回复也照旧。请求记录、统计和熔断仍用原状态码。
+Codex 和 OpenCode 改写正文时去掉 `Retry-After` 和旧的 `Content-Length`，保留错误码头。Token 市场只处理 Codex 买家的 401、402、403。指纹未知或冲突、检测关闭时的回复均保持原样。上游原始回复、60 秒以内的限流、并发占满、排队超时、离线、卖家账号登录失效及已发保活的回复也照旧。请求记录、统计和熔断仍用原状态码。
 
 统一入口、直连 Share 和 Token Market 的密钥错误都提供 `error.message`。统一入口另带 `details: {}`。OpenAI 返回 `error.type`（`authentication_error` 或 `rate_limit_error`）、`error.code` 和 `param: null`。Messages 返回顶层 `type: "error"` 以及相同的错误类型和代码。Gemini 的 `/v1beta/` 路径返回数字 `error.code` 和 `error.status`（`UNAUTHENTICATED` 或 `RESOURCE_EXHAUSTED`），稳定字符串代码仍在顶层。
 

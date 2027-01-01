@@ -518,7 +518,11 @@ fn bilingual_copy_only_uses_public_fields_and_a_local_chat_link() {
         notice.url.as_deref(),
         Some("https://router.example.test/?chat=a%26other%3Dbad")
     );
-    assert!(notice.intro.is_empty());
+    assert_eq!(
+        notice.intro,
+        "打开聊天室查看回复。\n\nOpen the chat to read the replies."
+    );
+    assert!(!notice.intro.contains("not in the bell"));
     item.payload["installationId"] = json!("bad@example.test");
     assert!(email::destination(&item, dashboard).is_none());
     item.payload["installationId"] = json!("desk-a");

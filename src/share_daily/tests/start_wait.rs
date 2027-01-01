@@ -50,6 +50,7 @@ fn recovery_keeps_the_hold_and_capacity_then_charges_once_for_thirty_full_days()
     ] {
         let (c, offer) = market();
         let id = reserve_tomorrow(&c, &offer, 30);
+        pause_rentals(&c);
         tick(&c, SHARE, Some(reason), START);
         tick(&c, SHARE, Some(reason), resume - 1);
         let before = open_lot(&c, &id).unwrap().unwrap();

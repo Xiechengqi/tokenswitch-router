@@ -2295,7 +2295,6 @@ pub struct RegistrationEmailData {
     pub version: Option<String>,
     pub country_code: Option<String>,
     pub setup_completed_at: String,
-    pub owner_email: Option<String>,
     pub client_url: Option<String>,
     pub dashboard_url: String,
 }
@@ -2317,50 +2316,93 @@ pub struct DigestEmailClient {
 
 #[derive(Debug, Clone)]
 pub struct DigestEmailData {
-    pub event_label: String,
     pub incident: bool,
     pub clients: Vec<DigestEmailClient>,
     pub occurred_at: String,
     pub dashboard_url: String,
 }
 
+pub(crate) fn utc_minute(value: &str) -> Option<String> {
+    Some(
+        value
+            .parse::<DateTime<Utc>>()
+            .ok()?
+            .format("%Y-%m-%d %H:%M UTC")
+            .to_string(),
+    )
+}
+
 fn sign_in_help(methods: Option<crate::models::SetupLoginMethods>) -> &'static str {
     match methods {
         Some(m) if m.email && m.password => {
-            "Use your Client password or select Email and request a verification code."
+            "用 Client 密码登录，或选择「邮箱」获取验证码。 / Use your Client password or select Email and request a verification code."
         }
         Some(m) if m.email => {
-            "Open the Client URL and sign in on the Router with your email code or password."
+            "在 Router 上用邮箱验证码或密码登录。 / Sign in on the Router with an email code or password."
         }
-        Some(m) if m.password => "Use the Client password you set during installation.",
-        _ => "Open the Client URL and sign in on the Router with your TokenSwitch account.",
+        Some(m) if m.password => {
+            "使用安装时设置的 Client 密码。 / Use the Client password you set during installation."
+        }
+        _ => {
+            "在 Router 上用 TokenSwitch 账号登录。 / Sign in on the Router with your TokenSwitch account."
+        }
     }
 }
 
+// Shorten the repeated name, never the second half of a bilingual subject.
+pub(crate) fn client_subject(name: &str, heading: impl Fn(&str) -> String) -> String {
+    let mut name = sanitize_subject(name);
+    loop {
+        let subject = heading(&name);
+        if (subject.len() <= 200 && subject.chars().count() <= 150) || name.pop().is_none() {
+            return subject;
+        }
+    }
+}
+
+fn client_address(value: Option<&str>) -> Option<&str> {
+    value.filter(|s| {
+        !s.contains('@')
+            && !s.contains(char::is_control)
+            && url::Url::parse(s)
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    })
+}
+
+const OPEN_DASHBOARD: &str = "打开 Router 控制台 / Open Router dashboard";
+const CLIENT_URL: &str = "Client 地址 / Client URL";
+const SIGN_IN: &str = "登录方式 / Sign in";
+
 pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotificationEmail {
     let id = short_installation_id(&data.installation_id);
-    let label = data
-        .client_url
-        .as_deref()
+    let client_url = client_address(data.client_url.as_deref());
+    let label = client_url
         .and_then(|url| url::Url::parse(url).ok())
         .and_then(|url| url.host_str()?.split('.').next().map(str::to_owned))
         .unwrap_or_else(|| id.clone());
-    let subject = format!("TokenSwitch Client installed: {label}");
+    let subject = client_subject(&label, |name| {
+        format!("Client 已装好：{name} / Client installed: {name}")
+    });
     let mut rows = vec![
-        ("Client", id),
-        ("Client URL", display_value(data.client_url.as_deref())),
-        ("Sign in", sign_in_help(data.login_methods).to_owned()),
-        ("Owner", display_value(data.owner_email.as_deref())),
-        ("Platform", display_value(Some(&data.platform))),
-        ("Version", display_value(data.version.as_deref())),
-        ("Server IP", display_value(data.server_ip.as_deref())),
-        ("Country", display_value(data.country_code.as_deref())),
+        ("设备 / Client", id),
+        (CLIENT_URL, display_value(client_url)),
+        (SIGN_IN, sign_in_help(data.login_methods).to_owned()),
+        ("系统 / Platform", display_value(Some(&data.platform))),
+        ("版本 / Version", display_value(data.version.as_deref())),
         (
-            "Setup completed",
-            display_value(Some(&data.setup_completed_at)),
+            "服务器 IP / Server IP",
+            display_value(data.server_ip.as_deref()),
+        ),
+        (
+            "国家或地区 / Country or region",
+            display_value(data.country_code.as_deref()),
+        ),
+        (
+            "安装时间 / Setup completed",
+            display_value(utc_minute(&data.setup_completed_at).as_deref()),
         ),
     ];
-    if data.client_url.is_some()
+    if client_url.is_some()
         && let Ok(mut url) =
             url::Url::parse(&data.dashboard_url).and_then(|base| base.join("/client-login/"))
     {
@@ -2368,30 +2410,40 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
             .append_pair("id", &data.installation_id)
             .append_pair("client", &label)
             .append_pair("reject", "1");
-        rows.push(("Not your installation? Decline on Router", url.to_string()));
+        rows.push((
+            "不是你装的？在 Router 上拒绝 / Not yours? Decline on Router",
+            url.to_string(),
+        ));
     }
+    let (action_label, action_url) = match client_url {
+        Some(url) => ("打开我的 Client / Open my Client", url),
+        None => (OPEN_DASHBOARD, data.dashboard_url.as_str()),
+    };
+    let introduction = if client_url.is_none() {
+        "打开 Router 控制台查看这台 Client。只登录你信任的服务器，它的管理员可能看到你存进去的账号凭证。\n\nOpen the Router dashboard to find this Client. Only use a server you trust: its administrator may be able to read credentials you save there."
+    } else if data.login_methods.is_some_and(|m| m.password && !m.email) {
+        "打开 Client 地址，用安装时设置的密码登录。只登录你信任的服务器，它的管理员可能看到你存进去的账号凭证。\n\nOpen the Client URL and use the password you set during installation. Only use a server you trust: its administrator may be able to read credentials you save there."
+    } else {
+        "打开 Client 地址，在 Router 上登录。只登录你信任的服务器，它的管理员可能看到你存进去的账号凭证。\n\nOpen the Client URL and sign in on the Router. Only use a server you trust: its administrator may be able to read credentials you save there."
+    };
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: NotificationSeverity::Success,
-        title: "Your Client is installed",
-        preheader: "Save your Client URL and sign-in instructions.",
-        introduction: "Only sign in to a server you trust. Its administrator may read saved provider credentials. Open the Client URL to sign in on the Router, or decline an installation you do not recognize.",
+        title: &subject,
+        preheader: "请保存 Client 地址和登录说明。 / Save your Client URL and sign-in instructions.",
+        introduction,
         rows: &rows,
-        action_label: if data.client_url.is_some() {
-            "Open my Client"
-        } else {
-            "Open Router dashboard"
-        },
-        action_url: data.client_url.as_deref().unwrap_or(&data.dashboard_url),
+        action_label,
+        action_url,
         dashboard_url: &data.dashboard_url,
         note: Some(
-            "Add a provider, enable sharing, then select Connect to get your API URL and personal API key. Never share your key.",
+            "先添加供应商，再开启分享，然后点「连接」拿到 API 地址和你的 Key。不要把 Key 给别人。\n\nAdd a provider, turn on sharing, then select Connect for your API URL and personal key. Never share your key.",
         ),
         extra_html: "",
         extra_text: "",
         extra_telegram: "",
     });
     RenderedNotificationEmail {
-        action_url: data.dashboard_url.clone(),
+        action_url: action_url.to_owned(),
         subject,
         html,
         text,
@@ -2402,19 +2454,25 @@ pub fn render_registration_email(data: &RegistrationEmailData) -> RenderedNotifi
 pub fn render_registration_overflow_email(
     data: &RegistrationOverflowEmailData,
 ) -> RenderedNotificationEmail {
-    let subject = "Client registration summary".to_string();
+    let subject = "Client 注册汇总 / Client registration summary".to_string();
     let rows = vec![
-        ("Registrations", data.count.to_string()),
-        ("Window start", display_value(Some(&data.window_start))),
-        ("Window end", display_value(Some(&data.window_end))),
+        ("注册次数 / Registrations", data.count.to_string()),
+        (
+            "开始时间 / Window start",
+            display_value(utc_minute(&data.window_start).as_deref()),
+        ),
+        (
+            "结束时间 / Window end",
+            display_value(utc_minute(&data.window_end).as_deref()),
+        ),
     ];
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: NotificationSeverity::Notice,
-        title: "Client registration summary",
-        preheader: "Multiple Clients completed trusted registration.",
-        introduction: "Registration volume exceeded the individual notification lane, so the Router combined the activity into this summary.",
+        title: &subject,
+        preheader: &subject,
+        introduction: "这段时间注册的 Client 较多，Router 把注册通知合并成了这一条。\n\nMany Clients registered during this period. The Router combined their notifications into this summary.",
         rows: &rows,
-        action_label: "Review Clients",
+        action_label: "查看 Client / Review Clients",
         action_url: &data.dashboard_url,
         dashboard_url: &data.dashboard_url,
         note: None,
@@ -2432,114 +2490,86 @@ pub fn render_registration_overflow_email(
 }
 
 pub fn render_digest_email(data: &DigestEmailData) -> RenderedNotificationEmail {
-    let event_label = sanitize_subject(&data.event_label);
-    let prefix = if data.incident {
-        "Client incident"
+    let count = data.clients.len();
+    let subject = if data.incident {
+        format!("{count} 台 Client 集中注册 / {count} Clients registered in a short time")
     } else {
-        "Client activity"
+        format!("{count} 台 Client 已注册 / {count} Clients registered")
     };
-    let subject = format!("{prefix}: {} {}", data.clients.len(), event_label)
-        .chars()
-        .take(150)
-        .collect();
-    let mut clients_html = data
-        .clients
-        .iter()
-        .take(MAX_DIGEST_CLIENTS)
-        .map(|client| {
-            let help = if event_label=="registrations" { sign_in_help(client.login_methods) } else { "" };
-            let id = html_escape(&short_installation_id(&client.installation_id));
-            let client_url = client.client_url.as_deref().map_or_else(
-                || "Not available".to_string(),
-                |url| {
-                    let escaped = html_escape(url);
-                    format!(
-                        "<a href=\"{escaped}\" style=\"color:#0f766e;word-break:break-all\">{escaped}</a>"
-                    )
-                },
-            );
-            format!(
-                "<li style=\"margin:0 0 14px\"><strong>{id}</strong><br><span style=\"color:#64748b\">Client URL:</span> {client_url} {help}</li>"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    let mut clients_text = data
-        .clients
-        .iter()
-        .take(MAX_DIGEST_CLIENTS)
-        .map(|client| {
-            let url = client.client_url.as_deref().unwrap_or("Not available");
-            format!(
-                "- {}\n  Client URL: {url} {}",
-                short_installation_id(&client.installation_id),
-                if event_label == "registrations" {
-                    sign_in_help(client.login_methods)
-                } else {
-                    ""
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let remaining = data.clients.len().saturating_sub(MAX_DIGEST_CLIENTS);
-    if remaining > 0 {
-        clients_html.push_str(&format!(
-            "<li style=\"margin:0 0 6px\">+{remaining} more</li>"
-        ));
-        clients_text.push_str(&format!("\n- +{remaining} more"));
-    }
-    let rows = vec![
-        ("Event", event_label.clone()),
-        ("Clients", data.clients.len().to_string()),
-        ("Observed", display_value(Some(&data.occurred_at))),
+    let rows = [
+        ("事件 / Event", "注册 / Registration".to_string()),
+        ("设备数 / Clients", count.to_string()),
+        (
+            "统计时间 / Observed",
+            display_value(utc_minute(&data.occurred_at).as_deref()),
+        ),
     ];
-    let extra_html = format!(
-        "<h2 style=\"font-size:16px;line-height:24px;margin:24px 0 8px;color:#172033\">Affected Clients</h2><ul style=\"margin:0;padding-left:20px;color:#334155\">{clients_html}</ul>"
+    let mut extra_html = String::from(
+        "<h2 style=\"font-size:16px;line-height:24px;margin:24px 0 8px;color:#172033\">相关设备 / Affected Clients</h2><ul style=\"margin:0;padding-left:20px;color:#334155\">",
     );
-    let extra_text = format!("Affected Clients:\n{clients_text}");
-    let mut clients_telegram = data
-        .clients
-        .iter()
-        .take(MAX_DIGEST_CLIENTS)
-        .map(|client| {
-            let id = crate::telegram::escape_html(&short_installation_id(&client.installation_id));
-            let url = client.client_url.as_deref().map_or_else(
-                || "\n   <i>Client URL not available</i>".to_string(),
-                |url| format!("\n   {}", crate::telegram::escape_html(url)),
-            );
-            format!("• <b>{id}</b>{url}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if remaining > 0 {
-        clients_telegram.push_str(&format!("\n• +{remaining} more"));
+    let mut extra_text = String::from("相关设备 / Affected Clients");
+    let mut extra_telegram = String::from("<b>相关设备 / Affected Clients</b>");
+    let mut shown = 0;
+    for client in data.clients.iter().take(MAX_DIGEST_CLIENTS) {
+        let id = short_installation_id(&client.installation_id);
+        let help = sign_in_help(client.login_methods);
+        let link = client_address(client.client_url.as_deref());
+        let address = link.unwrap_or("暂无 / Not available");
+        let details = format!("{CLIENT_URL}: {address}\n  {SIGN_IN}: {help}");
+        let plain = format!("\n- {id}\n  {details}");
+        let chat = format!(
+            "\n• <b>{}</b>\n  {}",
+            crate::telegram::escape_html(&id),
+            crate::telegram::escape_html(&details)
+        );
+        // A registration incident is sent as a single summary. Leave room
+        // for both languages and the links, and omit only complete entries.
+        if data.incident
+            && (extra_text.len() + plain.len()
+                > BARK_MAX_BODY_BYTES.saturating_sub(1024 + data.dashboard_url.len() * 2)
+                || extra_telegram.chars().count() + chat.chars().count()
+                    > crate::telegram::MAX_MESSAGE_CHARS
+                        .saturating_sub(1024 + data.dashboard_url.len() * 2))
+        {
+            break;
+        }
+        let url = html_escape(address);
+        let anchor = if link.is_some() {
+            format!("<a href=\"{url}\" style=\"color:#0f766e;word-break:break-all\">{url}</a>")
+        } else {
+            url
+        };
+        extra_html.push_str(&format!(
+            "<li style=\"margin:0 0 14px\"><strong>{}</strong><br><span style=\"color:#64748b\">{CLIENT_URL}:</span> {anchor}<br>{SIGN_IN}: {}</li>",
+            html_escape(&id), html_escape(help),
+        ));
+        extra_text.push_str(&plain);
+        extra_telegram.push_str(&chat);
+        shown += 1;
     }
-    let extra_telegram = format!("<b>Affected Clients</b>\n{clients_telegram}");
-    let introduction = format!(
-        "The Router grouped {} related Client {} into one notification.",
-        data.clients.len(),
-        event_label
-    );
+    if shown < count {
+        let more = format!("另有 {} 台 / +{} more", count - shown, count - shown);
+        extra_html.push_str(&format!("<li style=\"margin:0 0 6px\">{more}</li>"));
+        extra_text.push_str(&format!("\n- {more}"));
+        extra_telegram.push_str(&format!("\n• {more}"));
+    }
+    extra_html.push_str("</ul>");
     let (html, text, telegram) = render_email_document(EmailDocument {
         severity: if data.incident {
             NotificationSeverity::Incident
         } else {
             NotificationSeverity::Notice
         },
-        title: prefix,
-        preheader: &format!(
-            "{} Client {} require review.",
-            data.clients.len(),
-            event_label
-        ),
-        introduction: &introduction,
+        title: &subject,
+        preheader: &subject,
+        introduction: "Router 把这些 Client 的注册合并成了一条通知。\n\nThe Router grouped these Client registrations into one notification.",
         rows: &rows,
-        action_label: "Open Router dashboard",
+        action_label: OPEN_DASHBOARD,
         action_url: &data.dashboard_url,
         dashboard_url: &data.dashboard_url,
-        note: (event_label == "registrations")
-            .then_some("Use each Client URL above to sign in to its Client console."),
+        note: Some(
+            "打开上面的 Client 地址，登录对应的控制台。\n\nUse each Client URL above to sign in to its Client console.",
+        ),
         extra_html: &extra_html,
         extra_text: &extra_text,
         extra_telegram: &extra_telegram,
@@ -2585,12 +2615,12 @@ fn render_email_document(document: EmailDocument<'_>) -> (String, String, Telegr
         .join("");
     let note_html = document.note.map_or_else(String::new, |note| {
         format!(
-            "<div style=\"margin-top:20px;padding:12px 14px;background:#f8fafc;border-left:3px solid #94a3b8;color:#475569;font-size:13px;line-height:20px\">{}</div>",
-            html_escape(note)
+            "<div style=\"margin-top:20px;padding:12px 14px;background:#f8fafc;border-left:3px solid #94a3b8;color:#475569;font-size:13px;line-height:20px\">安全提示 / Security note: {}</div>",
+            html_escape(note).replace("\n\n", "<br><br>")
         )
     });
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"margin:0;padding:0;background:#f1f5f9;font-family:Arial,sans-serif;color:#172033\"><div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">{preheader}</div><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"background:#f1f5f9\"><tr><td align=\"center\" style=\"padding:24px 12px\"><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:620px;background:#ffffff;border:1px solid #dbe3ee\"><tr><td style=\"padding:20px 28px;border-bottom:1px solid #e2e8f0;font-size:14px;font-weight:700;color:#0f766e\">TokenSwitch Router</td></tr><tr><td style=\"padding:28px\"><h1 style=\"margin:0 0 12px;font-size:24px;line-height:32px;color:#172033\">{title}</h1><p style=\"margin:0 0 20px;font-size:15px;line-height:24px;color:#475569\">{introduction}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{rows_html}</table>{extra_html}{note_html}<p style=\"margin:24px 0 0\"><a href=\"{action_url}\" style=\"display:inline-block;padding:11px 18px;background:#0f766e;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700\">{action_label}</a></p><p style=\"margin:16px 0 0;font-size:12px;line-height:18px;color:#64748b\">Router dashboard: <a href=\"{dashboard_url}\" style=\"color:#0f766e\">{dashboard_url}</a></p></td></tr><tr><td style=\"padding:16px 28px;background:#f8fafc;color:#64748b;font-size:11px;line-height:17px\">This transactional email was sent because this address is the currently verified Owner of the affected Client.</td></tr></table></td></tr></table></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"margin:0;padding:0;background:#f1f5f9;font-family:Arial,sans-serif;color:#172033\"><div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">{preheader}</div><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"background:#f1f5f9\"><tr><td align=\"center\" style=\"padding:24px 12px\"><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:620px;background:#ffffff;border:1px solid #dbe3ee\"><tr><td style=\"padding:20px 28px;border-bottom:1px solid #e2e8f0;font-size:14px;font-weight:700;color:#0f766e\">TokenSwitch Router</td></tr><tr><td style=\"padding:28px\"><h1 style=\"margin:0 0 12px;font-size:24px;line-height:32px;color:#172033;overflow-wrap:anywhere\">{title}</h1><p style=\"margin:0 0 20px;font-size:15px;line-height:24px;color:#475569\">{introduction}</p><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">{rows_html}</table>{extra_html}{note_html}<p style=\"margin:24px 0 0\"><a href=\"{action_url}\" style=\"display:inline-block;padding:11px 18px;background:#0f766e;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700\">{action_label}</a></p><p style=\"margin:16px 0 0;font-size:12px;line-height:18px;color:#64748b\">Router 控制台 / Router dashboard: <a href=\"{dashboard_url}\" style=\"color:#0f766e\">{dashboard_url}</a></p></td></tr><tr><td style=\"padding:16px 28px;background:#f8fafc;color:#64748b;font-size:11px;line-height:17px\">{EMAIL_TEXT_FOOTER}</td></tr></table></td></tr></table></body></html>",
         title = html_escape(document.title),
         preheader = html_escape(document.preheader),
         introduction = html_escape(document.introduction).replace("\n\n", "<br><br>"),
@@ -2609,7 +2639,7 @@ fn render_email_document(document: EmailDocument<'_>) -> (String, String, Telegr
         .join("\n");
     let note_text = document
         .note
-        .map(|note| format!("\n\nSecurity note: {note}"))
+        .map(|note| format!("\n\n安全提示 / Security note: {note}"))
         .unwrap_or_default();
     let extra_text = if document.extra_text.trim().is_empty() {
         String::new()
@@ -2617,7 +2647,7 @@ fn render_email_document(document: EmailDocument<'_>) -> (String, String, Telegr
         format!("\n\n{}", document.extra_text.trim())
     };
     let text = format!(
-        "{EMAIL_TEXT_BRAND_LINE}\n\n{title}\n\n{introduction}\n\n{rows_text}{extra_text}{note_text}\n\n{action_label}: {action_url}\nRouter dashboard: {dashboard_url}\n\n{EMAIL_TEXT_FOOTER}",
+        "{EMAIL_TEXT_BRAND_LINE}\n\n{title}\n\n{introduction}\n\n{rows_text}{extra_text}{note_text}\n\n{action_label}: {action_url}\nRouter 控制台 / Router dashboard: {dashboard_url}\n\n{EMAIL_TEXT_FOOTER}",
         title = document.title,
         introduction = document.introduction,
         rows_text = rows_text,
@@ -2647,11 +2677,7 @@ fn render_telegram_document(document: &EmailDocument<'_>) -> TelegramMessage {
     let mut message = format!(
         "{badge} <b>{title}</b>\n\n{introduction}",
         badge = document.severity.badge(),
-        title = if document.title.contains(" / ") {
-            escape(document.title)
-        } else {
-            escape(&document.title.to_uppercase())
-        },
+        title = escape(document.title),
         introduction = escape(document.introduction),
     );
     if !document.rows.is_empty() {
@@ -2669,7 +2695,10 @@ fn render_telegram_document(document: &EmailDocument<'_>) -> TelegramMessage {
         message.push_str(document.extra_telegram.trim());
     }
     if let Some(note) = document.note {
-        message.push_str(&format!("\n\n⚠️ <i>{}</i>", escape(note)));
+        message.push_str(&format!(
+            "\n\n⚠️ <i>安全提示 / Security note: {}</i>",
+            escape(note)
+        ));
     }
     let settings_url = format!(
         "{}/account/notifications",
@@ -2700,9 +2729,12 @@ fn render_telegram_value(value: &str) -> String {
 const EMAIL_TEXT_BRAND_LINE: &str = "TokenSwitch Router";
 /// Last line of every plain-text email body. It explains *email* addressing,
 /// which is why the Telegram rendering has its own footer instead.
-const EMAIL_TEXT_FOOTER: &str = "This transactional email was sent because this address is the currently verified Owner of the affected Client.";
+const EMAIL_TEXT_FOOTER: &str = "你是相关 Client 的已验证所有者，因此收到这封邮件。 / You received this email because you are the verified owner of the affected Client.";
 
 fn short_installation_id(value: &str) -> String {
+    if value.contains('@') || value.contains(char::is_control) {
+        return "Client".into();
+    }
     value.chars().take(8).collect()
 }
 
@@ -2710,7 +2742,8 @@ fn display_value(value: Option<&str>) -> String {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("Unknown")
+        .filter(|s| !s.contains('@') && !s.contains(char::is_control) && *s != "unknown")
+        .unwrap_or("未知 / Unknown")
         .chars()
         .take(200)
         .collect()
@@ -3375,7 +3408,6 @@ pub(crate) mod tests {
             version: Some("1.2.3".into()),
             country_code: Some("SG".into()),
             setup_completed_at: "2026-07-15T12:00:00Z".into(),
-            owner_email: Some("owner@example.com".into()),
             client_url: Some("https://client.example.com/".into()),
             dashboard_url: "https://router.example.com".into(),
         });
@@ -3624,6 +3656,178 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn client_documents_keep_both_languages_and_the_same_primary_action() {
+        let dashboard = "https://router.example";
+        let time = "2027-01-01T16:30:57.123456789+08:00";
+        let check = |email: &RenderedNotificationEmail, parts: &[&str]| {
+            assert!(email.subject.len() <= 200 && email.subject.chars().count() <= 150);
+            let (zh, en) = email.subject.split_once(" / ").unwrap();
+            assert!(zh.chars().any(|c| ('一'..='鿿').contains(&c)) && en.contains("Client"));
+            assert!(email.text.len() <= BARK_MAX_BODY_BYTES);
+            let tg = &email.telegram;
+            assert!(crate::telegram::is_sendable(&tg.text, tg.parse_mode));
+            assert!(
+                crate::telegram::strip_html(&tg.text).encode_utf16().count()
+                    <= crate::telegram::MAX_MESSAGE_CHARS
+            );
+            assert!(tg.text.contains("管理通知渠道 / Manage notifications"));
+            assert!(
+                tg.text
+                    .contains(&crate::telegram::escape_html(&email.action_url))
+            );
+            assert!(
+                email
+                    .html
+                    .contains(&format!("href=\"{}\"", html_escape(&email.action_url)))
+            );
+            assert!(email.text.contains(&email.action_url));
+            for body in [&email.html, &email.text] {
+                assert!(body.contains("Router 控制台 / Router dashboard"));
+                assert!(
+                    body.contains("你是相关 Client 的已验证所有者")
+                        && body.contains("You received this email")
+                );
+            }
+            for body in [&email.html, &email.text, &tg.text] {
+                assert!(body.contains(&email.subject) && !body.contains('@'));
+                assert!(body.contains("2027-01-01 08:30 UTC") && !body.contains("123456789"));
+                for part in parts {
+                    assert!(body.contains(part), "missing {part} in {}", email.subject);
+                }
+            }
+        };
+        let mut registration = RegistrationEmailData {
+            server_ip: Some("127.0.0.1".into()),
+            login_methods: None,
+            installation_id: "installation".into(),
+            platform: "<script>".into(),
+            version: Some("1.0".into()),
+            country_code: Some("SG".into()),
+            setup_completed_at: time.into(),
+            client_url: Some(format!("https://{}.example/", "n".repeat(63))),
+            dashboard_url: dashboard.into(),
+        };
+        let mail = render_registration_email(&registration);
+        check(
+            &mail,
+            &[
+                "打开 Client 地址",
+                "Open the Client URL",
+                "设备 / Client",
+                CLIENT_URL,
+                SIGN_IN,
+                "系统 / Platform",
+                "版本 / Version",
+                "服务器 IP / Server IP",
+                "国家或地区 / Country or region",
+                "安装时间 / Setup completed",
+                "不是你装的？在 Router 上拒绝 / Not yours? Decline on Router",
+                "打开我的 Client / Open my Client",
+                "安全提示 / Security note",
+                "先添加供应商",
+                "Add a provider",
+            ],
+        );
+        assert!(mail.html.contains("&lt;script&gt;") && !mail.html.contains("<script>"));
+        assert_eq!(Some(&mail.action_url), registration.client_url.as_ref());
+        registration.client_url = Some("https://email@host.example".into());
+        check(
+            &render_registration_email(&registration),
+            &[
+                "打开 Router 控制台查看",
+                "Open the Router dashboard",
+                OPEN_DASHBOARD,
+            ],
+        );
+        let summary = render_registration_overflow_email(&RegistrationOverflowEmailData {
+            count: 12,
+            window_start: time.into(),
+            window_end: time.into(),
+            dashboard_url: dashboard.into(),
+        });
+        check(
+            &summary,
+            &[
+                "注册的 Client 较多",
+                "Many Clients registered",
+                "注册次数 / Registrations",
+                "开始时间 / Window start",
+                "结束时间 / Window end",
+                "查看 Client / Review Clients",
+            ],
+        );
+        for incident in [false, true] {
+            let digest = render_digest_email(&DigestEmailData {
+                incident,
+                occurred_at: time.into(),
+                dashboard_url: dashboard.into(),
+                clients: vec![
+                    DigestEmailClient {
+                        installation_id: "主机一号".into(),
+                        client_url: Some("https://client.example/".into()),
+                        login_methods: None
+                    };
+                    if incident { 100 } else { 2 }
+                ],
+            });
+            check(
+                &digest,
+                &[
+                    "注册合并成了一条通知",
+                    "The Router grouped",
+                    "事件 / Event",
+                    "设备数 / Clients",
+                    "统计时间 / Observed",
+                    "相关设备 / Affected Clients",
+                    CLIENT_URL,
+                    SIGN_IN,
+                    "安全提示 / Security note",
+                    OPEN_DASHBOARD,
+                ],
+            );
+            assert_eq!(digest.text.contains("另有"), incident);
+        }
+        for recovered in [false, true] {
+            let start = time.parse::<DateTime<Utc>>().unwrap();
+            let mail = render_client_status_email(
+                &[ClientStatusData {
+                    installation_id: "dev".into(),
+                    tunnel_subdomain: Some("中文主机".repeat(30)),
+                    last_heartbeat_at: Some(start),
+                    recovered_at: recovered.then_some(start + chrono::Duration::minutes(3)),
+                    version: Some("1.0".into()),
+                    client_url: Some("https://client.example/".into()),
+                    deadline: None,
+                }],
+                false,
+                dashboard,
+            );
+            if recovered {
+                check(
+                    &mail,
+                    &[
+                        "重新连上 Router",
+                        "connected to the Router again",
+                        "查看这台 Client / View this Client",
+                    ],
+                );
+            } else {
+                check(
+                    &mail,
+                    &[
+                        "没有连上 Router",
+                        "has not reached the Router",
+                        "最后联系 / Last contact",
+                        "版本 / Version",
+                        CLIENT_URL,
+                        "查看这台 Client / View this Client",
+                    ],
+                );
+            }
+        }
+    }
+
+    #[test]
     fn registration_template_includes_authoritative_url_without_password_hints() {
         let email = render_registration_email(&RegistrationEmailData {
             server_ip: None,
@@ -3633,14 +3837,16 @@ pub(crate) mod tests {
             version: Some("1.2.3".into()),
             country_code: Some("US".into()),
             setup_completed_at: "2026-07-15T12:00:00Z".into(),
-            owner_email: Some("owner@example.com".into()),
             client_url: Some("https://client.example.com/".into()),
             dashboard_url: "https://router.example.com/".into(),
         });
 
-        assert_eq!(email.subject, "TokenSwitch Client installed: client");
+        assert_eq!(
+            email.subject,
+            "Client 已装好：client / Client installed: client"
+        );
         assert!(email.text.starts_with(
-            "TokenSwitch Router\n\nYour Client is installed\n\nOnly sign in to a server you trust."
+            "TokenSwitch Router\n\nClient 已装好：client / Client installed: client\n\n打开 Client 地址，在 Router 上登录。只登录你信任的服务器"
         ));
         assert!(email.text.ends_with(EMAIL_TEXT_FOOTER));
         for body in [&email.html, &email.text] {
@@ -3650,6 +3856,9 @@ pub(crate) mod tests {
             assert!(body.contains("https://router.example.com/client-login/?id="));
             assert!(body.contains("reject=1"));
             assert!(body.contains("sign in on the Router"));
+            assert!(body.contains("Only use a server you trust"));
+            assert!(body.contains("不是你装的？在 Router 上拒绝 / Not yours? Decline on Router"));
+            assert!(body.contains("2026-07-15 12:00 UTC"));
             assert!(!body.contains("paraview"));
         }
     }
@@ -3657,7 +3866,6 @@ pub(crate) mod tests {
     #[test]
     fn registration_digest_lists_each_url_without_password_hints() {
         let email = render_digest_email(&DigestEmailData {
-            event_label: "registrations".into(),
             incident: false,
             clients: vec![
                 DigestEmailClient {
@@ -3693,7 +3901,10 @@ pub(crate) mod tests {
             window_end: untrusted.clone(),
             dashboard_url: format!("https://router.example.com/?next={untrusted}"),
         });
-        assert_eq!(email.subject, "Client registration summary");
+        assert_eq!(
+            email.subject,
+            "Client 注册汇总 / Client registration summary"
+        );
         assert!(!email.html.contains("<script>"));
         assert!(email.html.contains("&lt;script&gt;"));
         assert!(email.html.len() < 10_000);

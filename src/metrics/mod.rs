@@ -8,6 +8,7 @@ pub mod market_accounts;
 pub mod market_routes;
 pub mod market_suspects;
 pub mod models;
+pub(crate) mod pool;
 pub mod store;
 mod writer;
 

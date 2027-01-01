@@ -1,6 +1,4 @@
-use super::{
-    AppError, Connection, Duration, Instant, MetricsRegistry, Value, known_tool, params, timeout,
-};
+use super::{AppError, Connection, Duration, Instant, MetricsRegistry, Value, known_tool, params};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -169,23 +167,14 @@ impl MetricsRegistry {
         // Bound even waiting for open() or a blocking thread. A late task must
         // not start the query after the caller has timed out.
         let started = Instant::now();
-        let (send, mut handle) = tokio::sync::oneshot::channel();
-        let task = self.store.routes(move |c| {
+        let task = self.store.timed_read(READ_LIMIT, move |c| {
             let remaining = READ_LIMIT.saturating_sub(started.elapsed());
-            if remaining.is_zero() || send.send(c.get_interrupt_handle()).is_err() {
+            if remaining.is_zero() {
                 return Ok(Page::default());
             }
             c.busy_timeout(remaining)?;
             read(c, &user, filter)
         });
-        Ok(match timeout(READ_LIMIT, task).await {
-            Ok(result) => result.unwrap_or_default(),
-            Err(_) => {
-                if let Ok(handle) = handle.try_recv() {
-                    handle.interrupt();
-                }
-                Page::default()
-            }
-        })
+        Ok(task.await.unwrap_or_default())
     }
 }

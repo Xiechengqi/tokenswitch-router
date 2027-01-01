@@ -1228,12 +1228,17 @@ pub(super) async fn no_route(
     };
     drop(c);
     let mut path = refusal.link("", &facts);
+    if count > 0 {
+        path.push_str(&format!("?protocol={app}"));
+    }
     let (en, zh) = if count > 0
         && details["strict"] == true
         && let Some(agent) = details["agentKey"]
             .as_str()
             .and_then(crate::agent_detect::AgentKey::parse)
     {
+        path.push_str("&tool=");
+        path.push_str(agent.as_str());
         let name = agent.display_name();
         (
             format!(

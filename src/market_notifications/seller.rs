@@ -2,10 +2,14 @@
 use super::*;
 use crate::{market_common::MONEY_UNITS_PER_MINOR, token_market::spend::units_usd};
 
-fn date(value: &Value) -> Option<(String, String)> {
+fn date(value: &Value, external: bool) -> Option<(String, String)> {
     let at = DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()?
         .with_timezone(&Utc);
+    if external {
+        let time = at.format("%Y-%m-%d %H:%M UTC").to_string();
+        return Some((time.clone(), time));
+    }
     Some((
         at.format("%-m月%-d日").to_string(),
         at.format("%b %-d").to_string(),
@@ -24,7 +28,7 @@ fn money(units: i64, zh: bool) -> String {
     units_usd(units)
 }
 
-pub(super) fn copy(event: &str, p: &Value) -> LocalizedCopy {
+pub(super) fn copy(event: &str, p: &Value, external: bool) -> LocalizedCopy {
     let label = |key: &str| {
         p[key]
             .as_str()
@@ -32,12 +36,12 @@ pub(super) fn copy(event: &str, p: &Value) -> LocalizedCopy {
     };
     if event == "market_sold" && p["market"] == "client" {
         let name = label("clientLabel").unwrap_or("Client");
-        let (zh, en) = if let Some((zh, en)) = date(&p["trialUntil"]) {
+        let (zh, en) = if let Some((zh, en)) = date(&p["trialUntil"], external) {
             (
                 format!("试用中，到 {zh}。"),
                 format!("On trial until {en}."),
             )
-        } else if let Some((zh, en)) = date(&p["paidUntil"]) {
+        } else if let Some((zh, en)) = date(&p["paidUntil"], external) {
             let price = p["priceMinor"].as_i64().unwrap_or_default();
             let price = format!("${}.{:02}", price / 100, price % 100);
             (
@@ -137,7 +141,7 @@ pub(super) fn copy(event: &str, p: &Value) -> LocalizedCopy {
             } else {
                 format!("{n} pending")
             };
-            if let Some((cn, en)) = date(&p["unlockAt"]) {
+            if let Some((cn, en)) = date(&p["unlockAt"], external) {
                 pending += &if zh {
                     format!("，最早 {cn} 到账")
                 } else {

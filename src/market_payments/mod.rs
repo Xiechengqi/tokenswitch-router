@@ -255,19 +255,23 @@ fn payment_webhook_url(domain: &str, use_localhost: bool) -> String {
     )
 }
 
+pub(crate) fn rentals_paused_tx(conn: &Connection) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT new_orders_paused FROM market_finance_control WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(db_error("read wallet order pause"))
+}
+
 /// A pause fences only new obligations. Call this after checking for an
 /// idempotent replay, so an already committed order can finish activation.
 pub(crate) fn require_new_wallet_orders_open_tx(conn: &Connection) -> Result<(), AppError> {
-    let paused: bool = conn
-        .query_row(
-            "SELECT new_orders_paused FROM market_finance_control WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(db_error("read wallet order pause"))?;
-    if paused {
-        return Err(AppError::ServiceUnavailable(
-            "new platform wallet orders are paused by the Router owner".into(),
+    if rentals_paused_tx(conn)? {
+        return Err(AppError::coded_conflict(
+            "MARKET_RENTALS_PAUSED",
+            "The site owner has paused new rentals. You can buy once they resume. Running rentals continue.",
+            serde_json::json!({}),
         ));
     }
     Ok(())
@@ -10022,6 +10026,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status(), "circuit_open");
+    }
+
+    #[tokio::test]
+    async fn rental_pause_is_a_known_conflict_without_a_server_error_id() {
+        use axum::response::IntoResponse;
+        let conn = memory();
+        conn.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
+        let response = require_new_wallet_orders_open_tx(&conn)
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "MARKET_RENTALS_PAUSED");
+        assert_eq!(
+            body["message"],
+            "The site owner has paused new rentals. You can buy once they resume. Running rentals continue."
+        );
+        assert!(body["errorId"].is_null());
     }
 
     #[test]

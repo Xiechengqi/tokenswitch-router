@@ -3,10 +3,11 @@
 import * as React from "react";
 import { motion } from "motion/react";
 import { ArrowRight, ChevronDown } from "lucide-react";
+import Link from "next/link";
 import type { AppLocale, MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES } from "@/lib/model-routing";
 import { is2xx, tokenCountNoteKey, trafficAgentInfo, trafficAgentRouted, trafficEnded, wasForwarded } from "@/lib/model-routing-traffic";
-import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestTool, shareDisplayName } from "@/lib/model-routing-view";
+import { attemptReason, attemptSeconds, fixedAnswerModel, gatewayRefusalKey, httpFailureKey, requestTool, shareDisplayName, type RequestRuleTarget } from "@/lib/model-routing-view";
 import type { ModelRouteAttempt, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingShare } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { ModelHubLayerLogo } from "./model-hub-tool-list";
@@ -15,8 +16,8 @@ type T = (key: MessageKey, params?: Record<string, string | number>) => string;
 export type RequestContext = {
   byId: Map<string, UserModelRoutingShare>;
   protocolLabel: (app: ModelRoutingApp) => string;
-  onOpenRule: (routeId: string) => void;
-  ruleExists: (routeId: string) => boolean;
+  ruleAction: (event: ModelRouteTrafficEvent) => RequestRuleTarget | "market" | null;
+  onOpenRule: (target: RequestRuleTarget) => void;
   t: T;
 };
 
@@ -66,13 +67,15 @@ function attemptNote(event: ModelRouteTrafficEvent, attempt: ModelRouteAttempt, 
   return t("gateway.why.interrupted");
 }
 
-function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleExists, t }: RequestContext & { event: ModelRouteTrafficEvent }) {
+function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleAction, t }: RequestContext & { event: ModelRouteTrafficEvent }) {
   const info = trafficAgentInfo(event);
   const agent = info.agentKey ? AGENT_DISPLAY_NAMES[info.agentKey] : "";
   const layer = info.matchedLayer === "agent" && trafficAgentRouted(info) ? agent : t("gateway.tools.default");
   const countNote = tokenCountNoteKey(event);
   const fixed = event.targetShareId && is2xx(event.statusCode) ? fixedAnswerModel(byId.get(event.targetShareId), event.appType, event.requestedModel) : null;
   const term = "pt-px text-xs text-slate-500";
+  const action = ruleAction(event);
+  const actionClass = cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing);
   return (
     <dl className="grid min-w-0 grid-cols-[4rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 px-4 pb-4 pt-1 text-[13px] text-slate-700 sm:pl-[6.25rem]">
       <dt className={term}>{t("gateway.why.tool")}</dt>
@@ -83,10 +86,14 @@ function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleExists, t }
         {event.routeId ? <>
           {info.inherited && agent && !info.observed ? `${t("gateway.why.inherited", { agent })} ` : ""}
           {layer} › {protocolLabel(event.appType)} › <strong className="font-semibold text-slate-900">{event.matchedWildcard ? t("gateway.rule.others") : event.requestedModel}</strong>{" "}
-          {ruleExists(event.routeId) ? <button type="button" onClick={() => onOpenRule(event.routeId!)}
-            className={cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing)}>{t("gateway.why.openRule")}</button>
-            : <span className="ml-1 text-xs text-slate-500">{t("gateway.why.ruleGone")}</span>}
-        </> : t(gatewayRefusalKey(event.errorCode))}
+          {!action ? <span className="ml-1 text-xs text-slate-500">{t("gateway.why.ruleGone")}</span> : null}
+        </> : action === "market" ? t("gateway.tools.noneReady")
+          : action?.saved ? t("gateway.why.ruleNow")
+          : action?.clientId ? null : t(gatewayRefusalKey(event.errorCode))}{" "}
+        {action === "market" ? <Link href="/share-market/" className={actionClass}>{t("gateway.noShare.market")}</Link>
+          : action ? <button type="button" onClick={() => onOpenRule(action)} className={actionClass}>
+              {t(action.clientId ? "gateway.why.openRule" : "gateway.why.setupRule")}
+            </button> : null}
         {countNote ? <p className="mt-1.5 text-xs text-slate-600">{t(countNote)}</p> : null}
       </dd>
       {event.attempts.length ? <>

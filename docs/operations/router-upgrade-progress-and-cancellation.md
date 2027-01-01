@@ -10,9 +10,13 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 
 每次打开弹窗都会从当前 Router 读取设置。有效改动自动保存，取消本次升级也会保留已保存的设置。所有管理员在不同浏览器看到相同的限速、代理选项和已保存的自定义地址。已有 KiB/s 和 MiB/s 限速按原字节数换算显示，例如 256 KiB/s 显示为 0.262144 MB/s。确认升级会先等待设置保存，再使用弹窗中显示的选项创建任务。读取或写入失败时，弹窗显示错误并提供重试。连接到尚无设置接口的旧 Router 时，弹窗会提示选项仅用于本次升级。
 
-「空闲后升级（分钟）」留空表示直接升级（默认）。填写 1 到 1440 的整数分钟后，任务仍先下载并完成全部校验，然后进入「等待空闲」：只有在最近 N 分钟内没有 AI API 请求开始或结束、且没有进行中的 AI 请求时才安装并重启。计入的只有经 Router 代理的 AI 请求（Share、gateway、模型路由、图片生成），不包括 Dashboard 轮询、Router 自己的健康探测、Client 控制台和聊一聊。长流式请求从它结束时开始计时。Router 进程刚启动时按「刚有活动」处理，因为它不知道重启前的流量。
+「空闲后升级（分钟）」留空表示直接升级（默认）。填写 1 到 1440 的整数 N 后，任务先下载并完成全部校验，再进入「等待空闲」。优先等到连续 N 分钟没有 AI 请求开始或结束、且没有进行中的请求，再安装并重启。计入的只有经 Router 代理的 AI 请求（Share、gateway、模型路由、图片生成），不包括 Dashboard 轮询、Router 自己的健康探测、Client 控制台和聊一聊。长流式请求从它结束时开始计时。Router 进程刚启动时按「刚有活动」处理，因为它不知道重启前的流量。
 
-等待没有超时。等待期间任务可以中断（清理暂存文件、保留当前程序），面板显示进行中的请求数、最近一次请求时间和预计安装时间（空闲时最多约 5 秒、有请求进行时最多约 30 秒更新一次），并提供「立即升级」：确认后跳过等待马上安装重启，写入审计 `service.upgrade.skip_idle_wait`。等待期间升级任务未结束，重启和回滚仍被服务操作锁拦住，需要先中断或立即升级。判定空闲到重启之间约 1–2 秒，此间到达的请求由既有的 30 秒优雅退出接住。
+从进入「等待空闲」起等满 10 分钟（N 大于 10 时等满 N 分钟）仍没有这样的空档，任务会记录一次放宽，并改为约每 250 毫秒检查一次进行中的 AI 请求数。只要还有一个请求在进行就继续等，直到请求数降为 0 才安装。新请求不会让任务重新等待连续 N 分钟。等待没有总时限。
+
+面板用本地时钟显示已等分钟数，并显示进行中的请求数和当前安装条件。放宽前还显示距离放宽的时间，空闲时显示最近一次请求时间和预计安装时间。活动快照在空闲时约每 5 秒检查是否需要更新，持续有请求时更新间隔至少 30 秒，放宽和结束等待时立即更新。
+
+等待期间可以「中断」（清理暂存文件、保留当前程序），也可确认「立即升级」跳过等待并安装重启，写入审计 `service.upgrade.skip_idle_wait`。等待期间升级任务未结束，重启和回滚仍被服务操作锁拦住。判定空闲到重启之间约 1–2 秒，此间仍接收新请求，沿用 30 秒优雅退出宽限。
 
 服务端将设置原子写入 `data_dir/upgrade-download-settings.json`（权限 `0600`）。空闲等待单独写入 `data_dir/upgrade-idle-settings.json`（`{"minutes":N|null}`，同样 `0600`），共用前者的 `revision`：下载设置文件拒绝未知字段，若把新分组放进去，回滚后的旧版本将无法读取设置、升级弹窗打不开。第一次使用沿用不限速、直连。速率和代理分组更新，两位管理员同时调整不同组时都会保留，同一组以最后一次成功写入为准。正在进行的任务继续使用启动时的配置。版本卡片的直连 HEAD 探测独立于升级任务。
 
@@ -36,7 +40,7 @@ Operations → 服务中的升级在「版本」卡片下方显示独立浅色�
 | `cancelled` | 中断结束且暂存文件已清理 | 是 |
 | `interrupted` | 原进程意外停止，未完成升级 | 是 |
 
-阶段独立为 `preparing/downloading/hashing/validating/waiting_idle/installing/restarting/verifying/complete`；`waiting_idle` 只在设置了空闲等待时出现，可中断，步骤号与 `validating` 相同。journal 落盘时该阶段一律记为 `validating`（接口和页面仍显示 `waiting_idle`），任务在该阶段结束时也改记为 `validating`：即使等待中进程停止、手动换回不认识 `waiting_idle` 的旧版本，旧版本也能读取 journal，并和新版本一样把未完成任务记为中断、保留当前程序。任务快照另含可选的 `idleWait: {minutes,since,inFlight,lastActivityAt,readyAt,skipped,finished}`，旧版本读取时忽略。空闲窗口自然满足后 `finished=true`，此后「立即升级」返回 `409 UPGRADE_NOT_WAITING`，不会把自动安装记成管理员跳过；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
+阶段独立为 `preparing/downloading/hashing/validating/waiting_idle/installing/restarting/verifying/complete`；`waiting_idle` 只在设置了空闲等待时出现，可中断，步骤号与 `validating` 相同。journal 落盘时该阶段一律记为 `validating`（接口和页面仍显示 `waiting_idle`），任务在该阶段结束时也改记为 `validating`：即使等待中进程停止、手动换回不认识 `waiting_idle` 的旧版本，旧版本也能读取 journal，并和新版本一样把未完成任务记为中断、保留当前程序。任务快照另含可选的 `idleWait: {minutes,since,relaxedAt,inFlight,lastActivityAt,readyAt,skipped,finished}`。`since` 记录等待开始时间，`relaxedAt` 仅在放宽后出现，旧版本读取时忽略。任一等待条件自然满足后 `finished=true`，此后「立即升级」返回 `409 UPGRADE_NOT_WAITING`，不会把自动安装记成管理员跳过；后端计算 `canCancel`，前端不得仅凭阶段名称自行授权。`binaryReplaced` 区分替换前失败和替换后恢复失败，淘汰“一切失败都未替换二进制”的文案。
 
 最近任务写入 `data_dir/upgrade/current.json`，目录为 `0700`、新文件为 `0600`。临时文件写入、文件 fsync、同目录 rename、目录 fsync 后才发布新快照。任务和日志同一快照提交，避免状态与日志序号不一致。日志保留最近 1000 条，每条消息最多 1024 字符；journal 读取和写入均限制为 8 MiB。传输中至多每秒发布一次字节状态，只递增 revision。下载结束、阶段切换和结果立即落盘。日志使用 `seq`，快照使用 `revision`。落盘失败时内存快照的 `revision` 仍会递增并被浏览器看到，因此新进程加载 journal 时把 `revision` 抬到不低于当前毫秒时间戳，保证恢复后发布的状态不会被已打开页面当作旧状态丢弃。
 

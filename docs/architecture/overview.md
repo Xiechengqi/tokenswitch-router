@@ -347,6 +347,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 **落盘规则**。local 模式的业务库保持 SQLite 默认的 `synchronous=FULL`，每次提交都等磁盘写完，余额和订单在断电后不会丢。唯一的例外是隧道续租 `renew_lease`，它的两段写入通过 `DatabaseGuard::write_at_risk_on_power_loss` 临时改为 NORMAL，只写 `request_nonces`、`installations`、`leases` 和 `installation_client_tunnels` 的续租编号、最近在线与到期时间。断电可能丢掉最后几次续租，但那时隧道已断，Client 会重新申请租约。进程崩溃不会丢。该方法只接受同步闭包，拒绝在事务里调用，结束时一定改回 FULL 并读回确认，改不回就终止进程。别处要用，必须写明写了哪些表、丢了会怎样。
 
+独立统计库使用 WAL 和自动检查点，指标和告警各复用一个空闲连接，告警连接开启外键并保持 `FULL`，先提交投递认领再发送通知。指标写入使用 `synchronous=NORMAL`，进程崩溃不会丢失已提交的统计，断电可能丢失最近几笔。
+
 **Router 自己的请求编号**。健康检查、请求日志补拉、Share 运行状态和模型目录由 Router 签名后经公网隧道地址发出，再由同一进程验证。编号只记在内存（`ctl_client::TunnelGets`），签名和 5 分钟时间窗通过后取走一次，最多 10,000 条，满了清最旧的。重启前发出的请求会得到 404，下一轮重发。直连 Client 的请求和 POST 不登记。Client 发来的签名请求仍用 `request_nonces` 查重。
 
 **Schema 策略**:仅支持全新环境。空库首次启动在 `BEGIN IMMEDIATE` 事务中安装 `schema/0001_baseline.sql`,随后写入版本与 SHA-256 checksum。非空且没有迁移元数据的旧库、未知版本和 checksum 不匹配都会拒绝启动,不执行历史探测、补列或数据迁移。
@@ -386,10 +388,20 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 `/account/usage/` 按登录邮箱展示近 24 小时、7 天或 30 天的用量。小时标签用浏览器本地时间，日桶按 UTC 日计。
 
 - **我使用的**走 `GET /v1/me/usage/consumer`。按邮箱读 `share_request_logs`，排除健康检查、重复的 Gateway 观测和请求 ID 命中 Token 市场尝试或订单的日志。用登录邮箱对应的用户 ID 读 `token_market_orders.buyer`，每个已结算订单按 `started_ms` 计一次。先取合同 `decision_json` 的 `usage`，缺失再取 `usage_json`。中断但有用量也算。订单按合同 `terms_json` 的 `tier` 估值，JSON 无效或档位缺失时用标准档。来源分为 `byShare` 和可选的 `tokenMarket`。后者的实付 `paidUsdMicros` 由累计的 `paid_units` 按钱包单位换算，不含已退款订单。退款订单仍计入用量和估值。
-- **我提供的**走 `GET /v1/me/usage/provider`。按 `shares.owner_email` 找安装实例和 Share。按请求 ID 和 Share 匹配 Gateway 观测，观测没用量时用日志补齐，其他日志各计一次。调用方的 `kind` 可为 `tokenMarket` 或 `owner`。Gateway 没有用户邮箱，不虚构调用方。
-- **估值**沿用[订阅用量](../share/subscription-usage.md#用量怎么算)的小时价格，按请求实际模型、供应商、档位和单次上下文折算。金额用微美元字符串。总额和趋势分别列输入、输出、缓存读和缓存写。部分缺价时 `usdMicros` 为下限，`unpriced` 为真，`unpricedModels` 列出缺价模型。全无价格时金额为 null，仍显示 Token。估值仅供参考，账单以平台余额记录为准。
+- **我提供的**走 `GET /v1/me/usage/provider`。只查登录邮箱名下的 Share，保留空闲的 Share。按请求 ID 和 Share 匹配网关观测，观测没用量时用日志补齐，其他日志各计一次。安装实例和 Share 下的调用方表保持原样。
+- **估值**沿用[订阅用量](../share/subscription-usage.md#用量怎么算)的小时价格，按请求实际模型、供应商、档位和单次上下文折算。金额用微美元字符串。总额和趋势分别列输入、输出、缓存读和缓存写。部分缺价时 `usdMicros` 为下限，`unpriced` 为真，`unpricedModels` 列出缺价模型。全无价格时金额为 null，仍显示 Token。消费视角的实际花费看平台余额。供应视角的收入看供应商中心。
 - **次数**中，`requests` 只数有用量的请求。`emptyRequests` 只数没有用量且 HTTP 状态码至少为 400 的请求。成功但没报用量的请求不算失败。
-- **查询**用时间和行号翻页，每页最多 512 行。消费总览用单独的只读连接，在一个读事务里按安装取价目、按 Share 取绑定，同时汇总对话和等待。打开失败只影响用量页。供应和公开卡片仍在页间释放主库锁。
+- **查询**用时间和行号翻页，每页最多 512 行。消费总览和供应总览各用一个只读事务，按安装取价目，按 Share 取绑定。供应总览在同一事务里先查归属，再读日志和网关观测。只读连接打开失败只影响用量页。公开卡片和全站统计仍在页间释放主库锁。
+
+#### 我提供的 · 谁在用
+
+`GET /v1/me/usage/provider?period=7d` 默认查7天。响应标记为 `private, no-store`，服务端按登录邮箱和周期缓存60秒。只返回用量汇总和失败分类，不返回请求内容、原始错误、工具名、会话编号或会话数。
+
+- 去掉调用方邮箱两端的空白并转成小写，跨 Share 合计。`split` 分为自己 `owner`、其他人 `others`、Token 市场 `tokenMarket` 和没记名的 `unnamed`。市场买家合成一行。网关请求即使能匹配日志也不推断身份。每组的 `count` 是调用方行数。
+- `people` 是按金额、失败次数和最近请求时间各取前100名的并集。`peopleTotal` 含未列出的人。`peopleRest` 汇总其余人的人数、请求数、Token、金额、失败和取消。列表加上剩余合计，与四组之和及总览一致。
+- 每行的 `lastMs` 记录最后一次请求时间，`daily` 和总览的小时或日期一一对应。`shares` 最多10个，含失败次数。`models` 最多5个。`sharesRest` 和 `modelsRest` 是各自剩余的个数。
+- 状态码至少400时，499或明确由请求方取消的计入 `cancelledRequests`，其余计入 `failedRequests`。有用量的失败同时计入 `requests`。只有失败也列出。网关缺状态码时看匹配的日志，都缺就不判失败。
+- 每人的 `failureReasons` 先认明确代码，再看状态码。并发满或暂时排不上归 `busy`，额度用完归 `quota`，没开放或401、403、404归 `denied`，其余429归 `limited`，其余4xx归 `request`。明确超时或504归 `timeout`，其余5xx归 `upstream`，其他失败归 `other`。
 
 #### 我使用的 · 对话和等待
 

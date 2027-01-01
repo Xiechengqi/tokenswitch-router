@@ -141,6 +141,7 @@ type ChangeDraft = {
 /** One pending change at a time: add-on, paid activation or next period's plan. */
 export function useRentalChange({ q, refresh }: QuotaState, onChanged?: () => void) {
   const { session } = useAuth();
+  const { t } = useLocaleText();
   const [choice, setChoice] = React.useState<ChangeDraft & { id: string; key: string }>();
   const [busy, setBusy] = React.useState(false);
   const [charging, setCharging] = React.useState(false);
@@ -180,7 +181,8 @@ export function useRentalChange({ q, refresh }: QuotaState, onChanged?: () => vo
       if (e instanceof ApiError && e.code === "MARKET_WALLET_REQUIRED" && e.details?.shortfallUnits) {
         setFunding(e.details as MarketWalletQuoteFunding);
       } else {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(e instanceof ApiError && e.code === "MARKET_RENTALS_PAUSED"
+          ? t("market.rentalsPaused") : e instanceof Error ? e.message : String(e));
         refresh();
       }
     } finally {

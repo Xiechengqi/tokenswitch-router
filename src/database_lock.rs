@@ -42,12 +42,11 @@ pub(crate) struct DatabaseLock {
 }
 
 #[cfg(unix)]
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 #[cfg(not(unix))]
-type FileId = std::time::SystemTime;
+pub(crate) type FileId = std::time::SystemTime;
 
-fn file_id(path: &std::path::Path) -> Option<FileId> {
-    let meta = path.metadata().ok()?;
+pub(crate) fn file_id(meta: &std::fs::Metadata) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -288,7 +287,13 @@ impl DatabaseLock {
 
     pub(crate) fn open_reader(&self) -> Option<ReaderGuard<'_>> {
         let source = self.reader_source()?;
-        let file = file_id(source.local_path.as_deref()?);
+        let file = source
+            .local_path
+            .as_deref()?
+            .metadata()
+            .ok()
+            .as_ref()
+            .and_then(file_id);
         let now = Instant::now();
         let mut idle = self.idle_readers.lock().unwrap_or_else(|e| e.into_inner());
         let stale: Vec<_> = idle

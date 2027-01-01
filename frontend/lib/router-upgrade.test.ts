@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey, SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes, upgradeRateInput } from "./router-upgrade";
-import type { RouterUpgradeLog, RouterUpgradeTask } from "./types";
+import { interpolate, messages, type AppLocale } from "./i18n-all";
+import {
+  isRouterUpgradeTerminal, mergeRouterUpgradeLogs, mergeRouterUpgradeTask, routerUpgradeDismissedKey,
+  SINA_GITHUB_PROXY, upgradeDownloadOptions, upgradeIdleMinutes, upgradeIdleWaitText, upgradeRateInput,
+} from "./router-upgrade";
+import type { RouterUpgradeIdleWait, RouterUpgradeLog, RouterUpgradeTask } from "./types";
 
 function task(id: string, revision = 1, startedAt = "2026-11-27T00:00:00Z"): RouterUpgradeTask {
   return { schemaVersion: 1, taskId: id, revision, status: "running", phase: "downloading", canCancel: true,
@@ -64,6 +68,33 @@ test("the idle wait takes whole minutes from 1 to 1440 and blank upgrades right 
     assert.equal(upgradeIdleMinutes(input).invalid, true, input);
     assert.equal(upgradeIdleMinutes(input).minutes, null, input);
   }
+});
+
+const busy: RouterUpgradeIdleWait = {
+  minutes: 1, since: "2027-01-01T12:00:00Z", inFlight: 3, lastActivityAt: null, readyAt: null, skipped: false,
+};
+
+function idleText(locale: AppLocale, at: string, wait = busy) {
+  return upgradeIdleWaitText(wait, Date.parse(`2027-01-01T${at}Z`), locale,
+    (key, values) => interpolate(messages[locale][key], values));
+}
+
+test("the idle panel counts elapsed minutes and time to relaxation in both languages", () => {
+  assert.equal(idleText("zh-CN", "12:09:59"),
+    "已等 9 分钟。有 3 个 AI 请求进行中。再过 1 分钟还等不到连续 1 分钟空闲，就在没有请求进行时安装。");
+  assert.equal(idleText("en", "12:09:59", { ...busy, minutes: 30 }),
+    "Waited 9 min. 3 AI request(s) running. If there’s no 30-minute gap in the next 21 min, installation starts as soon as no requests are running.");
+  const quiet = { ...busy, inFlight: 0, lastActivityAt: busy.since, readyAt: "2027-01-01T12:01:00Z" };
+  assert.match(idleText("zh-CN", "12:00:30", quiet), /已等 0 分钟。上次 AI 请求.*约 .* 安装。再过 10 分钟/);
+});
+
+test("the idle panel switches to the first gap only when the server reports relaxation", () => {
+  assert.equal(idleText("zh-CN", "12:12:00"), "已等 12 分钟。有 3 个 AI 请求进行中。");
+  const relaxed = { ...busy, relaxedAt: "2027-01-01T12:10:00Z" };
+  assert.equal(idleText("zh-CN", "12:12:00", relaxed),
+    "已等 12 分钟，一直没有连续 1 分钟的空闲。现在只要没有请求在进行就安装。目前有 3 个 AI 请求进行中。");
+  assert.equal(idleText("en", "12:12:00", relaxed),
+    "Waited 12 min without a 1-minute gap. Installation now starts as soon as no AI requests are running. 3 still running.");
 });
 
 test("stored download limits round-trip through MB/s to the same byte per second", () => {

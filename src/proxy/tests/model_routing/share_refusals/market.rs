@@ -159,7 +159,7 @@ async fn eligible_shares_and_recent_subscriptions_skip_the_guide_and_keep_their_
         (
             1,
             format!(
-                "No matching rule. Set up a gateway rule for your eligible Shares (1) at 没有匹配的规则。你有 1 份可用的 Share，请到统一网关配置规则：{origin}/gateway/"
+                "No matching rule. Set up a gateway rule for your eligible Shares (1) at 没有匹配的规则。你有 1 份可用的 Share，请到统一网关配置规则：{origin}/gateway/?protocol=codex"
             ),
         ),
     ] {

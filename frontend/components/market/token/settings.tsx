@@ -7,8 +7,10 @@ import { apiNames, apiIds } from "./endpoints";
 import { apiGap, supplierApiDraft, supplierChoices, supplierApis, unavailableReason } from "./suppliers";
 import { CustomSources } from "./custom-sources";
 import { ProductDialog } from "./product-dialog";
+import { unlistedSummary, type Suggestions } from "./suggest";
 import { SuggestDialog } from "./suggest-dialog";
 import { priceBadge, priceError, type DiscountDraft } from "./pricing";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ApiRules, BadDiscount, Discount, Own } from "./settings-parts";
 import { CUSTOM, DEFAULT_PPM, sameOffer, withApis } from "./settings-edit";
 import {
@@ -58,15 +60,19 @@ export function TokenMarketSettings({
   onChanged,
   draft,
   setDraft,
+  initialSuggest,
 }: {
   onChanged?: () => void;
   draft?: SettingsDraft;
   setDraft: (draft?: SettingsDraft) => void;
+  initialSuggest: boolean;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
   const saveBar = useBarHeight("--page-header-h");
   const [version, refresh] = React.useReducer((n) => n + 1, 0);
   const { data: stored, error } = useData<Config>("admin/settings", version);
+  const suggestions = useData<Suggestions>(stored ? "admin/suggestions" : null, version);
   const trials = useAction();
   React.useEffect(() => {
     if (stored && window.location.hash === "#tm-products")
@@ -82,7 +88,10 @@ export function TokenMarketSettings({
     [stored, draft],
   );
   const [saved, setSaved] = React.useState<"first" | "saved">();
-  const [editing, edit] = React.useState<Editing>();
+  const [editing, edit] = React.useState<Editing | undefined>(initialSuggest ? "suggest" : undefined);
+  const summary = data && suggestions.data?.revision === data.revision && !suggestions.error && !suggestions.loading
+    ? unlistedSummary(w, data, suggestions.data.suppliers)
+    : undefined;
   const [supply, setSupply] = React.useState<{
     items: Preview[];
     error?: string;
@@ -220,7 +229,7 @@ export function TokenMarketSettings({
                 }
                 hint={
                   data.enabled && !data.open
-                    ? w("全站资金暂停或市场邮箱冲突", "Router finance is paused, or the market email is taken")
+                    ? t("market.token.emailTaken")
                     : !stored.enabled && !canOpen
                       ? draft?.products.length
                         ? w("先保存修改", "Save your changes first")
@@ -280,12 +289,15 @@ export function TokenMarketSettings({
           </section>
           <section aria-labelledby="tm-products" className="grid min-w-0 gap-2 border-t border-slate-200 pt-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 id="tm-products" className={heading}>
-                {w("模型与售价", "Models and prices")}
-                {modelCount ? (
-                  <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
-                ) : null}
-              </h3>
+              <div className="min-w-0 flex-1 basis-full sm:basis-64">
+                <h3 id="tm-products" className={heading}>
+                  {w("模型与售价", "Models and prices")}
+                  {modelCount ? (
+                    <span className="ml-1.5 tabular-nums text-slate-400">{modelCount}</span>
+                  ) : null}
+                </h3>
+                {summary && <p className={muted + " tabular-nums [overflow-wrap:anywhere]"}>{summary}</p>}
+              </div>
               <Button
                 size="sm"
                 className="ml-auto h-9 shrink-0"
@@ -329,7 +341,7 @@ export function TokenMarketSettings({
             {CUSTOM in data.suppliers ? group(CUSTOM) : null}
           </CustomSources>
           {editing === "suggest" ? (
-            <SuggestDialog config={data} preview={supply.items} stage={stage} close={() => edit(undefined)} />
+            <SuggestDialog config={data} suggestions={suggestions} preview={supply.items} stage={stage} close={() => edit(undefined)} />
           ) : typeof editing === "object" && "supplier" in editing ? (
             <SupplierDialog
               config={data}
@@ -602,6 +614,7 @@ function SaveDialog({
 }) {
   const w = useWords();
   const { run, busy, error } = useAction();
+  const { t } = useLocaleText();
   const [rights, setRights] = React.useState(false);
   const [acceptPause, setAcceptPause] = React.useState(false);
   const sellerNotice = draft && sellerImpactText(w, sellerImpact);
@@ -662,6 +675,7 @@ function SaveDialog({
         <ChangeList changes={changes} verifications={draft.verifications ?? []} />
       ) : (
         <p>
+          {!enabled && <>{t("market.token.stopRequests")}{" "}</>}
           {enabled
             ? w("买家可以立即下单，原有挂售会重新检查资格。", "Buyers can order at once. Listings are checked again.")
             : w(

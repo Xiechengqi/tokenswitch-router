@@ -100,6 +100,8 @@ fn unavailable(model: &str, busy: bool) -> AppError {
 
 fn availability_error(model: &str, details: Value, zh: bool) -> AppError {
     let message = match (details["reason"].as_str(), zh) {
+        (Some("market_closed"), true) => "Token 市场暂停接单，请联系站长。这次没有收费，恢复后 Key 照常可用。".into(),
+        (Some("market_closed"), false) => "The Token Market isn't taking requests right now. Contact the site owner. You weren't charged, and your key works again once it reopens.".into(),
         (Some("seller_failed"), true) => "卖家的上游服务出错了，这次没有收费。请重试。".into(),
         (Some("seller_failed"), false) => {
             "The seller's upstream service failed. You weren't charged. Please try again.".into()

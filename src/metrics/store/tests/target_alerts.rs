@@ -1,5 +1,6 @@
 use super::*;
 use crate::alerting::models::{AlertTransition, MetricsSample};
+use crate::metrics::pool::Guard;
 use crate::metrics::{build_alert_conditions, llm_targets};
 use crate::notification_compose::alert_copy;
 use serde_json::json;
@@ -13,7 +14,7 @@ fn database() -> Connection {
     c
 }
 
-async fn site(dir: &TestDirectory) -> (AlertStore, Connection) {
+async fn site(dir: &TestDirectory) -> (AlertStore, Guard) {
     let path = dir.path().join("metrics.db");
     let store = AlertStore::new(path.clone());
     store.init().await.unwrap();
@@ -751,7 +752,7 @@ fn substitutions_and_failures_share_the_requested_model_in_both_alerts() {
     );
 }
 
-async fn open_targets(dir: &TestDirectory, models: &[&str]) -> (AlertStore, Connection, String) {
+async fn open_targets(dir: &TestDirectory, models: &[&str]) -> (AlertStore, Guard, String) {
     let (alerts, c) = site(dir).await;
     for model in models {
         record_model(&c, "one", model, 500, "timeout", 4);

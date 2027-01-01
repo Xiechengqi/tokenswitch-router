@@ -7,11 +7,11 @@ import { usdLimitToMicros, valueQuotaAvailability } from "@/lib/share-value-quot
 import type { AppLocale, MessageKey, MessageValues } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MODEL_ROUTING_PROTOCOLS, WILDCARD_MODEL, diffModelRoutingLayers, effectiveModelRoutes,
-  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteStrategy, modelRouteTargets,
+  agentLayerFor, isAgentKey, isWildcardModel, layerModelRoutes, layerProtocols, modelRouteDeepLinkShareId, modelRouteStrategy, modelRouteTargets,
   modelRoutingShareAccountView, moveModelRouteTarget, sharesForProtocol,
-  type DraftAgentLayer, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
+  type DraftAgentLayer, type DraftModelRoute, type GatewayRuleFocus, type ModelRoutingLayer, type ModelRoutingLayerChange, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
-import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficEnded } from "@/lib/model-routing-traffic";
+import { answerFailed, is2xx, shareAttemptFailed, trafficAgentInfo, trafficAgentRouted, trafficEnded } from "@/lib/model-routing-traffic";
 import type {
   AgentKey, ModelRouteAttempt, ModelRouteCooldown, ModelRouteTrafficEvent, ModelRoutingApp, UserModelRoutingResponse, UserModelRoutingShare,
   UserModelRoutingShareCapability,
@@ -162,6 +162,19 @@ export function visibleLayerProtocols(draft: RoutingDraft, layer: ModelRoutingLa
   if (layer === DEFAULT_MODEL_ROUTING_LAYER) return [...own];
   const routes = layerModelRoutes(draft.routes, draft.agentLayers, layer);
   return [...own, ...MODEL_ROUTING_PROTOCOLS.filter(app => !own.includes(app) && routes.some(route => route.appType === app))];
+}
+
+/** Only the signed-in gateway workspace consumes these page coordinates. */
+export function gatewayDeepLink(search: string, draft: RoutingDraft | null) {
+  if (!draft) return null;
+  const params = new URLSearchParams(search);
+  const shareId = modelRouteDeepLinkShareId(search);
+  if (!shareId && !params.has("protocol") && !params.has("tool")) return null;
+  const protocol = MODEL_ROUTING_PROTOCOLS.find(app => app === params.get("protocol"));
+  const tool = params.get("tool");
+  const focus: GatewayRuleFocus | null = protocol && params.get("action") !== "add-route"
+    ? { protocol, layer: isAgentKey(tool) && visibleLayerProtocols(draft, tool).includes(protocol) ? tool : DEFAULT_MODEL_ROUTING_LAYER } : null;
+  return { shareId, focus };
 }
 
 // ---- Quota ----
@@ -328,6 +341,34 @@ export function findRuleLayer(draft: RoutingDraft, routeId: string): { layer: Mo
 }
 
 // ---- Requests ----
+
+export type RequestRuleTarget = GatewayRuleFocus & { clientId?: string; saved?: boolean };
+
+/** The expanded row and its button use the same destination, including for history. */
+export function requestRuleAction(
+  event: ModelRouteTrafficEvent, profile: UserModelRoutingResponse, draft: RoutingDraft, saved: RoutingDraft,
+): RequestRuleTarget | "market" | null {
+  if (event.routeId) {
+    const found = findRuleLayer(draft, event.routeId);
+    return found && { layer: found.layer, protocol: found.route.appType, clientId: event.routeId };
+  }
+  if (event.errorCode !== "user_model_route_not_configured") return null;
+  const info = trafficAgentInfo(event);
+  const agent = profile.agentDetection?.mode === "route" && trafficAgentRouted(info) ? info.agentKey : null;
+  const protocol = event.appType;
+  const model = event.requestedModel.trim();
+  const resolve = ({ routes, agentLayers }: RoutingDraft) => {
+    const own = agent && agentLayerFor(agentLayers, agent);
+    const rules = effectiveModelRoutes(routes, own, protocol);
+    const layer = agent && rules[0]?.layer === "agent" ? agent : DEFAULT_MODEL_ROUTING_LAYER;
+    const hit = rules.find(({ route }) => route.requestedModel.trim() === model)
+      ?? rules.find(({ route }) => isWildcardModel(route.requestedModel));
+    return { layer, protocol, clientId: hit?.route.clientId };
+  };
+  const target = resolve(draft);
+  if (target.clientId) return { ...target, saved: resolve(saved).clientId === target.clientId };
+  return suggestedRouteTargets(profile, protocol).length ? target : "market";
+}
 
 export function gatewayRefusalKey(code?: string): MessageKey {
   switch (code) {

@@ -1,5 +1,6 @@
 import type { RentalTone } from "@/components/dashboard/share-market/rental-ui";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
+import { pauseText } from "./first-call";
 import type { Order, Words } from "./common";
 
 export const TONES: Record<string, RentalTone> = {
@@ -133,6 +134,8 @@ export function names(w: Words): Record<string, string> {
     output_limited: w("输出受限", "Output limited"),
     invalid_request: w("请求错误", "Invalid request"),
     content_refusal: w("内容拒绝", "Refusal"),
+    market_closed: pauseText(w, "market_closed")!,
+    token_market_buyer_paused: pauseText(w, "token_market_buyer_paused")!,
     no_supply: w("供给不足", "No supply"),
     model_temporarily_unavailable: w("暂无可用卖家", "No seller available"),
     market_busy: w("卖家都在忙", "All sellers busy"),
@@ -187,6 +190,7 @@ export function names(w: Words): Record<string, string> {
 /** These refusals can have a routing decision with no candidates. */
 export function emptyRouteReason(labels: Record<string, string>, reason: string | null) {
   if (
+    reason === "market_closed" || reason === "token_market_buyer_paused" ||
     reason === "model_temporarily_unavailable" || reason === "market_busy" || reason === "token_market_supplier_scope" ||
     reason === "token_market_rate_limit" || reason === "token_market_parallel_limit" || reason === "token_market_drop_limit"
   ) return labels[reason];

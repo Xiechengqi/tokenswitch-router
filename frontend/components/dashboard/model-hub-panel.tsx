@@ -14,15 +14,15 @@ import type { MessageKey } from "@/lib/i18n";
 import {
   DEFAULT_MODEL_ROUTING_LAYER, MAX_TOTAL_MODEL_ROUTES, MAX_USER_MODEL_ROUTES, MODEL_ROUTING_PROTOCOLS, defaultModelRoutingProtocol,
   draftAgentLayers, isModelRoutingLayer, isWildcardModel, layerModelRoutes, modelRouteTargets, modelRoutesDraftFingerprint, sharesForProtocol,
-  supportedRoutingLayers, totalModelRouteCount, type DraftModelRoute, type ModelRoutingLayer, type ModelRoutingProtocol,
+  supportedRoutingLayers, totalModelRouteCount, type DraftModelRoute, type GatewayRuleFocus, type ModelRoutingLayer, type ModelRoutingProtocol,
 } from "@/lib/model-routing";
 import { routingDrafts } from "@/lib/model-routing-session";
 import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
-  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, findRuleLayer, firstRoutingProblem, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
-  requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets,
+  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, firstRoutingProblem, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
+  requestRuleAction, requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets,
   toggleGatewayTool, visibleLayerProtocols,
-  type RoutingDraft, type RoutingEdit,
+  type RequestRuleTarget, type RoutingDraft, type RoutingEdit,
 } from "@/lib/model-routing-view";
 import type { ModelRoutingApp } from "@/lib/types";
 import { useModelRoutingTraffic } from "@/lib/use-model-routing-traffic";
@@ -33,7 +33,7 @@ import { ModelHubConnectDrawer } from "./model-hub-connect-drawer";
 import type { ModelRoutingController } from "./model-hub-controller";
 import { OutletSentence } from "./model-hub-destination";
 import { ModelHubRequests } from "./model-hub-requests";
-import { ModelHubRuleEditor, modelRouteEditorId } from "./model-hub-rule-editor";
+import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
@@ -49,7 +49,6 @@ const newRuleId = () => `new:${crypto.randomUUID()}`;
 const focusRing = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const chip = (on: boolean) => cn("inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors duration-200 pointer-coarse:h-11", focusRing,
   on ? "bg-sky-100 font-semibold text-sky-800" : "bg-slate-100 font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900");
-const emptyBox = "grid justify-items-center gap-3 rounded-lg border border-dashed border-slate-300 px-4 py-10 text-center text-sm text-slate-500";
 
 /** `#requests` keeps the request log reachable by link and across reloads. */
 function useGatewayView() {
@@ -68,11 +67,9 @@ function useGatewayView() {
   return [view, show] as const;
 }
 
-export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = null }: {
+export function ModelHubPanel({ controller, focus }: {
   controller: ModelRoutingController;
-  /** Bumped by each deep link so the same protocol can be focused again. */
-  focusRequest?: number;
-  focusProtocol?: ModelRoutingProtocol | null;
+  focus: GatewayRuleFocus | null;
 }) {
   const { locale, t } = useLocaleText();
   const { profile, routes, agentLayers } = controller;
@@ -108,14 +105,15 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const app = protocols.includes(wanted) ? wanted : protocols[0];
   const protocolLabel = (value: ModelRoutingApp) => isProtocol(value) ? t(PROTOCOL_KEYS[value]) : value;
 
-  // A deep link adds a default rule, so show where it went.
-  React.useEffect(() => {
-    if (!focusRequest || !focusProtocol) return;
-    setSavedLayer(DEFAULT_MODEL_ROUTING_LAYER);
-    setSavedProtocol(focusProtocol);
+  const showProtocol = React.useCallback(({ layer, protocol }: GatewayRuleFocus) => {
+    setSavedLayer(layer);
+    if (isProtocol(protocol)) setSavedProtocol(protocol);
     setDetail(true);
     showView("routes");
-  }, [focusRequest, focusProtocol, setSavedLayer, setSavedProtocol, showView]);
+  }, [setSavedLayer, setSavedProtocol, showView]);
+  React.useEffect(() => {
+    if (focus) showProtocol(focus);
+  }, [focus, showProtocol]);
 
   const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
   const events = traffic.events;
@@ -137,7 +135,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
   const outlets = (target: ModelRoutingLayer) => visibleLayerProtocols(draft, target).map(item => protocolOutlet(profile, draft, target, item));
   const outlet = protocolOutlet(profile, draft, layer, app);
   const layerRoutes = layerModelRoutes(routes, agentLayers, layer);
-  const full = layerRoutes.length >= MAX_USER_MODEL_ROUTES || totalModelRouteCount(routes, agentLayers) >= MAX_TOTAL_MODEL_ROUTES;
+  const full = (outlet.inherited ? routes : layerRoutes).length >= MAX_USER_MODEL_ROUTES || totalModelRouteCount(routes, agentLayers) >= MAX_TOTAL_MODEL_ROUTES;
   const suggested = suggestedRouteTargets(profile, app);
   const editLayer = layered ? { layer } : {};
   const nameOf = (id: string) => shareDisplayName(profile?.eligibleShares.find(share => share.shareId === id), id);
@@ -157,14 +155,12 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
     // On phones the tool replaces the list, so start at its top.
     if (!detail && window.matchMedia("(max-width: 47.99rem)").matches) window.scrollTo(0, 0);
   };
-  const openRule = (target: ModelRoutingLayer, protocol: ModelRoutingApp, clientId: string) => {
-    setSavedLayer(target);
-    if (isProtocol(protocol)) setSavedProtocol(protocol);
-    setOpenRules(current => ({ ...current, [clientId]: true }));
-    setDetail(true);
-    showView("routes");
+  const openRule = (target: RequestRuleTarget) => {
+    showProtocol(target);
+    const { clientId } = target;
+    if (clientId) setOpenRules(current => ({ ...current, [clientId]: true }));
     const focus = (tries: number) => {
-      const node = document.getElementById(modelRouteEditorId(clientId));
+      const node = document.getElementById(clientId ? modelRouteEditorId(clientId) : RULE_SETUP_ID);
       if (!node) { if (tries) requestAnimationFrame(() => focus(tries - 1)); return; }
       node.scrollIntoView({ block: "center" });
       node.focus({ preventScroll: true });
@@ -286,7 +282,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
               <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{ids.map(nameOf).join(" › ")}</span>
             </li>)}
         </ul>
-        <Button variant="primary" size="sm" className="h-9 pointer-coarse:h-11" isDisabled={busy || !MODEL_ROUTING_PROTOCOLS.some(item => suggestedRouteTargets(profile, item).length)}
+        <Button id={RULE_SETUP_ID} variant="primary" size="sm" className={cn("h-9 max-w-full !outline-offset-[-2px] pointer-coarse:h-11", focusRing)}
+          isDisabled={busy || !MODEL_ROUTING_PROTOCOLS.some(item => suggestedRouteTargets(profile, item).length)}
           onPress={createDefaults}>{t("gateway.start.action")}</Button>
         <p className="text-xs">{t("gateway.start.hint")}</p>
       </div> : <>
@@ -319,18 +316,10 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
         </div> : null}
 
         <div className="grid min-w-0 gap-3">
-          {outlet.rules.length && !outlet.wildcard ? <div role="note" className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 py-2 pl-3 pr-2 text-xs text-amber-800">
-            <span className="min-w-0 flex-1 basis-56">{t(agentKey && !inherited ? "gateway.rule.missingOthersOwn" : "gateway.rule.missingOthers")}</span>
-            {inherited ? null : <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" isDisabled={busy || full || !suggested.length}
-              onPress={() => controller.setPassthroughTargets(app, suggested, { focus: false, ...editLayer })}>{t("gateway.rule.setOthers")}</Button>}
-          </div> : null}
+          <ModelHubRuleSetup outlet={outlet} layer={layer} suggested={suggested} nameOf={nameOf} protocolLabel={protocolLabel(app)}
+            disabled={busy || full} setPassthroughTargets={controller.setPassthroughTargets} t={t} />
           {exact.map(ruleCard)}
           {outlet.wildcard ? ruleCard(outlet.wildcard) : null}
-          {outlet.rules.length ? null : <div className={emptyBox}>
-            <p>{t(suggested.length ? "gateway.rule.emptyProtocol" : "gateway.rule.noShares", { protocol: protocolLabel(app) })}</p>
-            {suggested.length && !inherited ? <Button size="sm" variant="primary" className="h-9 pointer-coarse:h-11" isDisabled={busy || full}
-              onPress={() => controller.setPassthroughTargets(app, suggested, { focus: false, ...editLayer })}>{t("gateway.rule.set")}</Button> : null}
-          </div>}
         </div>
 
         {inherited || !outlet.rules.length ? null : <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
@@ -377,10 +366,8 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
 
       {view === "requests" ? <ModelHubRequests key={controller.actorKey} viewerKey={controller.actorKey} history={traffic.history}
         events={events} shares={profile.eligibleShares} status={trafficStatus} captureUntil={profile.agentCapture?.until ?? null}
-        protocolLabel={protocolLabel} ruleExists={id => !!findRuleLayer(draft, id)} onOpenRule={id => {
-          const found = findRuleLayer(draft, id);
-          if (found) openRule(found.layer, found.route.appType, id);
-        }} locale={locale} t={t} />
+        protocolLabel={protocolLabel} ruleAction={event => requestRuleAction(event, profile, draft, saved)}
+        onOpenRule={openRule} locale={locale} t={t} />
         : <div className={cn("grid min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm", layers.length > 1 && "md:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[19rem_minmax(0,1fr)]")}>
           {layers.length > 1 ? <div className={cn("min-w-0 border-slate-200 md:border-r", detail && "max-md:hidden")}>
             {toolsReady ? <ModelHubToolList layers={tools.visible} value={layer} outlets={outlets} requests={toolRequests}
@@ -399,7 +386,7 @@ export function ModelHubPanel({ controller, focusRequest = 0, focusProtocol = nu
       {edits.length ? <ModelHubSaveBar edits={edits} problem={problem} error={controller.error} conflict={controller.conflict} busy={busy}
         protocolLabel={protocolLabel} shareName={nameOf} onUndo={undo} onUndoAll={() => controller.conflict ? setConfirm("reload") : void controller.revert()}
         onSave={() => void save()} onReload={() => setConfirm("reload")}
-        onFix={item => { setFlagged(item.clientId); openRule(item.layer, item.app, item.clientId); }} /> : null}
+        onFix={item => { setFlagged(item.clientId); openRule({ layer: item.layer, protocol: item.app, clientId: item.clientId }); }} /> : null}
 
       {agentKey ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
         apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""}

@@ -1218,7 +1218,36 @@ export type ProviderInstallationUsage = UsageTokenTotals & {
   shares: ProviderShareUsage[];
 };
 
+type ProviderUsageTotals = UsageTokenTotals & {
+  requests: number;
+  failedRequests: number;
+  cancelledRequests: number;
+};
+
+type ProviderUsageGroup = ProviderUsageTotals & { count: number };
+
+export type ProviderFailureReason = "busy" | "quota" | "limited" | "denied" | "request" | "timeout" | "upstream" | "other";
+
+export type ProviderUsagePerson = ProviderUsageTotals & {
+  email: string;
+  kind?: UsageCallerRow["kind"] | "unnamed";
+  lastMs: number;
+  failureReasons: Partial<Record<ProviderFailureReason, number>>;
+  daily: (UsageValue & { date: string; totalTokens: number })[];
+  shares: (ConversationSource & UsageValue & { totalTokens: number; failedRequests: number })[];
+  sharesRest: number;
+  models: UsageModelRow[];
+  modelsRest: number;
+};
+
 export type ProviderUsageResponse = UsageSummary & {
+  // Older routers only provide the installation breakdown.
+  failedRequests?: number;
+  cancelledRequests?: number;
+  split?: Record<"owner" | "others" | "tokenMarket" | "unnamed", ProviderUsageGroup>;
+  people?: ProviderUsagePerson[];
+  peopleTotal?: number;
+  peopleRest?: ProviderUsageGroup;
   installations: ProviderInstallationUsage[];
   /** Absent from routers older than the provider trend. */
   daily?: UsageDailyBucket[];
@@ -2356,12 +2385,14 @@ export type RouterUpgradePhase = "preparing" | "downloading" | "validating" | "h
 export type RouterUpgradeIdleWait = {
   minutes: number;
   since: string | null;
+  /** The server has switched to installing at the first gap between requests. */
+  relaxedAt?: string | null;
   inFlight: number;
   lastActivityAt: string | null;
   /** Earliest install time if no request arrives; null while one runs. */
   readyAt: string | null;
   skipped: boolean;
-  /** The quiet window passed or was skipped; installation follows. */
+  /** The wait ended naturally or was skipped; installation follows. */
   finished?: boolean;
 };
 

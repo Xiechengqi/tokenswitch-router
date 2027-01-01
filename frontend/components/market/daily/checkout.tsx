@@ -36,7 +36,9 @@ export function useQuote(path: string | null, body: Record<string, unknown>) {
   const w = useWords();
   const words = React.useRef(w);
   words.current = w;
-  const key = path && JSON.stringify([path, body]);
+  const { rentalsPaused } = React.useContext(DailyBuyer);
+  const { t } = useLocaleText();
+  const key = !rentalsPaused && path && JSON.stringify([path, body]);
   const [version, again] = React.useReducer((n: number) => n + 1, 0);
   const [state, set] = React.useState<{ key: string; quote?: Quote; error?: string }>();
   React.useEffect(() => {
@@ -58,7 +60,7 @@ export function useQuote(path: string | null, body: Record<string, unknown>) {
     };
   }, [key, version]);
   const current = state && state.key === key ? state : undefined;
-  return { quote: current?.quote, error: current?.error, again };
+  return { quote: current?.quote, error: rentalsPaused && path ? t("market.rentalsPaused") : current?.error, again };
 }
 
 /** The button that pays, or the way to the money that is missing. */
@@ -377,6 +379,7 @@ export function Progress({ id, amount, trial, close }: { id: string; amount?: bi
 }
 
 export function Trial({ item, tool = "", policy, close, done }: { item: Item; tool?: string; policy: Policy; close: () => void; done: () => void }) {
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const w = useWords();
   const task = useTask();
   const check = useToolCheck(item, tool, "trial");
@@ -394,7 +397,7 @@ export function Trial({ item, tool = "", policy, close, done }: { item: Item; to
           <Button
             variant="primary"
             className={FOOTER}
-            isDisabled={task.busy || check.held}
+            isDisabled={rentalsPaused || task.busy || check.held}
             onPress={() => void task.run(async () => setStarted((await daily<Subscription>("trials", "POST", { offerId: item.id })).id))}
           >
             {w("开始试用", "Start the trial")}

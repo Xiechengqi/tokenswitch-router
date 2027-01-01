@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::pool::{Pool, Schema, run};
 use rusqlite::{Connection, OptionalExtension, params};
-use tokio::task::spawn_blocking;
 
 use crate::clock_health::ClockHealthStatus;
 use crate::error::AppError;
@@ -16,10 +16,10 @@ use super::models::{
 
 #[derive(Debug, Clone)]
 pub struct MetricsStore {
-    path: PathBuf,
+    pub(super) pool: Pool,
     retention_days: u32,
-    initialized: Arc<std::sync::Mutex<bool>>,
     llm_cache: Arc<llm::cache::Cache>,
+    pub(super) share_replies: super::market_routes::ShareRepliesCache,
 }
 
 pub(super) fn metrics_error(err: rusqlite::Error) -> AppError {
@@ -29,47 +29,24 @@ pub(super) fn metrics_error(err: rusqlite::Error) -> AppError {
 impl MetricsStore {
     pub fn new(path: PathBuf, retention_days: u32) -> Self {
         Self {
-            path,
+            pool: Pool::new(path, Schema::Metrics),
             retention_days,
-            initialized: Arc::new(std::sync::Mutex::new(false)),
             llm_cache: Arc::new(llm::cache::Cache::new()),
+            share_replies: Default::default(),
         }
     }
 
     pub fn path(&self) -> &PathBuf {
-        &self.path
+        self.pool.path()
     }
 
-    /// Opens a connection, running the schema bootstrap only on the first call.
-    pub(super) fn open(&self) -> Result<Connection, AppError> {
-        crate::db::initialize_sqlite_runtime().map_err(|err| {
-            AppError::Internal(format!("initialize metrics database runtime failed: {err}"))
-        })?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                AppError::Internal(format!("create metrics db dir failed: {err}"))
-            })?;
-        }
-        let conn = Connection::open(&self.path)
-            .map_err(|err| AppError::Internal(format!("open metrics db failed: {err}")))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|err| AppError::Internal(format!("configure metrics db failed: {err}")))?;
-        let mut initialized = self
-            .initialized
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*initialized {
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .map_err(metrics_error)?;
-            init_metrics_db(&conn)?;
-            *initialized = true;
-        }
-        Ok(conn)
+    #[cfg(test)]
+    pub(super) fn open(&self) -> Result<super::pool::Guard, AppError> {
+        self.pool.clone().open()
     }
 
     pub async fn init(&self) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || store.open().map(|_| ()))
+        run(&self.pool, |_| Ok(()))
             .await
             .map_err(|err| AppError::Internal(format!("metrics init task failed: {err}")))?
     }
@@ -81,14 +58,15 @@ impl MetricsStore {
         clients: Option<ClientMetricsSnapshot>,
         interval_secs: u64,
     ) -> Result<Option<f64>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
-            insert_metrics_sample(&mut conn, &host, &router, clients.as_ref())?;
+        run(&self.pool, move |conn| {
+            insert_metrics_sample(conn, &host, &router, clients.as_ref())?;
             // Read after commit on the same connection. A failed window query
             // must not invalidate the sample or block the other alerts.
-            Ok(cpu_average(&conn, host.timestamp, interval_secs)
-                .inspect_err(|error| tracing::warn!(%error, "CPU window unavailable"))
+            Ok(cpu_average(conn, host.timestamp, interval_secs)
+                .inspect_err(|error| {
+                    conn.discard();
+                    tracing::warn!(%error, "CPU window unavailable");
+                })
                 .unwrap_or(None))
         })
         .await
@@ -96,12 +74,10 @@ impl MetricsStore {
     }
 
     pub async fn insert_clock_sample(&self, sample: ClockHealthStatus) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let Some(timestamp) = sample.sampled_at else {
-                return Ok(());
-            };
-            let conn = store.open()?;
+        let Some(timestamp) = sample.sampled_at else {
+            return Ok(());
+        };
+        run(&self.pool, move |conn| {
             conn.execute(
                 "INSERT INTO clock_metrics (
                     timestamp, offset_ms, uncertainty_ms, status, confidence,
@@ -126,27 +102,22 @@ impl MetricsStore {
     }
 
     pub async fn prune(&self) -> Result<(), AppError> {
-        let store = self.clone();
         let retention_days = self.retention_days;
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            prune_old_metrics(&conn, chrono::Utc::now().timestamp(), retention_days)
+        run(&self.pool, move |conn| {
+            prune_old_metrics(conn, chrono::Utc::now().timestamp(), retention_days)
         })
         .await
         .map_err(|err| AppError::Internal(format!("metrics prune task failed: {err}")))?
     }
 
     pub(super) async fn projection_cursors(&self) -> Result<[i64; 2], AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            store
-                .open()?
-                .query_row(
-                    "SELECT share_cursor,gateway_cursor FROM metrics_projection_state",
-                    [],
-                    |r| Ok([r.get(0)?, r.get(1)?]),
-                )
-                .map_err(metrics_error)
+        run(&self.pool, |conn| {
+            conn.query_row(
+                "SELECT share_cursor,gateway_cursor FROM metrics_projection_state",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?]),
+            )
+            .map_err(metrics_error)
         })
         .await
         .map_err(|e| AppError::Internal(format!("projection cursors: {e}")))?
@@ -157,9 +128,8 @@ impl MetricsStore {
         metrics: Vec<LlmRequestMetric>,
         cursors: [i64; 2],
     ) -> Result<[i64; 2], AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let mut conn = store.open()?;
+        let retention_days = self.retention_days;
+        run(&self.pool, move |conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(metrics_error)?;
@@ -170,10 +140,10 @@ impl MetricsStore {
                     |r| r.get(0),
                 )
                 .map_err(metrics_error)?;
-            let cutoff = if store.retention_days == 0 {
+            let cutoff = if retention_days == 0 {
                 0
             } else {
-                chrono::Utc::now().timestamp() - i64::from(store.retention_days) * 86400
+                chrono::Utc::now().timestamp() - i64::from(retention_days) * 86400
             };
             for metric in metrics {
                 if metric.timestamp > floor && metric.timestamp >= cutoff {
@@ -197,9 +167,7 @@ impl MetricsStore {
     }
 
     pub async fn insert_event(&self, event: MetricEvent) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             conn.execute(
                 "INSERT INTO metric_events (timestamp, severity, kind, message, details_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -224,9 +192,7 @@ impl MetricsStore {
     /// into the persisted `metric_events` table without spamming on every
     /// sample tick.
     pub async fn insert_event_deduped(&self, event: MetricEvent) -> Result<(), AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let cooldown_secs: i64 = 5 * 60;
             let recent: Option<i64> = conn
                 .query_row(
@@ -260,21 +226,16 @@ impl MetricsStore {
     }
 
     pub async fn latest_sample_timestamps(&self) -> Result<(Option<i64>, Option<i64>), AppError> {
-        let store = self.clone();
-        spawn_blocking(move||store.open()?.query_row(
+        run(&self.pool, |conn| conn.query_row(
             "SELECT (SELECT MAX(timestamp) FROM host_metrics),(SELECT MAX(timestamp) FROM client_metrics)",[],
             |r|Ok((r.get(0)?,r.get(1)?))).map_err(metrics_error)).await
             .map_err(|e|AppError::Internal(format!("load sample timestamps: {e}")))?
     }
 
     pub async fn latest_host_status(&self) -> Result<Option<HostMetricsStatus>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            latest_host_status(&conn)
-        })
-        .await
-        .map_err(|err| AppError::Internal(format!("latest metrics task failed: {err}")))?
+        run(&self.pool, move |conn| latest_host_status(conn))
+            .await
+            .map_err(|err| AppError::Internal(format!("latest metrics task failed: {err}")))?
     }
 
     pub async fn series(
@@ -318,9 +279,7 @@ impl MetricsStore {
                 clients: vec![],
             });
         }
-        let store = self.clone();
-        spawn_blocking(move || {
-            let db = store.open()?;
+        run(&self.pool, move |db| {
             let conn = db.unchecked_transaction().map_err(metrics_error)?;
             let include = |name: &str| domain.as_deref().is_none_or(|d| d == name || d == "system");
             let start_ts = end_ts - range_secs;
@@ -417,13 +376,9 @@ impl MetricsStore {
     }
 
     pub async fn events(&self, limit: usize, llm_only: bool) -> Result<Vec<MetricEvent>, AppError> {
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
-            load_events(&conn, limit, llm_only)
-        })
-        .await
-        .map_err(|err| AppError::Internal(format!("metric events task failed: {err}")))?
+        run(&self.pool, move |conn| load_events(conn, limit, llm_only))
+            .await
+            .map_err(|err| AppError::Internal(format!("metric events task failed: {err}")))?
     }
 
     pub async fn llm_reliability(
@@ -452,8 +407,7 @@ impl MetricsStore {
 
     pub async fn clear(&self) -> Result<ClearMetricsResponse, AppError> {
         let store = self.clone();
-        spawn_blocking(move || {
-            let mut db=store.open()?;
+        run(&self.pool, move |db| {
             let conn=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(metrics_error)?;
             conn.execute("UPDATE metrics_projection_state SET cleared_through=MAX(cleared_through,?1),share_cursor=0,gateway_cursor=0",[chrono::Utc::now().timestamp()]).map_err(metrics_error)?;
             let mut deleted_rows = HashMap::new();
@@ -529,7 +483,7 @@ pub fn default_step_label(range_secs: i64) -> String {
     }
 }
 
-fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
+pub(crate) fn init_metrics_db(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(super::gateway_requests::SCHEMA)
         .map_err(metrics_error)?;
     conn.execute_batch(super::market_routes::SCHEMA)
