@@ -2124,8 +2124,9 @@ struct Verdict {
 }
 
 // A returned HTTP status alone does not prove that a generation was
-// never started. Only explicit refusals (among them a 429 with a known code)
-// and pre-execution conflicts can move the order to another pool. Never forward provider error text.
+// never started. Only explicit refusals (a 429 with a known code, or an account
+// turned away at the door) and pre-execution conflicts can move the order to
+// another pool. Never forward provider error text.
 async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdict {
     let status = r.status().as_u16();
     let [after, unsent, coded] = [
@@ -2209,8 +2210,13 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
     let refused = refusal
         .as_ref()
         .is_some_and(|r| matches!(r.kind, "banned" | "login_lost"));
+    // Logins, bans and payment are checked before anything runs, so the next
+    // seller can answer. A lost login would otherwise fail a buyer each time
+    // its rest is over.
+    let turned_away = refused || matches!(status, 401 | 402);
     let verdict = |effect, reason, retry, after| Verdict {
         refusal: refusal.clone(),
+        retry: retry && (proven || turned_away),
         ..verdict(
             effect,
             match reason {
@@ -4722,7 +4728,10 @@ pub(crate) mod tests {
             (503, "tokenswitch_timeout", Effect::Model, false),
             // What the Client sends for a cooling account and a lost login.
             (429, "tokenswitch_rate_limited", Effect::Account, false),
-            (401, "tokenswitch_auth_error", Effect::Account, false),
+            (401, "tokenswitch_auth_error", Effect::Account, true),
+            (401, "", Effect::Account, true),
+            (403, "account_deactivated", Effect::Account, true),
+            (402, "", Effect::Account, true),
             (429, "", Effect::Throttled, false),
             (429, "rate_limit_exceeded", Effect::Model, true),
             (429, "rate_limit_error", Effect::Model, true),
@@ -4730,7 +4739,7 @@ pub(crate) mod tests {
             (429, "usage_limit_reached", Effect::Account, true),
             // The same words without the status, or a status without them.
             (400, "rate_limit_exceeded", Effect::Model, false),
-            (402, "insufficient_quota", Effect::Account, false),
+            (402, "insufficient_quota", Effect::Account, true),
             (429, "model_not_found", Effect::Denied, false),
             (429, "tokenswitch_timeout", Effect::Model, false),
             (429, "something_else", Effect::Throttled, false),
@@ -4768,7 +4777,7 @@ pub(crate) mod tests {
         // A closed account behind the code of a bad request still has to rest.
         let closed = json!({"error":{"type":"invalid_request_error","message":"This organization has been disabled."}});
         let v = classify(reply(400, "", closed), true, true, now() + 2000).await;
-        assert_eq!((v.effect, v.retry), (Effect::Account, false));
+        assert_eq!((v.effect, v.retry), (Effect::Account, true));
         assert_eq!(v.refusal.map(|r| r.kind), Some("banned"));
     }
 
