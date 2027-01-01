@@ -828,6 +828,8 @@ export type ModelRouteCooldown = {
   reason?: "rate_limited" | "unauthorized" | "offline" | "failure" | "unfinished" | "no_response";
   window?: "5h" | "7d" | "both";
   openedAtMs?: number;
+  /** Retry-After from this user's 429, independent of remainingSecs. */
+  resetsAtMs?: number;
   routeId: string;
   targetShareId: string;
   /** Seconds left. Only breakers can wait for a probe at 0. */
@@ -981,7 +983,7 @@ export type ModelRouteBodyState = "complete" | "truncated" | "read_error" | "tim
 export type ModelRouteAttempt = {
   /** Fixed model at dispatch, only when different from the requested model. */
   answerModel?: string;
-  reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "history" | "own_limit" | "busy";
+  reason?: "quota" | "no_response" | "tools" | "rejected" | "no_model" | "history" | "own_limit" | "busy" | "rate_limited";
   targetShareId: string; position: number; outcome: "missing" | "app_unavailable" | "unauthorized"
     | "model_blocked" | "breaker_open" | "offline" | "waiting" | "response" | "ingress_rejected" | "busy"
     /** The failover time limit ran out before this target was tried. */

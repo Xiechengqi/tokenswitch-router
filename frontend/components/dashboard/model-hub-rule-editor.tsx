@@ -110,7 +110,7 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
       {targets.map(target => {
         const { state, share, shareId } = target;
         const note = state === "exhausted" && share?.myQuota ? <QuotaStatus quota={share.myQuota} locale={locale} t={t} />
-          : isAnswerDeferred(target.cooldown) ? targetReason(target, t) : null;
+          : isAnswerDeferred(target.cooldown) || (!open && target.cooldown?.reason === "rate_limited") ? targetReason(target, t, locale) : null;
         return note ? <p key={shareId} className="px-3.5 pb-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
           {targets.length > 1 ? <span className="mr-1 font-mono">{shareDisplayName(share, shareId)}</span> : null}
           {note}

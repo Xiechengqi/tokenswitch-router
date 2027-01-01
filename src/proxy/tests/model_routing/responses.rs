@@ -103,6 +103,53 @@ async fn first_turn_limit_has_an_absolute_reset_and_only_public_retry_headers() 
     assert!(e["headers"].get("retry-after").is_none());
 }
 
+#[tokio::test]
+async fn first_gateway_socket_event_explains_the_same_limit_during_cooldown() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("14400"));
+    let mut f = QueueFixture::with_responses(
+        [true; 6],
+        [StatusCode::TOO_MANY_REQUESTS; 6],
+        headers,
+        r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+        None,
+    )
+    .await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    let before = Utc::now().timestamp();
+    for code in ["rate_limit_exceeded", "user_model_route_target_unavailable"] {
+        let (mut ws, _) = connect_async(endpoint(&mut f, true).await).await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"response.create","model":"test","input":"hello"}),
+        )
+        .await;
+        let e = event(&mut ws).await;
+        assert_eq!(e["type"], "error");
+        assert_eq!(e["status"], 429);
+        assert_eq!(e["error"]["type"], "usage_limit_reached");
+        assert_eq!(e["error"]["code"], code);
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("queue-0 已达到上游限额")
+        );
+        let reset = e["error"]["resets_at"].as_i64().unwrap();
+        assert!((before + 14400..=Utc::now().timestamp() + 14400).contains(&reset));
+        assert!(
+            e["headers"][limit_reply::PROMO]
+                .as_str()
+                .unwrap()
+                .contains("queue-0")
+        );
+        if code == "user_model_route_target_unavailable" {
+            assert_eq!(e["headers"]["x-should-retry"], "false");
+        }
+    }
+    assert_eq!(f.counts(), [1, 0, 0, 0, 0, 0]);
+}
+
 // Advance only the timers under test. Resume before waiting for loopback I/O
 // so Tokio cannot jump to the next timer while the kernel delivers a frame.
 async fn advance(seconds: u64) {

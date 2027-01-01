@@ -14,7 +14,7 @@ import { modelHubLayerName } from "./model-hub-tool-list";
 type Translate = ReturnType<typeof useLocaleText>["t"];
 
 /** Where requests go right now, as one sentence with the Share name in bold. */
-export function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: Translate }) {
+export function OutletSentence({ outlet, locale, t }: { outlet: ProtocolOutlet; locale?: AppLocale; t: Translate }) {
   const { rules, wildcard, targets, current, balanced, ready } = outlet;
   if (!rules.length) return t("gateway.now.noRules");
   if (!wildcard) return t("gateway.now.exactOnly");
@@ -26,7 +26,7 @@ export function OutletSentence({ outlet, t }: { outlet: ProtocolOutlet; t: Trans
   const text = !current
     ? t(isRetryDue(target.cooldown) ? "gateway.now.retryDue" : target.cooldown?.scope === "account" ? "gateway.now.lastResortAccount" : "gateway.now.lastResortRoute", { name: mark })
     : current !== first
-    ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t) })
+    ? t("gateway.now.fallback", { name: mark, first: shareDisplayName(first.share, first.shareId), reason: targetReason(first, t, locale) })
     : t(targets.length > 1 ? "gateway.now.withBackup" : "gateway.now.single", { name: mark });
   const [before, after] = text.split(mark);
   return <>{before}<strong className="font-mono font-semibold text-slate-900">{shareDisplayName(target.share, target.shareId)}</strong>{after}</>;

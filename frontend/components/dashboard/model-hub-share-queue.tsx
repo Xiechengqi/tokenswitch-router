@@ -29,12 +29,14 @@ const LAYOUT_TRANSITION = { layout: { duration: 0.28, ease: [0.16, 1, 0.3, 1] as
 export const LOW_QUOTA = 20;
 
 /** Why a target is passed over, as a clause: "account limited, retry in 9 min". */
-export function targetReason(target: RouteTargetView, t: T) {
+export function targetReason(target: RouteTargetView, t: T, locale?: AppLocale) {
   if (target.state === "exhausted") return t("gateway.quota.used");
   if (target.cooldown) {
+    const when = cooldownText(target.cooldown, t, locale);
+    if (target.cooldown.reason === "rate_limited") return when;
     const key: MessageKey = isAnswerDeferred(target.cooldown) ? `gateway.reason.${target.cooldown.reason}`
       : target.cooldown.scope === "account" ? "gateway.reason.account" : "gateway.reason.route";
-    return t(key, { when: cooldownText(target.cooldown, t) });
+    return t(key, { when });
   }
   return t(target.state === "offline" ? "gateway.reason.offline" : "gateway.reason.unavailable");
 }
@@ -107,8 +109,8 @@ function QueueRowBody({ target, index, app, model, strategy, current, traffic, a
     .filter(line => line && line !== "-").join("\n");
   const unhealthy = state === "ready" && view?.healthState === "unavailable";
   const status = state === "exhausted" && share?.myQuota ? <QuotaStatus quota={share.myQuota} t={t} />
-    : state !== "ready" ? isAnswerDeferred(target.cooldown) ? t(`gateway.queue.${target.cooldown.reason}`, { when: cooldownText(target.cooldown, t) })
-    : target.cooldown ? cooldownText(target.cooldown, t) : targetReason(target, t)
+    : state !== "ready" ? isAnswerDeferred(target.cooldown) ? t(`gateway.queue.${target.cooldown.reason}`, { when: cooldownText(target.cooldown, t, locale) })
+    : target.cooldown ? cooldownText(target.cooldown, t, locale) : targetReason(target, t, locale)
     : answering ? t("gateway.queue.answering") : unhealthy ? t("gateway.queue.unhealthy")
       : current ? t("gateway.queue.current") : t("gateway.queue.ready");
   return (
@@ -142,7 +144,7 @@ function QueueRowBody({ target, index, app, model, strategy, current, traffic, a
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <span aria-hidden className={cn("model-route-dot shrink-0", state === "unavailable" ? "bg-rose-500" : state === "offline" ? "bg-slate-300"
             : state === "cooling" || state === "exhausted" || unhealthy ? "bg-amber-500" : answering ? "bg-primary model-route-dot-live" : "bg-emerald-500")} />
-          <span className="min-w-0">{status}</span>
+          <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{status}</span>
         </span>
         {traffic?.forwarded ? <span className="text-[11px] tabular-nums text-slate-500">
           {t("gateway.queue.forwarded", { count: traffic.forwarded })}

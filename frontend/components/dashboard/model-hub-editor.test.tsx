@@ -14,7 +14,8 @@ import { routingEditText } from "./model-hub-save-bar";
 import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID } from "./model-hub-rule-editor";
 import { buildShareOptionSearch, ModelHubShareOptions } from "./model-hub-share-options";
 import { ModelHubToolList, ModelHubToolOptions, toolSummary } from "./model-hub-tool-list";
-import { ShareGatewayCooldown } from "./share-gateway-cooldown";
+import { cooldownText, ShareGatewayCooldown } from "./share-gateway-cooldown";
+import { targetReason } from "./model-hub-share-queue";
 
 // Static markup only: no browser, screenshots or UI automation.
 function translator(locale: AppLocale) {
@@ -116,6 +117,33 @@ for (const locale of ["en", "zh-CN"] as const) {
   const editor = (route: DraftModelRoute, props: Partial<Parameters<typeof ModelHubRuleEditor>[0]> = {}) => renderToStaticMarkup(
     <ModelHubRuleEditor route={route} fallback={route.requestedModel === "*"} appLabel="OpenAI" targets={routeTargetViews(profile, route)} open onToggle={never}
       onAction={never} onStrategy={never} onModel={never} onRemove={never} locale={locale} t={t} {...props} />);
+
+  test(`${locale}: the rule, add list and Share show the same local upstream recovery`, () => {
+    const item = { appType: "codex", targetShareId: "a", routeId: "r", scope: "account", reason: "rate_limited", remainingSecs: 240 } as const;
+    const now = new Date(2030, 0, 1, 7, 0).getTime();
+    const text = (resetsAtMs?: number) => cooldownText({ ...item, resetsAtMs }, t, locale, now);
+    const expected = locale === "en" ? "Upstream limit reached, try again in 4 min" : "达到上游限额，4 分钟后再试";
+    assert.equal(text(), expected);
+    assert.equal(text(now + 60_000), expected);
+    assert.equal(text(now - 1000), expected);
+    const today = now + 61_000;
+    assert.ok(text(today).includes(formatQuotaTime(today, locale, "time")));
+    assert.ok(!text(today).includes(formatQuotaTime(today, locale, "date")));
+    assert.equal(cooldownText({ ...item, remainingSecs: 0 }, t, locale), t("gateway.limit.rate", { when: t("modelHub.cooldown.probe") }));
+    const resetsAtMs = Date.now() + 48 * 3600_000;
+    const held = { ...item, resetsAtMs, window: "both" as const };
+    const targets = routeTargetViews({ ...profile, routeCooldowns: [held] }, rule);
+    const reason = cooldownText(held, t, locale);
+    assert.ok(reason.includes(formatQuotaTime(resetsAtMs, locale, "short")));
+    assert.equal(targetReason(targets[0], t, locale), reason);
+    const add = renderToStaticMarkup(<ModelHubShareOptions options={targets} selected={[]} app="codex" model="*" onAction={never} locale={locale} t={t} />);
+    const card = renderToStaticMarkup(<ShareGatewayCooldown items={[held]} locale={locale} t={t} />);
+    for (const html of [editor(rule, { targets }), editor(rule, { targets, open: false }), add, card]) {
+      assert.ok(html.includes(reason) && html.includes("[overflow-wrap:anywhere]"));
+    }
+    assert.ok(card.includes("5h + 7d"));
+    assert.equal(cooldownText({ ...item, reason: undefined }, t, locale), t("modelHub.cooldown.minutes", { n: 4 }));
+  });
 
   test(`${locale}: a mixed queue summarizes the editable draft above the individual Shares`, () => {
     const fixed = (id: string) => share(id, { appCapabilities: [{ app: "codex", modelPolicy: { mode: "single", upstreamModel: id } }] });
@@ -402,7 +430,7 @@ test("gateway cooldowns distinguish direct tests, deduplicate rules and isolate 
       shared, { ...shared, routeId: "r2" }, { ...shared, appType: "codex" },
     ]} app="claude" t={t} />);
     assert.equal(html.split("7d").length, 2);
-    assert.ok(html.includes(t("modelHub.cooldown.minutes", { n: 16 })));
+    assert.ok(html.includes(t("gateway.limit.rate", { when: t("gateway.limit.minutes", { n: 16 }) })));
     assert.ok(html.includes(t("gateway.limit.hint")));
     assert.ok(!html.includes("Codex"));
     const halfOpen = renderToStaticMarkup(<ShareGatewayCooldown items={[{ ...shared, remainingSecs: 0 }]} t={t} />);

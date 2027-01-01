@@ -47,6 +47,8 @@ struct BreakerState {
     open_streak: u32,
     reason: &'static str,
     opened_at_ms: i64,
+    /// The caller's own Retry-After, independent of the next probe.
+    resets_at_ms: Option<i64>,
     opening: u64,
     shared_limit: Option<claude::Rejection>,
     last_reset_ms: i64,
@@ -62,6 +64,7 @@ impl BreakerState {
             open_streak: 0,
             reason: "failure",
             opened_at_ms: 0,
+            resets_at_ms: None,
             opening: 0,
             shared_limit: None,
             last_reset_ms: 0,
@@ -130,6 +133,7 @@ pub struct ProbePermitGuard {
     generation: u64,
     armed: bool,
     pub(crate) reset_probe: bool,
+    pub(crate) resets_at_ms: Option<i64>,
 }
 impl Drop for ProbePermitGuard {
     fn drop(&mut self) {
@@ -181,11 +185,16 @@ pub(crate) struct Cooldown {
     pub scope: &'static str,
     pub reason: &'static str,
     pub opened_at_ms: i64,
+    pub resets_at_ms: Option<i64>,
     pub window: Option<&'static str>,
     pub rejecting: bool,
 }
 
 impl Cooldown {
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.scope == "account" && self.reason == "rate_limited"
+    }
+
     pub(crate) fn allows_last_resort(&self) -> bool {
         matches!(
             (self.scope, self.reason),
@@ -315,6 +324,7 @@ impl RouteBreakerRegistry {
                 generation,
                 armed: true,
                 reset_probe: state.last_reset_ms > 0 && state.shared_limit.is_some(),
+                resets_at_ms: state.resets_at_ms,
             }),
         }
     }
@@ -513,6 +523,12 @@ impl RouteBreakerRegistry {
             inner.next_opening += 1;
             state.opening = inner.next_opening;
             state.opened_at_ms = chrono::Utc::now().timestamp_millis();
+            state.resets_at_ms = match outcome {
+                BreakerOutcome::RateLimited { .. } => retry_after
+                    .and_then(|wait| upstream_reset_ms(state.opened_at_ms, wait))
+                    .or_else(|| state.resets_at_ms.filter(|&at| at > state.opened_at_ms)),
+                _ => None,
+            };
             let backoff = if probe_failed { state.open_streak } else { 0 };
             state.open_until = Some(now + cooldown(retry_after, backoff));
         }
@@ -664,6 +680,7 @@ impl RouteBreakerRegistry {
                 remaining_secs: remaining.as_secs_f64().ceil() as u64,
                 reason: state.reason,
                 opened_at_ms: state.opened_at_ms,
+                resets_at_ms: state.resets_at_ms,
                 window: state.shared_limit.map(|s| s.window),
                 rejecting: !remaining.is_zero() || state.probe.is_some(),
             })
@@ -804,6 +821,15 @@ impl RouteBreakerRegistry {
     }
 }
 
+/// Ignore expired waits and implausible deltas (e.g. a Unix timestamp
+/// mistakenly sent as seconds). This bound never affects probe pacing.
+pub(crate) fn upstream_reset_ms(now: i64, wait: Duration) -> Option<i64> {
+    if wait.is_zero() || wait > Duration::from_secs(365 * 86_400) {
+        return None;
+    }
+    now.checked_add(i64::try_from(wait.as_millis()).ok()?)
+}
+
 /// The cooldown after opening: an upstream `Retry-After` (bounded) or the
 /// default, doubled for each failed probe since the last success.
 fn cooldown(retry_after: Option<Duration>, open_streak: u32) -> Duration {
@@ -834,6 +860,77 @@ mod tests {
             _ => panic!("expected probe"),
         }
     }
+
+    fn limited(seconds: Option<u64>) -> BreakerOutcome {
+        BreakerOutcome::RateLimited {
+            retry_after: seconds.map(Duration::from_secs),
+            shared: None,
+        }
+    }
+
+    #[test]
+    fn upstream_reset_survives_earlier_probes_without_changing_backoff() {
+        let r = RouteBreakerRegistry::new();
+        let wait = || r.scoped_cooldown("route", "r", "s").unwrap();
+        let retry = |outcome| {
+            r.end_cooldown("r", "s");
+            r.record("r", "s", Some(probe(&r, Instant::now())), outcome);
+        };
+        r.record("r", "s", None, limited(Some(14_400)));
+        let first = wait();
+        assert_eq!(first.resets_at_ms, Some(first.opened_at_ms + 14_400_000));
+        assert_eq!(first.remaining_secs, 1800);
+        retry(limited(None));
+        assert_eq!(wait().resets_at_ms, first.resets_at_ms);
+        assert_eq!(wait().remaining_secs, 120);
+        retry(limited(Some(90)));
+        assert_eq!(wait().resets_at_ms, Some(wait().opened_at_ms + 90_000));
+        assert_eq!(wait().remaining_secs, 360);
+        // Expire just the wall clock hint, without sleeping.
+        r.inner
+            .write()
+            .unwrap()
+            .states
+            .get_mut(&BreakerKey::new("r", "s"))
+            .unwrap()
+            .resets_at_ms = Some(1);
+        retry(limited(None));
+        assert_eq!(wait().resets_at_ms, None);
+        retry(limited(Some(300)));
+        retry(BreakerOutcome::Success);
+        assert!(r.scoped_cooldown("route", "r", "s").is_none());
+    }
+
+    #[test]
+    fn only_rate_limits_with_plausible_waits_have_an_upstream_reset() {
+        for other in [
+            BreakerOutcome::Offline,
+            BreakerOutcome::Failure {
+                retry_after: Some(COOLDOWN),
+            },
+            BreakerOutcome::DefinitiveFailure {
+                retry_after: Some(COOLDOWN),
+            },
+        ] {
+            let r = RouteBreakerRegistry::new();
+            r.record("r", "s", None, limited(Some(7200)));
+            r.end_cooldown("r", "s");
+            r.record("r", "s", Some(probe(&r, Instant::now())), other);
+            assert_eq!(
+                r.scoped_cooldown("route", "r", "s").unwrap().resets_at_ms,
+                None
+            );
+        }
+        for seconds in [0, 1_800_000_000, u64::MAX] {
+            let r = RouteBreakerRegistry::new();
+            r.record("r", "s", None, limited(Some(seconds)));
+            let wait = r.scoped_cooldown("route", "r", "s").unwrap();
+            assert_eq!(wait.resets_at_ms, None);
+            assert_eq!(wait.remaining_secs, if seconds == 0 { 60 } else { 1800 });
+        }
+        assert_eq!(upstream_reset_ms(i64::MAX, COOLDOWN), None);
+    }
+
     #[test]
     fn route_breaker_success_only_leaves_no_state() {
         let r = RouteBreakerRegistry::new();

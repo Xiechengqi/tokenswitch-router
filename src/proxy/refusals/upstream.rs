@@ -237,71 +237,28 @@ pub(super) fn candidate(r: &Response) -> bool {
         && r.extensions().get::<TunnelFailure>().is_none()
 }
 
-pub(super) async fn explain(state: &ServerState, h: Hint, mut r: Response) -> Response {
-    use limit_reply::{Limit, after_ms, busy, json_body, replace, reset_ms, short};
-    if h.late_stream || r.status() != StatusCode::TOO_MANY_REQUESTS {
-        return r;
+fn busy_body(v: &Value) -> bool {
+    [&v["error"]["code"], &v["error"]["type"], &v["code"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .any(limit_reply::busy)
+}
+
+pub(in crate::proxy) async fn busy_limit(r: &mut Response) -> bool {
+    if share_error_code(r.status(), r.headers()).is_some_and(limit_reply::busy) {
+        return true;
     }
-    let now = Utc::now().timestamp_millis();
-    let retry = after_ms(r.headers(), now);
-    if short(retry, now) {
-        return r;
+    if r.headers().contains_key(header::CONTENT_ENCODING) || is_event_stream_response(r.headers()) {
+        return false;
     }
-    let Some(mut v) = json_body(&mut r).await else {
-        return r;
-    };
-    if (!v["error"].is_null() && !v["error"].is_object())
-        || (!v["details"].is_null() && !v["details"].is_object())
-        || [&v["error"]["code"], &v["error"]["type"], &v["code"]]
-            .into_iter()
-            .filter_map(Value::as_str)
-            .any(busy)
-    {
-        return r;
-    }
-    let reset = reset_ms(&v, now).or(retry);
-    if short(reset, now) {
-        return r;
-    }
-    if h.total > 1 {
-        if h.responses {
-            let url = format!("{}{MINE}", state.config.web_origin());
-            r.extensions_mut()
-                .insert(Limit::new(reset, "Check your Shares", &url));
-            if v["error"].is_null() {
-                if !v["message"].is_string() {
-                    v["message"] = json!(h.lang.message(
-                        "Check your Shares.".into(),
-                        "查看你的 Share".into(),
-                        &url
-                    ));
-                }
-                replace(
-                    &mut r,
-                    crate::key_errors::protocol_body(
-                        protocol_path(&h.app),
-                        StatusCode::TOO_MANY_REQUESTS,
-                        v,
-                    ),
-                );
-            }
-        }
-        return r;
-    }
-    let Some(info) = state
-        .store
-        .model_route_runtime
-        .limit_hints
-        .get(state, &h)
+    peek_body(r.body_mut(), tool_refusal::BODY_LIMIT, Duration::ZERO)
         .await
-    else {
-        return r;
-    };
-    let reset = reset.or_else(|| info.reset.filter(|at| *at > now));
-    if short(reset, now) {
-        return r;
-    }
-    let name = &info.name;
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .is_some_and(|v| busy_body(&v))
+}
+
+fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, String) {
+    let name = info.map_or("Share", |i| i.name.as_str());
     let (mut en, mut zh) = (
         format!("{name} hit an upstream limit."),
         format!("{name} 已达到上游限额。"),
@@ -314,20 +271,93 @@ pub(super) async fn explain(state: &ServerState, h: Hint, mut r: Response) -> Re
         en.push_str(" The upstream gave no reset time.");
         zh.push_str("上游没说什么时候恢复。");
     }
-    let link = if let Some(other) = &info.other {
+    let link = if let Some(other) = info.and_then(|i| i.other.as_ref()) {
         en.push_str(&format!(" Your Share {other} is available now"));
         zh.push_str(&format!("你的 {other} 现在可用"));
-        "/gateway/"
+        let mut link = format!("/gateway/?protocol={}", h.app);
+        if let Some(agent) = h.agent {
+            link.push_str("&tool=");
+            link.push_str(agent.as_str());
+        }
+        link
     } else {
         en.push_str(" Check its status");
         zh.push_str("查看状态");
-        &info.status
+        info.map_or_else(|| MINE.to_owned(), |i| i.status.clone())
     };
-    let url = format!("{}{link}", state.config.web_origin());
-    if h.responses {
-        r.extensions_mut().insert(Limit::new(reset, &en, &url));
+    (en, zh, link)
+}
+
+// An actual 429 keeps the provider's envelope. Cooldowns have no provider body.
+pub(super) struct Explanation {
+    pub body: Option<Value>,
+    pub reset: Option<i64>,
+    info: Option<Arc<Info>>,
+}
+
+impl Explanation {
+    pub fn single(&self, h: &Hint, details: &mut Value) -> (String, String, String) {
+        if let Some(info) = &self.info {
+            details["shareName"] = json!(info.name);
+        }
+        copy(h, self.info.as_deref(), self.reset)
     }
-    let message = h.lang.message(en, zh, &url);
+}
+
+pub(super) async fn explain(
+    state: &ServerState,
+    h: &Hint,
+    r: &mut Response,
+) -> Option<Explanation> {
+    use limit_reply::{json_body, reset_ms, short};
+    let cache = &state.store.model_route_runtime.limit_hints;
+    if let Cause::Upstream(reset) = h.cause {
+        // The gateway already checked for a known official limit. Never
+        // substitute the cached account reset for this caller's Retry-After.
+        let info = if h.total <= 1 {
+            cache.get(state, h).await
+        } else {
+            None
+        };
+        return Some(Explanation {
+            body: None,
+            reset,
+            info,
+        });
+    }
+    if r.status() != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let now = Utc::now().timestamp_millis();
+    let retry = retry_after_duration(r.headers());
+    if retry.is_some_and(|d| d <= RETRY_SOON) {
+        return None;
+    }
+    let mut v = json_body(r).await?;
+    if (!v["error"].is_null() && !v["error"].is_object())
+        || (!v["details"].is_null() && !v["details"].is_object())
+        || busy_body(&v)
+    {
+        return None;
+    }
+    let mut reset = reset_ms(&v, now)
+        .or_else(|| retry.and_then(|d| crate::route_breaker::upstream_reset_ms(now, d)))
+        .or_else(|| {
+            r.extensions()
+                .get::<ProbeReset>()
+                .map(|t| t.0)
+                .filter(|&at| at > now)
+        });
+    if short(reset, now) {
+        return None;
+    }
+    let info = cache.get(state, h).await?;
+    if h.total <= 1 && reset.is_none() {
+        reset = info.reset.filter(|at| *at > now);
+        if short(reset, now) {
+            return None;
+        }
+    }
     if let Some(raw) = v["error"]["message"]
         .as_str()
         .or_else(|| v["message"].as_str())
@@ -337,11 +367,19 @@ pub(super) async fn explain(state: &ServerState, h: Hint, mut r: Response) -> Re
     if v["error"].is_null() {
         v = crate::key_errors::protocol_body(protocol_path(&h.app), r.status(), v);
     }
+    Some(Explanation {
+        body: Some(v),
+        reset,
+        info: Some(info),
+    })
+}
+
+pub(super) fn reply(mut r: Response, mut v: Value, message: String, url: String) -> Response {
     if v.get("message").is_some() {
         v["message"] = json!(message);
     }
     v["error"]["message"] = json!(message);
     v["details"]["url"] = json!(url);
-    replace(&mut r, v);
+    limit_reply::replace(&mut r, v);
     r
 }

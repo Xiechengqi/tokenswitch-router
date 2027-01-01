@@ -3993,6 +3993,22 @@ fn model_route_cooldown_response(
     retry: u64,
     limit: Option<Option<i64>>,
 ) -> Response {
+    use refusals::Cause;
+    // Only adjust the advice after the usual shortest wait has won.
+    let now = Utc::now().timestamp_millis();
+    let (cause, reset) = match limit {
+        Some(at) => (Cause::Limited(at), at),
+        None if cooldown.rate_limited() => {
+            let at = cooldown.resets_at_ms.filter(|&at| at > now);
+            (Cause::Upstream(at), at)
+        }
+        None => (Cause::Unavailable, None),
+    };
+    let retry = retry.max(
+        reset
+            .map_or(0, |at| (at - now).max(0) as u64)
+            .div_ceil(1000),
+    );
     let mut details = serde_json::json!({
         "targetShareId": target,
         "reason": "breaker_open",
@@ -4001,7 +4017,7 @@ fn model_route_cooldown_response(
         "window": cooldown.window,
         "retryAfterSeconds": retry,
     });
-    if let Some(Some(at)) = limit {
+    if let Some(at) = reset {
         details["resumesAt"] = at.into();
     }
     let mut response = refusals::target(
@@ -4013,11 +4029,11 @@ fn model_route_cooldown_response(
             cooldown.scope, cooldown.reason
         ),
         details,
-        limit.map_or(refusals::Cause::Unavailable, refusals::Cause::Limited),
+        cause,
     );
     let headers = response.headers_mut();
     headers.insert(header::RETRY_AFTER, HeaderValue::from(retry));
-    if limit.flatten().is_some() && retry > refusals::RETRY_SOON.as_secs() {
+    if reset.is_some() && !limit_reply::short(reset, now) {
         headers.insert("x-should-retry", HeaderValue::from_static("false"));
     }
     response
@@ -4537,6 +4553,17 @@ async fn execute_resolved_model_route(
         };
         let cooldowns =
             || breakers.scoped_cooldowns(&resolution.route_id, &target_scope, target_share_id);
+        let mut skip_cooldown =
+            |mut attempt: crate::models::ModelRouteAttempt,
+             current: Option<crate::route_breaker::Cooldown>| {
+                attempt.outcome = "breaker_open";
+                if !active || current.is_some_and(|c| c.reason == "offline") {
+                    reasons.insert(target_share_id.clone(), refusals::Cause::Offline(false));
+                } else if current.is_some_and(|c| c.rate_limited()) {
+                    attempt.reason = Some("rate_limited");
+                }
+                skipped(attempt);
+            };
         if !active {
             inactive.push(target_share_id.as_str());
         }
@@ -4545,8 +4572,7 @@ async fn execute_resolved_model_route(
             // since this Share was skipped. Never take a probe on this pass.
             let current = cooldowns();
             if !active || (current.wait.is_some() && current.last_resort.is_none()) {
-                attempt.outcome = "breaker_open";
-                skipped(attempt);
+                skip_cooldown(attempt, current.rules_view);
                 continue;
             }
             // With the wait already cleared, this is an ordinary attempt.
@@ -4575,13 +4601,17 @@ async fn execute_resolved_model_route(
                 ScopedPermit::Allowed { guard } => (guard, None),
                 ScopedPermit::Rejected | ScopedPermit::ProbeDeferred => {
                     runtime_unavailable = true;
-                    attempt.outcome = "breaker_open";
-                    skipped(attempt);
                     if matches!(permit, ScopedPermit::ProbeDeferred) {
+                        attempt.outcome = "breaker_open";
+                        skipped(attempt);
                         deferred[index] = true;
                         queue.push_back(index);
-                    } else if active && cooldowns().last_resort.is_some() {
-                        last_resorts.push_back(index);
+                    } else {
+                        let current = active.then(cooldowns);
+                        skip_cooldown(attempt, current.as_ref().and_then(|c| c.rules_view));
+                        if current.is_some_and(|c| c.last_resort.is_some()) {
+                            last_resorts.push_back(index);
+                        }
                     }
                     continue;
                 }
@@ -4860,6 +4890,14 @@ async fn execute_resolved_model_route(
             None
         };
         attempt.reason = attempt.reason.or(refusal);
+        // Presentation only. Never let a body code change capacity, failover
+        // or the account outcome, and never wait for a body before failover.
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && attempt.reason.is_none()
+            && refusals::busy_limit(&mut response).await
+        {
+            attempt.reason = Some("busy");
+        }
         if did_forward {
             attempt.answer_model = answer_model;
         }
@@ -4930,6 +4968,12 @@ async fn execute_resolved_model_route(
         } else {
             target_outcome
         };
+        if matches!(target_outcome, BreakerOutcome::RateLimited { .. })
+            && let Some((_, probe)) = &guard
+            && let Some(at) = probe.resets_at_ms
+        {
+            response.extensions_mut().insert(refusals::ProbeReset(at));
+        }
         // A reset advances just one probe. A real upstream failure (e.g.
         // 403 or 5xx) must back off again. Local refusals, redirects and
         // model-only limits cannot confirm account recovery.
@@ -5054,7 +5098,7 @@ async fn execute_resolved_model_route(
         } else {
             (response, Some(target_share_id.clone()), Some(*priority))
         };
-        refusals::summarize(&mut response, &trace, &reasons);
+        refusals::summarize(&mut response, &trace, &reasons, resolution.agent_key);
         return ResolvedModelRouteExecution {
             response,
             attempts: trace,
@@ -5229,7 +5273,7 @@ async fn execute_resolved_model_route(
             response = refusals::tag(response, &parts, (id, &actor.user_id, &actor.email), cause);
         }
     }
-    refusals::summarize(&mut response, &trace, &reasons);
+    refusals::summarize(&mut response, &trace, &reasons, resolution.agent_key);
     ResolvedModelRouteExecution {
         response,
         attempts: trace,
