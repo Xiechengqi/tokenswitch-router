@@ -48,8 +48,16 @@ export function listingSales(offer: Offer, w: Words, day: (ms: number) => string
 
 export function sellingTarget(offers: Offer[], focus?: string, buyer?: string) {
   const matching = offers.filter(offer => !focus || offer.shareId === focus);
-  if (buyer) return matching.find(offer => offer.subscriptionIds?.includes(buyer)) ?? (focus ? matching[0] : undefined);
+  if (buyer) return matching.find(offer => offer.subscriptionIds?.includes(buyer))
+    ?? matching.find(offer => offer.departedIds?.includes(buyer))
+    ?? (focus ? matching[0] : undefined);
   if (focus) return matching.find(offer => offer.ending) ?? matching[0];
+}
+
+export function linkedDeparture(offers: Offer[], focus?: string, buyer?: string) {
+  if (!buyer) return;
+  const target = sellingTarget(offers, focus, buyer);
+  return target?.departedIds?.includes(buyer) ? target : undefined;
 }
 
 export function listingExpanded(choices: Record<string, boolean>, id: string, count: number, target?: string) {

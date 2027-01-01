@@ -3,7 +3,7 @@ import copy from "@/lib/token-listing.json";
 import type { Supply, Words } from "./common";
 import type { OfferChange, ScheduleFeed } from "./schedule";
 import { apiNames } from "./endpoints";
-import { modelName, requestText } from "./model-groups";
+import { modelName, requestText, unlistedModelName } from "./model-groups";
 import { officialPriceText, priceBadge, sellerPrice, shortDay } from "./pricing";
 import { providerName } from "./suppliers";
 
@@ -257,6 +257,20 @@ type State = { tone: RentalTone; label: string; fix?: string };
 
 /** What a Share is doing now and, if the seller can change that, how. */
 export function supplyState(w: Words, reason: string, s?: Supply, detail = s?.capacityReason): State {
+  if (reason === "market_waiting" && s?.unlistedModels) {
+    const { first, count } = s.unlistedModels;
+    const name = first && unlistedModelName(first);
+    const example = name ? `（${name}${count > 1 ? ` 等 ${count} 个` : ""}）` : "";
+    const models = !name ? "this Share’s models" : count === 1 ? name : `this Share’s ${count} models, including ${name}`;
+    return {
+      tone: "idle",
+      label: w("无匹配商品", "No matching offer"),
+      fix: w(
+        `Token 市场还没卖这份 Share 的模型${example}，需要站长上架。`,
+        `The Token Market doesn’t offer ${models}. The site owner needs to list ${count === 1 ? "it" : "them"}.`,
+      ),
+    };
+  }
   // Both end by themselves, so there is nothing for the seller to do.
   if (reason === "quota" && detail === "upstream_limited") return { tone: "warn", label: w("上游限流", "Rate limited") };
   if (reason === "health" && detail === "limit_recheck")

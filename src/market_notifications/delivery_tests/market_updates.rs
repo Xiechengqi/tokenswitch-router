@@ -592,6 +592,84 @@ fn paid_end_reasons_address_each_recipient_even_on_old_notices() {
 }
 
 #[test]
+fn only_seller_exit_notices_explain_the_recorded_cause_in_all_three_channels() {
+    let event = "share_daily_ended";
+    let root = "https://router.example";
+    for (facts, zh, en) in [
+        (json!({}), "买家已提前退出。", "The buyer left early."),
+        (
+            json!({"cause":"unknown"}),
+            "买家已提前退出。",
+            "The buyer left early.",
+        ),
+        (
+            json!({"cause":"outage","window":"week","downMs":180_000_000}),
+            "你的 Share 7 天内共中断 50 小时",
+            "down for a total of 50 h in 7 days",
+        ),
+        (
+            json!({"cause":"outage","window":"continuous","downMs":172_800_000,"platformMs":3_600_000}),
+            "你的 Share 连续中断 48 小时，其中平台停机 1 小时",
+            "including 1 h of platform downtime",
+        ),
+        (
+            json!({"cause":"outage","window":"continuous","downMs":176_400_000,"platform":true}),
+            "平台停机 49 小时",
+            "the platform was down for 49 h",
+        ),
+        (
+            json!({"cause":"private_use"}),
+            "租期内你自己也在用",
+            "you also used the Share",
+        ),
+        (json!({"cause":"downgraded"}), "套餐变了", "plan changed"),
+        (json!({"cause":"plan"}), "套餐变了", "plan changed"),
+        (
+            json!({"cause":"provider"}),
+            "供应商变了",
+            "provider changed",
+        ),
+        (
+            json!({"cause":"model"}),
+            "固定模型变了",
+            "fixed model changed",
+        ),
+        (
+            json!({"cause":"removed"}),
+            "用过的模型不能选了",
+            "previously used model",
+        ),
+        (json!({"cause":"answered"}), "上游报告", "upstream reported"),
+    ] {
+        let mut n = item(event, facts);
+        n.payload["role"] = json!("provider");
+        n.payload["reason"] = json!("exit");
+        n.payload["refundUnits"] = json!("40953600");
+        n.payload["subscriptionId"] = json!("sub");
+        let bell = localized_copy(event, &n.payload).unwrap();
+        assert!(bell.zh.contains(zh) && bell.en.contains(en));
+        assert!(bell.zh.ends_with("剩余时间的费用 $4.74 已退给买家。"));
+        if n.payload["platform"] == true {
+            assert!(!bell.zh.contains("你的 Share") && !bell.en.contains("your Share"));
+        }
+        let (_, html, text) = render_email(&n, root);
+        for body in [html, text, render(&n, root).1] {
+            assert!(body.contains(&bell.zh) && body.contains(&bell.en));
+        }
+        n.payload["role"] = json!("buyer");
+        let copy = localized_copy(event, &n.payload).unwrap();
+        assert_eq!(
+            copy.zh,
+            "你已提前退出。服务已停止，剩余时间的费用 $4.74 已退回钱包，不会再扣续订费。"
+        );
+        assert_eq!(
+            copy.en,
+            "You left early. The service has stopped. $4.74 for the remaining time is back in your wallet. There will be no further renewal charges."
+        );
+    }
+}
+
+#[test]
 fn paid_end_refunds_use_the_same_copy_in_the_bell_email_and_telegram() {
     let root = "https://router.example";
     let event = "share_daily_ended";

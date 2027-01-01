@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { Button, Drawer } from "@heroui/react";
 import { ChevronRight, CircleDot, Search } from "lucide-react";
 import { CompactSelect } from "@/components/common/compact-select";
@@ -44,6 +45,7 @@ import { idOf, usageHint, usageName, type Use, type UsageView } from "./usage-vi
 
 export function Models({
   data,
+  addModels,
   selection,
   busy,
   refresh,
@@ -56,6 +58,7 @@ export function Models({
   openKeys,
 }: {
   data?: Catalog;
+  addModels?: () => void;
   selection: { id: string; select: (id: string) => void };
   busy: boolean;
   refresh: () => void;
@@ -281,7 +284,7 @@ export function Models({
       </div>
       {!groups.length ? (
         <Empty>
-          {filtered ? (
+          {filtered && data.models.length ? (
             <div className="grid justify-items-center gap-2">
               <span role="status">
                 {readyOnly
@@ -302,9 +305,19 @@ export function Models({
                 {w("清空筛选", "Clear filters")}
               </Button>
             </div>
+          ) : addModels ? (
+            <div className="grid justify-items-center gap-2">
+              <span role="status">{w("还没有上架模型", "No models listed yet")}</span>
+              <Button size="sm" variant="primary" className="h-9 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onPress={addModels}>
+                {w("从在线 Share 添加", "Add from online Shares")}
+              </Button>
+            </div>
           ) : (
             <div className="grid justify-items-center gap-3">
-              <span role="status">{w("暂未开放模型", "No models published yet")}</span>
+              <span role="status">{w("站长还没有上架模型", "The site owner hasn’t listed any models yet.")}</span>
+              <Link href="/share-market/" className="rounded text-sky-800 underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                {w("去 Share 市场", "Visit the Share Market")}
+              </Link>
               <AlertButton market="token" criteria={{}} alerts={alerts} />
             </div>
           )}
