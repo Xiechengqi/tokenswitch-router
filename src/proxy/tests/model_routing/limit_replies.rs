@@ -224,6 +224,161 @@ async fn short_busy_and_unsent_replies_are_byte_identical_even_with_router_heade
 }
 
 #[tokio::test]
+async fn gateway_limit_and_cooldown_share_one_timeout_then_recover_after_a_second() {
+    let f = fixture(RAW, HeaderMap::new()).await;
+    f.save_rules(1, vec![quota::rule("*", false)]).await;
+    f.quota_profile().await;
+    let store = &f.state.store;
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET subdomain='east' WHERE share_id='queue-0';
+             UPDATE shares SET enabled_codex=0 WHERE share_id NOT IN ('queue-0','queue-1');",
+        )
+        .unwrap();
+    let buyer = store.ensure_user_by_email(OWNER).await.unwrap();
+    let route = store
+        .resolve_user_model_route(&buyer.id, OWNER, "codex", "fixture-model")
+        .await
+        .unwrap()
+        .unwrap();
+    let (parts, _) = Request::post(PATH).body(Body::empty()).unwrap().into_parts();
+    let at = Utc::now().timestamp() + 7200;
+    let request = async |cooldown: bool| {
+        let mut r = if cooldown {
+            refusals::tag(
+                (StatusCode::SERVICE_UNAVAILABLE, wait(45)).into_response(),
+                &parts,
+                (ID, &buyer.id, OWNER),
+                refusals::Cause::Upstream(None),
+            )
+        } else {
+            let r = (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(json!({
+                    "message":"private top-level message",
+                    "error":{"message":"slow down","code":"provider_limit","resets_at":at},
+                    "details":{"upstreamMessage":"private account","kept":42}
+                })),
+            )
+                .into_response();
+            refusals::client(r, &parts, Some(ID), Some(&buyer.id), Some(OWNER))
+        };
+        refusals::summarize(&mut r, &[], &HashMap::new(), Some(&route));
+        let r = refusals::finish(&f.state, "127.0.0.1:12345".parse().unwrap(), r).await;
+        limit_reply::finish(r, PATH, None).await
+    };
+
+    tokio::time::pause();
+    let held = store.conn.lock().await;
+    let start = tokio::time::Instant::now();
+    let (actual, cooldown) = tokio::time::timeout(Duration::from_millis(150), async {
+        tokio::join!(request(false), request(true))
+    })
+    .await
+    .expect("concurrent refusals must share the 100 ms wait");
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    drop(held);
+    assert!(promo(&actual).contains("east"));
+    assert_eq!(cooldown.status(), 503);
+    let actual = payload(actual).await;
+    let cooldown = payload(cooldown).await;
+    assert_eq!(actual["error"]["resets_at"], at);
+    assert_eq!(actual["error"]["code"], "provider_limit");
+    assert_eq!(actual["details"]["kept"], 42);
+    assert!(actual["message"].as_str().unwrap().contains("UTC 恢复"));
+    assert!(
+        cooldown["message"]
+            .as_str()
+            .unwrap()
+            .contains("上游没说什么时候恢复")
+    );
+    for v in [actual, cooldown] {
+        assert_eq!(v["message"], v["error"]["message"]);
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("east 已达到上游限额"), "{msg}");
+        assert_eq!(
+            v["details"]["url"],
+            format!("{}/share-market/?view=mine", f.config.web_origin())
+        );
+        assert!(v["details"].get("upstreamMessage").is_none());
+        for text in ["slow down", "private", "现在可用"] {
+            assert!(!v.to_string().contains(text), "{v}");
+        }
+    }
+
+    // The same cached miss must leave a direct Share response untouched.
+    let reads = &store.model_route_runtime.limit_hints.reads;
+    tokio::time::advance(Duration::from_millis(999)).await;
+    let direct = (StatusCode::TOO_MANY_REQUESTS, RAW).into_response();
+    let direct = finish(&f, PATH, &buyer.id, direct).await;
+    assert_eq!(
+        axum::body::to_bytes(direct.into_body(), 8192).await.unwrap(),
+        RAW
+    );
+    assert_eq!(reads.load(AtomicOrdering::Relaxed), 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for cooldown in [false, true] {
+        if cooldown {
+            tokio::time::advance(Duration::from_secs(29)).await;
+        }
+        let v = payload(request(cooldown).await).await;
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("你的 queue-1 现在可用"), "{msg}");
+        if !cooldown {
+            assert_eq!(v["details"]["upstreamMessage"], "slow down");
+        }
+        assert_eq!(reads.load(AtomicOrdering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn limit_summary_uses_only_safe_resolved_names_without_waiting_for_a_second_lookup() {
+    let f = fixture(RAW, HeaderMap::new()).await;
+    let store = &f.state.store;
+    let buyer = store.ensure_user_by_email(OWNER).await.unwrap();
+    let mut route = store
+        .resolve_user_model_route(&buyer.id, OWNER, "codex", "fixture-model")
+        .await
+        .unwrap()
+        .unwrap();
+    route.subdomain = "private@example.org".into();
+    route.candidates[0].subdomain = "west".into();
+    let (parts, _) = Request::post(PATH).body(Body::empty()).unwrap().into_parts();
+    let r = (StatusCode::TOO_MANY_REQUESTS, wait(7200), RAW).into_response();
+    let mut r = refusals::client(r, &parts, Some("queue-1"), Some(&buyer.id), Some(OWNER));
+    let mut reasons = HashMap::new();
+    let trace = [ID, "queue-1"].map(|id| {
+        refusals::note(&mut reasons, id, &r);
+        crate::models::ModelRouteAttempt {
+            target_share_id: id.into(),
+            answer_model: None,
+            position: 0,
+            outcome: "response",
+            reason: None,
+            status_code: Some(429),
+            retries: None,
+            duration_ms: 0,
+        }
+    });
+    refusals::summarize(&mut r, &trace, &reasons, Some(&route));
+    tokio::time::pause();
+    let _held = store.conn.lock().await;
+    let r = tokio::time::timeout(
+        Duration::from_millis(150),
+        refusals::finish(&f.state, "127.0.0.1:12345".parse().unwrap(), r),
+    )
+    .await
+    .unwrap();
+    let v = payload(r).await;
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("Share 达到上游限额；west 达到上游限额。west 预计"), "{msg}");
+    assert!(!msg.contains('@') && !v.to_string().contains("slow down"));
+}
+
+#[tokio::test]
 async fn a_thousand_refusals_share_one_lookup_but_never_the_upstream_body() {
     let f = fixture(RAW, HeaderMap::new()).await;
     let at = Utc::now().timestamp() + 7200;

@@ -9,6 +9,7 @@ use hashlink::LinkedHashMap;
 use tokio::{sync::OnceCell, time::Instant};
 
 const TTL: Duration = Duration::from_secs(30);
+const MISS_TTL: Duration = Duration::from_secs(1);
 const CAPACITY: usize = 2048;
 
 struct Info {
@@ -41,11 +42,16 @@ pub(super) async fn redacted(state: &ServerState, h: &Hint, raw: &str) -> Option
 }
 
 type Key = (String, String, String, bool);
-type Slot = Arc<OnceCell<Option<Arc<Info>>>>;
+type Slot = Arc<OnceCell<Cached>>;
+
+struct Cached {
+    info: Option<Arc<Info>>,
+    expires: Instant,
+}
 
 #[derive(Default)]
 pub(crate) struct LimitCache {
-    entries: StdMutex<LinkedHashMap<Key, (Instant, Slot)>>,
+    entries: StdMutex<LinkedHashMap<Key, Slot>>,
     #[cfg(test)]
     pub(crate) reads: AtomicUsize,
 }
@@ -59,12 +65,11 @@ impl std::fmt::Debug for LimitCache {
 impl LimitCache {
     pub(crate) fn sweep(&self) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        while entries
-            .front()
-            .is_some_and(|(_, (t, _))| t.elapsed() >= TTL)
-        {
-            entries.pop_front();
-        }
+        // Misses can expire before older hits. Keep lookups in progress.
+        let now = Instant::now();
+        entries.retain(|_, slot| {
+            Arc::strong_count(slot) > 1 || slot.get().is_some_and(|v| v.expires > now)
+        });
     }
 
     async fn get(&self, state: &ServerState, hint: &Hint) -> Option<Arc<Info>> {
@@ -76,11 +81,13 @@ impl LimitCache {
         );
         let slot = {
             let mut entries = self.entries.lock().ok()?;
-            if let Some((_, slot)) = entries.get(&key).filter(|(t, _)| t.elapsed() < TTL) {
+            if let Some(slot) = entries.get(&key)
+                && slot.get().is_none_or(|v| v.expires > Instant::now())
+            {
                 slot.clone()
             } else {
                 let slot = Slot::default();
-                entries.insert(key, (Instant::now(), slot.clone()));
+                entries.insert(key, slot.clone());
                 if entries.len() > CAPACITY {
                     entries.pop_front();
                 }
@@ -88,22 +95,31 @@ impl LimitCache {
             }
         };
         slot.get_or_init(|| async {
-            let c = tokio::time::timeout(Duration::from_millis(100), state.store.conn.lock())
+            // Publish misses too, so all waiters share the same 100 ms timeout.
+            let info = tokio::time::timeout(Duration::from_millis(100), state.store.conn.lock())
                 .await
-                .ok()?;
-            #[cfg(test)]
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            lookup(&c, state, hint, Utc::now().timestamp_millis())
                 .ok()
-                .flatten()
-                .map(Arc::new)
+                .and_then(|c| {
+                    #[cfg(test)]
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    lookup(&c, state, hint, Utc::now().timestamp_millis())
+                        .ok()
+                        .flatten()
+                        .map(Arc::new)
+                });
+            let ttl = if info.is_some() { TTL } else { MISS_TTL };
+            Cached {
+                info,
+                expires: Instant::now() + ttl,
+            }
         })
         .await
+        .info
         .clone()
     }
 }
 
-fn safe_name(s: &str) -> bool {
+pub(super) fn safe_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -258,7 +274,7 @@ pub(in crate::proxy) async fn busy_limit(r: &mut Response) -> bool {
 }
 
 fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, String) {
-    let name = info.map_or("Share", |i| i.name.as_str());
+    let name = h.display_name(info.map(|i| i.name.as_str()));
     let (mut en, mut zh) = (
         format!("{name} hit an upstream limit."),
         format!("{name} 已达到上游限额。"),
@@ -275,7 +291,7 @@ fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, S
         en.push_str(&format!(" Your Share {other} is available now"));
         zh.push_str(&format!("你的 {other} 现在可用"));
         let mut link = format!("/gateway/?protocol={}", h.app);
-        if let Some(agent) = h.agent {
+        if let Some(agent) = h.gateway.as_ref().and_then(|g| g.agent) {
             link.push_str("&tool=");
             link.push_str(agent.as_str());
         }
@@ -296,6 +312,10 @@ pub(super) struct Explanation {
 }
 
 impl Explanation {
+    pub fn lookup_failed(&self) -> bool {
+        self.body.is_some() && self.info.is_none()
+    }
+
     pub fn single(&self, h: &Hint, details: &mut Value) -> (String, String, String) {
         if let Some(info) = &self.info {
             details["shareName"] = json!(info.name);
@@ -351,18 +371,27 @@ pub(super) async fn explain(
     if short(reset, now) {
         return None;
     }
-    let info = cache.get(state, h).await?;
-    if h.total <= 1 && reset.is_none() {
-        reset = info.reset.filter(|at| *at > now);
-        if short(reset, now) {
-            return None;
+    let info = cache.get(state, h).await;
+    if let Some(info) = &info {
+        if h.total <= 1 && reset.is_none() {
+            reset = info.reset.filter(|at| *at > now);
+            if short(reset, now) {
+                return None;
+            }
         }
-    }
-    if let Some(raw) = v["error"]["message"]
-        .as_str()
-        .or_else(|| v["message"].as_str())
-    {
-        v["details"]["upstreamMessage"] = json!(info.redacted(raw));
+        if let Some(raw) = v["error"]["message"]
+            .as_str()
+            .or_else(|| v["message"].as_str())
+        {
+            v["details"]["upstreamMessage"] = json!(info.redacted(raw));
+        }
+    } else {
+        // Direct Share requests keep the provider response on a cache miss.
+        h.gateway.as_ref()?;
+        // Without account aliases even a provider-supplied copy is unsafe.
+        if let Some(details) = v["details"].as_object_mut() {
+            details.remove("upstreamMessage");
+        }
     }
     if v["error"].is_null() {
         v = crate::key_errors::protocol_body(protocol_path(&h.app), r.status(), v);
@@ -370,7 +399,7 @@ pub(super) async fn explain(
     Some(Explanation {
         body: Some(v),
         reset,
-        info: Some(info),
+        info,
     })
 }
 

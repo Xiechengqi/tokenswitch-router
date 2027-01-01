@@ -5098,7 +5098,7 @@ async fn execute_resolved_model_route(
         } else {
             (response, Some(target_share_id.clone()), Some(*priority))
         };
-        refusals::summarize(&mut response, &trace, &reasons, resolution.agent_key);
+        refusals::summarize(&mut response, &trace, &reasons, Some(resolution));
         return ResolvedModelRouteExecution {
             response,
             attempts: trace,
@@ -5273,7 +5273,7 @@ async fn execute_resolved_model_route(
             response = refusals::tag(response, &parts, (id, &actor.user_id, &actor.email), cause);
         }
     }
-    refusals::summarize(&mut response, &trace, &reasons, resolution.agent_key);
+    refusals::summarize(&mut response, &trace, &reasons, Some(resolution));
     ResolvedModelRouteExecution {
         response,
         attempts: trace,

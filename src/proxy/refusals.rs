@@ -483,21 +483,35 @@ pub(super) fn retry_soon(r: &Response, wait: Option<Duration>, cause: Option<&Ca
 }
 
 #[derive(Clone)]
+struct Gateway {
+    name: Option<String>,
+    agent: Option<crate::agent_detect::AgentKey>,
+}
+
+#[derive(Clone)]
 struct Hint {
     share: String,
     buyer: String,
     email: String,
     app: String,
-    agent: Option<crate::agent_detect::AgentKey>,
+    gateway: Option<Gateway>,
     responses: bool,
     lang: Language,
     cause: Cause,
     late_stream: bool,
     // A completed gateway JSON peek can also settle the final 400 hint.
     needs_history_hint: Option<bool>,
-    attempts: Vec<(String, Cause)>,
+    attempts: Vec<(String, Cause, Option<String>)>,
     total: usize,
     original: Option<(&'static str, Value)>,
+}
+
+impl Hint {
+    fn display_name<'a>(&'a self, name: Option<&'a str>) -> &'a str {
+        name.filter(|s| upstream::safe_name(s))
+            .or_else(|| self.gateway.as_ref()?.name.as_deref())
+            .unwrap_or("Share")
+    }
 }
 
 fn app(parts: &Parts) -> String {
@@ -521,7 +535,7 @@ pub(super) fn tag(
             buyer: buyer.into(),
             email: email.into(),
             app: app(parts),
-            agent: None,
+            gateway: None,
             responses: ProxyStreamProtocol::from_path(parts.uri.path())
                 == Some(ProxyStreamProtocol::OpenAiResponses),
             lang: Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)),
@@ -796,12 +810,29 @@ pub(super) fn summarize(
     r: &mut Response,
     trace: &[crate::models::ModelRouteAttempt],
     reasons: &HashMap<String, Cause>,
-    agent: Option<crate::agent_detect::AgentKey>,
+    route: Option<&UserModelRouteResolution>,
 ) {
     let Some(hint) = r.extensions_mut().get_mut::<Hint>() else {
         return;
     };
-    hint.agent = agent;
+    // Only use the resolved name of this target, even if a backup answered.
+    let name = |id: &str| {
+        let route = route?;
+        let subdomain = if route.target_share_id == id {
+            &route.subdomain
+        } else {
+            &route
+                .candidates
+                .iter()
+                .find(|c| c.target_share_id == id)?
+                .subdomain
+        };
+        upstream::safe_name(subdomain).then(|| subdomain.clone())
+    };
+    hint.gateway = route.map(|r| Gateway {
+        name: name(&hint.share),
+        agent: r.agent_key,
+    });
     // Keep the specific reset and increase link if every Share ran out.
     if matches!(hint.cause, Cause::Account(_))
         || trace.len() < 2
@@ -831,20 +862,32 @@ pub(super) fn summarize(
                 "response" => Cause::Http(a.status_code.unwrap_or(503)),
                 _ => Cause::Unavailable,
             });
-            hint.attempts.push((a.target_share_id.clone(), cause));
+            hint.attempts
+                .push((a.target_share_id.clone(), cause, name(&a.target_share_id)));
         }
     }
 }
 
-fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> (String, String) {
+fn summary(
+    hint: &Hint,
+    c: Option<&crate::db::Connection>,
+    chosen: &Facts,
+    now: i64,
+) -> (String, String) {
     let (mut en, mut zh) = (Vec::new(), Vec::new());
-    for (id, cause) in &hint.attempts {
+    for (id, cause, fallback) in &hint.attempts {
         let facts = if id == &hint.share {
             chosen
         } else {
-            &lookup::facts(c, hint, id, *cause, now).unwrap_or_default()
+            &c.and_then(|c| lookup::facts(c, hint, id, *cause, now).ok())
+                .unwrap_or_default()
         };
-        let name = facts.name.as_deref().unwrap_or("Share");
+        let name = facts
+            .name
+            .as_deref()
+            .filter(|s| upstream::safe_name(s))
+            .or(fallback.as_deref())
+            .unwrap_or("Share");
         let (e, z) = match cause {
             Cause::Access => facts.access.short(),
             Cause::Quota => Refusal::Quota(None).short(),
@@ -884,7 +927,7 @@ fn summary(hint: &Hint, c: &crate::db::Connection, chosen: &Facts, now: i64) -> 
     if let Cause::Limited(Some(at)) | Cause::Upstream(Some(at)) = hint.cause
         && let Some(at) = DateTime::from_timestamp_millis(at)
     {
-        let name = chosen.name.as_deref().unwrap_or("Share");
+        let name = hint.display_name(chosen.name.as_deref());
         let time = at.format("%Y-%m-%d %H:%M UTC");
         en.push_str(&format!(". {name} should resume at {time}"));
         zh.push_str(&format!("。{name} 预计 {time} 恢复"));
@@ -1062,11 +1105,11 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
             r.extensions_mut().insert(OriginalError(v["error"].take()));
         }
     }
-    // Single upstream limits already have the cached names and status link.
-    let c = if upstream.is_some() && hint.total <= 1 {
-        None
-    } else {
-        Some(state.store.conn.lock().await)
+    // Never queue for the connection again after a limit lookup timed out.
+    let c = match &upstream {
+        Some(limit) if hint.total <= 1 || limit.lookup_failed() => None,
+        Some(_) => state.store.conn.try_lock().ok(),
+        None => Some(state.store.conn.lock().await),
     };
     let facts = c
         .as_deref()
@@ -1130,10 +1173,8 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         _ => &Refusal::Unavailable,
     };
     let code = override_code.unwrap_or_else(|| refusal.code());
-    let (en, zh, link) = if hint.total > 1
-        && let Some(c) = c.as_deref()
-    {
-        let (en, zh) = summary(&hint, c, &facts, now);
+    let (en, zh, link) = if hint.total > 1 {
+        let (en, zh) = summary(&hint, c.as_deref(), &facts, now);
         (en, zh, status_link(&hint.share, &facts, true))
     } else if let Some(limit) = &upstream {
         limit.single(&hint, &mut details)
