@@ -101,6 +101,27 @@ test("gateway links wait for login, select the protocol once and leave drafts an
   assert.deepEqual(draft, before);
 });
 
+test("a link and Set up a rule both open the missing API with or without existing default rules", () => {
+  const data = profile([share("a"), share("b", { apps: ["claude"] })]);
+  const row = event({ appType: "claude", statusCode: 404, errorCode: "user_model_route_not_configured" });
+  for (const routes of [[], [rule("codex", "*", "a")]]) {
+    const draft = { routes, agentLayers: [] };
+    const focus = gatewayDeepLink("protocol=claude", draft)?.focus;
+    assert.deepEqual(focus, { layer: "default", protocol: "claude" });
+    assert.deepEqual(requestRuleAction(row, data, draft, draft), { ...focus, clientId: undefined });
+  }
+});
+
+test("setup focuses Create rules on an empty gateway and the per-API button once a default rule exists", async () => {
+  const { readFileSync } = await import("node:fs");
+  const panel = readFileSync(new URL("../components/dashboard/model-hub-panel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /const nothingYet = !routes\.length && !agentKey;/);
+  const guide = panel.slice(panel.indexOf("nothingYet ?"), panel.indexOf('t("gateway.start.hint")'));
+  assert.match(guide, /<Button\b[^>]*id=\{RULE_SETUP_ID\}[\s\S]*?gateway\.start\.action/);
+  assert.match(panel, /gateway\.start\.hint[\s\S]*?: <>[\s\S]*?<ModelHubRuleSetup\b/);
+  assert.match(panel, /getElementById\(clientId \? modelRouteEditorId\(clientId\) : RULE_SETUP_ID\)/);
+});
+
 test("missing requests use the current per-API layer, then a case-sensitive exact match before *", () => {
   const row = event({ errorCode: "user_model_route_not_configured", statusCode: 404, requestedModel: " Model ", agentKey: "pi" });
   const defaults = [rule("fallback", "*", "a"), rule("exact", "Model", "a")];

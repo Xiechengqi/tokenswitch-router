@@ -75,7 +75,7 @@ function RequestReason({ event, byId, protocolLabel, onOpenRule, ruleAction, t }
   const fixed = event.targetShareId && is2xx(event.statusCode) ? fixedAnswerModel(byId.get(event.targetShareId), event.appType, event.requestedModel) : null;
   const term = "pt-px text-xs text-slate-500";
   const action = ruleAction(event);
-  const actionClass = cn("inline-flex h-9 max-w-full items-center rounded-lg bg-white px-2.5 text-xs font-medium text-primary hover:underline pointer-coarse:h-11", focusRing);
+  const actionClass = cn("ml-1 rounded text-xs font-medium text-primary hover:underline", focusRing);
   return (
     <dl className="grid min-w-0 grid-cols-[4rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 px-4 pb-4 pt-1 text-[13px] text-slate-700 sm:pl-[6.25rem]">
       <dt className={term}>{t("gateway.why.tool")}</dt>

@@ -76,8 +76,8 @@ export function ModelHubPanel({ controller, focus }: {
   const [savedProtocol, setSavedProtocol] = usePersistentState<ModelRoutingProtocol | null>("tokenswitch_router_model_hub_protocol_v1", null, { writeOnHydrate: false });
   const [savedLayer, setSavedLayer] = usePersistentState<ModelRoutingLayer>("tokenswitch_router_model_hub_layer_v1", DEFAULT_MODEL_ROUTING_LAYER, { writeOnHydrate: false });
   const [toolKeys, setToolKeys, toolsReady] = usePersistentState("tokenswitch_router_model_hub_tools_v1", DEFAULT_GATEWAY_TOOLS, { writeOnHydrate: false });
-  /** A protocol link skips the all-APIs welcome screen even on an empty gateway. */
-  const [detail, setDetail] = React.useState<"tool" | "protocol" | null>(null);
+  /** Phones show either the tool list or one tool. */
+  const [detail, setDetail] = React.useState(false);
   const [openRules, setOpenRules] = React.useState<Record<string, boolean>>({});
   /** A rule the save bar led to; its problem shows even while the name is empty. */
   const [flagged, setFlagged] = React.useState("");
@@ -107,7 +107,7 @@ export function ModelHubPanel({ controller, focus }: {
   const showProtocol = React.useCallback(({ layer, protocol }: GatewayRuleFocus) => {
     setSavedLayer(layer);
     if (isProtocol(protocol)) setSavedProtocol(protocol);
-    setDetail("protocol");
+    setDetail(true);
     showView("routes");
   }, [setSavedLayer, setSavedProtocol, showView]);
   React.useEffect(() => {
@@ -150,7 +150,7 @@ export function ModelHubPanel({ controller, focus }: {
   };
   const selectTool = (next: ModelRoutingLayer) => {
     setSavedLayer(next);
-    setDetail("tool");
+    setDetail(true);
     // On phones the tool replaces the list, so start at its top.
     if (!detail && window.matchMedia("(max-width: 47.99rem)").matches) window.scrollTo(0, 0);
   };
@@ -242,7 +242,7 @@ export function ModelHubPanel({ controller, focus }: {
   };
 
   const noShares = !profile.eligibleShares.length;
-  const nothingYet = !routes.length && !agentKey && detail !== "protocol";
+  const nothingYet = !routes.length && !agentKey;
   const detection = profile.agentDetection?.mode || null;
   const modelIdeas = requestedModelSuggestions(agentKey ? events.filter(event => requestTool(event) === agentKey) : events, draft, app, [], 4);
   const testKey = `${layer}:${app}`;
@@ -251,7 +251,7 @@ export function ModelHubPanel({ controller, focus }: {
   const editor = (
     <div className={cn("grid min-w-0 content-start gap-[1.125rem] p-5 max-sm:p-3.5", layers.length > 1 && !detail && "max-md:hidden")}>
       <header className="flex min-w-0 flex-wrap items-center gap-3">
-        {layers.length > 1 ? <button type="button" onClick={() => setDetail(null)} aria-label={t("gateway.tools.back")}
+        {layers.length > 1 ? <button type="button" onClick={() => setDetail(false)} aria-label={t("gateway.tools.back")}
           className={cn("inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 md:hidden", focusRing)}>
           <ChevronLeft className="size-5" aria-hidden />
         </button> : null}
@@ -288,7 +288,8 @@ export function ModelHubPanel({ controller, focus }: {
               <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{ids.map(nameOf).join(" › ")}</span>
             </li>)}
         </ul>
-        <Button variant="primary" size="sm" className="h-9 pointer-coarse:h-11" isDisabled={busy || !MODEL_ROUTING_PROTOCOLS.some(item => suggestedRouteTargets(profile, item).length)}
+        <Button id={RULE_SETUP_ID} variant="primary" size="sm" className={cn("h-9 max-w-full !outline-offset-[-2px] pointer-coarse:h-11", focusRing)}
+          isDisabled={busy || !MODEL_ROUTING_PROTOCOLS.some(item => suggestedRouteTargets(profile, item).length)}
           onPress={createDefaults}>{t("gateway.start.action")}</Button>
         <p className="text-xs">{t("gateway.start.hint")}</p>
       </div> : <>
