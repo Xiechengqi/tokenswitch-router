@@ -1,4 +1,5 @@
 "use client";
+import { BuyerTable, DepartedBuyers, DepartureSummary } from "./buyers";
 import { LimitLine } from "./limits";
 import { MaintenancePanel } from "@/components/market/maintenance";
 import { SellerClaims, type ClaimFeed } from "../claims";
@@ -26,7 +27,7 @@ import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
 import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
-import { filterSelling, hasRefunds, listingExpanded, listingSales, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
+import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
@@ -227,7 +228,9 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
     bump();
     changed();
   };
-  const mine = sellingRows(listedOffers(offers.data?.items ?? []), useNow(), w);
+  const all = offers.data?.items ?? [];
+  const departed = linkedDeparture(all, focus, buyer);
+  const mine = sellingRows(listedOffers(all, departed), useNow(), w);
   const { guide, hasSales } = useSellerStart("share", {
     enabled: !authed || !!(shares.data && offers.data),
     hasShares: !!shares.data?.items.length,
@@ -260,7 +263,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
   const clock = useClock();
   const searchLabel = w("搜子域名或标题", "Subdomain or title");
   const firstGroup = hasOpen ? "on" : "off";
-  const form = !!shares.data && !!free.length && !!offers.data && (gone ? adding : (adding ?? (!!focus && !target)) || !hasOpen);
+  const form = !!shares.data && !!free.length && !!offers.data && (gone || departed ? adding : (adding ?? (!!focus && !target)) || !hasOpen);
   return (
     <div className={cn("grid min-w-0", visible.length ? "gap-3" : "gap-5")}>
       {missingListing && (
@@ -299,6 +302,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
           </RentalStat>
         </dl>
       )}
+      <DepartureSummary offers={all} w={w} />
       {visible.length > 0 && hasRefunds(visible, overview) && (
         <p className={cn(sub, overview && "-mt-1")}>{t("market.platformCoverHelp")}</p>
       )}
@@ -325,7 +329,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
       )}
       {[
         ["on", w("挂售中", "On sale"), open] as const,
-        ["off", closedWithBuyers(w), closed] as const,
+        ["off", closed.some(({ offer }) => !(offer.subscriptionIds?.length ?? offer.buyers)) ? w("已下架", "Closed") : closedWithBuyers(w), closed] as const,
       ].map(([key, title, list]) =>
         list.length || (key === firstGroup && visible.length) ? (
           <section key={key} className={cn("grid min-w-0 gap-2", key === "off" && "border-t border-slate-200 pt-5")} aria-labelledby={"daily-" + key}>
@@ -353,7 +357,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, legac
                   )}
                 </label>
               )}
-              {key === "on" && free.length && !form ? (
+              {(key === "on" || (departed && !hasOpen)) && free.length && !form ? (
                 <div className="ml-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                   {more ? <p className={cn(sub, "tabular-nums")}>{more}</p> : null}
                   <Button size="sm" variant="outline" className="h-9" onPress={() => add(true)}><Plus aria-hidden className="size-4" />{w("挂售另一个 Share", "Sell another Share")}</Button>
@@ -837,30 +841,8 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
           </div>
         )}
       </dl>
-      {buyers.length ? (
-        <table className="mt-4 w-full text-left text-sm wrap-anywhere tabular-nums max-lg:block">
-          <thead className="border-b border-slate-200 text-xs text-slate-600 max-lg:sr-only">
-            <tr>
-              {columns.map(([name]) => (
-                <th key={name} scope="col" className="py-2 pr-3 text-right font-normal first:text-left last:pr-0">{name}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="max-lg:block">
-            {buyers.map((s) => (
-              <tr key={s.id} ref={s.id === buyer ? buyerRow : undefined} aria-current={s.id === buyer ? "true" : undefined}
-                className={cn("border-b border-slate-200 last:border-b-0 max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:py-3", s.id === buyer && "ring-2 ring-inset ring-sky-200 max-lg:px-3 lg:[&>td:first-child]:pl-3 lg:[&>td:last-child]:pr-3")}>
-                {columns.map(([name, cell]) => (
-                  <td key={name} className="min-w-0 first:col-span-2 first:text-left lg:py-2.5 lg:pr-3 lg:text-right lg:last:pr-0">
-                    <span aria-hidden className={cn(sub, "block lg:hidden")}>{name}</span>
-                    {cell(s)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      ) : null}
+      {buyers.length ? <BuyerTable buyers={buyers} columns={columns} buyer={buyer} buyerRow={buyerRow} /> : null}
+      <DepartedBuyers rows={data?.departed} total={data?.departedTotal} w={w} day={clock.day} buyer={buyer} buyerRow={buyerRow} />
       {task.error ? <Alert status="danger" className="mt-3">{task.error}</Alert> : null}
       {editing && policy ? (
         <Edit offer={offer} initial={editing} detail={data} spare={spare} policy={policy} peers={peerRates(shop, offer)}
