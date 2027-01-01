@@ -124,6 +124,8 @@ fn same_refund_and_ledger_as_a_downtime_exit() {
         }
         atomic(&c, |c| settle::exit(c, &ann, &id, at)).unwrap();
         sound(&c);
+        let shown = views::catalog(&c.page(), None, 30, None, at).unwrap()["items"][0].clone();
+        assert_eq!(shown["answered"] == true, !outage);
         wallet_of(&c, "ann")
     };
     assert_eq!(leave(false), leave(true));
@@ -222,7 +224,23 @@ fn answered_queries_are_indexed_and_check_the_accepted_revision() {
     log.actual_model.clear();
     log.request_model = SENT.into();
     answered::record(&c, &log, REPORTED).unwrap();
-    assert_eq!(answered::changes(&c, SHARE, T).unwrap().len(), 1);
+    let count = |c: &Connection| {
+        let changes = answered::changes(c, SHARE, T).unwrap();
+        assert_eq!(changes.len(), 1);
+        changes[0].1.count
+    };
+    assert_eq!(count(&c), Some(5));
+    // A resume sells a new period while the paused one is still on the books.
+    c.execute(
+        "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
+           rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,status,applied_ms,created_ms,updated_ms)
+         SELECT 'resumed',subscription_id,buyer_user_id,provider_user_id,period_seq+1,kind,daily_usd,
+           rate_milli,first_day,days,amount_units,commission_bps,commission_version,'resumed',status,applied_ms,created_ms,updated_ms
+         FROM share_daily_lots WHERE kind='base'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(count(&c), Some(5));
     answered::expire(&c, T).unwrap();
     c.assert_request_plans(&[
         "INSERT INTO share_daily_answers",

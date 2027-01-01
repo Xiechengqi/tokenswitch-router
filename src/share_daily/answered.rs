@@ -107,26 +107,31 @@ pub(crate) fn expire(c: &Connection, ts: i64) -> Result<()> {
 
 // Seek the fifth report before walking a week of receipts. A revision
 // replaces the whole receipt. Count only reports still bound to that revision
-// and that subscription, over the same successful paid requests.
+// and that subscription, over the same successful paid requests. Paid periods
+// may overlap after a resume, so a request counts once however many cover it.
+// Subscriptions that ended this week stay in: callers match their own by ID, and
+// the market must keep saying so after the buyer who saw it has left.
 pub(super) fn changes(c: &Connection, share: &str, ts: i64) -> Result<Vec<(String, Change)>> {
     Ok(c.batch_rows(By::Share,
         "WITH pairs AS (
            SELECT s.share_id,s.id,a.sent_model,a.reported_model,count(*) AS n
            FROM share_daily_subscriptions s INDEXED BY idx_share_daily_sub_share
-           CROSS JOIN share_daily_lots p INDEXED BY share_daily_record_period
            CROSS JOIN share_request_logs l INDEXED BY client_first_call
            LEFT JOIN share_daily_answers a ON a.request_id=l.request_id AND a.subscription_id=s.id
                 AND a.usage_revision=l.usage_revision AND a.started_ms=coalesce(l.started_at_ms,l.created_at*1000)
-           WHERE s.share_id IN (SELECT value FROM json_each(?1)) AND s.status IN ('active','renewing') AND s.kind='paid'
+           WHERE s.share_id IN (SELECT value FROM json_each(?1)) AND s.status IN ('active','renewing','closing','ended')
+             AND s.kind='paid' AND (s.ended_ms IS NULL OR s.ended_ms>?2)
              AND EXISTS(SELECT 1 FROM share_daily_answers a INDEXED BY share_daily_answers_buyer
                WHERE a.share_id=s.share_id AND a.buyer_email=s.buyer_email AND a.started_ms BETWEEN ?2 AND ?3
                  AND a.subscription_id=s.id LIMIT 1 OFFSET 4)
-             AND p.subscription_id=s.id AND p.kind='base' AND p.status IN ('active','closed')
-             AND p.first_day+p.days>?2/?4 AND p.first_day<=?3/?4
              AND l.share_id=s.share_id AND l.user_email=s.buyer_email COLLATE NOCASE AND l.installation_id=s.installation_id
              AND l.created_at BETWEEN ?2/1000 AND ?3/1000
-             AND coalesce(l.started_at_ms,l.created_at*1000)
-               BETWEEN max(?2,p.applied_ms,p.first_day*?4) AND min(?3,(p.first_day+p.days)*?4-1)
+             AND coalesce(l.started_at_ms,l.created_at*1000) BETWEEN ?2 AND ?3
+             AND EXISTS(SELECT 1 FROM share_daily_lots p INDEXED BY share_daily_record_period
+               WHERE p.subscription_id=s.id AND p.kind='base' AND p.status IN ('active','closed')
+                 AND p.first_day+p.days>coalesce(l.started_at_ms,l.created_at*1000)/?4
+                 AND p.first_day<=coalesce(l.started_at_ms,l.created_at*1000)/?4
+                 AND p.applied_ms<=coalesce(l.started_at_ms,l.created_at*1000))
              AND l.is_health_check=0 AND l.status_code BETWEEN 200 AND 299 AND l.usage_state!='pending'
              AND coalesce(l.stream_status,'') IN ('','completed','success','response.completed')
              AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
