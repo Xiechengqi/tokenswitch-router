@@ -273,11 +273,18 @@ fn concurrent_router_processes_share_one_slot() {
             .args(["--exact", std::thread::current().name().unwrap()])
             .env(CHILD, dir.path())
             .env("QUOTA_WORKER", i)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap()
     });
-    for mut child in children {
-        assert!(child.wait().unwrap().success());
+    for output in children.map(|child| child.wait_with_output().unwrap()) {
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     assert!(dir.path().join("0").exists() && dir.path().join("1").exists());
     assert_eq!(total(&c), 1);
@@ -458,6 +465,7 @@ fn bilingual_mail_and_telegram_use_a_fresh_long_window_and_only_public_fields() 
         check(&c);
         let mut item = claim(&c, NOW);
         let s = &item.payload["shares"][0];
+        assert_eq!(s["accountReady"], true);
         assert_eq!(s["remainingPercent"], 23);
         assert_eq!(s["observedMs"], NOW - 2 * HOUR);
         assert_eq!(s["accountResetsAtMs"], NOW + 5 * DAY);
@@ -501,6 +509,106 @@ fn bilingual_mail_and_telegram_use_a_fresh_long_window_and_only_public_fields() 
     }
 }
 
+fn assert_weekly_copy(item: &Claimed, ready: bool) {
+    let time = at(NOW).format("%Y-%m-%d %H:%M UTC");
+    for text in [email::render(item, HOST).2, render(item, HOST).1] {
+        assert!(text.contains(&format!("账号本周还剩约 23%（读数时间 {time}）")));
+        assert!(text.contains(&format!(
+            "About 23% of the account's weekly quota was left at {time}."
+        )));
+        assert_eq!(text.contains("马上"), ready);
+        assert_eq!(text.contains("right away"), ready);
+        assert_eq!(text.contains("需要的话可以调高。"), !ready);
+        assert_eq!(text.contains("Raise your limit if you need to."), !ready);
+    }
+}
+
+#[test]
+fn a_full_five_hour_window_changes_only_the_recovery_advice_until_reset() {
+    let c = db();
+    limit(&c, 100, 100);
+    let mut q = runtime("codex", NOW, 77);
+    q["quota"]["tiers"].as_array_mut().unwrap().push(json!({
+        "label":"5h","scope":"account","utilization":100,"resetsAt":at(NOW+1000).to_rfc3339()
+    }));
+    readings(&c, q.clone(), Some(runtime("claude", NOW, 77)));
+    check(&c);
+    let mut item = claim(&c, NOW);
+    assert_eq!(item.event_kind, FULL);
+    assert_eq!(item.payload["shares"][0]["accountReady"], false);
+    assert_weekly_copy(&item, false);
+
+    let later = current_tx(&c, &item, &at(NOW + 1001).to_rfc3339())
+        .unwrap()
+        .unwrap();
+    assert_eq!(later["shares"][0]["accountReady"], true);
+    item.payload["shares"] = later["shares"].clone();
+    assert_weekly_copy(&item, true);
+
+    for (field, value) in [("scope", "model_family"), ("modelFamily", "opus")] {
+        let mut scoped = q.clone();
+        scoped["quota"]["tiers"][1][field] = json!(value);
+        readings(&c, scoped, None);
+        item.payload["shares"] = live(&c, &item).unwrap()["shares"].clone();
+        assert_eq!(item.payload["shares"][0]["accountReady"], true);
+        assert_weekly_copy(&item, true);
+    }
+    check(&c);
+    assert_eq!(total(&c), 1);
+}
+
+#[test]
+fn delivery_rechecks_active_account_blocks_on_every_app() {
+    let c = db();
+    limit(&c, 100, 100);
+    readings(&c, runtime("codex", NOW, 77), None);
+    check(&c);
+    let mut item = claim(&c, NOW);
+    assert_eq!(item.payload["shares"][0]["accountReady"], true);
+    for (flag, availability) in [
+        (true, "available"),
+        (false, "short_window_exhausted"),
+        (false, "long_window_exhausted"),
+        (false, "rate_limited"),
+        (false, "quota_exhausted"),
+    ] {
+        let mut other = runtime("claude", NOW - 1000, 80);
+        other["quotaBlocked"] = json!(flag);
+        other["quota"]["availability"] = json!(availability);
+        for (until, scope, ready) in [
+            (None, "account", false),
+            (Some(NOW + 1), "five_hour", false),
+            (Some(NOW - 1), "account", true),
+            (Some(NOW + HOUR), "model_family", true),
+        ] {
+            other["quota"]["blockedUntil"] = json!(until.map(|ms| at(ms).to_rfc3339()));
+            other["quota"]["blockedScope"] = json!(scope);
+            readings(&c, runtime("codex", NOW, 77), Some(other.clone()));
+            item.payload["shares"] = live(&c, &item).unwrap()["shares"].clone();
+            assert_eq!(
+                item.payload["shares"][0]["accountReady"], ready,
+                "{availability} {scope} {until:?}"
+            );
+            assert_weekly_copy(&item, ready);
+        }
+    }
+    let mut other = runtime("claude", NOW, 77);
+    other["quota"] = Value::Null;
+    other["quotaBlocked"] = json!(true);
+    readings(&c, runtime("codex", NOW, 77), Some(other));
+    assert_eq!(live(&c, &item).unwrap()["shares"][0]["accountReady"], false);
+
+    item.payload["shares"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("accountReady");
+    assert_weekly_copy(&item, false);
+    for invalid in [json!("true"), json!(1), Value::Null] {
+        item.payload["shares"][0]["accountReady"] = invalid;
+        assert_weekly_copy(&item, false);
+    }
+}
+
 #[test]
 fn expired_bad_or_ambiguous_readings_do_not_promise_recovery() {
     let c = db();
@@ -521,6 +629,7 @@ fn expired_bad_or_ambiguous_readings_do_not_promise_recovery() {
         readings(&c, q, second);
         let current = live(&c, &item).unwrap();
         let s = &current["shares"][0];
+        assert_eq!(s["accountReady"], false);
         assert_eq!(s.get("accountWindow"), Some(&Value::Null));
         assert!(s.get("remainingPercent").is_none() && s.get("observedMs").is_none());
         item.payload["shares"] = current["shares"].clone();

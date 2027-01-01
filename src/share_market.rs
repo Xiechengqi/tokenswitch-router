@@ -1800,7 +1800,7 @@ fn normalized_provider_family(provider: &crate::models::ShareUpstreamProvider) -
     )
 }
 
-fn app_runtime<'a>(
+pub(crate) fn app_runtime<'a>(
     runtimes: &'a crate::models::ShareAppRuntimes,
     app: &str,
 ) -> Option<&'a crate::models::ShareUpstreamProvider> {
@@ -1812,7 +1812,7 @@ fn app_runtime<'a>(
     }
 }
 
-fn app_provider_candidates<'a>(
+pub(crate) fn app_provider_candidates<'a>(
     providers: &'a crate::models::ShareAppProviders,
     app: &str,
 ) -> &'a [crate::models::ShareAppProvider] {

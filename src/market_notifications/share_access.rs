@@ -1,6 +1,6 @@
 //! Personal limits, manual grants and previous free use. The grant map stays private.
 use super::*;
-use crate::models::{ShareGrantManager, ShareTokenPeriod, ShareUserGrant};
+use crate::models::{ShareGrantManager, ShareTokenPeriod, ShareUpstreamQuota, ShareUserGrant};
 use crate::share_account_identity::{is_share_owner, viewer_has_share_access};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -494,7 +494,7 @@ impl Access {
             }
             let mut share = json!({"id":self.id, "name":self.name, "own":true, "unit":unit,
                 "limit":limit.to_string(), "used":usage.used.to_string(), "resetsAtMs":usage.end});
-            if !account_available_tx(c, &self.id, at.timestamp_millis(), &mut share)? {
+            if !account_available_tx(c, &self.id, at, &mut share)? {
                 return Ok(None);
             }
             return Ok(Some(Quota { kind, key, share }));
@@ -519,14 +519,25 @@ impl Access {
     }
 }
 
+fn account_blocked(quota: Option<&ShareUpstreamQuota>, reported: bool, at: DateTime<Utc>) -> bool {
+    let Some(q) = quota else {
+        return reported;
+    };
+    crate::share_daily::five_hour_full(q, at.timestamp_millis())
+        || (q.blocked_scope.as_deref() != Some("model_family")
+            && crate::store::reported_quota_block_is_active(q, reported, at))
+}
+
 // Only read metadata for a new warning or a live delivery. Missing window
 // denotes a source without account quotas, null denotes an unreadable quota.
 fn account_available_tx(
     c: &Connection,
     id: &str,
-    now: i64,
+    at: DateTime<Utc>,
     share: &mut Value,
 ) -> Result<bool, AppError> {
+    let now = at.timestamp_millis();
+    share["accountReady"] = json!(false);
     let (bindings, runtimes, providers, source) = c.query_row(
         "SELECT coalesce(bindings_json,'{}'),coalesce(app_runtimes_json,'{}'),
                 coalesce(app_providers_json,'{}'),market_source_json FROM shares WHERE share_id=?1",
@@ -569,6 +580,18 @@ fn account_available_tx(
             if w.used_percent >= 100.0 {
                 return Ok(false);
             }
+            // The newest long window supplies the number. Any bound App can
+            // still report an active account limit, even in an older reading.
+            let blocked = a.apps.iter().any(|app| {
+                let runtime = crate::share_market::app_runtime(&runtimes, app);
+                let provider = crate::share_market::app_provider_candidates(&providers, app)
+                    .iter()
+                    .find(|p| p.id == bindings[app]);
+                runtime.is_some_and(|r| {
+                    account_blocked(r.quota.as_ref(), r.quota_blocked == Some(true), at)
+                }) || provider.is_some_and(|p| account_blocked(p.quota.as_ref(), false, at))
+            });
+            share["accountReady"] = json!(!blocked);
             share["accountWindow"] = json!(w.name);
             share["remainingPercent"] = json!((100.0 - w.used_percent).round().max(1.0) as i64);
             share["observedMs"] = json!(w.observed_ms);

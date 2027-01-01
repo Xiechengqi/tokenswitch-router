@@ -1156,7 +1156,7 @@ test("own Share limits use local reading and reset times and open the limit edit
       const zh = locale === "zh-CN";
       const local = (ms: number) => "local-" + ms;
       for (const accountWindow of ["seven_day", "30_day"]) {
-        const entry = accessBell(eventKind, [{ ...share, accountWindow, observedMs: 1000, remainingPercent: 23 }]);
+        const entry = accessBell(eventKind, [{ ...share, accountWindow, observedMs: 1000, remainingPercent: 23, accountReady: true }]);
         const copy = localizedNotice(entry, locale, local)!;
         assert.equal(notificationHref(entry), "/?limits=a%2Fb%26c");
         assert.equal(messages[locale][shareAccessActionKey(entry)], zh ? "调整我的额度" : "Adjust my limit");
@@ -1183,6 +1183,19 @@ test("own Share limits use local reading and reset times and open the limit edit
         used: "900000", resetsAtMs: null }]), locale, local)!;
       assert.doesNotMatch(total.summary!, /账号|account|local-|恢复|until/);
       if (low) assert.match(total.summary!, /tokens/);
+    }
+  }
+});
+
+test("an exhausted personal limit only promises immediate use with explicit account readiness", () => {
+  const share = { ...legacyQuota, own: true, used: legacyQuota.limit, accountWindow: "seven_day", observedMs: 1000, remainingPercent: 23 };
+  for (const flag of [{}, { accountReady: false }, { accountReady: "true" }, { accountReady: 1 }, { accountReady: null }]) {
+    const entry = accessBell("share_quota_exhausted", [{ ...share, ...flag }]);
+    for (const locale of ["en", "zh-CN"]) {
+      const summary = localizedNotice(entry, locale, ms => "local-" + ms)!.summary!;
+      assert.match(summary, /23%.*local-1000/);
+      assert.match(summary, locale === "zh-CN" ? /需要的话可以调高。/ : /Raise your limit if you need to\./);
+      assert.doesNotMatch(summary, /马上|right away/);
     }
   }
 });

@@ -252,7 +252,8 @@ function shareAccessNotice({ eventKind, payload }: UserNotification, locale: str
         : first.accountWindow === "30_day" ? "notificationCenter.access.accountMonthly" : null;
       if (window && reading && Number.isInteger(left) && left >= 1 && left <= 100) {
         parts.push(interpolate(copy[window], { left, at: reading }),
-          copy[low ? "notificationCenter.access.raise" : "notificationCenter.access.resume"], copy["notificationCenter.access.accountUsage"]);
+          copy[low || first.accountReady !== true ? "notificationCenter.access.raise" : "notificationCenter.access.resume"],
+          copy["notificationCenter.access.accountUsage"]);
       } else {
         parts.push(copy["notificationCenter.access.accountUnknown"]);
       }

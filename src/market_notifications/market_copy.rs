@@ -1236,7 +1236,7 @@ fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
                     en.push_str(&format!(
                         " About {left}% of the account's {label} quota was left at {time}."
                     ));
-                    if low {
+                    if low || first["accountReady"].as_bool() != Some(true) {
                         zh.push_str("需要的话可以调高。");
                         en.push_str(" Raise your limit if you need to.");
                     } else {

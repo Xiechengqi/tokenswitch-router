@@ -28781,11 +28781,21 @@ fn filter_provider_by_quota(
 }
 
 fn quota_block_is_active(quota: &ShareUpstreamQuota, now: DateTime<Utc>) -> bool {
+    reported_quota_block_is_active(quota, false, now)
+}
+
+pub(crate) fn reported_quota_block_is_active(
+    quota: &ShareUpstreamQuota,
+    quota_blocked: bool,
+    now: DateTime<Utc>,
+) -> bool {
     let availability = quota.availability.as_deref().unwrap_or("available");
-    if !matches!(
-        availability,
-        "short_window_exhausted" | "long_window_exhausted" | "rate_limited" | "quota_exhausted"
-    ) {
+    if !quota_blocked
+        && !matches!(
+            availability,
+            "short_window_exhausted" | "long_window_exhausted" | "rate_limited" | "quota_exhausted"
+        )
+    {
         return false;
     }
     let Some(blocked_until) = quota.blocked_until.as_deref() else {
