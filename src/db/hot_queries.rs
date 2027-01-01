@@ -231,3 +231,29 @@ impl Connection {
         );
     }
 }
+
+#[test]
+fn consumer_overview_and_detail_seek_the_buyers_time_range() {
+    let c = crate::test_support::database().unwrap();
+    for (sql, args) in [
+        (
+            crate::usage_account::consumer_log_sql(false),
+            params!["buyer@example.org", 100, 200, i64::MAX],
+        ),
+        (
+            crate::usage_account::consumer_log_sql(true),
+            params!["buyer@example.org", 100, 200, i64::MAX, "abc", " "],
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("idx_share_request_logs_user_email_created (user_email=? AND created_at>? AND created_at<?)")
+            && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}

@@ -218,6 +218,12 @@ struct AccountUsageQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct UsageConversationQuery {
+    period: Option<String>,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicUsageQuery {
     period: Option<String>,
@@ -597,6 +603,8 @@ pub fn router(state: ServerState) -> Router {
             post(telegram_webhook),
         )
         .route("/v1/me/usage/consumer", get(my_usage_consumer))
+        .route("/v1/me/usage/conversations", get(my_usage_conversations))
+        .route("/v1/me/usage/conversation", get(my_usage_conversation))
         .route("/v1/me/usage/provider", get(my_usage_provider))
         .route("/v1/me/shares", get(my_shares))
         .route("/v1/tunnels/lease", post(issue_lease))
@@ -4394,6 +4402,31 @@ async fn my_usage_consumer(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
 }
 
+async fn my_usage_conversations(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountUsageQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    let period = query.period.as_deref().unwrap_or("7d");
+    let usage = state.store.usage_conversations(&email, period).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
+}
+
+async fn my_usage_conversation(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageConversationQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let email = require_session_email(&state, &headers).await?;
+    let period = query.period.as_deref().unwrap_or("7d");
+    let usage = state
+        .store
+        .usage_conversation(&email, period, &query.id)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
+}
+
 async fn my_usage_provider(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -6552,6 +6585,62 @@ mod tests {
         let missing = router_ui_miss_response(&request("/_next/static/chunks/missing.js"));
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert!(missing.headers().get("X-UI-Asset").is_none());
+    }
+
+    #[tokio::test]
+    async fn usage_conversations_require_a_private_session_even_for_admins() {
+        let (_dir, state) = llm_metrics_state().await;
+        let detail = || {
+            Query(UsageConversationQuery {
+                period: None,
+                id: "s:mine".into(),
+            })
+        };
+        let list = || Query(AccountUsageQuery { period: None });
+        let mut r =
+            crate::store::tests::test_share_request_log_entry("r", "s", Utc::now().timestamp());
+        r.session_id = Some("mine".into());
+        r.user_email = Some("visitor@example.test".into());
+        crate::store::upsert_share_request_log_tx(&*state.store.conn.lock().await, "inst", r)
+            .unwrap();
+        if !dev_auth_bypass_enabled() {
+            assert!(matches!(
+                my_usage_conversations(State(state.clone()), HeaderMap::new(), list()).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            assert!(matches!(
+                my_usage_conversation(State(state.clone()), HeaderMap::new(), detail()).await,
+                Err(AppError::Unauthorized(_))
+            ));
+        } else {
+            assert!(
+                my_usage_conversation(State(state.clone()), HeaderMap::new(), detail())
+                    .await
+                    .is_err()
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer operator".parse().unwrap());
+        assert!(matches!(
+            my_usage_conversation(State(state.clone()), headers.clone(), detail()).await,
+            Err(AppError::NotFound(_))
+        ));
+        headers.insert(header::AUTHORIZATION, "Bearer visitor".parse().unwrap());
+        for response in [
+            my_usage_conversations(State(state.clone()), headers.clone(), list())
+                .await
+                .unwrap()
+                .into_response(),
+            my_usage_conversation(State(state), headers, detail())
+                .await
+                .unwrap()
+                .into_response(),
+        ] {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+        }
     }
 
     #[test]

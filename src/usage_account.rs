@@ -1,5 +1,5 @@
 use crate::{
-    model_pricing::{PriceLineKind, ServiceTier, TokenSplit, price_usage},
+    model_pricing::{ModelPrice, PriceLineKind, ServiceTier, TokenSplit, price_usage},
     models::{AccountUsageBucket, AccountUsageModel, TokenMarketUsage, UsageAmounts, UsageValue},
     share_value_pricing::ValueTokens,
     store::share_value_quotas::owner_prices::PriceBook,
@@ -7,12 +7,21 @@ use crate::{
     supplier_prices::Bindings,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 mod cache;
+mod conversations;
+mod detail;
+mod misses;
 mod pages;
 mod provider;
+mod snapshot;
 pub(crate) use cache::Cache;
+use conversations::Conversations;
 use pages::Request;
+#[cfg(test)]
+pub(crate) use pages::consumer_log_sql;
+use snapshot::ConsumerView;
 #[cfg(test)]
 mod account_tests;
 
@@ -278,16 +287,7 @@ impl AppStore {
         email: &str,
         period: &str,
     ) -> Result<AccountUsageResponse, AppError> {
-        let email = normalize_usage_email(email)?;
-        let window = normalize_account_usage_period(period)?;
-        self.account_usage
-            .consumer
-            .get(&email, &window.period, async {
-                let mut usage = Usage::new(&window, true);
-                usage.read_consumer(self, Some(&email), &window).await?;
-                Ok(usage.consumer(&window))
-            })
-            .await
+        Ok(self.consumer_view(email, period).await?.overview.clone())
     }
 
     // Public projections use only the original token fields, including on
@@ -418,37 +418,41 @@ struct Prices {
 }
 
 impl Prices {
-    async fn quote(&mut self, store: &AppStore, r: &Request, now: i64) -> Option<Amounts> {
+    async fn load(&mut self, store: &AppStore, r: &Request) {
         if !self.books.contains_key(&r.installation) {
             self.books.insert(
                 r.installation.clone(),
                 store.price_book(&r.installation).await.ok(),
             );
         }
-        let book = self.books.get(&r.installation)?.as_ref()?;
-        let mut supplier = r.supplier.as_deref();
-        if supplier.is_none() && !r.app.is_empty() {
-            if !self.bindings.contains_key(&r.share) {
-                let bindings = Bindings::share(&*store.conn.lock().await, &r.share).ok();
-                self.bindings.insert(r.share.clone(), bindings);
-            }
-            supplier = self.bindings.get(&r.share)?.as_ref()?.get(&r.app);
+        if r.supplier.is_none() && !r.app.is_empty() && !self.bindings.contains_key(&r.share) {
+            let bindings = Bindings::share(&*store.conn.lock().await, &r.share).ok();
+            self.bindings.insert(r.share.clone(), bindings);
         }
-        let price = price_for(
+    }
+
+    fn price(&self, r: &Request, now: i64) -> Option<&ModelPrice> {
+        let book = self.books.get(&r.installation)?.as_ref()?;
+        let supplier = if r.supplier.is_none() && !r.app.is_empty() {
+            self.bindings.get(&r.share)?.as_ref()?.get(&r.app)
+        } else {
+            r.supplier.as_deref()
+        };
+        price_for(
             book,
             supplier,
             &r.model.to_ascii_lowercase(),
             hour_of(r.at),
             now,
-        )?;
+        )
+    }
+
+    fn quote(&self, r: &Request, now: i64) -> Option<Amounts> {
+        let price = self.price(r, now)?;
         let tier = ServiceTier::parse(&r.tier).unwrap_or(ServiceTier::Standard);
-        let t = &r.tokens;
-        let input = t
-            .input
-            .saturating_add(t.cache_read)
-            .saturating_add(t.cache_write);
+
         let mut amounts = [0; 4];
-        for line in price_usage(price, tier, t, input)?.lines {
+        for line in price_usage(price, tier, &r.tokens, r.context())?.lines {
             let i = match line.kind {
                 PriceLineKind::Input => 0,
                 PriceLineKind::Output => 1,
@@ -471,12 +475,15 @@ struct Counts {
 
 impl Counts {
     fn add(&mut self, t: &TokenSplit, price: Option<Amounts>) {
+        self.accumulate(t, price, 1);
+    }
+    fn accumulate(&mut self, t: &TokenSplit, price: Option<Amounts>, requests: u64) {
         let sum = &mut self.tokens;
         sum.input = sum.input.saturating_add(t.input);
         sum.output = sum.output.saturating_add(t.output);
         sum.cache_read = sum.cache_read.saturating_add(t.cache_read);
         sum.cache_write = sum.cache_write.saturating_add(t.cache_write);
-        self.requests += 1;
+        self.requests += requests;
         if let Some(lines) = price {
             for (total, n) in self.priced.get_or_insert([0; 4]).iter_mut().zip(lines) {
                 *total = total.saturating_add(n);
@@ -548,6 +555,8 @@ struct Usage {
     installations: Option<BTreeMap<String, Counts>>,
     market: Option<Counts>,
     paid: i128,
+    conversations: Conversations,
+    consumer_log: bool,
 }
 
 impl Usage {
@@ -574,9 +583,11 @@ impl Usage {
             installations: None,
             market: None,
             paid: 0,
+            conversations: Conversations::default(),
+            consumer_log: false,
         }
     }
-    async fn record(&mut self, store: &AppStore, mut r: Request) {
+    fn record(&mut self, mut r: Request) {
         if let Some(order) = &r.order {
             r.tokens = order.tokens();
             if self.prices.is_some() {
@@ -584,14 +595,24 @@ impl Usage {
                 self.market.get_or_insert_default();
             }
         }
+        let consumer_log = self.consumer_log && r.order.is_none();
         if r.tokens.is_empty() {
             self.empty += u64::from(r.failed);
+            if consumer_log && r.failed {
+                self.conversations
+                    .record(r, None, self.prices.as_ref().unwrap(), self.now);
+            }
             return;
         }
-        let price = match &mut self.prices {
-            Some(prices) => prices.quote(store, &r, self.now).await,
-            None => None,
-        };
+        let price = self
+            .prices
+            .as_ref()
+            .and_then(|prices| prices.quote(&r, self.now));
+        if self.conversations.rows.is_some() {
+            self.conversations
+                .record(r, price, self.prices.as_ref().unwrap(), self.now);
+            return;
+        }
         self.totals.add(&r.tokens, price);
         let idx = r.at.div_euclid(self.bucket_seconds) - self.first;
         if let Some(day) = self.daily.get_mut(idx as usize) {
@@ -612,30 +633,37 @@ impl Usage {
                     .entry(r.installation.clone())
                     .or_default()
                     .add(&r.tokens, price);
-                r.installation
+                std::mem::take(&mut r.installation)
             } else {
                 String::new()
             };
-            let share = self.shares.entry((installation, r.share)).or_default();
+            let share = self
+                .shares
+                .entry((installation, r.share.clone()))
+                .or_default();
             if !r.caller.is_empty() && self.installations.is_some() {
                 share
                     .callers
-                    .entry(r.caller)
+                    .entry(std::mem::take(&mut r.caller))
                     .or_default()
                     .add(&r.tokens, price);
             }
             if share.name.is_empty() {
-                share.name = r.name;
+                share.name.clone_from(&r.name);
             }
             if share.subdomain.is_none() {
-                share.subdomain = r.subdomain;
+                share.subdomain.clone_from(&r.subdomain);
             }
             share.totals.add(&r.tokens, price);
             share
                 .models
-                .entry(r.model)
+                .entry(r.model.clone())
                 .or_default()
                 .add(&r.tokens, price);
+            if consumer_log {
+                self.conversations
+                    .record(r, price, self.prices.as_ref().unwrap(), self.now);
+            }
         }
     }
 
@@ -689,6 +717,12 @@ impl Usage {
             .collect();
         let t = self.totals.tokens;
         AccountUsageResponse {
+            wait: self.conversations.wait,
+            cache_miss: self
+                .conversations
+                .total_misses
+                .as_ref()
+                .map(misses::Misses::summary),
             period: window.period.clone(),
             bucket_granularity: window.bucket_granularity.clone(),
             days: window.days,

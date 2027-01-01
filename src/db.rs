@@ -365,7 +365,7 @@ fn is_remote_unavailable(error: &libsql::Error) -> bool {
 
 #[derive(Clone)]
 pub struct Connection {
-    pub(crate) file_backed: bool,
+    pub(crate) local_path: Option<Arc<Path>>,
     page: Option<Arc<Mutex<page::Page>>>,
     inner: libsql::Connection,
     database: Arc<libsql::Database>,
@@ -404,7 +404,12 @@ impl Connection {
         database_runtime().run(ConnectionMode::Local, async move {
             let database = libsql::Builder::new_local(&path).build().await?;
             let file_backed = path != Path::new(":memory:") && !path.as_os_str().is_empty();
-            Self::from_database(database, ConnectionMode::Local, 0, file_backed)
+            Self::from_database(
+                database,
+                ConnectionMode::Local,
+                0,
+                file_backed.then(|| path.into()),
+            )
         })
     }
 
@@ -412,7 +417,7 @@ impl Connection {
     pub fn open_in_memory() -> Result<Self> {
         database_runtime().run(ConnectionMode::Local, async move {
             let database = libsql::Builder::new_local(":memory:").build().await?;
-            Self::from_database(database, ConnectionMode::Local, 0, false)
+            Self::from_database(database, ConnectionMode::Local, 0, None)
         })
     }
 
@@ -433,7 +438,7 @@ impl Connection {
                     database,
                     ConnectionMode::TursoReplica,
                     replicated.frames_synced(),
-                    false,
+                    None,
                 )
             })
             .map_err(|error| classify_error(ConnectionMode::TursoReplica, error))
@@ -443,12 +448,12 @@ impl Connection {
         database: libsql::Database,
         mode: ConnectionMode,
         frames_synced: usize,
-        file_backed: bool,
+        local_path: Option<Arc<Path>>,
     ) -> Result<Self> {
         let database = Arc::new(database);
         let inner = database.connect()?;
         let connection = Self {
-            file_backed,
+            local_path,
             page: None,
             inner,
             database,
@@ -482,6 +487,17 @@ impl Connection {
             mode: self.mode,
             tracker: self.health.clone(),
         }
+    }
+
+    /// Reopen the file without CREATE or WRITE, independently of the writer.
+    pub(crate) fn open_read_only(path: Arc<Path>) -> Result<Self> {
+        database_runtime().run(ConnectionMode::Local, async move {
+            let database = libsql::Builder::new_local(&path)
+                .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .build()
+                .await?;
+            Self::from_database(database, ConnectionMode::Local, 0, Some(path))
+        })
     }
 
     /// A clone shares the underlying SQLite handle and transaction. Use a
@@ -643,7 +659,7 @@ impl Connection {
         });
         let transaction = self.track_remote_operation(transaction)?;
         let transaction_connection = Connection {
-            file_backed: self.file_backed,
+            local_path: self.local_path.clone(),
             page: None,
             inner: transaction.deref().clone(),
             database: self.database.clone(),

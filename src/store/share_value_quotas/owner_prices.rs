@@ -1312,6 +1312,19 @@ pub(crate) struct PriceBook {
     catalog: Arc<crate::model_price_catalog::PricingCatalog>,
 }
 impl PriceBook {
+    /// Use the same snapshot as the usage rows, on the blocking reader.
+    pub(crate) fn read(
+        c: &Connection,
+        installation: &str,
+        catalog: Arc<crate::model_price_catalog::PricingCatalog>,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            effective: EffectivePrices::read(c, installation, &catalog)?,
+            owner: owner_price_generations(c, installation)?,
+            catalog,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn at(&self, model: &str, at_unix: i64) -> Option<&ModelPrice> {
         self.for_supplier(None, model, at_unix)

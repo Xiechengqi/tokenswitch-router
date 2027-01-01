@@ -421,3 +421,6 @@ async fn market_page_keeps_every_order_in_the_same_millisecond() {
     assert_eq!(market.total_tokens, 4 * n as u64);
     assert_eq!(market.value.usd_micros, Some((5 * n).to_string()));
 }
+
+#[path = "conversation_tests.rs"]
+mod conversation_tests;

@@ -1126,7 +1126,9 @@ export type UsageShareRow = UsageTokenTotals & {
   models?: UsageModelRow[];
 };
 
-export type UsageSummary = UsageTokenTotals & UsageAmounts & {
+export type UsageBreakdown = UsageTokenTotals & UsageAmounts;
+
+export type UsageSummary = UsageBreakdown & {
   period: AccountUsagePeriod | string;
   bucketGranularity?: "hour" | "day" | string;
   days: number;
@@ -1134,7 +1136,58 @@ export type UsageSummary = UsageTokenTotals & UsageAmounts & {
   unpricedModels?: string[];
 };
 
+export type UsageWait = {
+  totalMs: number;
+  firstMs: number;
+  outputMs: number;
+  unknownMs: number;
+  slowFirst: number;
+  slowOutput: number;
+  slowUnknown: number;
+};
+
+export type UsageCacheMiss = { count: number; extraUsdMicros: string | null; unpriced: boolean };
+export type ConversationSource = Pick<UsageShareRow, "shareId" | "shareName" | "subdomain">;
+
+export type UsageConversation = UsageBreakdown & {
+  id: string;
+  firstMs: number;
+  lastMs: number;
+  requests: number;
+  failed: number;
+  tool: string | null;
+  models: string[];
+  modelCount: number;
+  shares: ConversationSource[];
+  shareCount: number;
+  averageContext: number;
+  maxContext: number;
+  wait: UsageWait;
+  cacheMiss?: UsageCacheMiss;
+};
+
+export type UsageConversationList = {
+  items: UsageConversation[];
+  total: number;
+  rest: UsageValue & { count: number; totalTokens: number };
+};
+
+export type UsageRequest = Omit<UsageTokenTotals, "totalTokens" | keyof UsageValue> & {
+  atMs: number;
+  model: string;
+  source: ConversationSource;
+  usdMicros: string | null;
+  latencyMs: number;
+  firstTokenMs: number | null;
+  statusCode: number;
+  cacheMiss?: { extraUsdMicros: string | null; gapSeconds: number; changedShare: boolean };
+};
+
+export type UsageConversationDetail = { summary: UsageConversation; total: number; items: UsageRequest[] };
+
 export type AccountUsageResponse = UsageSummary & {
+  wait?: UsageWait;
+  cacheMiss?: UsageCacheMiss;
   tokenMarket?: UsageValue & { totalTokens: number; paidUsdMicros: string };
   models: UsageModelRow[];
   daily: UsageDailyBucket[];

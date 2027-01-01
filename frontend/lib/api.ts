@@ -50,6 +50,8 @@ import type {
   TelegramBindLink,
   AccountUsagePeriod,
   AccountUsageResponse,
+  UsageConversationList,
+  UsageConversationDetail,
   ProviderUsageResponse,
   UsageCardSettingsResponse,
   UpdateUsageCardSettingsRequest,
@@ -857,6 +859,20 @@ export async function getMyUsageConsumer(period: AccountUsagePeriod | string) {
   const params = new URLSearchParams({ period });
   return parseJson<AccountUsageResponse>(
     await authFetch(`/v1/me/usage/consumer?${params}`, { cache: "no-store" }),
+  );
+}
+
+export async function getMyUsageConversations(period: AccountUsagePeriod) {
+  const params = new URLSearchParams({ period });
+  return parseJson<UsageConversationList>(
+    await authFetch(`/v1/me/usage/conversations?${params}`, { cache: "no-store" }),
+  );
+}
+
+export async function getMyUsageConversation(period: AccountUsagePeriod, id: string) {
+  const params = new URLSearchParams({ period, id });
+  return parseJson<UsageConversationDetail>(
+    await authFetch(`/v1/me/usage/conversation?${params}`, { cache: "no-store" }),
   );
 }
 
