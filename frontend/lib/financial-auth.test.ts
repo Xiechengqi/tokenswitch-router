@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, createHash, verify } from "node:crypto";
 import test from "node:test";
 import { isFinancialWrite, signedFinancialFetch } from "./financial-auth";
-import { registerFinancialConfirmHost } from "./financial-confirm";
+import { registerFinancialConfirmHost, type FinancialPasswordRequest } from "./financial-confirm";
 
 const pair = generateKeyPairSync("ed25519");
 const device = { authDeviceId: "browser-test", privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") };
@@ -69,7 +69,7 @@ test("a 428 asks for the login password, confirms the challenge and resends with
       ? new Response("{}", { status: 200 })
       : new Response(JSON.stringify({ code: "FINANCIAL_STEPUP_REQUIRED", details: { challengeId: "challenge-1", method: "password", risk: "immediate" } }), { status: 428 });
   };
-  const asked: { risk: string; error?: string }[] = [];
+  const asked: FinancialPasswordRequest[] = [];
   const unregister = registerFinancialConfirmHost({
     askPassword: async (request) => { asked.push(request); return asked.length === 1 ? "wrong" : "right"; },
     requirePassword: () => {},
@@ -77,7 +77,10 @@ test("a 428 asks for the login password, confirms the challenge and resends with
   try {
     const response = await signedFinancialFetch("https://router.invalid/v1/market-wallet/transfers", { method: "POST", body: "{\"quoteId\":\"q\"}" }, "token", device, () => {});
     assert.equal(response.status, 200);
-    assert.deepEqual(asked, [{ risk: "immediate", error: undefined }, { risk: "immediate", error: "FINANCIAL_PASSWORD_INVALID" }]);
+    assert.deepEqual(asked, [
+      { action: "financialConfirm.do.transfer", error: undefined },
+      { action: "financialConfirm.do.transfer", error: "FINANCIAL_PASSWORD_INVALID" },
+    ]);
     assert.deepEqual(seen.map((item) => [item.url, item.stepup]), [
       ["/v1/market-wallet/transfers", null],
       ["/v1/market-wallet/security/confirm", null],
@@ -87,6 +90,25 @@ test("a 428 asks for the login password, confirms the challenge and resends with
     assert.match(seen[1].body, /"password":"wrong"/);
     assert.equal(seen[3].body, "{\"quoteId\":\"q\"}", "the original bytes are resent unchanged");
   } finally { unregister(); globalThis.fetch = original; }
+});
+
+test("a 428 uses the signed pause request even when the challenge suggests a different action", async (context) => {
+  const asked: FinancialPasswordRequest[] = [];
+  const unregister = registerFinancialConfirmHost({
+    askPassword: async request => { asked.push(request); return null; },
+    requirePassword: () => {},
+  });
+  context.mock.method(globalThis, "fetch", async () => Response.json({
+    code: "FINANCIAL_STEPUP_REQUIRED",
+    details: { method: "password", challengeId: "c", risk: "confirm", action: "financialConfirm.do.transfer" },
+  }, { status: 428 }));
+  try {
+    const request = new Request("https://router.invalid/v1/admin/market-finance/pause?newOrdersPaused=false", {
+      method: "PUT", body: JSON.stringify({ newOrdersPaused: true, expectedVersion: 4 }),
+    });
+    await assert.rejects(signedFinancialFetch(request, {}, "token", device, () => {}), /cancelled/i);
+    assert.deepEqual(asked, [{ action: "financialConfirm.do.pauseRentals", error: undefined }]);
+  } finally { unregister(); }
 });
 
 test("cancelling the password prompt fails the operation without resending", async () => {

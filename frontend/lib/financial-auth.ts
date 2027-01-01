@@ -1,4 +1,5 @@
-import { askFinancialPassword, requireFinancialPassword, type FinancialConfirmRisk } from "@/lib/financial-confirm";
+import { financialActionKey } from "@/lib/financial-actions";
+import { askFinancialPassword, requireFinancialPassword } from "@/lib/financial-confirm";
 
 /** Financial signatures use exact request bytes; the device key is possession
  * proof. Risky operations are additionally confirmed with the login password. */
@@ -53,13 +54,13 @@ export async function signedFinancialFetch(input: RequestInfo | URL, init: Reque
   const challenge = await response.clone().json().catch(() => null);
   if (challenge?.code !== "FINANCIAL_STEPUP_REQUIRED" || challenge?.details?.method !== "password") return response;
   const challengeId = String(challenge.details.challengeId || "");
-  const risk: FinancialConfirmRisk = challenge.details.risk === "immediate" ? "immediate" : "confirm";
+  const action = financialActionKey(method, url.pathname, bytes);
   let error: string | undefined;
   // A mistyped password asks again for the same challenge; the server's
   // password attempt budget bounds retries.
   for (let attempt = 0; attempt < 5; attempt++) {
     guard();
-    const password = await askFinancialPassword({ risk, error });
+    const password = await askFinancialPassword({ action, error });
     guard();
     const verified = await signedFinancialFetch("/v1/market-wallet/security/confirm", {
       method: "POST", headers: { "Content-Type": "application/json" },
