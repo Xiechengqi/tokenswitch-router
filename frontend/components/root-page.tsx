@@ -15,6 +15,9 @@ type SharePageProps = Record<string, never>;
 const [LazySharePage] = lazyModule<SharePageProps>(async () =>
   (await import("@/components/share/share-page")).SharePage, { regions: ["clients", "market"] });
 
+// Keep the same object so React won't clear the Router's preview on a re-render.
+const previewHtml = { __html: "" };
+
 /** Host resolution sits outside the shared shell and never interprets a
  * network/404 failure as permission to show a Router dashboard. */
 export function RootPage({ children }: { children: React.ReactNode }) {
@@ -38,9 +41,7 @@ export function RootPage({ children }: { children: React.ReactNode }) {
   }, [context, pathname, router]);
   if (!context || !messagesReady) return (
     <main>
-      {/* The Router can fill this slot on the apex host only. React leaves
-          the snapshot intact until the matching interactive view is ready. */}
-      {!error && <div id="router-preview" suppressHydrationWarning dangerouslySetInnerHTML={{ __html: "" }} />}
+      {!error && <div id="router-preview" suppressHydrationWarning dangerouslySetInnerHTML={previewHtml} />}
       <div className="grid min-h-dvh place-items-center px-4" aria-busy={!error}>
         <div className="grid justify-items-center gap-3 text-center" role={error ? "alert" : "status"}>
           <Image src="/router-logo.svg" alt="" width={40} height={40} priority />

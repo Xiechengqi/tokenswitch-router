@@ -1105,21 +1105,35 @@ textarea:-webkit-autofill:focus {
 
 /* Server snapshot in RootPage. Empty on private routes and tenant hosts. */
 #router-preview:not(:empty) {
-  max-width: 80rem;
-  margin-inline: auto;
-  padding: 1rem;
-  color: var(--color-slate-600);
-  font-size: 0.875rem;
-  line-height: 1.5;
+  @apply mx-auto w-[calc(100%-2rem)] max-w-7xl pb-4 text-sm text-slate-600;
   overflow-wrap: anywhere;
 }
 #router-preview:not(:empty) + div { display: none; }
-#router-preview nav { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
-#router-preview a { display: inline-flex; align-items: center; min-height: 2.75rem; font-weight: 500; }
-#router-preview a:hover { text-decoration: underline; }
-#router-preview :is(h1, h2, a) { color: var(--color-slate-900); }
-#router-preview h1 { margin-top: 1rem; font-size: 1.25rem; font-weight: 600; }
-#router-preview h2 { font-weight: 600; }
+#router-preview .preview-header {
+  @apply grid grid-cols-[1fr_auto] items-center justify-items-start gap-y-4 pt-3 pb-2 xl:grid-cols-[1fr_auto_1fr] xl:py-3.5;
+}
+#router-preview .preview-header > a:last-child { justify-self: end; }
+#router-preview nav {
+  @apply col-span-full row-start-2 flex w-full min-w-0 gap-5 overflow-x-auto whitespace-nowrap xl:col-auto xl:row-auto;
+  scrollbar-width: none;
+}
+#router-preview :is(.preview-header, p) a { @apply inline-flex min-h-11 shrink-0 items-center gap-2 font-medium text-slate-900; }
+#router-preview :is(.preview-header, p) a:hover { text-decoration: underline; }
+#router-preview a:focus-visible { @apply outline-2 outline-offset-[-2px] outline-ring; }
+#router-preview h1 { @apply mt-4 text-xl font-semibold tracking-tight text-foreground sm:mt-5; }
+#router-preview h2 { @apply font-semibold text-slate-900; }
 #router-preview p { margin-block: 0.25rem 0.75rem; }
+#router-preview h1 + p { @apply mb-5 leading-5; }
+#router-preview .preview-guide { @apply mb-5 grid min-w-0 gap-3 md:grid-cols-3; }
+#router-preview .preview-guide h2 {
+  @apply col-span-full mx-1 my-2.5 text-xs font-semibold uppercase tracking-wide text-slate-500;
+}
+#router-preview .preview-guide a {
+  @apply flex min-h-36 min-w-0 flex-col gap-1.5 rounded-xl border border-slate-200 bg-card p-4 text-xs leading-5 text-slate-600 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50;
+}
+#router-preview .preview-guide a > :first-child { @apply text-sm font-semibold leading-5 text-slate-900; }
+#router-preview .preview-stat { @apply mt-1 min-h-10 font-medium text-slate-700 sm:min-h-5 md:max-xl:min-h-10; }
+#router-preview .preview-guide a > :last-child { @apply mt-auto flex items-center justify-between pt-1 text-xs font-semibold leading-4 text-slate-500; }
+#router-preview .preview-guide a > :last-child::after { content: "→"; color: var(--color-slate-400); }
 #router-preview > ul { display: grid; gap: 0.75rem; grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr)); }
 #router-preview > ul > li { border: 1px solid var(--color-slate-200); border-radius: 0.75rem; padding: 1rem; background: white; }

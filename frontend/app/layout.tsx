@@ -26,6 +26,9 @@ export default function RootLayout({
             guest links off a returning user's screen without changing the DOM React hydrates. */}
         <script dangerouslySetInnerHTML={{ __html: `try {
           if (location.pathname === "/") {
+            if (localStorage.getItem("tokenswitch.market-guide.collapsed") === "1")
+              document.head.appendChild(document.createElement("style")).textContent =
+                "#router-preview:not(:empty) .preview-guide{display:none}";
             const saved = JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2") || "{}");
             if (saved.accessToken || saved.refreshToken)
               document.head.appendChild(document.createElement("style")).textContent =

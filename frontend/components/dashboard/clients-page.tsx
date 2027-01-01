@@ -5,6 +5,7 @@ import { markets, publicPages } from "@/lib/public-pages";
 import { PublicIntro } from "@/components/layout/public-intro";
 import { MarketGuide } from "@/components/market/guide/market-guide";
 import { useMarketGuide } from "@/components/market/guide/use-market-guide";
+import { GUIDE_SEED_MS, seededMarketGuide } from "@/lib/market-guide-seed";
 import { guideTrials } from "@/components/market/guide/trials";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -28,6 +29,13 @@ function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trial
 }) {
   // Known before the session is confirmed, so a reload does not move the page.
   const [last] = useState(() => readMine(actor));
+  const [expired, setExpired] = useState(false);
+  const display = expired ? guide : seededMarketGuide(guide);
+  useEffect(() => {
+    if (guide.data || !display.data) return;
+    const timer = window.setTimeout(() => setExpired(true), GUIDE_SEED_MS - performance.now());
+    return () => window.clearTimeout(timer);
+  }, [display.data, guide.data]);
   const waiting = signedIn && !!last && !info?.ready;
   const hasMine = signedIn && (info?.visible || (waiting && !last.firstCall));
   const visible = hasMine || waiting || (signedIn && info?.firstCall);
@@ -38,7 +46,8 @@ function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trial
         {userId && <HomeMine userId={userId} guide={guide} publish={publish} />}
       </div>
       {intro && <PublicIntro path="/" />}
-      <MarketGuide {...guide} hasMine={hasMine} spare={info?.spare} trials={trials} />
+      <MarketGuide {...display} hasMine={hasMine} spare={info?.spare}
+        trials={!signedIn && display.data !== guide.data ? guideTrials(display.data) : trials} />
     </>
   );
 }

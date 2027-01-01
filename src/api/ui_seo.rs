@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::{Duration, timeout};
 
+use crate::models::{GlobalUsageResponse, PublicNetworkStatsResponse};
 use crate::{ServerState, market_alerts::provider_family_name, share_daily};
 
 #[derive(Deserialize)]
@@ -392,25 +394,24 @@ fn inject_shell(mut shell: String, head: &str, preview: &str) -> Option<String> 
 }
 
 fn preview_intro(page: &PublicPage) -> String {
-    let mut out = String::from(r#"<nav aria-label="TokenSwitch">"#);
+    let mut out = format!(
+        r#"<div class="preview-header"><a href="/"><img src="/router-logo.svg" alt="" width="32" height="32">{}</a><nav aria-label="TokenSwitch">"#,
+        bilingual_text("Home", "首页")
+    );
     for path in [
-        "/",
         "/token-market/",
         "/share-market/",
         "/client-market/",
         "/vouchers/",
         "/providers/",
-        "/login/",
     ] {
-        let label = if path == "/" {
-            bilingual_text("Home", "首页")
-        } else {
-            bilingual_text(&PAGES[path].name, &PAGES[path].zh_name)
-        };
+        let label = bilingual_text(&PAGES[path].name, &PAGES[path].zh_name);
         out.push_str(&format!(r#"<a href="{path}">{label}</a>"#));
     }
+    let login = &PAGES["/login/"];
     out.push_str(&format!(
-        "</nav><h1>{}</h1><p>{}</p>",
+        r#"</nav><a href="/login/">{}</a></div><h1>{}</h1><p>{}</p>"#,
+        bilingual_text(&login.name, &login.zh_name),
         bilingual_text(&page.name, &page.zh_name),
         bilingual_text(&page.description, &page.zh_description)
     ));
@@ -814,39 +815,161 @@ fn render_client_market_body(listings: &[Value]) -> String {
     out
 }
 
-fn render_home_body(stats: &Value, usage: Option<&Value>) -> String {
-    let active_shares = stats
-        .get("activeShares")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let active_clients = stats
-        .get("activeClients")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+fn guide_money(cents: u64) -> String {
+    let mut dollars = (cents / 100).to_string();
+    let mut i = dollars.len();
+    while i > 3 {
+        i -= 3;
+        dollars.insert(i, ',');
+    }
+    format!("${dollars}.{:02}", cents % 100)
+}
+
+fn guide_stat(market: Market, part: &Value) -> String {
+    if part.is_null() || (!matches!(market, Market::Client) && part["open"] != true) {
+        return String::new();
+    }
+    let key = match market {
+        Market::Token => "models",
+        Market::Share => "offers",
+        Market::Client => "available",
+    };
+    let n = part[key].as_u64().unwrap_or_default();
+    if n == 0 {
+        return bilingual_text("Out of stock; you can set an alert", "暂时没货，可设提醒");
+    }
+    let plural = if n == 1 { "" } else { "s" };
+    match market {
+        Market::Token => {
+            let en = format!("{n} model{plural} available");
+            let zh = format!("{n} 个模型可用");
+            let Some(ppm) = part["lowestPpm"].as_u64() else {
+                return bilingual_text(&en, &zh);
+            };
+            let percent = ppm.abs_diff(1_000_000) as f64 / 10_000.0;
+            match ppm {
+                1_000_000 => bilingual_text(
+                    &format!("from List price · {en}"),
+                    &format!("原价起 · {zh}"),
+                ),
+                0..1_000_000 => bilingual_text(
+                    &format!("up to {percent}% off · {en}"),
+                    &format!("{} 折起 · {zh}", ppm as f64 / 100_000.0),
+                ),
+                _ => bilingual_text(
+                    &format!("from {percent}% above list · {en}"),
+                    &format!("溢价 {percent}%起 · {zh}"),
+                ),
+            }
+        }
+        Market::Share => {
+            let Some(price) = part["from30"].as_u64().map(guide_money) else {
+                return String::new();
+            };
+            bilingual_text(
+                &format!("$30 a day, 30 days from {price} · {n} available"),
+                &format!("每天 $30 额度，30 天 {price} 起 · {n} 个可买"),
+            )
+        }
+        Market::Client => {
+            let (en, zh) = match part["fromCents"].as_u64() {
+                None => return String::new(),
+                Some(0) => ("Some are free".into(), "有免费的".into()),
+                Some(cents) => {
+                    let price = guide_money(cents);
+                    (format!("from {price}/month"), format!("{price}/月起"))
+                }
+            };
+            let (approval, approval_zh) = if part["approval"] == true {
+                (" · seller approval needed", " · 需卖家批准")
+            } else {
+                ("", "")
+            };
+            bilingual_text(
+                &format!("{en} · {n} machine{plural} rentable{approval}"),
+                &format!("{zh} · {n} 台可租{approval_zh}"),
+            )
+        }
+    }
+}
+
+type HomeStats = (PublicNetworkStatsResponse, Option<GlobalUsageResponse>);
+
+fn render_home_body(guide: Option<&Value>, stats: Option<HomeStats>) -> String {
     let mut out = String::with_capacity(4096);
+    if let Some(guide) = guide {
+        out.push_str(&format!(
+            r#"<section class="preview-guide" aria-labelledby="preview-guide-title"><h2 id="preview-guide-title">{}</h2>"#,
+            bilingual_text("How do you want to use AI?", "你要怎么用？")
+        ));
+        for (path, query, usage, description, stat) in [
+            (
+                "/token-market/",
+                "?use=calls",
+                bilingual_text(
+                    "Occasional use, or calls from a program",
+                    "偶尔用，或给程序调用",
+                ),
+                bilingual_text(
+                    "Pay per use, only for what you use.",
+                    "按用量付费，用多少付多少。",
+                ),
+                guide_stat(Market::Token, &guide["token"]),
+            ),
+            (
+                "/share-market/",
+                "",
+                bilingual_text("You code with AI every day", "每天都用 AI 写代码"),
+                bilingual_text(
+                    "Prepay a fixed daily quota for 7 or 30 days.",
+                    "每天固定额度，预付 7 天或 30 天。",
+                ),
+                guide_stat(Market::Share, &guide["share"]),
+            ),
+            (
+                "/client-market/",
+                "",
+                bilingual_text(
+                    "Already subscribed and want a dedicated machine",
+                    "已有订阅，想要一台固定的机器",
+                ),
+                bilingual_text(
+                    "Put your own subscription on it for exclusive use.",
+                    "把自己的订阅放上去独占使用。",
+                ),
+                guide_stat(Market::Client, &guide["client"]),
+            ),
+        ] {
+            let page = &PAGES[path];
+            out.push_str(&format!(
+                r#"<a href="{path}{query}"><span>{usage}</span><span>{description}</span><span class="preview-stat">{stat}</span><span>{}</span></a>"#,
+                bilingual_text(&page.name, &page.zh_name)
+            ));
+        }
+        out.push_str("</section>");
+    }
+    let Some((stats, usage)) = stats else {
+        return out;
+    };
+    let active_shares = stats.active_shares;
+    let active_clients = stats.active_clients;
     out.push_str("<p>");
     out.push_str(&bilingual_text(
         &format!("{active_clients} active clients and {active_shares} active shares now."),
         &format!("当前有 {active_clients} 个活跃 Client、{active_shares} 个活跃 Share。"),
     ));
     if let Some(usage) = usage {
-        if let Some(tokens) = usage.get("totalTokens").and_then(Value::as_u64) {
-            let tokens = compact_tokens(tokens);
-            out.push_str(&bilingual_text(
-                &format!(" Usage in the last 24 hours: {tokens} tokens."),
-                &format!("最近 24 小时用量：{tokens} Token。"),
-            ));
-        }
+        let tokens = compact_tokens(usage.total_tokens);
+        out.push_str(&bilingual_text(
+            &format!(" Usage in the last 24 hours: {tokens} tokens."),
+            &format!("最近 24 小时用量：{tokens} Token。"),
+        ));
         let models = usage
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|row| row.get("model").and_then(Value::as_str))
-                    .take(8)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+            .models
+            .iter()
+            .take(8)
+            .map(|row| row.model.as_str())
+            .collect::<Vec<_>>()
             .join(", ");
         if !models.is_empty() {
             out.push_str(&bilingual_text(
@@ -1151,19 +1274,14 @@ fn replace_share_metadata(shell: &mut String, title: &str, description: &str) {
     shell.push_str(&payload);
 }
 
-async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
+async fn home_stats(state: &ServerState) -> Option<HomeStats> {
+    let stats = state.store.public_network_stats().await.ok()?;
+    let usage = state.store.usage_global("24h").await.ok();
+    Some((stats, usage))
+}
+
+async fn market_snapshot(state: &ServerState, path: &str) -> Option<String> {
     match path {
-        "/" => {
-            let stats =
-                serde_json::to_value(state.store.public_network_stats().await.ok()?).ok()?;
-            let usage = state
-                .store
-                .usage_global("24h")
-                .await
-                .ok()
-                .and_then(|v| serde_json::to_value(v).ok());
-            Some(render_home_body(&stats, usage.as_ref()))
-        }
         "/token-market/" => {
             let axum::Json(catalog) =
                 crate::token_market::control::models(axum::extract::State(state.clone()))
@@ -1201,6 +1319,48 @@ async fn snapshot(state: &ServerState, path: &str) -> Option<String> {
     }
 }
 
+async fn snapshot(
+    state: &ServerState,
+    doc: &DocumentRequest,
+    robots: Option<&str>,
+    head: &mut String,
+    shell: &mut String,
+) -> String {
+    const BUDGET: Duration = Duration::from_millis(750);
+    let path = doc.path.as_str();
+    if robots.is_some() || path == "/login/" || doc.method != Method::GET {
+        return String::new();
+    }
+    let mut preview = preview_intro(&PAGES[path]);
+    if path == "/" {
+        let (stats, guide) = tokio::join!(
+            timeout(BUDGET, home_stats(state)),
+            timeout(BUDGET, crate::market_guide::cached_guide(state)),
+        );
+        let guide = guide.ok();
+        if let Some(guide) = &guide {
+            head.push_str(&format!(
+                "<script>window.__routerMarketGuide={}</script>",
+                escape_json_for_html(&guide.to_string())
+            ));
+        }
+        preview.push_str(&render_home_body(guide.as_ref(), stats.ok().flatten()));
+    } else {
+        let market = async {
+            if let Some(link) = ShareLink::parse(path, doc.query.as_deref())
+                && let Some((title, description)) = link.load(state).await
+            {
+                replace_share_metadata(shell, &title, &description);
+            }
+            market_snapshot(state, path).await
+        };
+        if let Ok(Some(body)) = timeout(BUDGET, market).await {
+            preview.push_str(&body);
+        }
+    }
+    preview
+}
+
 async fn seo_document_response(
     state: &ServerState,
     doc: &DocumentRequest,
@@ -1226,25 +1386,7 @@ async fn seo_document_response(
         is_apex_host(&state.config.tunnel_domain, &doc.host),
         robots,
     );
-    let mut preview = String::new();
-    // /login/ has its own statically rendered introduction. Only the public
-    // dashboard needs a snapshot while RootPage resolves /v1/ui/context.
-    if robots.is_none() && path != "/login/" && doc.method == Method::GET {
-        preview = preview_intro(&PAGES[path]);
-        let snapshot = async {
-            if let Some(link) = ShareLink::parse(path, doc.query.as_deref())
-                && let Some((title, description)) = link.load(state).await
-            {
-                replace_share_metadata(&mut shell, &title, &description);
-            }
-            snapshot(state, path).await
-        };
-        if let Ok(Some(body)) =
-            tokio::time::timeout(std::time::Duration::from_millis(750), snapshot).await
-        {
-            preview.push_str(&body);
-        }
-    }
+    let preview = snapshot(state, doc, robots, &mut head, &mut shell).await;
     let Some(html) = inject_shell(shell, &head, &preview) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1332,6 +1474,202 @@ mod tests {
         assert_eq!(classify_route("/about/"), None);
         assert_eq!(classify_route("/login/"), Some(RouteClass::Public));
         assert_eq!(classify_route("/no-such-page/"), None);
+    }
+
+    fn home_guide() -> Value {
+        json!({
+            "token": {"open": true, "models": 1, "lowestPpm": 750001,
+                "trial": {"model": "a</script><b", "supplier": "example"}},
+            "share": {"open": true, "offers": 1, "from30": 123456},
+            "client": {"available": 2, "fromCents": 50, "approval": true},
+            "families": [],
+        })
+    }
+
+    #[test]
+    fn home_cards_match_both_languages_and_precede_stats() {
+        let stats = PublicNetworkStatsResponse {
+            active_shares: 3,
+            active_clients: 4,
+        };
+        let body = render_home_body(Some(&home_guide()), Some((stats, None)));
+        let (cards, stats) = body.split_once("</section>").unwrap();
+        assert!(stats.contains("4 active clients") && stats.contains("4 个活跃 Client"));
+        assert_eq!(cards.matches("<a ").count(), 3);
+        assert!(
+            !cards.contains("trial") && !cards.contains("selling") && !cards.contains("免费试")
+        );
+        let mut rest = cards;
+        for text in [
+            bilingual_text("How do you want to use AI?", "你要怎么用？"),
+            r#"<a href="/token-market/?use=calls">"#.into(),
+            bilingual_text(
+                "Occasional use, or calls from a program",
+                "偶尔用，或给程序调用",
+            ),
+            bilingual_text(
+                "Pay per use, only for what you use.",
+                "按用量付费，用多少付多少。",
+            ),
+            bilingual_text(
+                "up to 24.9999% off · 1 model available",
+                "7.50001 折起 · 1 个模型可用",
+            ),
+            bilingual_text("Token Market", "Token 市场"),
+            r#"<a href="/share-market/">"#.into(),
+            bilingual_text("You code with AI every day", "每天都用 AI 写代码"),
+            bilingual_text(
+                "Prepay a fixed daily quota for 7 or 30 days.",
+                "每天固定额度，预付 7 天或 30 天。",
+            ),
+            bilingual_text(
+                "$30 a day, 30 days from $1,234.56 · 1 available",
+                "每天 $30 额度，30 天 $1,234.56 起 · 1 个可买",
+            ),
+            bilingual_text("Share Market", "Share 市场"),
+            r#"<a href="/client-market/">"#.into(),
+            bilingual_text(
+                "Already subscribed and want a dedicated machine",
+                "已有订阅，想要一台固定的机器",
+            ),
+            bilingual_text(
+                "Put your own subscription on it for exclusive use.",
+                "把自己的订阅放上去独占使用。",
+            ),
+            bilingual_text(
+                "from $0.50/month · 2 machines rentable · seller approval needed",
+                "$0.50/月起 · 2 台可租 · 需卖家批准",
+            ),
+            bilingual_text("Client Market", "Client 市场"),
+        ] {
+            rest = rest
+                .split_once(&text)
+                .unwrap_or_else(|| panic!("missing {text}"))
+                .1;
+        }
+    }
+
+    #[test]
+    fn home_cards_match_list_price_premium_and_free_rentals() {
+        for (ppm, en, zh) in [
+            (json!(null), "2 models available", "2 个模型可用"),
+            (
+                json!(1000000),
+                "from List price · 2 models available",
+                "原价起 · 2 个模型可用",
+            ),
+            (
+                json!(1125000),
+                "from 12.5% above list · 2 models available",
+                "溢价 12.5%起 · 2 个模型可用",
+            ),
+        ] {
+            let guide = json!({
+                "token": {"open": true, "models": 2, "lowestPpm": ppm},
+                "share": {"open": true, "offers": 4, "from30": 1500},
+                "client": {"available": 1, "fromCents": 0, "approval": false},
+            });
+            let body = render_home_body(Some(&guide), None);
+            assert!(body.contains(&bilingual_text(en, zh)));
+            assert!(body.contains(&bilingual_text(
+                "$30 a day, 30 days from $15.00 · 4 available",
+                "每天 $30 额度，30 天 $15.00 起 · 4 个可买"
+            )));
+            assert!(body.contains(&bilingual_text(
+                "Some are free · 1 machine rentable",
+                "有免费的 · 1 台可租"
+            )));
+        }
+    }
+
+    #[test]
+    fn home_distinguishes_empty_closed_and_failed_markets() {
+        let mut guide = json!({
+            "token": {"open": true, "models": 0},
+            "share": {"open": true, "offers": 0},
+            "client": {"available": 0},
+        });
+        let empty = bilingual_text("Out of stock; you can set an alert", "暂时没货，可设提醒");
+        let blank = r#"<span class="preview-stat"></span>"#;
+        let body = render_home_body(Some(&guide), None);
+        assert_eq!(body.matches(&empty).count(), 3);
+        for part in ["token", "share", "client"] {
+            let mut partial = guide.clone();
+            partial[part] = Value::Null;
+            let body = render_home_body(Some(&partial), None);
+            assert_eq!(body.matches("<a ").count(), 3);
+            assert_eq!(body.matches(&empty).count(), 2);
+            assert_eq!(body.matches(blank).count(), 1);
+        }
+        guide["token"]["open"] = json!(false);
+        guide["share"]["open"] = json!(false);
+        let body = render_home_body(Some(&guide), None);
+        assert_eq!(body.matches("<a ").count(), 3);
+        assert_eq!(body.matches(&empty).count(), 1);
+        assert_eq!(body.matches(blank).count(), 2);
+
+        let stats = PublicNetworkStatsResponse {
+            active_clients: 0,
+            active_shares: 0,
+        };
+        let body = render_home_body(None, Some((stats, None)));
+        assert!(!body.contains("<section") && !body.contains("<a "));
+        assert!(body.contains(&bilingual_text(
+            "0 active clients and 0 active shares now.",
+            "当前有 0 个活跃 Client、0 个活跃 Share。"
+        )));
+        assert!(render_home_body(None, None).is_empty());
+    }
+
+    async fn preview_document(state: &ServerState, host: &str, uri: &str) -> String {
+        let req = Request::builder()
+            .header(header::HOST, host)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let doc = DocumentRequest::from_request(&req);
+        let apex = is_apex_host(&state.config.tunnel_domain, host);
+        let robots = robots_meta_for(apex, RouteClass::Public, &doc.path, doc.query.as_deref());
+        let mut shell = format!("<head></head><body>{PREVIEW}</div></body>");
+        let mut head = head_injection("https://router.test", &doc.path, robots);
+        let body = snapshot(state, &doc, robots, &mut head, &mut shell).await;
+        inject_shell(shell, &head, &body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_public_home_seeds_the_escaped_guide() {
+        use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+        let dir = crate::test_support::TestDirectory::new().unwrap();
+        let mut config = proxy_test_config("home-guide");
+        config.database.path = dir.path().join("main.db");
+        config.metrics.db_path = dir.path().join("metrics.db");
+        let state = proxy_test_state(&config, Default::default());
+        *state.store.market_guide.lock().await = Some((std::time::Instant::now(), home_guide()));
+        let host = "router.test";
+        let home = preview_document(&state, host, "/").await;
+        let (_, script) = home.split_once("window.__routerMarketGuide=").unwrap();
+        let (seed, _) = script.split_once("</script>").unwrap();
+        assert!(!seed.contains('<'));
+        assert_eq!(serde_json::from_str::<Value>(seed).unwrap(), home_guide());
+        assert!(home.contains(r#"class="preview-guide""#));
+        for (host, uri) in [("tenant.router.test", "/"), (host, "/?tab=mine")] {
+            let html = preview_document(&state, host, uri).await;
+            assert!(html.contains("noindex") && html.contains(&format!("{PREVIEW}</div>")));
+            assert!(!html.contains("__routerMarketGuide") && !html.contains("preview-guide"));
+        }
+        for path in PAGES.keys().filter(|path| *path != "/") {
+            let html = preview_document(&state, host, path).await;
+            assert!(
+                !html.contains("__routerMarketGuide") && !html.contains("preview-guide"),
+                "{path}"
+            );
+        }
+
+        tokio::time::pause();
+        let _busy = state.store.market_guide.lock().await;
+        let html = preview_document(&state, host, "/").await;
+        assert!(!html.contains("__routerMarketGuide") && !html.contains("preview-guide"));
+        assert!(html.contains("active clients") && html.contains("活跃 Client"));
     }
 
     #[test]
