@@ -895,6 +895,7 @@ pub fn router(state: ServerState) -> Router {
             post(admin_force_release_share_requests),
         )
         .route("/v1/admin/metrics/snapshot", get(admin_metrics_snapshot))
+        .route("/v1/admin/metrics/users", get(admin_metrics_users))
         .route("/v1/admin/metrics/host/info", get(admin_metrics_host_info))
         .route(
             "/v1/admin/metrics/host/status",
@@ -5605,6 +5606,47 @@ mod tests {
             .await,
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn site_user_metrics_require_an_admin_even_on_a_cache_hit_and_only_accept_two_periods() {
+        let (_dir, state) = llm_metrics_state().await;
+        let get = async |actor: &str, query: &str| {
+            let headers = HeaderMap::from_iter([(
+                header::AUTHORIZATION,
+                format!("Bearer {actor}").parse().unwrap(),
+            )]);
+            let uri = format!("/v1/admin/metrics/users?{query}").parse().unwrap();
+            admin_metrics_users(
+                State(state.clone()),
+                headers,
+                Query::try_from_uri(&uri).unwrap(),
+            )
+            .await
+            .into_response()
+        };
+        for (query, days) in [("", 7), ("period=7d", 7), ("period=30d", 30)] {
+            let response = get("operator", query).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page["period"], format!("{days}d"));
+            assert_eq!(page["daily"].as_array().unwrap().len(), days);
+            assert_eq!(get("visitor", query).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                get("unknown", query).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for period in ["", "24h", "1w", "7D", "%207d", "14d", "90d"] {
+            assert_eq!(
+                get("operator", &format!("period={period}")).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
     }
 
     #[tokio::test]
@@ -11788,6 +11830,20 @@ async fn admin_metrics_snapshot(
             )
             .await?,
     ))
+}
+
+async fn admin_metrics_users(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<AccountUsageQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    require_admin_session(&state, &headers).await?;
+    let period = query.period.as_deref().unwrap_or("7d");
+    let users = state
+        .store
+        .site_users(period, state.config.request_log_retention_days)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(users)))
 }
 
 async fn admin_metrics_host_info(

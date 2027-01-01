@@ -2891,6 +2891,40 @@ export type RouterPeer = Omit<RouterEntry, "id" | "reason"> & {
   skipped: boolean;
 };
 
+export type MetricsUsersPeriod = "7d" | "30d";
+
+export type MetricsUser = {
+  email: string;
+  registeredAt: number;
+  lastLoginAt: number | null;
+  lastTriedAt: number | null;
+  lastSuccessAt: number | null;
+  successCount: number;
+  spent: boolean;
+  failedCount: number;
+  lastFailure: ProviderFailureReason | "noRecord" | "cancelled" | "pending" | null;
+};
+
+export type MetricsUsersResponse = {
+  period: MetricsUsersPeriod;
+  sampledAt: number;
+  logsSince: number;
+  totalUsers: number;
+  activeUsers: number;
+  unknownCallers: number;
+  daily: { date: string; newUsers: number; activeUsers: number }[];
+  steps: {
+    registered: number;
+    tried: number;
+    succeeded: number;
+    cameBack: number;
+    spent: number;
+    tooEarly: number;
+    tooOld: number;
+  };
+  lists: Record<"notTried" | "notWorking" | "gone", { total: number; items: MetricsUser[] }>;
+};
+
 export type MetricsSnapshot = {
   status: MetricsHealth;
   sampledAt: number;
