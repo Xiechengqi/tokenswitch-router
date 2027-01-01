@@ -12,12 +12,13 @@ function units(raw: string | undefined) {
  * The one number people come for. Reserved and due amounts appear only when
  * they exist, as one plain sentence each, never as an extra dashboard.
  */
-export function WalletBalanceHero({ wallet }: { wallet: MarketWallet }) {
+export function WalletBalanceHero({ wallet, onRedeem }: { wallet: MarketWallet; onRedeem: () => void }) {
   const { t, locale, displayCurrency, fxRateFresh, fxRateMicros } = useLocaleText();
   const cny = displayCurrency === "CNY" && fxRateFresh;
   const money = (raw: string) => cny ? formatWalletUnitsAsCny(raw, fxRateMicros, locale) : formatWalletUnits(raw);
   const held = units(wallet.heldUnits);
   const owed = units(wallet.committedUnits);
+  const vouchers = wallet.redeemableVoucherUnits;
   return (
     <section
       aria-label={t("walletPage.balance")}
@@ -31,6 +32,15 @@ export function WalletBalanceHero({ wallet }: { wallet: MarketWallet }) {
         {money(wallet.availableUnits)}
       </p>
       {cny ? <p className="mt-1 text-xs text-white/60">{t("walletPage.cnyNote", { amount: formatWalletUnits(wallet.availableUnits) })}</p> : null}
+      {vouchers && units(vouchers) > 0n ? (
+        <p className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 text-sm text-white">
+          {t("walletPage.unredeemed", { amount: money(vouchers) })}
+          <button type="button" onClick={onRedeem}
+            className="h-9 rounded-md px-1 text-white underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white">
+            {t("walletPage.redeemNow")}
+          </button>
+        </p>
+      ) : null}
       {held > 0n || owed > 0n ? (
         <div className="mt-5 grid gap-1 border-t border-white/10 pt-4 text-sm leading-6 text-white/75">
           {held > 0n ? <p>{t("walletPage.frozen", { amount: money(wallet.heldUnits) })}</p> : null}

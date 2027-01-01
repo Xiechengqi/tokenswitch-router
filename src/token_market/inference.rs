@@ -1299,7 +1299,21 @@ async fn execute(
         }
         break match result {
             Ok(response) => response,
-            Err(error) => return Err(request_error(error)),
+            Err(mut error) => {
+                if let AppError::Coded {
+                    code: "token_market_balance_low",
+                    details,
+                    ..
+                } = &mut error
+                {
+                    let c = state.store.conn.lock().await;
+                    let units = crate::market_vouchers::redeemable_units_tx(&c, &b.uid);
+                    if units > 0 {
+                        details["redeemableVoucherUnits"] = json!(units);
+                    }
+                }
+                return Err(request_error(error));
+            }
         };
     };
     let (a, secret, scope) = match admitted {

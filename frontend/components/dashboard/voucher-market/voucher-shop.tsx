@@ -16,6 +16,7 @@ import { ROUTER_OPEN_LOGIN_EVENT } from "@/components/dashboard/client-market/ho
 import {
   buyQuantityLimit,
   checkVoucherReservations,
+  voucherBuyCommand,
   voucherCheckoutOrders,
   faceLabel,
   money,
@@ -481,7 +482,7 @@ export function VoucherShop({
   );
 }
 
-function VoucherBuyDialog({
+export function VoucherBuyDialog({
   listing: opened,
   paymentMinutes,
   pricing: openedPricing,
@@ -546,6 +547,7 @@ function VoucherBuyDialog({
   }, [readLimit]);
   const limit = buyQuantityLimit(listing.faceMinor, checkout?.stock ?? listing.stock, checkout);
   const max = limit.max;
+  const [deposit, setDeposit] = React.useState(true);
   const [quantity, setN] = React.useState(() => Math.max(1, Math.floor(initialQuantity)));
   React.useEffect(() => {
     if (checkout) setN((value) => Math.min(value, Math.max(1, max)));
@@ -555,6 +557,7 @@ function VoucherBuyDialog({
     changed === "gone" || changed === "rate" || changed === "unavailable";
   const price = listing.priceMinor;
   const valid = !gone && !checking && price !== null && n >= 1 && n <= max;
+  const faceTotal = valid ? money(listing.faceMinor * n) : "—";
   const limitId = React.useId();
   const orders = voucherCheckoutOrders(checkout, listing.id, max, t, work.refusedOrder);
   const limitText = buyLimitText(limit.reason, max, checkout, orders.reason, t);
@@ -601,10 +604,7 @@ function VoucherBuyDialog({
     submitting.current = true;
     setChanged(null);
     try {
-      const command = pending ?? (price === null ? null : {
-        action: "buy" as const, listingId: listing.id, version: listing.version,
-        quantity: n, priceMinor: price,
-      });
+      const command = voucherBuyCommand(pending, listing, n, deposit);
       if (!command) return;
       const receipt = await work.run(command, (r) => onOrdered(r.id));
       if (receipt || !alive.current) return;
@@ -691,7 +691,7 @@ function VoucherBuyDialog({
                         {t("Balance you get", "到账余额")}
                       </dt>
                       <dd className="font-semibold tabular-nums text-slate-900">
-                        {valid ? money(listing.faceMinor * n) : "—"}
+                        {faceTotal}
                       </dd>
                     </div>
                     <div className="flex items-baseline justify-between gap-3">
@@ -721,6 +721,19 @@ function VoucherBuyDialog({
                       </dd>
                     </div>
                   </dl>
+                  <label className="flex min-w-0 cursor-pointer items-start gap-2 text-sm text-slate-700">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 size-4 shrink-0 border-input focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      checked={deposit}
+                      disabled={work.busy}
+                      onChange={(e) => setDeposit(e.target.checked)}
+                    />
+                    <span className="grid min-w-0 gap-1">
+                      <span className="font-medium">{translate("walletVoucher.deposit.label")}</span>
+                      <span className="text-xs leading-5 text-slate-600">{translate("walletVoucher.deposit.hint")}</span>
+                    </span>
+                  </label>
                   <section className="grid min-w-0 gap-1 rounded-lg border border-slate-300 p-3 text-sm">
                     <h3 className="flex flex-wrap items-baseline gap-x-2 font-medium text-slate-900">
                       {t("Seller", "卖家")}
@@ -746,7 +759,7 @@ function VoucherBuyDialog({
                       )}
                     </li>
                     <li>
-                      {t(
+                      {deposit ? translate("walletVoucher.deposit.step", { amount: faceTotal }) : t(
                         "Once the seller confirms the payment, the cards are yours to redeem.",
                         "卖家确认收款后交卡，兑换后余额立即到账。",
                       )}

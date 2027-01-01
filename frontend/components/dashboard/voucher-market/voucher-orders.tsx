@@ -155,6 +155,15 @@ export function VoucherOrders({
   // A linked order can be outside the loaded pages, search, or case list.
   const inList = list.items.some((item) => item.id === id);
   const opened = otherRole ? null : order;
+  // Details poll and can move between tables. Refresh once per credited order.
+  const notified = React.useRef(new Set<string>());
+  const creditedId = !admin && opened?.role === "buyer" && opened.deposit && (opened.depositedMinor ?? 0) > 0
+    ? opened.id : null;
+  React.useEffect(() => {
+    if (!creditedId || !work.actor || notified.current.has(creditedId)) return;
+    notified.current.add(creditedId);
+    notifyMarketBalanceChanged(work.actor);
+  }, [creditedId, work.actor]);
   const rows = opened
     ? inList
       ? list.items.map((item) => item.id === id && item.version <= opened.version ? opened : item)
@@ -548,6 +557,29 @@ function countdown(ms: number) {
   return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+export function VoucherDeposit({ order, redeemable }: {
+  order: Pick<OrderDetail, "deposit" | "depositedMinor" | "state" | "lateState">;
+  redeemable: boolean;
+}) {
+  const { t } = useLocaleText();
+  if (!order.deposit) return null;
+  if (order.state !== "delivered") {
+    return ["awaiting_payment", "paid", "disputed"].includes(order.state) || order.lateState === "open"
+      ? <p className="text-xs text-slate-600">{t("walletVoucher.deposit.pending")}</p> : null;
+  }
+  if (order.depositedMinor && order.depositedMinor > 0) {
+    return (
+      <p role="status" className="flex min-w-0 flex-wrap items-center gap-x-3 text-sm font-medium text-emerald-800">
+        {t("walletVoucher.deposit.credited", { amount: money(order.depositedMinor) })}
+        <a href="/account/wallet/" className="inline-flex h-9 items-center underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+          {t("walletVoucher.deposit.viewBalance")}
+        </a>
+      </p>
+    );
+  }
+  return redeemable ? <p role="status" className="text-sm text-amber-800">{t("walletVoucher.deposit.failed")}</p> : null;
+}
+
 function OrderView({
   id,
   note,
@@ -630,7 +662,8 @@ function OrderView({
         reason: note.trim(),
       });
   };
-  const redeemableOrder = !admin && order?.role === "buyer" && order.state === "delivered";
+  const redeemableOrder = !admin && order?.role === "buyer" && order.state === "delivered" &&
+    !(order.deposit && (order.depositedMinor ?? 0) > 0);
   const [orderRedeemable, setOrderRedeemable] = React.useState<{ count: number; minor: number } | null>(null);
   React.useEffect(() => {
     setOrderRedeemable(null);
@@ -893,9 +926,10 @@ function OrderView({
             </div>
           </section>
         )}
+      {!admin && buyer && <VoucherDeposit order={order} redeemable={!!orderRedeemable?.count} />}
       {!admin && buyer && order.state === "delivered" && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-          {orderRedeemable?.count ? (
+          {redeemableOrder && orderRedeemable?.count ? (
             <>
               <Button
                 size="sm"

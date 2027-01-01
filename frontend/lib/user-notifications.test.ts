@@ -1328,3 +1328,11 @@ test("Client presence notices show the supplied impact or stability summary in b
     assert.equal(localizedNotice({ ...notice, payload: { clientLabel: "legacy" } }, "en"), null);
   }
 });
+
+test("a credited delivery changes only the buyer's bell notice", () => {
+  const p = { ...voucher, role: "buyer", action: "delivered", creditedMinor: 2000 };
+  assert.deepEqual(voucherOrderNotice(p, "zh-CN"), { title: "卡密已存入余额", summary: "2 张 $10 卡密" });
+  assert.deepEqual(voucherOrderNotice(p, "en"), { title: "Your vouchers were added to your balance", summary: "2 × $10 vouchers" });
+  assert.equal(voucherOrderNotice({ ...p, role: "seller" }, "en")?.title, "You delivered the vouchers");
+  assert.equal(voucherOrderNotice({ ...p, creditedMinor: 0 }, "zh-CN")?.title, "卡密已到，去兑换");
+});

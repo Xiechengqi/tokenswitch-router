@@ -70,6 +70,18 @@ pub(super) fn payment_total(p: &Value, default_currency: Option<&str>) -> Option
     Some(minor(p["payMinor"].as_i64()?, currency))
 }
 
+pub(super) fn voucher_order_action(p: &Value) -> Option<&str> {
+    let action = field(p, "action")?;
+    if action == "delivered"
+        && p["role"] == "buyer"
+        && p["creditedMinor"].as_i64().is_some_and(|v| v > 0)
+    {
+        Some("deposited")
+    } else {
+        Some(action)
+    }
+}
+
 /// Look up only the clauses for this recipient. A seller receives a payment
 /// confirmation only when they delivered the vouchers themselves.
 pub(super) fn voucher_order_copy(
@@ -82,7 +94,7 @@ pub(super) fn voucher_order_copy(
         ))
         .expect("voucher order notices")
     });
-    let action = field(p, "action").unwrap_or_default();
+    let action = voucher_order_action(p).unwrap_or_default();
     let mut role = field(p, "role");
     if action == "delivered" && role == Some("seller") {
         role = field(p, "deliveredBy");

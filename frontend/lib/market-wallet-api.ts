@@ -32,6 +32,7 @@ export type MarketWallet = {
   topupChannelsMissing?: boolean;
   hasWalletActivity: boolean;
   pendingVoucherOrders?: number;
+  redeemableVoucherUnits?: string;
   /** `earningsOnly`: only the seller side is held; paying still works. */
   financeHold?: { sinceAt: string; siteWide: boolean; earningsOnly: boolean } | null;
 };

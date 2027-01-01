@@ -136,7 +136,9 @@ const orderCopy: Record<string, Record<string, { zh: string[]; en: string[] }>> 
 
 export function voucherOrderNotice(p: Record<string, unknown>, locale: string) {
   const lang = locale.startsWith("zh") ? "zh" : "en";
-  const action = typeof p.action === "string" ? orderCopy[p.action] : undefined;
+  const deposited = p.action === "delivered" && p.role === "buyer" &&
+    typeof p.creditedMinor === "number" && p.creditedMinor > 0;
+  const action = typeof p.action === "string" ? orderCopy[deposited ? "deposited" : p.action] : undefined;
   // A seller receipt requires an explicit seller delivery. Older rows don't say who delivered.
   const role = p.action === "delivered" && p.role === "seller" ? p.deliveredBy : p.role;
   const lines = action?.[typeof role === "string" ? role : ""]?.[lang] ?? action?.default?.[lang];
