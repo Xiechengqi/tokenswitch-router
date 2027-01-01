@@ -2287,7 +2287,7 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
                 "model_throttled" | "model_capacity" | "account_unavailable"
             );
         return Verdict {
-            retry: retry && (proven || throttled),
+            retry: retry && (proven || throttled || turned_away),
             ..verdict(effect, reason, retry, after)
         };
     }
