@@ -157,7 +157,7 @@ impl UpstreamHosts {
         // Match a complete host, not a substring of a different domain. Remove
         // the whole URL so its credentials, path and query stay private too.
         static ADDRESS: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r#"(?i)https?://[^\s<>"'(),，]+|\[[0-9a-f:]+\]|[a-z0-9_.-]+"#)
+            regex::Regex::new(r#"(?i)https?://[^\s<>"'\\(),，]+|\[[0-9a-f:]+\]|[a-z0-9_.-]+"#)
                 .unwrap()
         });
         let tokens: Vec<_> = ADDRESS.find_iter(&lower).collect();

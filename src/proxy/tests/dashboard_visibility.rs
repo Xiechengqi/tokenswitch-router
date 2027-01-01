@@ -229,3 +229,31 @@ async fn recent_error_visibility_covers_the_caller_and_addresses_in_json_keys() 
         );
     }
 }
+
+#[tokio::test]
+async fn recent_error_visibility_hides_the_upstream_host_from_all_but_the_manager() {
+    let (_dir, state) = fixture().await;
+    let runtime =
+        json!({"codex": {"app": "codex", "kind": "codex", "apiUrl": "https://relay.test/v1"}});
+    // Stored bodies already hide full URLs. A bare host still gets through.
+    let text = json!({"error": "no route to relay.test, see other.test"}).to_string();
+    let conn = state.store.conn.lock().await;
+    conn.execute(
+        "UPDATE shares SET app_runtimes_json=?1 WHERE share_id='s'",
+        params![runtime.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO share_request_error_snapshots(id,share_id,history_scope,captured_at,status_code,body_text,body_capture_reason)
+          SELECT 'e',share_id,error_history_scope,?1,502,?2,'buffered' FROM shares WHERE share_id='s'",
+        params![Utc::now().to_rfc3339(), text],
+    ).unwrap();
+    drop(conn);
+    let app = crate::api::router(state);
+    for (actor, ..) in VIEWERS {
+        let body = get(&app, "/v1/shares/s/recent-errors", actor).await;
+        let shown = body["errors"][0]["bodyText"].as_str().unwrap();
+        assert_eq!(shown.contains("relay.test"), actor == Some("owner"));
+        assert!(shown.ends_with(r#", see other.test"}"#));
+    }
+}
