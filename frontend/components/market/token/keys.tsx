@@ -22,7 +22,7 @@ import { SetupGuide } from "./setup-guide";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { shareDailyHref } from "@/lib/dashboard-nav";
 import { KeyConsent } from "./trial";
-import { allowsOffer, priceBadge, scopeTags, type DiscountDraft, type ScopeTag } from "./pricing";
+import { allowsOffer, fallbackPrices, priceBadge, scopeTags, type DiscountDraft, type ScopeTag } from "./pricing";
 import { Discount, discountError } from "./settings-parts";
 import { keyExhaustedText, priceNote, stateText } from "./spend-copy";
 import {
@@ -74,6 +74,7 @@ function periodText(w: Words, period: KeyRules["limitPeriod"]) {
 const rulesOf = (k: KeyInfo): KeyRules => ({
   label: k.label,
   allowWebSearch: keySearch(k),
+  fallbackModel: k.fallbackModel,
   scope: k.scope,
   maxCoefficientPpm: k.maxCoefficientPpm ?? null,
   limitUnits: k.limitUnits == null ? null : Number(k.limitUnits),
@@ -667,6 +668,11 @@ function Row({
             {w("全部，含自定义来源及未来新增", "All, including custom and future sources")}
           </span>
         )}
+        {!k.subscriptionId && k.fallbackModel && (
+          <p className="min-w-0 basis-full text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">
+            {w("备用 ", "Fallback ")}{k.fallbackModel}
+          </p>
+        )}
         {priceWarning && (
           <p className="min-w-0 basis-full text-xs leading-5 text-amber-800 tabular-nums [overflow-wrap:anywhere]">{priceWarning}</p>
         )}
@@ -900,6 +906,9 @@ function Editor({
   const [expiry, setExpiry] = React.useState<"never" | "30" | "90" | "date">(saved?.expiresMs ? "date" : "never");
   const [day, setDay] = React.useState(() => dayInput(saved?.expiresMs ?? Date.now() + 30 * DAY));
   const [allowWebSearch, setSearch] = React.useState(() => keySearch(saved));
+  const [fallback, setFallback] = React.useState(saved?.fallbackModel ?? "");
+  const prices = fallbackPrices(catalog.models, all ? null : picked);
+  const missing = !!fallback && !prices.has(fallback);
   const [consent, agree] = React.useState(false);
   const [confirming, confirm] = React.useState<"rotate" | "revoke" | "">("");
 
@@ -907,6 +916,8 @@ function Editor({
   const reachable = catalog.models.filter(
     (m) => all || picked[m.supplier] === null || picked[m.supplier]?.includes(m.model),
   );
+  const outside = missing && (fallback !== saved?.fallbackModel ||
+    (catalog.models.some((m) => m.model === fallback) && !reachable.some((m) => m.model === fallback)));
   const shared =
     new Set(reachable.map((m) => m.model)).size <
     new Set(reachable.map((m) => JSON.stringify([m.supplier, m.model]))).size;
@@ -925,11 +936,12 @@ function Editor({
   const expires = endOfDay(day);
   const badDay = expiry === "date" && day !== originalDay && !(expires >= now && expires <= latest);
   const badModels = !all && !Object.keys(picked).length;
-  const ready = !changed && !!label.trim() && !badCap && !badAmount && !badModels && (!!saved || consent) && !badDay;
+  const ready = !changed && !!label.trim() && !badCap && !badAmount && !badModels && !outside && (!!saved || consent) && !badDay;
 
   const rules = (): KeyRules => ({
     label: label.trim(),
     allowWebSearch,
+    fallbackModel: fallback || null,
     scope: offer ? { [offer.supplier]: [offer.model] } : all ? null : picked,
     maxCoefficientPpm: offer?.coefficientPpm ?? ceiling,
     limitUnits: period === "none" ? null : (minor ?? 0) * CENT,
@@ -990,7 +1002,7 @@ function Editor({
     />
   );
   const legend = "mb-1.5 text-xs font-medium text-slate-700";
-  const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent, allowWebSearch]);
+  const typed = JSON.stringify([label, all, picked, period, cap.ppm, badCap, amount, expiry, day, consent, allowWebSearch, fallback]);
   const [untouched] = React.useState(typed);
   if (saved?.subscriptionId) {
     return (
@@ -1108,6 +1120,40 @@ function Editor({
                 )}
               </p>
             ) : null}
+          </fieldset>
+          <fieldset className="grid min-w-0 gap-1.5">
+            <legend className={legend}>{w("没货时改用", "Fallback model")}</legend>
+            <CompactSelect
+              ariaLabel={w("没货时改用", "Fallback model")}
+              value={fallback}
+              onChange={setFallback}
+              disabled={busy}
+              triggerClassName="h-9 border-input focus-visible:ring-inset"
+              options={[
+                { value: "", label: w("不换，直接报错", "Return an error instead") },
+                ...(missing ? [{ value: fallback, label: fallback + w("（当前不可选）", " (unavailable)") }] : []),
+                ...Array.from(prices, ([model, rows]) => ({
+                  value: model,
+                  label: model,
+                  summarizeContent: true,
+                  content: (
+                    <span className="grid min-w-0 text-xs [overflow-wrap:anywhere]">
+                      {model}
+                      <span className="text-slate-600 tabular-nums">
+                        {w("输入 / 输出，每百万 Token ", "Input / output per 1M tokens ")}{[...rows].join(" · ")}
+                      </span>
+                    </span>
+                  ),
+                })),
+              ]}
+            />
+            <p className={muted}>
+              {w("原模型没有人能接单时，用这个模型回答，按它的价格收费。",
+                "When no seller can serve the requested model, this model answers at its own price.")}
+            </p>
+            {outside && <p className="text-xs text-rose-800">
+              {w("请选择范围内的备用模型或取消换用。", "Choose a fallback within this key’s scope or turn it off.")}
+            </p>}
           </fieldset>
         </>
       )}

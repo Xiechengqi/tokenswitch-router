@@ -51,15 +51,25 @@ pub(super) struct Progress {
     received: Instant,
     wait: long_answer::Wait,
     order: OnceLock<Order>,
+    replacement: OnceLock<Order>,
 }
 
 impl Progress {
     pub(super) fn admit(&self, order: Order) -> &Order {
-        let order = self.order.get_or_init(|| order);
+        let slot = if self.order.get().is_none() {
+            &self.order
+        } else {
+            &self.replacement
+        };
+        let order = slot.get_or_init(|| order);
         if !order.stream || order.protocol().is_some() {
             self.wait.schedule(Some(self.received));
         }
         order
+    }
+
+    fn current(&self) -> Option<&Order> {
+        self.replacement.get().or_else(|| self.order.get())
     }
 }
 
@@ -68,6 +78,7 @@ pub(super) struct Order {
     stream: bool,
     id: String,
     model: String,
+    pub fallback: bool,
     fields: String,
     removed: Mutex<(String, String)>,
 }
@@ -77,6 +88,7 @@ impl Order {
         Self {
             api,
             stream,
+            fallback: false,
             id: id.into(),
             model: model.into(),
             fields,
@@ -101,6 +113,14 @@ impl Order {
         response
             .headers_mut()
             .insert("x-tokenswitch-order-id", self.id.parse().unwrap());
+        if self.fallback
+            && response.status().is_success()
+            && let Ok(model) = self.model.parse()
+        {
+            response
+                .headers_mut()
+                .insert("x-tokenswitch-fallback-model", model);
+        }
         if response.status().is_server_error() {
             // Retrying could create a second order with the first still running.
             response
@@ -152,12 +172,13 @@ impl Entry {
             received,
             wait: Default::default(),
             order: OnceLock::new(),
+            replacement: OnceLock::new(),
         });
         let mut forward = execute(Some(progress.clone()));
         Box::pin(async move {
             if let Some(result) = progress.wait.before_open(&mut forward).await {
                 let mut response = result?;
-                if let Some(protocol) = progress.order.get().and_then(Order::protocol)
+                if let Some(protocol) = progress.current().and_then(Order::protocol)
                     && response.status().is_success()
                 {
                     response.headers_mut().insert(
@@ -169,7 +190,7 @@ impl Entry {
                 }
                 return Ok(response);
             }
-            let order = progress.order.get().unwrap();
+            let order = progress.current().unwrap();
             let api = order.api;
             let id = order.id.clone();
             let model = order.model.clone();

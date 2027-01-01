@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import type { Price, Rates } from "./common";
 import {
-  allowsOffer, basketOf, discountText, editDiscount, estimate100M as estimate, listPriceText, officialPriceText, priceBadge, priceError, rate, scopeTags, sellerPrice,
+  allowsOffer, basketOf, discountText, editDiscount, estimate100M as estimate, fallbackPrices, listPriceText, officialPriceText, priceBadge, priceError, rate, scopeTags, sellerPrice,
   type EstimateMix,
 } from "./pricing";
 
@@ -97,6 +97,17 @@ const tariff = (standard: Rates, extended?: Rates): Price => ({
   longContextThreshold: extended ? 272_000 : null,
   longContextInclusive: false,
 });
+test("fallback choices respect scope, group supplier prices and keep priced models without stock", () => {
+  const m = { model: "m", supplier: "a", price: tariff(base), coefficientPpm: 100_000, available: 0 };
+  const offers = [m, m, { ...m, supplier: "b", coefficientPpm: 500_000 }, { ...m, model: "other" },
+    { ...m, model: "missing", price: null }, { ...m, model: "no-base", price: { ...m.price, rates: {} } }];
+  assert.deepEqual([...fallbackPrices(offers, null).keys()], ["m", "other"]);
+  const scoped = fallbackPrices(offers, { a: ["m"], b: null });
+  assert.deepEqual([...scoped], [["m", new Set(["$0.20 / $1.00", "$1.00 / $5.00"])]]);
+  assert.deepEqual([...fallbackPrices(offers, { b: null }).get("m")!], ["$1.00 / $5.00"]);
+  assert.equal(fallbackPrices(offers, {}).size, 0);
+});
+
 const coding = basketOf({ freshInput: 1_700_000, cacheRead: 98_000_000, output: 300_000 });
 const estimate100M = (price: Price, ppm: number, mix?: EstimateMix | null) => estimate(price, ppm, mix, coding);
 const empty = { freshInput: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, output: 0 };
