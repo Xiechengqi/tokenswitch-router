@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, uptimeText, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
 
 const zh: Words = (a) => a;
@@ -428,6 +428,31 @@ test("site entry failures reassure sellers and keep buyer messages about the pla
     assert.equal(explain(order, w), w("网站入口暂时连不上，请稍后再试", "The site is temporarily unreachable. Please try again later."));
     const card = subscriptionOutage({ ...active, outageReason: "platform" }, w)!;
     assert.ok(card.detail.startsWith(w("平台停机或重启。停服期间", "The platform was down or restarting. Downtime")));
+  }
+});
+
+test("short observations use whole hours for the label and the actual duration for downtime", () => {
+  for (const w of [zh, en]) {
+    assert.equal(uptimeText(800, 6 * HOUR - 1, w), w("80.0% · 观察 5 小时", "80.0% over 5 h"));
+    assert.equal(uptimeText(800, DAY, w), "80.0%");
+    assert.equal(uptimeText(800, undefined, w), "80.0%");
+    assert.equal(uptimeText(null, HOUR - 1, w), w("刚上架", "New"));
+    const show = (ms?: number) => weekUptime(800, false, () => "", w, ms);
+    assert.ok(show(5 * HOUR).startsWith(w("只观察了 5 小时。累计约 1 小时用不了。", "Only watched for 5 h. Down for about 1 h in all.")));
+    assert.ok(show(2.5 * HOUR).startsWith(w("只观察了 2 小时。累计约 30 分钟用不了。", "Only watched for 2 h. Down for about 30 min in all.")));
+    assert.ok(show(DAY).startsWith(w("累计约 5 小时用不了。", "Down for about 5 h in all.")));
+    assert.ok(show().startsWith(w("累计约 34 小时用不了。", "Down for about 34 h in all.")));
+    assert.equal(weekUptime(null, true, () => "", w, HOUR - 1), w("刚上架，还没有记录。", "Just listed. No records yet."));
+  }
+});
+
+test("switch choices name the uptime before the short observation in both languages", () => {
+  for (const w of [zh, en]) {
+    const rate = w("近 7 天可用 82.5%", "82.5% uptime");
+    assert.equal(uptimeText(825, 9 * HOUR, w, "switch"), w("近 7 天可用 82.5% · 观察 9 小时", "82.5% uptime over 9 h"));
+    assert.equal(uptimeText(825, DAY, w, "switch"), rate);
+    assert.equal(uptimeText(825, undefined, w, "switch"), rate);
+    assert.equal(uptimeText(null, HOUR - 1, w, "switch"), w("刚上架", "New"));
   }
 });
 

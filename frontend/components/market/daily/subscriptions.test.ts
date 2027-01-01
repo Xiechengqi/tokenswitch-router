@@ -109,14 +109,30 @@ test("the expanded seller row adds the public name before the same contact contr
   assert.doesNotMatch(hidden, />Seller<\/dt>|Contact seller/);
 });
 
+const offer: Item = {
+  ...paid, totalDailyUsd: 120, availableDailyUsd: 120, soldParts: [], minDailyUsd: 15, rateMilli: 20,
+  privateDays: 0, maxParallel: 8, maxBuyers: 10, uptimeMilli: 980, uptimeDays: [], steady: true,
+  blockedReason: null, trial: false, own: false, subscriptionId: null,
+};
+
+test("switch shows the observation length only for choices with a short uptime record", () => {
+  const item = { ...offer, uptimeMilli: 825 };
+  const shop = [
+    { ...item, id: "short", shareName: "Short", watchedMs: 9 * HOUR },
+    { ...item, id: "day", shareName: "Day", watchedMs: DAY },
+    { ...item, id: "legacy", shareName: "Legacy" },
+    { ...item, id: "new", shareName: "Fresh", uptimeMilli: null, watchedMs: HOUR - 1 },
+  ];
+  const html = renderBuyer(createElement(Switch, { from: paid, shop, close() {}, done() {} }), {});
+  assert.match(html, /Short · 82\.5% uptime over 9 h</);
+  assert.match(html, /Day · 82\.5% uptime</);
+  assert.match(html, /Legacy · 82\.5% uptime</);
+  assert.match(html, /Fresh · New</);
+});
+
 test("switch labels only a known match and preserves eligibility, order and the checked option", () => {
   const profile = { id: "mp_now", displayName: "Maple", official: false };
   const from = { ...paid, offerId: "now", seller: { installationId: "client-a", contacts: [], sellerProfile: profile } };
-  const offer: Item = {
-    ...paid, totalDailyUsd: 120, availableDailyUsd: 120, soldParts: [], minDailyUsd: 15, rateMilli: 20,
-    privateDays: 0, maxParallel: 8, maxBuyers: 10, uptimeMilli: 980, uptimeDays: [], steady: true,
-    blockedReason: null, trial: false, own: false, subscriptionId: null,
-  };
   const shop = [
     { ...offer, id: "other", shareName: "Different", rateMilli: 40, sellerProfile: { ...profile, id: "mp_other" } },
     { ...offer, id: "now", shareName: "Current", rateMilli: 10, sellerProfile: profile },

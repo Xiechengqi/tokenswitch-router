@@ -420,8 +420,7 @@ pub(super) fn catalog_with_models(
         let parts = sold_parts(c, &o.share)?;
         let left = (o.total - parts.iter().sum::<i64>()).max(0);
         let taken = parts.len() as i64;
-        let since = o.created;
-        let uptime = outage::uptime(c, &o.share, since, ts)?;
+        let uptime = outage::offer_uptime(c, &o, ts)?;
         let bound = daily::share_tx(c, &o.share)?;
         let blocked = blocked_reason(
             offers::check_ready(c, &o, bound.as_ref(), ts),
@@ -500,16 +499,17 @@ pub(super) fn catalog_with_models(
             "maxParallel": orders::concurrency(o.whole, i64::MAX, &policy, limit),
             "shareParallel": limit,
             "parallelLimit": orders::concurrency(o.whole, wanted, &policy, limit),
-            "uptimeMilli": uptime,
+            "uptimeMilli": uptime.milli,
             "speed": speeds[&o.id].speed,
-            "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
-            "steady": uptime.is_none_or(|uptime| uptime >= STEADY),
+            "uptimeDays": uptime.days,
+            "steady": uptime.milli.is_none_or(|uptime| uptime >= STEADY),
             "blockedReason": blocked,
             "nearestDailyUsd": blocked.as_ref().and_then(|_| nearest(&o, &policy, left, wanted)),
             "trial": trial,
             "own": own,
             "subscriptionId": subscription,
         });
+        item["watchedMs"] = json!(uptime.watched_ms);
         if !answered::changes(c, &o.share, ts)?.is_empty() {
             item["answered"] = json!(true);
         }
@@ -1487,7 +1487,7 @@ fn offer_view(
         params![o.id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     ).optional()?.unwrap_or_default();
-    let since = o.created;
+    let uptime = outage::offer_uptime(c, o, ts)?;
     let (parts, capacity, load) = match loads.view(o, policy, !advice.is_null()) {
         Some((parts, capacity, load)) => (parts.to_vec(), capacity.clone(), load),
         None => (
@@ -1532,8 +1532,8 @@ fn offer_view(
         "availableDailyUsd": (o.total - sold).max(0),
         "capacity": capacity,
         "load": load,
-        "uptimeMilli": outage::uptime(c, &o.share, since, ts)?,
-        "uptimeDays": outage::uptime_days(c, &o.share, since, ts)?,
+        "uptimeMilli": uptime.milli,
+        "uptimeDays": uptime.days,
         "outage": outage.is_some(),
         "outageReason": reason,
         "outageSinceMs": outage.as_ref().map(|(start, _)| start),
@@ -1544,8 +1544,9 @@ fn offer_view(
         "commissionUnits": number(commissions),
         "creditedUnits": number(credited),
         "escrowUnits": number(waiting),
-        "createdMs": since,
+        "createdMs": o.created,
     });
+    view["watchedMs"] = json!(uptime.watched_ms);
     if let Some(source) = shown.source {
         view["source"] = source;
     }

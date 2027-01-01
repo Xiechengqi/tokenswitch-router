@@ -14,7 +14,7 @@ import { ApiError, parseJson } from "@/lib/api";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { modelName } from "@/components/market/token/model-groups";
-import { explain } from "./messages";
+import { explain, uptimeText } from "./messages";
 import { hoursFor, type UsualState } from "./guidance";
 import { percent, planName, STEP, type Hourly, type Item, type Offered, type Policy, type Subscription, type Words } from "./model";
 
@@ -254,9 +254,9 @@ export function Block({ total, sold, mine = 0, big, target, peak = 0 }: { total:
   );
 }
 
-export function Uptime({ days, average, inline, children }: { days: (number | null)[]; average: number | null; inline?: boolean; children?: React.ReactNode }) {
+export function Uptime({ days, average, watchedMs, inline, children }: { days: (number | null)[]; average: number | null; watchedMs?: number; inline?: boolean; children?: React.ReactNode }) {
   const w = useWords();
-  const text = average === null ? w("刚上架", "New") : percent(average);
+  const text = uptimeText(average, watchedMs, w);
   return (
     <div className={inline ? "flex min-w-0 items-center gap-1.5" : "grid gap-1"}>
       <div role="img" aria-label={w(`近 7 天可用率 ${text}`, `Uptime over 7 days: ${text}`)} className="flex gap-0.5">
@@ -275,7 +275,7 @@ export function Uptime({ days, average, inline, children }: { days: (number | nu
           />
         ))}
       </div>
-      <span className={cn(sub, "flex flex-wrap items-baseline gap-x-2 tabular-nums")}>{text}{children}</span>
+      <span className={cn(sub, "flex flex-wrap items-baseline gap-x-2 whitespace-nowrap tabular-nums")}>{text}{children}</span>
     </div>
   );
 }
