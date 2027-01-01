@@ -39,7 +39,8 @@ export function VerificationBadge({ value, model }: { value?: MarketVerification
         trigger={
           <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-1 text-[11px] font-semibold leading-4 text-sky-800 ring-1 ring-inset ring-sky-200">
             <ShieldCheck className="size-3.5" aria-hidden />
-            {label}
+            {/* A narrow Share card keeps its header on one row: the icon alone stays. */}
+            <span className="@max-[15rem]/header:sr-only">{label}</span>
           </span>
         }
       >

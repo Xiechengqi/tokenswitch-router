@@ -295,8 +295,8 @@ export const ShareCard = React.memo(function ShareCard({
     >
       <Card.Content className="grid min-h-[150px] min-w-0 cursor-pointer select-text grid-rows-[auto_auto_1fr] gap-2.5 p-3">
         <div className="grid min-w-0 gap-1">
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 basis-24 flex-wrap items-center gap-x-1.5 gap-y-1">
+          <div className="@container/header flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 basis-20 flex-wrap items-center gap-x-1.5 gap-y-1">
               <span
                 role="img"
                 aria-label={dotTitle}

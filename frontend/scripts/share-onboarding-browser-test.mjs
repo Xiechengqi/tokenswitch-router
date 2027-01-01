@@ -9,7 +9,9 @@ import tailwind from "@tailwindcss/postcss";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const headerCases = [135, 175, 300].flatMap((width) =>
   ["abcdefghij-klmnopqrst", "w".repeat(40)].flatMap((subdomain) =>
-    [false, true].map((pending) => ({ width, subdomain, pending }))));
+    [false, true].map((pending) => ({ width, subdomain, pending }))))
+  // A tablet card without the connect button: the verification label gives way.
+  .concat({ width: 229, subdomain: "w".repeat(40), pending: false, few: true });
 const source = `
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -72,9 +74,9 @@ function Client() {
   const rental = useRentalConnect(mine,"test@example.org",onIntent);
   return <>{rental.notice}
     <ShareCard share={{...share,shareId:"forbidden",canConnect:false,availability24h:undefined}} onConnect={open} onOpen={()=>{}} onEdit={()=>{}}/>
-    {location.search.includes("headerCases") && ${JSON.stringify(headerCases)}.map(({width,subdomain,pending},i) =>
+    {location.search.includes("headerCases") && ${JSON.stringify(headerCases)}.map(({width,subdomain,pending,few},i) =>
       <div key={i} style={{width}}>
-        <ShareCard share={{...share,shareId:"header-"+i,subdomain,canManage:true,canConnect:true,
+        <ShareCard share={{...share,shareId:"header-"+i,subdomain,canManage:true,canConnect:!few,
           marketVerification:{models:["fixture"],expiresMs:Date.now()+60000},
           providerIdentity:{schemaVersion:1,displayName:"OpenAI",icon:"openai"},
           activeEdit:pending ? {status:"pending",patch:{}} : undefined}}
@@ -333,7 +335,7 @@ try {
   async function checkCardHeaders(pendingLabel) {
     await page.goto("https://router.test/?headerCases");
     await button(pendingLabel).first().waitFor();
-    for (const [i, { width, subdomain, pending }] of headerCases.entries()) {
+    for (const [i, { width, subdomain, pending, few }] of headerCases.entries()) {
       const card = page.locator(`[data-share-id="header-${i}"]`);
       const context = `${width}px ${subdomain} pending=${pending}`;
       if (pending) assert(await card.getByRole("button", { name: pendingLabel }).isDisabled(), context);
@@ -352,11 +354,11 @@ try {
       // One row: a long name ends in "…" and its tooltip has the rest.
       assert.equal(overflow, "ellipsis", context);
       assert(parts[0].height < 24 && parts[0].width >= 32, context);
-      if (width === 300 && !pending) {
+      if ((width === 300 && !pending) || few) {
         const middles = parts.map((part) => (part.top + part.bottom) / 2);
         assert(Math.max(...middles) - Math.min(...middles) < 2, `${context} header is not one row`);
       }
-      assert.equal(parts.length, 8, context); // name, status dot, verification button, logo and four actions
+      assert.equal(parts.length, few ? 7 : 8, context); // name, status dot, verification button, logo and four actions
       for (const [j, a] of parts.entries()) {
         assert(a.width > 0 && a.height > 0 && a.left >= bounds.left && a.right <= bounds.right &&
           a.top >= bounds.top && a.bottom <= bounds.bottom, `${context} part ${j} outside card`);
