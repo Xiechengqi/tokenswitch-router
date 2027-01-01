@@ -1,14 +1,15 @@
 import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createElement } from "react";
+import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AuthProvider } from "@/components/auth/auth-provider";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { interpolate, messages } from "@/lib/i18n-all";
+import { tokenStat } from "../guide/use-market-guide";
 import { HOUR, planName, WHOLE, type Item, type Policy, type Words } from "./model";
 import { Shop } from "./shop";
-import { compactSpeed, mobileStats } from "./shop-summary";
+import { compactSpeed, isEmptyShop, mobileStats } from "./shop-summary";
 import { toolsFor } from "./tools";
 
 const policy: Policy = {
@@ -25,15 +26,55 @@ const offer: Item = {
 };
 const source = { custom: true, name: "Seller label", verification: null } as const;
 
-function row(over: Partial<Item> = {}, { open = false, tool = "" } = {}, ...others: Item[]) {
-  const item = { ...offer, ...over };
+function renderShop(items: Item[], props: Partial<ComponentProps<typeof Shop>> = {}) {
   const noop = () => {};
   const shop = createElement(Shop, {
-    data: { policy, items: [item, ...others] }, loading: false, refresh: noop, tool, pickTool: noop, keepLinked: true,
-    linkedOffer: open ? item.id : undefined, whole: item.whole, wanted: item.whole ? WHOLE : 30,
-    want: noop, rentWhole: noop, buy: noop, tryOut: noop, openMine: noop,
+    data: { policy, items }, loading: false, refresh: noop, tool: "", pickTool: noop, keepLinked: true,
+    whole: false, wanted: 30, recruiting: 0, openPools: noop,
+    want: noop, rentWhole: noop, buy: noop, tryOut: noop, openMine: noop, ...props,
   });
-  const html = renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: shop }) }));
+  return renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: shop }) }));
+}
+
+test("only a successfully loaded, completely empty catalog replaces the shop", () => {
+  const empty = { data: { policy, items: [] } };
+  assert.ok(isEmptyShop(empty));
+  assert.ok(!isEmptyShop({}));
+  assert.match(renderShop([], { loading: true }), /Nobody is renting out daily quota/);
+  assert.doesNotMatch(renderShop([], { data: undefined, loading: true }), /Nobody is renting out daily quota/);
+  assert.ok(!isEmptyShop({ ...empty, error: "offline" }));
+  for (const item of [offer, { ...offer, whole: true }, { ...offer, blockedReason: "sold_out" }]) {
+    assert.ok(!isEmptyShop({ data: { policy, items: [item] } }));
+    assert.match(renderShop([item]), /aria-label="Sort"/);
+  }
+  const html = renderShop([]);
+  assert.match(html, /Nobody is renting out daily quota/);
+  assert.match(html, /Claude[\s\S]*ChatGPT[\s\S]*Gemini[\s\S]*Grok/);
+  assert.match(html, /Notify me once when I can buy \$30 of quota per day/);
+  assert.match(html, /href="\?view=selling"/);
+  assert.doesNotMatch(html, /daily-quota|aria-label="Sort"|Available now|Common amounts/);
+  const groups = renderShop([], { recruiting: 2, data: { policy: { ...policy, minDailyUsd: 60 }, items: [] } });
+  assert.match(groups, /Available now[\s\S]*2 groups are looking for buyers/);
+  assert.doesNotMatch(groups, /\$15|\$30|Token Market/);
+  assert.match(groups, /buy \$60 of quota per day/);
+});
+
+test("the empty shop only suggests an open Token Market with available models", () => {
+  const zh: Words = (text) => text;
+  const guide = { token: { open: true, models: 3, lowestPpm: 250_000 }, share: null, client: null, families: [] };
+  assert.equal(tokenStat(undefined, zh, "share"), "");
+  for (const token of [null, { ...guide.token, open: false }, { ...guide.token, models: 0 }])
+    assert.equal(tokenStat({ ...guide, token }, zh, "share"), "");
+  assert.equal(tokenStat(guide, zh), "2.5 折起 · 3 个模型可用");
+  assert.equal(tokenStat(guide, zh, "share"), "3 个模型可用 · 最低 2.5 折起");
+  assert.equal(tokenStat({ ...guide, token: { ...guide.token, lowestPpm: null } }, zh, "share"), "3 个模型可用");
+});
+
+function row(over: Partial<Item> = {}, { open = false, tool = "" } = {}, ...others: Item[]) {
+  const item = { ...offer, ...over };
+  const html = renderShop([item, ...others], {
+    tool, linkedOffer: open ? item.id : undefined, whole: item.whole, wanted: item.whole ? WHOLE : 30,
+  });
   const listing = html.match(/<li\b[\s\S]*?<\/li>/)?.[0];
   assert.ok(listing);
   assert.ok(listing.includes(`aria-expanded="${open}"`));

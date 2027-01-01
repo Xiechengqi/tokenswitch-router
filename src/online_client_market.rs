@@ -1738,11 +1738,22 @@ async fn listings_value(
     query: ListingsQuery,
     viewer: Option<ListingViewer>,
 ) -> Result<Value, AppError> {
-    let me = viewer.as_ref().map(|viewer| viewer.user_id.as_str());
-    if query.owned_only && me.is_none() {
+    if query.owned_only && viewer.is_none() {
         return Err(AppError::Unauthorized("login required".into()));
     }
-    let c = s.store.conn.lock().await;
+    s.store
+        .clone()
+        .read(move |c| listings_tx(c, &s, query, viewer))
+        .await
+}
+
+fn listings_tx(
+    c: &Connection,
+    s: &ServerState,
+    query: ListingsQuery,
+    viewer: Option<ListingViewer>,
+) -> Result<Value, AppError> {
+    let me = viewer.as_ref().map(|viewer| viewer.user_id.as_str());
     let scoped_installations = if let Some(id) = query.installation_id.as_deref() {
         Some(json!([id]).to_string())
     } else if query.owned_only {
@@ -1759,12 +1770,12 @@ async fn listings_value(
         None
     };
     let health =
-        crate::store::installation_health_minutes_24h_for(&c, scoped_installations.as_deref())?;
-    let month = online_minutes_30d(&c, scoped_installations.as_deref())?;
+        crate::store::installation_health_minutes_24h_for(c, scoped_installations.as_deref())?;
+    let month = online_minutes_30d(c, scoped_installations.as_deref())?;
     let legacy_hours = query
         .include_available_hours24
         .unwrap_or(scoped_installations.is_none())
-        .then(|| legacy_available_hours(&c, me))
+        .then(|| legacy_available_hours(c, me))
         .transpose()?;
     let owner_filter = if query.owned_only {
         "AND l.seller_id=?1"
@@ -1852,22 +1863,22 @@ async fn listings_value(
         Some(buyer)
             if !query.owned_only && rows.iter().any(|(_, offer)| offer.free_days.is_some()) =>
         {
-            pending_free_seconds_by_seller(&c, buyer)?
+            pending_free_seconds_by_seller(c, buyer)?
         }
         _ => HashMap::new(),
     };
     // Public label (§展示与权限): the seller account's blocked requests in the
     // last 30 days, one batched read for the page, omitted at 0.
     let violations = crate::request_moderation::store::violations_30d_or_empty(
-        &c,
+        c,
         rows.iter().map(|(_, offer)| offer.seller.as_str()),
         "client-market-catalog",
     );
-    let records = record::of(&c, rows.iter().map(|(_, offer)| offer.seller.as_str()), now);
+    let records = record::of(c, rows.iter().map(|(_, offer)| offer.seller.as_str()), now);
     let mut listings = Vec::with_capacity(rows.len());
     for (mut item, offer) in rows {
         item["maintenance"] = json!(maintenance::view(
-            &c,
+            c,
             &offer.id,
             Utc::now().timestamp_millis(),
             None,
@@ -1880,7 +1891,7 @@ async fn listings_value(
             item["rentalRecord"] = json!(record);
         }
         let (action, reason) = buyer_eligibility(
-            &c,
+            c,
             viewer.as_ref(),
             &offer,
             &mut seller_eligibility,
@@ -1893,7 +1904,7 @@ async fn listings_value(
         let pricing_kind =
             crate::market_access::pricing_kind_for_rate((offer.price > 0).then_some(offer.price));
         let mode = crate::market_access::product_policy_mode_tx(
-            &c,
+            c,
             &offer.seller,
             crate::market_access::PRODUCT_CLIENT_HOST,
             pricing_kind,

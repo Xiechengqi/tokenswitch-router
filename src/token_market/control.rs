@@ -65,6 +65,10 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/try", post(experience))
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))
+        .route(
+            "/v1/token-market/me/conversations",
+            get(buyer_conversations),
+        )
         .route("/v1/token-market/me/orders/:id/cancel", post(cancel))
         .route("/v1/token-market/me/orders/:id/dispute", post(dispute))
         .route("/v1/token-market/me/earnings", get(earnings))
@@ -116,7 +120,11 @@ pub(super) async fn reader(state: &ServerState, h: &HeaderMap, admin: bool) -> R
     state.store.check_non_market_email(&s.email)?;
     Ok(s)
 }
-fn list(c: &Connection, sql: &str, values: impl crate::db::Params) -> Result<Vec<Value>> {
+pub(super) fn list(
+    c: &Connection,
+    sql: &str,
+    values: impl crate::db::Params,
+) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(sql)?;
     let rows = stmt
         .query_map(values, |r| r.get::<_, String>(0))?
@@ -160,15 +168,23 @@ pub(crate) async fn cached_catalog(state: &ServerState) -> Result<Value> {
 
 async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
     let network = Snapshot::new(state).await;
-    let c = state.store.conn.lock().await;
+    let page = state.clone();
+    state
+        .store
+        .read(move |c| catalog_tx(c, &page, network))
+        .await
+}
+
+fn catalog_tx(c: &Connection, state: &ServerState, network: Snapshot) -> Result<(Value, i64)> {
     let ts = now();
-    let mut data = policy(&c, state, &network, ts)?;
-    let items = crate::store::matching_shares(&c, None, Some(&state.store.market_email))?;
+    let mut data = policy(c, state, &network, ts)?;
+    let items = crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
+    supply::prepare(c, &items)?;
     let mut rows = Vec::new();
-    let products = supply::products(&c)?;
-    let burns = usage_check::Burns::read(&c, "token")?;
-    let (_, official) = official_prices::read(&c, &products, ts, None)?;
-    let trials = trial::enabled(&c)?;
+    let products = supply::products(c)?;
+    let burns = usage_check::Burns::read(c, "token")?;
+    let (_, official) = official_prices::read(c, &products, ts, None)?;
+    let trials = trial::enabled(c)?;
     let mut trial_sellers = BTreeMap::new();
     // Pin one sample generation across all suppliers for this response.
     let estimates = state
@@ -182,13 +198,27 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
         .read()
         .unwrap_or_else(|e| e.into_inner());
     // One row for each supplier of a model, because each has its own price.
-    for (supplier, p) in products
+    let endpoints = products
         .iter()
         .filter(|p| p.enabled)
         .flat_map(|p| p.endpoints())
-    {
+        .collect::<Vec<_>>();
+    let keys: Vec<_> = endpoints
+        .iter()
+        .map(|(supplier, p)| endpoint_key(&p.model, supplier, p.api))
+        .collect();
+    c.page_keys(crate::db::By::Endpoint, keys.iter().map(String::as_str));
+    let comparisons: Vec<_> = endpoints
+        .iter()
+        .map(|(supplier, p)| json!([supplier, p.model, null]).to_string())
+        .collect();
+    c.page_keys(
+        crate::db::By::Comparison,
+        comparisons.iter().map(String::as_str),
+    );
+    for (supplier, p) in endpoints {
         let view = supply::evaluate(
-            &c,
+            c,
             &state.store,
             &network,
             &items,
@@ -196,11 +226,16 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             ts,
             supply::View::Catalog,
         )?;
-        let terms = supply::terms(&c, &state.store, &p, ts).ok();
+        let terms = supply::terms(c, &state.store, &p, ts).ok();
         let change = official_prices::for_source(&official, &p.model, supplier);
-        let (n,ok):(i64,i64)=c.query_row("SELECT count(*),coalesce(sum(status='success'),0) FROM token_market_orders
-            WHERE model=?1 AND started_ms>=?2 AND supplier=?3 AND api=?4 AND status IN ('success','failed','interrupted') AND reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')",params![p.model,ts-86400000,supplier,p.api.id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let windows = hours(&c, &p.model, supplier, p.api, ts)?;
+        let (n,ok):(i64,i64)=c.batch_row(crate::db::By::Endpoint,
+           "SELECT count(*),coalesce(sum(o.status='success'),0),k.value FROM json_each(?1) k
+            JOIN token_market_orders o ON o.model=k.value->>0 AND o.supplier=k.value->>1 AND o.api=k.value->>2
+            WHERE o.started_ms>=?2 AND o.status IN ('success','failed','interrupted')
+              AND o.reason NOT IN ('invalid_request','content_refusal','content_filtered','other_cancellation','downstream_closed','downstream_stalled')
+            GROUP BY k.value",params![endpoint_key(&p.model,supplier,p.api),ts-86400000],
+            |r|Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or_default();
+        let windows = hours(c, &p.model, supplier, p.api, ts)?;
         let Hour {
             samples,
             ready,
@@ -237,7 +272,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     trial_sellers.entry(o.seller.clone())
                 {
-                    e.insert(trial::can_give(&c, &o.seller, ts, None)?);
+                    e.insert(trial::can_give(c, &o.seller, ts, None)?);
                 }
                 if trial_sellers[&o.seller] {
                     trial_available = true;
@@ -246,7 +281,7 @@ async fn catalog(state: &ServerState) -> Result<(Value, i64)> {
             }
         }
         rows.push(json!({"trialAvailable":trial_available,"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
-            "usageComparison":usage_check::public(&c,"token",supplier,Some(&p.model),None)?,
+            "usageComparison":usage_check::public(c,"token",supplier,Some(&p.model),None)?,
             "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),
             "requests":n,"successes":ok,"sampleMinutes":samples,"availableMinutes":up,"busyMinutes":busy,
@@ -262,6 +297,10 @@ struct Hour {
     ready: i64,
     busy: i64,
 }
+fn endpoint_key(model: &str, supplier: &str, api: Api) -> String {
+    json!([model, supplier, api.id()]).to_string()
+}
+
 /// Missing samples never count as a successful or a failed minute.
 fn hours(
     c: &Connection,
@@ -272,19 +311,24 @@ fn hours(
 ) -> Result<Vec<Option<Hour>>> {
     let first = ts / 60000 - 1439;
     let mut all = vec![None; 24];
-    let mut stmt=c.prepare("SELECT (minute-?2)/60,count(*),sum(pools>0),sum(pools=0 AND busy>0)
-      FROM token_market_availability WHERE model=?1 AND supplier=?3 AND api=?4 AND minute BETWEEN ?2 AND ?2+1439 GROUP BY 1")?;
-    for row in stmt.query_map(params![model, first, supplier, api.id()], |r| {
-        Ok((
-            r.get::<_, usize>(0)?,
-            Hour {
-                samples: r.get(1)?,
-                ready: r.get(2)?,
-                busy: r.get(3)?,
-            },
-        ))
-    })? {
-        let (hour, window) = row?;
+    for (hour, window) in c.batch_rows(
+        crate::db::By::Endpoint,
+        "SELECT (a.minute-?2)/60,count(*),sum(a.pools>0),sum(a.pools=0 AND a.busy>0),k.value
+         FROM json_each(?1) k JOIN token_market_availability a ON a.model=k.value->>0
+           AND a.supplier=k.value->>1 AND a.api=k.value->>2
+         WHERE a.minute BETWEEN ?2 AND ?2+1439 GROUP BY k.value,1",
+        params![endpoint_key(model, supplier, api), first],
+        |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                Hour {
+                    samples: r.get(1)?,
+                    ready: r.get(2)?,
+                    busy: r.get(3)?,
+                },
+            ))
+        },
+    )? {
         all[hour] = Some(window);
     }
     Ok(all)
@@ -525,13 +569,29 @@ pub(crate) async fn installation_sales(
 async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let user = reader(&state, &h, false).await?;
     let network = Snapshot::new(&state).await;
-    let c = state.store.conn.lock().await;
+    {
+        let c = state.store.conn.lock().await;
+        auth::require_live_session_tx(&c, &user, &time(now())?)?;
+    }
+    state
+        .store
+        .clone()
+        .read(move |c| supply_page(c, &state, &user, network))
+        .await
+}
+
+fn supply_page(
+    c: &Connection,
+    state: &ServerState,
+    user: &AuthSession,
+    network: Snapshot,
+) -> Result<Json<Value>> {
     let ts = now();
-    auth::require_live_session_tx(&c, &user, &time(ts)?)?;
-    let items = crate::store::matching_shares(&c, Some(&user.email), None)?;
-    let mut rows = seller_rows(&c, &state, &network, &items, &user.email, ts)?;
-    let history = offer_changes::History::recent(&c, ts)?;
-    let given = trial::given(&c, &user.user_id, ts, None)?.0.to_string();
+    let items = crate::store::matching_shares(c, Some(&user.email), None)?;
+    supply::prepare(c, &items)?;
+    let mut rows = seller_rows(c, state, &network, &items, &user.email, ts)?;
+    let history = offer_changes::History::recent(c, ts)?;
+    let given = trial::given(c, &user.user_id, ts, None)?.0.to_string();
     let mut schedules = serde_json::Map::new();
     let mut pools = std::collections::HashMap::<_, Vec<_>>::new();
     for (_, s) in &items {
@@ -549,14 +609,14 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
     let inflight=c.prepare("SELECT share_id,count(*) FROM token_market_attempts WHERE seller=?1 AND finished_ms IS NULL GROUP BY share_id")?
         .query_map(params![user.user_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<crate::db::Result<std::collections::HashMap<_,_>>>()?;
     for item @ (installation, s) in &items {
-        let view = network.schedule(&c, installation, s, &state.store.market_email, ts)?;
+        let view = network.schedule(c, installation, s, &state.store.market_email, ts)?;
         let mut summary = view.summary(ts);
         if view.problem == Some("schedule_unconfirmed") {
             summary["previousPlan"] = json!(schedule::previous_plan(
-                &c,
+                c,
                 installation,
                 s,
-                &user,
+                user,
                 &state.store.market_email
             )?);
         }
@@ -570,9 +630,9 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .filter(|id| *id != s.share_id)
                 .collect::<Vec<_>>()
         );
-        let source = network.source(&c, installation, s, &state.store.market_email)?;
+        let source = network.source(c, installation, s, &state.store.market_email)?;
         history.annotate(
-            &c,
+            c,
             &state.store.market_email,
             item,
             &source,
@@ -599,7 +659,7 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
                 .collect::<Vec<_>>()
         );
         if !listing.current {
-            summary["ended"] = json!(listing::last_end(&c, installation, s, &user.email)?);
+            summary["ended"] = json!(listing::last_end(c, installation, s, &user.email)?);
         }
         summary["confirmed"] = json!(
             listing.current
@@ -608,13 +668,13 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
         );
         schedules.insert(s.share_id.clone(), summary);
     }
-    let busy = busy_today(&c, &rows, ts)?;
+    let busy = busy_today(c, &rows, ts)?;
     let speeds = state
         .store
         .token_market_speed
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    speeds.add_demand(&c, &user.user_id, &mut rows, &mut schedules, ts)?;
+    speeds.add_demand(c, &user.user_id, &mut rows, &mut schedules, ts)?;
     for row in &mut rows {
         if let Some((install, s)) = items.iter().find(|(_, s)| row["shareId"] == s.share_id) {
             if let Some(own) = speeds.own(&user.user_id, row, ts) {
@@ -628,11 +688,11 @@ async fn supply_rows(State(state): State<ServerState>, h: HeaderMap) -> Result<J
             }
             if row["verification"]["expiring"] == true {
                 let market = &state.store.market_email;
-                let source = network.source(&c, install, s, market)?;
+                let source = network.source(c, install, s, market)?;
                 row["verification"]["listed"] = json!(source.listed_verified(s, market, ts));
             }
             if let Some(review) =
-                source_requests::view(&c, &user.user_id, install, s, &state.store.market_email)?
+                source_requests::view(c, &user.user_id, install, s, &state.store.market_email)?
             {
                 row["review"] = review;
             }
@@ -897,6 +957,8 @@ async fn dispute(
 #[serde(rename_all = "camelCase")]
 struct Filter {
     id: Option<String>,
+    session: Option<String>,
+    before: Option<String>,
     model: Option<String>,
     seller: Option<String>,
     status: Option<String>,
@@ -916,6 +978,23 @@ struct Filter {
     cursor_id: Option<String>,
     offset: Option<i64>,
     summary_only: Option<bool>,
+}
+async fn buyer_conversations(
+    State(s): State<ServerState>,
+    h: HeaderMap,
+    Query(f): Query<Filter>,
+) -> Result<Json<Value>> {
+    let u = reader(&s, &h, false).await?;
+    let c = s.store.conn.lock().await;
+    auth::require_live_session_tx(&c, &u, &time(now())?)?;
+    conversations::list_tx(
+        &c,
+        &u.user_id,
+        f.model.as_deref(),
+        f.key.as_deref(),
+        f.before.as_deref(),
+    )
+    .map(Json)
 }
 async fn orders(
     State(s): State<ServerState>,
@@ -1088,47 +1167,13 @@ pub(super) fn inspect_ledger(
     )
 }
 
-fn ledger_tx(
-    c: &Connection,
-    uid: &str,
-    f: Filter,
-    role: &str,
-    now: DateTime<Utc>,
-) -> Result<Value> {
-    let admin = role == "admin";
-    let reviewing = admin && f.review == Some(true);
-    let category = if reviewing {
-        f.review_kind.as_deref().unwrap_or("all")
-    } else {
-        "all"
-    };
-    if !matches!(
-        category,
-        "all" | "claim" | "waiting" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
-    ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
-    {
-        return Err(invalid("invalid review category or cursor"));
-    }
-    let day = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
-    let month = now
-        .date_naive()
-        .with_day(1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
+pub(super) fn order_sql(role: &str, review: Option<&str>, by_session: bool) -> String {
     let scope = match role {
         "buyer" => "o.buyer=?1",
         "seller" => "o.seller=?1",
         _ => "?1 IS NOT NULL",
     };
-    let scope = if reviewing {
+    let scope = if let Some(category) = review {
         match category {
             "waiting" => "?1 IS NOT NULL AND o.id IN (SELECT id FROM waiting)",
             "resolved" => scope,
@@ -1167,7 +1212,15 @@ fn ledger_tx(
            'lowestCost',(SELECT decision_json->>'lowestCost' FROM token_market_attempts WHERE id=o.attempt_id),
            'lowestPpm',(SELECT json_extract(decision_json,'$.lowestPpm') FROM token_market_attempts WHERE id=o.attempt_id)"
     };
-    let query=format!("{REVIEW_QUEUE}, people(id) AS (
+    let (session, ordering) = if by_session {
+        ("o.session=?19", "o.started_ms DESC,o.id")
+    } else {
+        (
+            "?19 IS NULL",
+            "CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id",
+        )
+    };
+    format!("{REVIEW_QUEUE}, people(id) AS (
         SELECT id FROM users WHERE id=?17 OR (length(?17)>2 AND instr(email_normalized,lower(?17))>0)
         UNION SELECT ?17 WHERE ?17 IS NOT NULL)
       SELECT json_object('id',o.id,'model',o.model,'api',o.api,'status',o.status,'startedMs',o.started_ms,'settledMs',o.settled_ms,
@@ -1181,7 +1234,7 @@ fn ledger_tx(
       'evidence',(SELECT json(decision_json) FROM token_market_contracts WHERE order_id=o.id),
       'evidenceDueMs',(SELECT due_ms FROM token_market_contracts WHERE order_id=o.id),
       'attempts',(SELECT count(*) FROM token_market_attempts a WHERE a.order_id=o.id){buyer_prices}{projection})
-      FROM token_market_orders o WHERE {scope} AND (?2 IS NULL OR o.id=?2) AND (?3 IS NULL OR o.model=?3) AND (?4 IS NULL OR o.seller=?4)
+      FROM token_market_orders o WHERE {scope} AND {session} AND (?2 IS NULL OR o.id=?2) AND (?3 IS NULL OR o.model=?3) AND (?4 IS NULL OR o.seller=?4)
       AND (?5 IS NULL OR o.status=?5 OR o.payout=?5) AND (?6 IS NULL OR o.reason=?6 OR EXISTS(SELECT 1 FROM token_market_attempts a WHERE a.order_id=o.id AND a.result=?6))
       AND (NOT ?7 OR o.due_units>o.paid_units) AND (NOT ?8 OR (o.settlement_seq IS NOT NULL AND (NOT EXISTS(SELECT 1 FROM token_market_verified_orders v WHERE v.id=o.id) OR EXISTS(SELECT 1 FROM token_market_reviews WHERE order_id=o.id AND valid=0) OR
          EXISTS(SELECT 1 FROM market_finance_reconciliation_cases x WHERE x.code='token_order_mismatch' AND x.object_id=o.id AND x.status='open'))))
@@ -1204,7 +1257,49 @@ fn ledger_tx(
           AND o.id NOT IN (SELECT id FROM queue)
        ELSE o.id IN (SELECT id FROM queue) END)
       AND (?13 IS NULL OR (coalesce(o.unlock_ms,o.started_ms),o.id)>(?13,?14))
-      ORDER BY CASE WHEN ?12 THEN coalesce(o.unlock_ms,o.started_ms) ELSE -o.started_ms END,o.id LIMIT 51 OFFSET ?9");
+      ORDER BY {ordering} LIMIT 51 OFFSET ?9")
+}
+
+fn ledger_tx(
+    c: &Connection,
+    uid: &str,
+    f: Filter,
+    role: &str,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    let admin = role == "admin";
+    let reviewing = admin && f.review == Some(true);
+    let category = if reviewing {
+        f.review_kind.as_deref().unwrap_or("all")
+    } else {
+        "all"
+    };
+    if !matches!(
+        category,
+        "all" | "claim" | "waiting" | "frozen" | "blocked" | "evidence" | "finance" | "resolved"
+    ) || (reviewing && f.cursor_ms.is_some() != f.cursor_id.is_some())
+    {
+        return Err(invalid("invalid review category or cursor"));
+    }
+    let day = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let month = now
+        .date_naive()
+        .with_day(1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let session = f
+        .session
+        .as_deref()
+        .filter(|s| role == "buyer" && !s.is_empty());
+    let query = order_sql(role, reviewing.then_some(category), session.is_some());
     let search = f.q.filter(|q| admin && !q.is_empty());
     let codes = search.as_deref().map_or_else(Vec::new, |q| {
         f.codes
@@ -1245,7 +1340,8 @@ fn ledger_tx(
                 category,
                 now.timestamp_millis(),
                 search,
-                json!(codes).to_string()
+                json!(codes).to_string(),
+                session
             ],
         )?
     };
@@ -1298,6 +1394,9 @@ fn ledger_tx(
     let mut data =
         json!({"items":rows,"hasMore":more,"summary":summary,"daily":daily,"day":day/86400000});
     if role == "buyer" {
+        if let Some(id) = session {
+            data["conversation"] = conversations::one_tx(c, uid, id)?;
+        }
         data["claimSlots"] = json!(slots);
         data["wallet"] = json!(crate::market_wallet::wallet_snapshot_tx(c, uid)?)
     }

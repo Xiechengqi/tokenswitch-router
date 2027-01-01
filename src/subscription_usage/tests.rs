@@ -518,6 +518,11 @@ fn an_error_next_to_a_failed_quota_read_is_not_a_tier() {
 async fn only_the_share_owner_and_router_admins_get_the_figures() {
     let (store, config) = fixture("subscription-usage-visibility").await;
     let now = Utc::now().timestamp();
+    let q = json!({"status":"ok","queriedAt":now*1000,"tiers":[{"label":"weekly",
+        "utilization":65,"resetsAt":(Utc::now()+chrono::Duration::days(5)).to_rfc3339()}]});
+    let grants = json!({"guest@example.com":{"email":"guest@example.com","role":"shareto","active":true,"policy":{}}});
+    store.conn.lock().await.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].quota',json(?2)),user_grants_json=?3 WHERE share_id=?1",
+        params![SHARE,q.to_string(),grants.to_string()]).unwrap();
     record(&store, [log("a", now - 60, MODEL, 1_000_000)]).await;
     Worker::default().run_at(&store, 30, now).await.unwrap();
     let geo = crate::ServerGeo {
@@ -529,6 +534,7 @@ async fn only_the_share_owner_and_router_admins_get_the_figures() {
         (Some("owner@example.com"), false, 1),
         (Some("admin@example.com"), true, 1),
         (Some("visitor@example.com"), false, 0),
+        (Some("guest@example.com"), false, 0),
         (None, false, 0),
     ] {
         let page = store
@@ -545,6 +551,14 @@ async fn only_the_share_owner_and_router_admins_get_the_figures() {
             .unwrap();
         let share = page.shares.iter().find(|s| s.share_id == SHARE).unwrap();
         assert_eq!(share.subscription_usage.len(), expected, "{email:?}");
+        let view = json!(share);
+        assert_eq!(view.get("accountForecasts").is_some(), expected == 1);
+        if expected == 1 {
+            assert_eq!(view["accountForecasts"][0]["usedPercent"], 65.0);
+        }
+        if email == Some("guest@example.com") {
+            assert!(share.user_grants.contains_key("guest@example.com"));
+        }
     }
     let _ = std::fs::remove_file(&config.database.path);
 }
@@ -697,4 +711,35 @@ async fn restart_repairs_retained_priority_hours_once() {
             0
         );
     }
+}
+
+#[test]
+fn forecasts_group_bound_interfaces_and_prefer_a_newer_reading_even_after_a_reset() {
+    let now = Utc::now();
+    let bindings = BTreeMap::from([("claude".into(), "c".into()), ("codex".into(), "x".into())]);
+    let runtime = |app, email, used, age: i64| {
+        json!({
+            "app":app,"kind":"official_oauth","providerType":"codex_oauth","accountEmail":email,
+            "quota":{"status":"ok","queriedAt":now.timestamp_millis()-age,
+                "tiers":[{"label":"weekly","utilization":used,"resetsAt":(now+chrono::Duration::days(5)).to_rfc3339()}]}
+        })
+    };
+    let book = Book::default();
+    let read = |email, used, source| {
+        let apps = serde_json::from_value(json!({
+            "claude":runtime("claude","a@example.com",65,1000),
+            "codex":runtime("codex",email,used,0),
+        }))
+        .unwrap();
+        book.for_dashboard("demo", "", &bindings, &apps, &Default::default(), source)
+            .1
+    };
+    let same = read("A@example.com", 70, None);
+    assert_eq!(same.len(), 1);
+    assert_eq!(same[0].apps, ["claude", "codex"]);
+    assert_eq!(same[0].limit.used_percent, 70.0);
+    assert!(read("a@example.com", 0, None).is_empty());
+    assert_eq!(read("b@example.com", 100, None).len(), 2);
+    let custom = json!({"interfaces":{"codex":{"profile":"demo.custom_http"}}});
+    assert!(read("a@example.com", 70, Some(&custom)).is_empty());
 }

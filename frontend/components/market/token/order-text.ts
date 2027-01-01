@@ -143,6 +143,7 @@ export function names(w: Words): Record<string, string> {
     token_market_key_paused: w("Key 已暂停", "Key paused"),
     token_market_key_expired: w("Key 已过期", "Key expired"),
     token_market_model_not_allowed: w("Key 不允许此模型", "Model not allowed by the key"),
+    token_market_balance_busy: w("运行中的请求可能用完余额", "Running requests may use up the balance"),
     token_market_balance_low: w("余额不足", "Balance too low"),
     token_market_paused: w("市场暂停", "Market paused"),
     rate_limited: w("请求过于频繁", "Too many requests"),
@@ -190,7 +191,7 @@ export function codesLike(labels: Record<string, string>, text: string) {
   const wanted = text.toLowerCase();
   return Object.keys(labels).filter((code) => labels[code].toLowerCase().includes(wanted));
 }
-export function keyText(w: Words, o: Order) {
+export function keyText(w: Words, o: Pick<Order, "keyId" | "keyLabel">) {
   return o.keyId === "web" ? w("网页体验", "Web preview") : o.keyLabel || w("已删除的 Key", "Removed key");
 }
 export function net(

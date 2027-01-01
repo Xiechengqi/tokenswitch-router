@@ -1,3 +1,6 @@
+mod balance;
+pub(crate) use balance::running_paid_request;
+mod conversation_usage;
 mod restart;
 mod trials;
 use super::*;
@@ -549,7 +552,7 @@ fn model_hints_throttling_and_capacity_still_rest_immediately() {
 
 #[test]
 fn independent_pool_fairness_and_probe_generations() {
-    let c = memory(300);
+    let c = memory(500); // Cover the group of 11 simultaneous orders below.
     let t = terms(&c);
     let offers = [
         offer("0", "a"),
@@ -1269,7 +1272,7 @@ fn a_refused_seller_is_skipped_and_a_session_stays_on_its_account() {
 
 #[test]
 fn a_conversation_keeps_its_share_until_it_is_gone() {
-    let c = memory(500);
+    let c = memory(1000); // Earlier turns stay open across the 90% supplier quote.
     let t = terms(&c);
     let input = [hash("1")];
     let ask = |home: &str, key: &str, offers: &[Offer], at: i64, may_wait: bool| {
@@ -2276,7 +2279,7 @@ async fn first_verification_keeps_one_order_and_wakes_waiters_when_it_finishes()
     assert_eq!(details, json!({"reason":"busy","retryAfterSeconds":5}));
     let stop = Default::default();
     let mut ticket = queue::QUEUE.join(&stop, "b", model, 100_000).unwrap();
-    ticket.limit_probe_wait();
+    ticket.limit_wait();
     tokio::time::advance(std::time::Duration::from_secs(20)).await;
     assert!(!ticket.wait().await);
     drop(ticket);
@@ -4376,7 +4379,11 @@ fn exact_minimum_and_one_unit_either_side_preserve_other_holds() {
             let a = first.unwrap();
             assert!(matches!(
                 start(&c, &terms(&c), &[offer("p", "s")], T),
-                Err(AppError::RateLimited { .. })
+                Err(AppError::Coded {
+                    status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    code: "token_market_balance_busy",
+                    ..
+                })
             ));
             atomic(&c, |c| settle_tx(c, &a.order, complete(45000), T)).unwrap();
             assert_eq!(billed(&c, &a.order).1, MINIMUM + delta);
@@ -5880,13 +5887,194 @@ fn maintenance_prefers_other_clients_but_keeps_the_only_source() {
 
 mod search_orders;
 
+fn installation_snapshot(
+    c: &Connection,
+    resources: bool,
+) -> crate::share_value_pricing::PricingSnapshot {
+    use crate::store::share_value_quotas::owner_prices::installation_tariff_revision;
+    let revision = installation_tariff_revision(c, "client", resources)
+        .unwrap()
+        .unwrap();
+    let raw: String = c
+        .query_row(
+            "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1",
+            params![revision],
+            |r| r.get(0),
+        )
+        .unwrap();
+    decode(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn claude_profile_uses_one_admin_price_for_usage_quota_and_market() {
+    use crate::proxy::tests::{proxy_test_config, proxy_test_state};
+    use crate::store::{
+        tests::{insert_installation, insert_share, test_share_request_log_entry},
+        upsert_share_request_log_tx,
+    };
+    use crate::supplier_prices::{admin, usage};
+    use axum::{
+        Json,
+        extract::State,
+        http::{HeaderMap, Method, StatusCode},
+        response::IntoResponse,
+    };
+
+    const NAME: &str = "claude-sonnet-4-5";
+    const OWNER: &str = "owner@example.com";
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let mut config = proxy_test_config("claude-price");
+    config.database.path = dir.path().join("main.db");
+    config.metrics.db_path = dir.path().join("metrics.db");
+    config.admin_emails.insert(OWNER.into());
+    let state = proxy_test_state(&config, Default::default());
+    let store = &state.store;
+    let owner = store.ensure_user_by_email(OWNER).await.unwrap();
+    insert_installation(store, "client").await;
+    insert_share(store, "client", "s", "example-claude", "active").await;
+    {
+        let c = store.conn.lock().await;
+        c.execute("INSERT INTO user_sessions(id,user_id,auth_source_kind,auth_source_id,access_token_hash,
+            refresh_token_hash,access_expires_at,refresh_expires_at,created_at,last_used_at)
+            VALUES('session',?1,'auth_device','test',?2,'refresh',?3,?3,?4,?4)",
+            params![owner.id,crate::store::hash_token("operator"),"2100-01-01T00:00:00Z",Utc::now().to_rfc3339()]).unwrap();
+        let providers = json!({"claude":[{"id":"provider-test","app":"claude","name":"Example",
+            "kind":"official_oauth","providerType":"claude_oauth","models":[{"slot":"default","actualModel":NAME}],
+            "providerIdentity":{"schemaVersion":1,"familyId":"family.claude_oauth","category":"oauth",
+                "displayName":"Claude","catalogVersion":"1","revision":1}}]});
+        let source = json!({"profile":"claude.official_oauth","driver":"oauth.claude_messages",
+            "protocol":"anthropic_messages","provider":"provider-test","binding":"b"});
+        c.execute(
+            "UPDATE shares SET app_providers_json=?1,market_source_json=?2 WHERE share_id='s'",
+            params![providers.to_string(), source.to_string()],
+        )
+        .unwrap();
+        admin::ingest_for_test(
+            &c,
+            "client",
+            json!({"schemaVersion":1,"revision":"r","suppliers":[{
+            "familyId":"family.claude_oauth","providerType":"official_oauth","stale":false,
+            "truncated":false,"models":[{"id":NAME}]}]}),
+            Utc::now().timestamp(),
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer operator".parse().unwrap());
+    let save = |supplier: &str| {
+        let body = json!({"supplier":supplier,"model":NAME,"kind":"manual","rates":{
+            "inputUsdPer1m":"1","outputUsdPer1m":"3","cacheReadUsdPer1m":"0","cacheWrite5mUsdPer1m":"0"}});
+        admin::write(
+            State(state.clone()),
+            headers.clone(),
+            Method::PUT,
+            Json(serde_json::from_value(body).unwrap()),
+        )
+    };
+    assert_eq!(
+        save("official_oauth")
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let list = || admin::list(State(state.clone()), headers.clone());
+    let before = list().await.unwrap().0;
+    let public = &before["suppliers"][0]["models"][0];
+    assert_eq!(public["status"], "auto");
+    let saved = save("claude_oauth").await.unwrap().0;
+    assert_eq!(saved["status"], "manual");
+    assert_ne!(saved["ratesMicrosPer1m"], public["ratesMicrosPer1m"]);
+    let now = Utc::now();
+    let at = now.timestamp();
+    let email = "buyer@example.com";
+    {
+        let c = store.conn.lock().await;
+        let mut log = test_share_request_log_entry("claude-request", "s", at);
+        log.app_type = "claude".into();
+        log.provider_id = "provider-test".into();
+        log.user_email = Some(email.into());
+        log.actual_model = NAME.into();
+        upsert_share_request_log_tx(&c, "client", log).unwrap();
+        assert_eq!(
+            c.query_row(
+                "SELECT price_supplier FROM share_request_logs WHERE request_id='claude-request'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "claude_oauth"
+        );
+        let product = serde_json::from_value(json!({"model":NAME,"priceKey":NAME,
+            "sources":{"claude_oauth":1000000},"enabled":true}))
+        .unwrap();
+        let quote = supply::terms(&c, store, &product, at * 1000).unwrap();
+        let rates = &quote.price.rates["standard/base"];
+        assert_eq!(rates.input.as_deref(), Some("1000000"));
+        assert_eq!(rates.output.as_deref(), Some("3000000"));
+        for resources in [false, true] {
+            let snapshot = installation_snapshot(&c, resources);
+            let delivered = &snapshot.model(NAME).unwrap().rates["standard/base"];
+            assert_eq!(
+                (&delivered.input, &delivered.output),
+                (&rates.input, &rates.output)
+            );
+        }
+    }
+    let detail = store
+        .share_user_usage_breakdown_in_window(
+            "s",
+            Some(email),
+            Some((
+                now - chrono::Duration::seconds(1),
+                now + chrono::Duration::seconds(1),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.rows[0].equivalent_usd_micros.as_deref(), Some("7"));
+    let page = list().await.unwrap().0;
+    let groups = page["suppliers"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["supplier"], "claude_oauth");
+    assert_eq!(groups[0]["providerType"], "claude_oauth");
+    assert_eq!(groups[0]["models"][0]["requests7d"], 1);
+
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE share_request_logs SET price_supplier=NULL;
+        DELETE FROM supplier_model_usage; UPDATE supplier_price_state SET backfilled=0;",
+        )
+        .unwrap();
+    usage::maintain(store).await.unwrap();
+    assert_eq!(
+        usage::recent(&*store.conn.lock().await, at).unwrap(),
+        [("claude_oauth".into(), NAME.into(), 1)]
+    );
+    let restore =
+        json!({"supplier":"claude_oauth","model":NAME,"expectedRevision":saved["settingRevision"]});
+    let restored = admin::write(
+        State(state.clone()),
+        headers,
+        Method::DELETE,
+        Json(serde_json::from_value(restore).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(restored["status"], "auto");
+    assert_eq!(restored["ratesMicrosPer1m"], public["ratesMicrosPer1m"]);
+}
+
 #[tokio::test]
 async fn codebuddy_without_a_share_site_uses_the_client_price_for_usage_quota_and_market() {
     use crate::model_price_catalog::supplier::{Edit, edit};
-    use crate::share_value_pricing::PricingSnapshot;
     use crate::store::{
         AppStore,
-        share_value_quotas::owner_prices::{OwnerRates, installation_tariff_revision},
+        share_value_quotas::owner_prices::OwnerRates,
         tests::{insert_installation, insert_share, test_share_request_log_entry},
         upsert_share_request_log_tx,
     };
@@ -5968,17 +6156,7 @@ async fn codebuddy_without_a_share_site_uses_the_client_price_for_usage_quota_an
     assert_eq!(usage.rows[0].equivalent_usd_micros.as_deref(), Some("7"));
     let c = store.conn.lock().await;
     for resources in [false, true] {
-        let revision = installation_tariff_revision(&c, "client", resources)
-            .unwrap()
-            .unwrap();
-        let raw: String = c
-            .query_row(
-                "SELECT payload_json FROM share_value_pricing_snapshots WHERE revision=?1",
-                params![revision],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let snapshot: PricingSnapshot = decode(&raw).unwrap();
+        let snapshot = installation_snapshot(&c, resources);
         assert_eq!(
             snapshot.model(NAME).unwrap().rates["standard/base"]
                 .output

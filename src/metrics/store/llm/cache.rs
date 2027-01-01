@@ -6,15 +6,16 @@ use tokio::sync::{Semaphore, watch};
 
 const DAY: i64 = 86400;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct Key {
     seconds: i64,
     end: Option<i64>,
     step: i64,
+    filter: Filter,
 }
 
 impl Key {
-    fn ttl(self) -> Duration {
+    fn ttl(&self) -> Duration {
         Duration::from_secs(if self.seconds >= 7 * DAY {
             60
         } else if self.seconds >= DAY {
@@ -71,7 +72,7 @@ impl Cache {
                 tx.subscribe()
             } else {
                 let (tx, rx) = watch::channel(None);
-                entries.running.insert(key, tx.clone());
+                entries.running.insert(key.clone(), tx.clone());
                 let cache = self.clone();
                 // A disconnected first caller must not restart the scan for the others.
                 tokio::spawn(async move {
@@ -121,6 +122,17 @@ impl MetricsStore {
         end: Option<i64>,
         step: Option<i64>,
     ) -> Result<Arc<Window>, AppError> {
+        self.filtered_window(seconds, end, step, Filter::default())
+            .await
+    }
+
+    pub(in crate::metrics::store) async fn filtered_window(
+        &self,
+        seconds: i64,
+        end: Option<i64>,
+        step: Option<i64>,
+        filter: Filter,
+    ) -> Result<Arc<Window>, AppError> {
         let until = window_end(end)?;
         let step = step.unwrap_or_else(|| {
             let step = parse_duration_to_secs(&default_step_label(seconds)).unwrap();
@@ -131,11 +143,14 @@ impl MetricsStore {
             seconds,
             end: end.map(|_| until),
             step,
+            filter: filter.clone(),
         };
         let store = self.clone();
         self.llm_cache
             .get(key, async move {
-                store.read_llm(seconds, until, step, PAGE_TIMEOUT).await
+                store
+                    .read_filtered(seconds, until, step, PAGE_TIMEOUT, filter)
+                    .await
             })
             .await
     }
@@ -147,6 +162,18 @@ impl MetricsStore {
         step: i64,
         timeout: Duration,
     ) -> Result<Window, AppError> {
+        self.read_filtered(seconds, end, step, timeout, Filter::default())
+            .await
+    }
+
+    async fn read_filtered(
+        &self,
+        seconds: i64,
+        end: i64,
+        step: i64,
+        timeout: Duration,
+        filter: Filter,
+    ) -> Result<Window, AppError> {
         #[cfg(test)]
         self.llm_cache
             .scans
@@ -154,7 +181,7 @@ impl MetricsStore {
         let deadline = Instant::now() + timeout;
         self.timed_read(timeout, move |c| {
             c.pragma_update(None, "query_only", true)?;
-            scan(c, end - seconds, end, step, deadline)
+            scan_filtered(c, end - seconds, end, step, deadline, &filter)
         })
         .await
     }
@@ -229,6 +256,7 @@ mod tests {
             seconds: DAY,
             end: Some(end),
             step: 300,
+            filter: Filter::default(),
         };
         let (started, wait) = oneshot::channel();
         let (release, blocked) = oneshot::channel();
@@ -295,7 +323,8 @@ mod tests {
                 Key {
                     seconds,
                     end: None,
-                    step: 60
+                    step: 60,
+                    filter: Filter::default(),
                 }
                 .ttl(),
                 Duration::from_secs(ttl)

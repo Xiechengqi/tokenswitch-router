@@ -9,6 +9,9 @@ fn text_field<'a>(item: &'a Claimed, key: &str) -> &'a str {
     item.payload.get(key).and_then(Value::as_str).unwrap_or("")
 }
 pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
+    if share_access::is_notice(item) {
+        return Some("share_access");
+    }
     let role = text_field(item, "role");
     let exited = item.payload["reason"] == "exit";
     match item.event_kind.as_str() {
@@ -16,6 +19,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "topup_closed_unpaid" if item.payload["channel"] == "perpay" => Some("topup_review_closed"),
         event if IN_APP_ONLY.contains(&event) => None,
         "email_check" => Some("email_check"),
+        "chat_reply" => Some("chat_reply"),
         "client_console_down" => Some("client_console_down"),
         "share_account_failed" => Some("share_account_failed"),
         "owner_alert" => Some("owner_alert"),
@@ -77,7 +81,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
             Some("client_renewal_shortfall")
         }
         "wallet_low_runway" | "renewal_upcoming_shortfall" => Some("funding_summary"),
-        "share_quota_low" | "share_quota_exhausted" => Some("share_quota_notice"),
+        _ if share_access::is_rental_quota(item) => Some("share_quota_notice"),
         "share_daily_quota_low" | "share_daily_quota_used" => Some("share_daily_quota_notice"),
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
@@ -145,13 +149,14 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "client_termination_settled" => Some("client_termination_receipt"),
         "client_termination_claim" => Some("client_termination_claim"),
         "dispute_resolved" => Some("service_dispute_decision"),
+        "share_account_low" | "share_account_used_up" => Some("account_quota"),
         _ => None,
     }
 }
 
 pub(super) fn semantic_key(item: &Claimed, purpose: &str) -> String {
     let created = text_field(item, "notificationTime");
-    if item.event_kind == "secret_exposed" {
+    if purpose == "share_access" || item.event_kind == "secret_exposed" {
         return format!("{purpose}:{}", item.id);
     }
     if purpose == "service_paused" {
@@ -320,13 +325,17 @@ fn prepare_in_tx(
         .or_else(|| envelope.get("listingIds"))
         .or_else(|| envelope.get("accountShares"))
         .or_else(|| envelope.get("consoleClients"))
+        .or_else(|| envelope.get("accessShares"))
+        .or_else(|| envelope.get("chatReplies"))
     {
         // An attempted envelope is immutable. Only a pending channel may
         // replace its obsolete list, never repeat a successful sibling.
         let digest = hex::encode(Sha256::digest(ids.to_string()));
         semantic.push_str(&format!(":{digest}"));
         conn.execute(
-            "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed' THEN 'uncertain' ELSE 'suppressed' END,
+            "UPDATE market_notification_deliveries SET status=CASE WHEN status='claimed'
+                    OR (purpose='share_access' AND channel='email' AND first_attempt_at IS NOT NULL)
+                 THEN 'uncertain' ELSE 'suppressed' END,
                  claim_token=NULL, claim_expires_at=NULL, last_error='notification list changed'
              WHERE event_id=?1 AND channel=?2 AND semantic_key!=?3 AND (status IN ('queued','blocked_config')
                 OR (status='claimed' AND claim_expires_at<=?4))",
@@ -541,7 +550,13 @@ pub(super) fn finish_attempt_tx(
             (
                 status,
                 None,
-                Some(crate::notifications::sanitize_delivery_error(&e.message)),
+                // Provider diagnostics can echo the request, including a public
+                // chat preview. Keep the retry decision without the response body.
+                Some(if a.envelope.get("chatReplies").is_some() {
+                    "chat reply delivery failed".into()
+                } else {
+                    crate::notifications::sanitize_delivery_error(&e.message)
+                }),
                 next.to_rfc3339(),
             )
         }
@@ -772,6 +787,11 @@ pub(super) async fn deliver(
     for (channel, mut envelope, ready, credential) in channels {
         let prepared = {
             let live = policy::supply_live(state, item).await;
+            let online = if purpose == "account_quota" {
+                Some(state.proxy.active_subdomains().await)
+            } else {
+                None
+            };
             let owner_alerts = if purpose == "owner_alert" {
                 Some(owner_alert::live(state, item, &recipient, Utc::now().timestamp()).await)
             } else {
@@ -781,7 +801,20 @@ pub(super) async fn deliver(
             let time = crate::market_wallet::now();
             // Recheck each channel immediately before claiming: Telegram/config
             // lookups and a sibling network attempt may have outlived the state.
+            let mut chat = None;
             let current = live.and_then(|ok| {
+                if purpose == "chat_reply" {
+                    let Some(reply) = chat_reply::current_tx(&conn, item, &time)? else {
+                        return Ok(false);
+                    };
+                    if recipient_tx(&conn, item)? != recipient {
+                        return Ok(false);
+                    }
+                    reply.identify(&mut envelope);
+                    content.payload["count"] = json!(reply.count);
+                    chat = Some(reply);
+                    return Ok(true);
+                }
                 if let Some(alerts) = owner_alerts {
                     return owner_alert::refresh_tx(
                         &conn,
@@ -792,8 +825,19 @@ pub(super) async fn deliver(
                         &time,
                     );
                 }
-                if matches!(purpose, "share_account_failed" | "client_console_down") {
-                    let (field, live) = if purpose == "client_console_down" {
+                if matches!(
+                    purpose,
+                    "share_account_failed"
+                        | "client_console_down"
+                        | "share_access"
+                        | "account_quota"
+                ) {
+                    let (field, live) = if purpose == "share_access" {
+                        (
+                            "accessShares",
+                            share_access::current_tx(&conn, item, &time)?,
+                        )
+                    } else if purpose == "client_console_down" {
                         (
                             "consoleClients",
                             client_console::current_tx(
@@ -802,6 +846,11 @@ pub(super) async fn deliver(
                                 &time,
                                 client_console::excluded_owner(&state.config),
                             )?,
+                        )
+                    } else if purpose == "account_quota" {
+                        (
+                            "accountShares",
+                            account_quota::current_tx(&conn, item, &time, online.as_deref())?,
                         )
                     } else {
                         (
@@ -815,8 +864,17 @@ pub(super) async fn deliver(
                     if recipient_tx(&conn, item)? != recipient {
                         return Ok(false);
                     }
-                    envelope[field] = live.clone();
-                    content.payload = live;
+                    if purpose == "share_access" {
+                        envelope[field] = share_access::share_ids(&live["shares"]);
+                        content.payload["shares"] = live["shares"].clone();
+                    } else {
+                        envelope[field] = if purpose == "account_quota" {
+                            share_access::share_ids(&live["shares"])
+                        } else {
+                            live.clone()
+                        };
+                        content.payload = live;
+                    }
                     return Ok(true);
                 }
                 if item.event_kind == "token_source_expiring" {
@@ -883,6 +941,13 @@ pub(super) async fn deliver(
                             .unwrap_or_else(|| Prepared::Done("superseded".into()))
                     }),
                 Ok(true) => {
+                    if let Some(at) = chat.as_ref().and_then(|reply| reply.defer) {
+                        return Err(failure(
+                            "chat reply waiting for previous delivery",
+                            true,
+                            Some(at),
+                        ));
+                    }
                     crate::share_daily::plan_advice::recheck(
                         &conn,
                         &item.recipient_user_id,
@@ -890,13 +955,35 @@ pub(super) async fn deliver(
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .map_err(|e| failure(&e.to_string(), true, None))?;
-                    if channel == "email" {
+                    if let Some(reply) = chat {
+                        // The preview belongs to the outgoing envelope only. Neither
+                        // the bell payload nor the semantic key receives message text.
+                        let mut notice = market_copy::notice(&content, &dashboard)
+                            .ok_or_else(|| failure("invalid chat reply notice", false, None))?;
+                        notice.intro = reply.preview;
+                        if channel == "email" {
+                            let (subject, html, text) = super::email::chat_email(notice);
+                            envelope["subject"] = subject.into();
+                            envelope["html"] = html.into();
+                            envelope["text"] = text.into();
+                        } else {
+                            envelope["text"] = notice.text(false).into();
+                            envelope["button"] = notice.cta.into();
+                            envelope["url"] = json!(notice.url);
+                        }
+                    } else if channel == "email" {
                         let (subject, html, text) = super::render_email(&content, &dashboard);
                         envelope["subject"] = subject.into();
                         envelope["html"] = html.into();
                         envelope["text"] = text.into();
-                    } else if matches!(purpose, "share_account_failed" | "client_console_down") {
-                        let notice = if purpose == "client_console_down" {
+                    } else if matches!(
+                        purpose,
+                        "share_account_failed"
+                            | "client_console_down"
+                            | "share_access"
+                            | "account_quota"
+                    ) {
+                        let notice = if purpose != "share_account_failed" {
                             market_copy::notice(&content, &dashboard)
                         } else {
                             market_copy::account_push(&content, &dashboard)
@@ -936,7 +1023,10 @@ pub(super) async fn deliver(
         };
         let a = match prepared {
             Prepared::Done(status)
-                if purpose == "client_console_down" && status == "superseded" =>
+                if matches!(
+                    purpose,
+                    "client_console_down" | "share_access" | "account_quota" | "chat_reply"
+                ) && status == "superseded" =>
             {
                 // finish_tx preserves a sibling's successful receipt.
                 return Ok(status);

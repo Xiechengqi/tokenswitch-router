@@ -4,8 +4,9 @@ import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { dismissShareSettingsEdit } from "@/lib/api";
 import { InfoHint } from "@/components/common/info-hint";
-import type { TFn } from "@/components/dashboard/share-dashboard-utils";
-import type { ShareEditView, ShareView } from "@/lib/types";
+import { shareEditPendingLabel, type TFn } from "@/components/dashboard/share-dashboard-utils";
+import type { ShareView } from "@/lib/types";
+export { shareEditPendingLabel } from "../share-dashboard-utils";
 
 /** A block heading inside a section: one step below the section title. */
 export function ShareEditSubheading({
@@ -54,16 +55,6 @@ export function ShareEditSection({
       {children}
     </section>
   );
-}
-
-export function shareEditPendingLabel(edit: ShareEditView, t: TFn) {
-  if (edit.patch.managedGrant?.action === "upsert") {
-    return t("dashboard.shareMarketGrantPending");
-  }
-  if (edit.patch.managedGrant?.action === "revoke") {
-    return t("dashboard.shareMarketRevokePending");
-  }
-  return t("dashboard.pendingApply");
 }
 
 export function ShareEditStatusBanner({ share, t, refresh, dismiss = dismissShareSettingsEdit }: {

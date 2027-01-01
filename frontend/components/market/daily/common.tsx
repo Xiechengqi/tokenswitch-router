@@ -108,31 +108,7 @@ export function useTask() {
   return { run, busy, error, clear: () => setError("") };
 }
 
-export function useNow(everyMs = 30_000) {
-  const [now, set] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    const timer = setInterval(() => set(Date.now()), everyMs);
-    return () => clearInterval(timer);
-  }, [everyMs]);
-  return now;
-}
-
-/** Days are UTC days. Everybody reads their edges in local time. */
-export function useClock() {
-  const { locale } = useLocaleText();
-  return React.useMemo(() => {
-    const day = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" });
-    const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-    const zoned = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
-    return {
-      day: (ms: number) => day.format(ms),
-      time: (ms: number) => time.format(ms),
-      at: (ms: number) => `${day.format(ms)} ${time.format(ms)}`,
-      /** For text that is read elsewhere, maybe in another time zone. */
-      zoned: (ms: number) => `${day.format(ms)} ${zoned.format(ms)}`,
-    };
-  }, [locale]);
-}
+export { useNow, useClock } from "../use-clock";
 
 export const label = "text-sm font-semibold text-slate-900";
 export const sub = "text-xs leading-5 text-slate-600";
@@ -328,7 +304,7 @@ export function Stepper({
       aria-label={name}
       className={cn(
         "inline-flex w-fit max-w-full items-center rounded-lg border border-input bg-white p-0.5 hover:border-slate-400 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-inset has-[input:focus-visible]:ring-ring",
-        size === "sm" ? "h-10" : size === "shop" ? "h-[42px] shrink-0 lg:h-12" : "h-12",
+        size === "sm" ? "h-9" : size === "shop" ? "h-[42px] shrink-0 lg:h-12" : "h-12",
       )}
     >
       <button type="button" className={button} aria-label={w("减少", "Less")} disabled={value <= low} onClick={() => step(-1)}>

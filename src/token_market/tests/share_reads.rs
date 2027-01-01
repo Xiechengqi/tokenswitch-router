@@ -4,24 +4,17 @@ use crate::store::tests::{insert_installation, insert_share};
 use crate::token_market::tests::start;
 const MODEL: &str = "gpt-6.3-astra";
 const T: i64 = 1_800_000_000_000;
+const SELLER: &str = "seller@example.com";
 
-#[tokio::test]
-async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota() {
+async fn listed_shares(ids: &[&str]) -> (crate::ServerState, Product) {
     let mut state = proxy_test_state(&proxy_test_config("sample-supply"), Default::default());
     state.store.market_email = std::sync::Arc::new("market@example.com".into());
     let store = &state.store;
     let market = store.market_email.as_str();
-    let seller = "seller@example.com";
-    let ids = ["sample-a", "sample-b", "sample-c"];
+    let seller = SELLER;
     insert_installation(store, "sample").await;
-    let mut network = Snapshot::default();
-    for id in ids {
+    for &id in ids {
         insert_share(store, "sample", id, id, "active").await;
-        network.routes.insert(id.to_string(), None);
-        network
-            .health
-            .borrow_mut()
-            .insert(id.to_string(), Health::Good);
     }
     let product = {
         let c = store.conn.lock().await;
@@ -51,7 +44,7 @@ async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota(
         source.profile = "codex.openai_api_key".into();
         let scope = json!([{"api":"responses","supplier":"codex","model":MODEL,"follow":false,"binding":source.binding}]);
         let grants = json!({(market):{"email":market,"role":"token_market","effectiveOperations":[],"revision":1}});
-        for id in ids {
+        for &id in ids {
             source.listing = Some(id.to_string());
             c.execute(
                 "DELETE FROM share_bindings WHERE share_id=?1 AND app_type!='codex'",
@@ -70,10 +63,160 @@ async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota(
                 bindings_json=?3,app_providers_json=?4,user_grants_json=?5,market_source_json=?6,expires_at='2099-01-01T00:00:00Z',token_limit=-1 WHERE share_id=?1",
                 params![id,seller,encode(&s.bindings).unwrap(),encode(&s.app_providers).unwrap(),grants.to_string(),encode(source).unwrap()]).unwrap();
         }
-        let quota = crate::account_credits::sample(T).quota;
-        c.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].quota',json(?1)) WHERE share_id='sample-b'",params![encode(&quota).unwrap()]).unwrap();
         p
     };
+    (state, product)
+}
+
+#[tokio::test]
+async fn slow_model_health_checks_keep_the_listing_available_until_a_failure_or_expiry() {
+    use crate::store::tests::{
+        model_health_slot_result, model_probe_epoch_input, test_provider_model_probe,
+    };
+    use Health::{Bad, Good, Limited};
+
+    const ID: &str = "sample-a";
+    const START: i64 = T / 1000;
+    let (state, product) = listed_shares(&[ID]).await;
+    let store = &state.store;
+    let probe = test_provider_model_probe("openai", MODEL);
+    let mut input = model_probe_epoch_input(ID, &probe.health_fingerprint);
+    input.provider_id = "provider".into();
+    input.requested_model = MODEL.into();
+    input.wire_model = MODEL.into();
+    let epoch = store
+        .sync_share_model_probe_epoch(ID, START, Some(&input))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut items = {
+        let c = store.conn.lock().await;
+        c.execute("UPDATE token_market_listings SET applied_ms=?1", params![T])
+            .unwrap();
+        store::matching_share(&c, ID, &store.market_email).unwrap()
+    };
+    let share = &mut items[0].1;
+    share.app_runtimes.codex = Some(crate::models::ShareUpstreamProvider {
+        model_policy: share.app_providers.codex[0].model_policy.clone(),
+        model_probe: Some(probe),
+        ..Default::default()
+    });
+    let periodic = async |offset: i64, status: &str, code| {
+        let slot = START + offset * 1800;
+        let source = format!("tokenswitch-router-cycle:utc-{slot}");
+        let claim = store
+            .claim_share_model_health_slot(
+                ID, slot, &epoch, "codex", "openai", MODEL, &source, slot,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut result = model_health_slot_result(status, slot + 19, "sample", ID);
+        result.source = source;
+        result.provider_id = Some(input.provider_id.clone());
+        result.health_fingerprint = Some(input.health_fingerprint.clone());
+        result.requested_model = MODEL.into();
+        result.actual_model = MODEL.into();
+        result.status_code = Some(code);
+        if status == "degraded" {
+            result.latency_ms = 19_000;
+            result.reason_code = Some("probe_degraded".into());
+        } else if code == 429 {
+            result.reason_code = Some("upstream_rate_limited".into());
+        }
+        assert!(
+            store
+                .finish_share_model_health_slot(ID, slot, &claim, result)
+                .await
+                .unwrap()
+        );
+    };
+    let manual = async |offset: i64, status: &str, code| {
+        store.conn.lock().await.execute(
+            "INSERT INTO share_model_live_observations
+             (share_id,source,observation_id,probe_epoch_id,installation_id,app_type,provider_id,
+              health_fingerprint,requested_model,actual_model,status,status_code,latency_ms,checked_at)
+             SELECT share_id,'server_manual',?1,epoch_id,'sample',app_type,provider_id,
+              health_fingerprint,requested_model,wire_model,?2,?3,19000,?1
+             FROM share_model_probe_epochs WHERE epoch_id=?4",
+            params![START + offset, status, code, epoch],
+        ).unwrap();
+    };
+    let check = async |offset: i64, expected: Health| {
+        let ts = T + offset * 1000;
+        let mut network = Snapshot::default();
+        network.routes.insert(ID.into(), None);
+        let c = store.conn.lock().await;
+        let read = |view| evaluate(&c, store, &network, &items, &product, ts, view).unwrap();
+        let row = &read(View::Manage).rows[0];
+        let good = expected == Good;
+        assert_eq!(row["available"], good, "{offset}s: {row}");
+        assert_eq!(row["reason"], if good { "ready" } else { "health" });
+        assert_eq!(
+            row["capacityReason"] == "limit_recheck",
+            expected == Limited
+        );
+        assert_eq!(read(View::Dispatch).offers.len(), usize::from(good));
+        let sample = read(View::Sample);
+        assert_eq!(sample.pools, usize::from(good));
+        let reason = match expected {
+            Good => "ready",
+            Limited => "cooldown",
+            Bad => "health",
+        };
+        assert_eq!(sample.samples, [(ID.to_owned(), reason)]);
+        drop(c);
+        let mut notices = listing_notices::Samples::default();
+        notices.merge(sample.samples);
+        notices
+            .observe(&state, network, &items, std::slice::from_ref(&product), ts)
+            .await
+            .unwrap();
+    };
+
+    check(0, Bad).await;
+    periodic(0, "degraded", 200).await;
+    check(19, Good).await;
+    check(1819, Good).await; // Past the 30-minute stop notification threshold.
+    let c = store.conn.lock().await;
+    assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM market_notification_outbox WHERE object_kind='token_listing')", [], |r| r.get::<_, bool>(0)).unwrap());
+    drop(c);
+    periodic(2, "failed", 500).await;
+    check(3619, Bad).await;
+    periodic(3, "degraded", 200).await;
+    check(5419, Good).await;
+    manual(5420, "failed", 500).await;
+    check(5420, Bad).await;
+    periodic(4, "success", 200).await;
+    check(7219, Good).await;
+    manual(7220, "failed", 500).await;
+    check(7220, Bad).await;
+    manual(7240, "degraded", 200).await;
+    check(7240, Good).await;
+    periodic(5, "failed", 429).await;
+    check(9019, Limited).await;
+    periodic(6, "degraded", 200).await;
+    check(10819, Good).await;
+    check(10819 + 65 * 60, Bad).await;
+}
+
+#[tokio::test]
+async fn dispatch_and_retry_keep_three_suppliers_with_one_invalid_display_quota() {
+    let ids = ["sample-a", "sample-b", "sample-c"];
+    let (state, product) = listed_shares(&ids).await;
+    let store = &state.store;
+    let market = store.market_email.as_str();
+    let seller = SELLER;
+    let mut network = Snapshot::default();
+    for id in ids {
+        network.routes.insert(id.to_string(), None);
+        network
+            .health
+            .borrow_mut()
+            .insert(id.to_string(), Health::Good);
+    }
+    let quota = crate::account_credits::sample(T).quota;
+    store.conn.lock().await.execute("UPDATE shares SET app_providers_json=json_set(app_providers_json,'$.codex[0].quota',json(?1)) WHERE share_id='sample-b'",params![encode(&quota).unwrap()]).unwrap();
     let sales = control::installation_sales(&state, "sample", seller)
         .await
         .unwrap();

@@ -780,11 +780,12 @@ pub(crate) fn requested_access_request_tx(
     product_kind: &str,
     pricing_kind: &str,
 ) -> Result<Option<AccessRequestSummaryView>, AppError> {
-    conn.query_row(
-        "SELECT id, status, revision, requested_at FROM market_access_requests
-         WHERE supplier_user_id = ?1 AND buyer_user_id = ?2
+    conn.batch_row(
+        crate::db::By::Seller,
+        "SELECT id, status, revision, requested_at,supplier_user_id FROM market_access_requests
+         WHERE supplier_user_id IN (SELECT value FROM json_each(?1)) AND buyer_user_id = ?2
            AND product_kind = ?3 AND pricing_kind = ?4 AND status = 'requested'
-         ORDER BY requested_at DESC LIMIT 1",
+         ORDER BY requested_at DESC",
         params![
             supplier_user_id,
             buyer_user_id,
@@ -2077,17 +2078,37 @@ async fn update_counterparties_batch(
     Ok(Json(state.store.market_access_dashboard(&actor).await?))
 }
 
+pub(crate) fn prepare_buyer_access(
+    conn: &Connection,
+    sellers: &[&str],
+    buyer: &str,
+    email: &str,
+) -> Result<(), AppError> {
+    conn.page_keys(crate::db::By::Seller, sellers.iter().copied());
+    let mut ids = Vec::new();
+    for &seller in sellers.iter().filter(|s| **s != buyer) {
+        if let Some((id, _, _)) =
+            relationship_for_buyer_tx(conn, seller, buyer, &normalize_email(email)?)?
+        {
+            ids.push(id);
+        }
+    }
+    conn.page_keys(crate::db::By::Counterparty, ids.iter().map(String::as_str));
+    Ok(())
+}
+
 fn relationship_for_buyer_tx(
     conn: &Connection,
     supplier_user_id: &str,
     buyer_user_id: &str,
     buyer_email: &str,
 ) -> Result<Option<(String, Option<String>, String)>, AppError> {
-    conn.query_row(
-        "SELECT id, buyer_user_id, status FROM market_counterparties
-         WHERE supplier_user_id = ?1
+    conn.batch_row(
+        crate::db::By::Seller,
+        "SELECT id, buyer_user_id, status,supplier_user_id FROM market_counterparties
+         WHERE supplier_user_id IN (SELECT value FROM json_each(?1))
            AND (buyer_user_id = ?2 OR buyer_email = ?3)
-         ORDER BY CASE WHEN buyer_user_id = ?2 THEN 0 ELSE 1 END LIMIT 1",
+         ORDER BY CASE WHEN buyer_user_id = ?2 THEN 0 ELSE 1 END",
         params![supplier_user_id, buyer_user_id, buyer_email],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
@@ -2102,9 +2123,9 @@ fn chosen_access_mode_tx(
     product_kind: &str,
     pricing_kind: &str,
 ) -> Result<Option<String>, AppError> {
-    conn.query_row(
-        "SELECT mode FROM market_supplier_access_policies
-         WHERE supplier_user_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3",
+    conn.batch_row(crate::db::By::Seller,
+        "SELECT mode,supplier_user_id FROM market_supplier_access_policies
+         WHERE supplier_user_id IN (SELECT value FROM json_each(?1)) AND product_kind = ?2 AND pricing_kind = ?3",
         params![supplier_user_id, product_kind, pricing_kind],
         |row| row.get::<_, String>(0),
     )
@@ -2191,6 +2212,19 @@ fn access_allowed_with_default_tx(
     )
 }
 
+fn access_decision(
+    conn: &Connection,
+    id: &str,
+    product: &str,
+    pricing: &str,
+) -> Result<Option<String>, AppError> {
+    conn.batch_row(crate::db::By::Counterparty,
+        "SELECT decision,counterparty_id FROM market_counterparty_access_rules
+         WHERE counterparty_id IN (SELECT value FROM json_each(?1)) AND product_kind=?2 AND pricing_kind=?3",
+        params![id,product,pricing], |r| r.get(0)).optional()
+        .map_err(map_db("read counterparty access decision"))
+}
+
 fn access_allowed_in_mode_tx(
     conn: &Connection,
     supplier_user_id: &str,
@@ -2205,15 +2239,7 @@ fn access_allowed_in_mode_tx(
     let Some((relationship_id, _, status)) = relationship else {
         return Ok(relationship_allows(mode, None, None));
     };
-    let decision = conn
-        .query_row(
-            "SELECT decision FROM market_counterparty_access_rules
-             WHERE counterparty_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3",
-            params![relationship_id, product_kind, pricing_kind],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(map_db("read counterparty access decision"))?;
+    let decision = access_decision(conn, &relationship_id, product_kind, pricing_kind)?;
     Ok(relationship_allows(
         mode,
         Some(&status),
@@ -2282,17 +2308,10 @@ pub(crate) fn product_access_explicitly_blocked_tx(
     if status != "active" {
         return Ok(true);
     }
-    Ok(conn
-        .query_row(
-            "SELECT decision FROM market_counterparty_access_rules
-             WHERE counterparty_id = ?1 AND product_kind = ?2 AND pricing_kind = ?3",
-            params![relationship_id, product_kind, pricing_kind],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(map_db("read counterparty access decision"))?
-        .as_deref()
-        == Some(DECISION_DENY))
+    Ok(
+        access_decision(conn, &relationship_id, product_kind, pricing_kind)?.as_deref()
+            == Some(DECISION_DENY),
+    )
 }
 
 fn reapply_at_tx(
@@ -2303,12 +2322,13 @@ fn reapply_at_tx(
     pricing_kind: &str,
 ) -> Result<Option<chrono::DateTime<Utc>>, AppError> {
     let Some(resolved_at) = conn
-        .query_row(
-            "SELECT resolved_at FROM market_access_requests
-             WHERE supplier_user_id = ?1 AND buyer_user_id = ?2
+        .batch_row(
+            crate::db::By::Seller,
+            "SELECT resolved_at,supplier_user_id FROM market_access_requests
+             WHERE supplier_user_id IN (SELECT value FROM json_each(?1)) AND buyer_user_id = ?2
                AND product_kind = ?3 AND pricing_kind = ?4 AND status = 'rejected'
                AND resolved_at IS NOT NULL
-             ORDER BY resolved_at DESC LIMIT 1",
+             ORDER BY resolved_at DESC",
             params![supplier_user_id, buyer_user_id, product_kind, pricing_kind],
             |row| row.get::<_, String>(0),
         )

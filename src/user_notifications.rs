@@ -25,24 +25,26 @@ fn visible_sql(query: &str) -> String {
     SELECT 'market:' || id AS id,
         CASE WHEN event_kind IN ('client_price_increase','client_price_changed','client_ai_unreachable','client_lease_expiring','client_lease_changed',
             'client_lease_down','client_lease_back','client_lease_exit_free',
-            'client_console_down','client_console_back') THEN 'client' WHEN event_kind IN (
+            'client_console_down','client_console_back','chat_reply') THEN 'client' WHEN event_kind IN (
             'contract_suspended', 'contract_resumed', 'contract_terminating_soon',
             'contract_terminated', 'service_status_summary', 'dispute_resolved',
             'client_termination_claim', 'client_termination_settled', 'share_termination_updated',
+            'share_access_granted', 'share_access_ended', 'share_free_ended', 'share_free_listed',
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_account_failed', 'share_account_ok',
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
-            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring'
+            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring',
+            'share_account_low', 'share_account_used_up'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
         CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER) AS sort_at,
         'market' AS source, rowid AS source_rowid
     FROM market_notification_outbox WHERE recipient_user_id = ?1
         AND event_kind NOT IN ('email_check','owner_alert')
-        AND (event_kind NOT IN ('share_account_failed','client_console_down') OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
+        AND ((object_kind NOT IN ('share_access','account_quota') AND event_kind NOT IN ('share_account_failed','client_console_down')) OR delivered_channels IS NOT 'superseded' OR read_at IS NOT NULL)
         AND (object_kind NOT IN ('token_price','secret_exposure','usage_comparison','token_verification') OR delivered_channels IS NOT 'superseded')
         AND (event_kind!='voucher_seller_changed' OR delivered_channels IS NOT 'superseded' OR json_extract(payload_json,'$.rate') IS NULL)
         AND (event_kind!='voucher_order_updated' OR json_extract(payload_json,'$.action') IS NOT 'paymentReminder'
@@ -77,13 +79,15 @@ fn visible_sql(query: &str) -> String {
        ))
 ), visible AS (
     SELECT * FROM scoped s
-    WHERE s.source != 'event' OR s.event_kind != 'client_termination_started'
+    WHERE (s.event_kind!='chat_reply' OR (json_extract(s.payload_json,'$.merged') IS NULL
+           AND coalesce(json_extract(s.payload_json,'$.count'),1)>0))
+      AND (s.source != 'event' OR s.event_kind != 'client_termination_started'
        OR s.object_kind != 'client_termination' OR NOT EXISTS (
            SELECT 1 FROM market_notification_outbox m INDEXED BY idx_market_notification_outbox_service
            WHERE m.object_kind = 'client_termination' AND m.object_id = s.object_id
              AND m.event_kind = 'client_termination_settled'
              AND m.recipient_user_id = ?1 AND m.audience = 'provider'
-       )
+       ))
 ) {query}", crate::market_vouchers::restriction_sql(), crate::market_vouchers::open_reversal_sql("o.id"))
 }
 
@@ -806,6 +810,62 @@ mod tests {
     }
 
     #[test]
+    fn chat_reply_bells_hide_merged_rows_and_read_only_the_selected_room() {
+        let c = memory();
+        for (room, key, payload) in [
+            ("a", "a1", json!({"merged":1})),
+            ("a", "a2", json!({"count":2})),
+            ("b", "b1", json!({"count":1})),
+        ] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                "buyer",
+                "buyer",
+                "chat_reply",
+                "chat_room",
+                room,
+                key,
+                payload,
+                "2026-12-31T04:30:00Z",
+            )
+            .unwrap();
+        }
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.unread, 2);
+        assert!(page.items.iter().all(|r| r.category == "client"));
+        // If the link a user opened was already merged, it still has a cursor
+        // position but must not mark the newer reply read.
+        let old: String = c
+            .query_row(
+                "SELECT 'market:'||id FROM market_notification_outbox WHERE dedupe_key='a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            mark_read_tx(&c, &buyer(), &old, &ReadRequest::default())
+                .unwrap()
+                .unread,
+            2
+        );
+        assert!(feed_tx(&c, &buyer(), Some(&old)).is_ok());
+        let a = page.items.iter().find(|r| r.object_id == "a").unwrap();
+        mark_read_tx(&c, &buyer(), &a.id, &ReadRequest { through: None }).unwrap();
+        let page = feed_tx(&c, &buyer(), None).unwrap();
+        assert_eq!(page.unread, 1);
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|r| r.read_at.is_none())
+                .unwrap()
+                .object_id,
+            "b"
+        );
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 0);
+    }
+
+    #[test]
     fn console_bells_only_reach_the_owner_and_hide_unseen_superseded_failures() {
         let c = memory();
         for kind in ["client_console_down", "client_console_back"] {
@@ -832,6 +892,59 @@ mod tests {
         assert_eq!(unread_tx(&c, &buyer()).unwrap(), 0);
         c.execute("UPDATE market_notification_outbox SET delivered_channels='superseded' WHERE event_kind='client_console_down'",[]).unwrap();
         assert_eq!(unread_tx(&c, &seller()).unwrap(), 1);
+    }
+
+    #[test]
+    fn share_access_bells_are_private_and_supersession_does_not_hide_rentals() {
+        let c = memory();
+        for kind in [
+            "share_access_granted",
+            "share_access_ended",
+            "share_quota_low",
+            "share_quota_exhausted",
+        ] {
+            crate::market_notifications::enqueue_user_notification_tx(
+                &c,
+                "buyer",
+                "buyer",
+                kind,
+                "share_access",
+                "one",
+                kind,
+                json!({"shares":[{"id":"one","name":"alpha"}]}),
+                "2026-12-31T04:30:00Z",
+            )
+            .unwrap();
+        }
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "buyer",
+            "buyer",
+            "share_quota_low",
+            "share_subscription",
+            "one",
+            "rental",
+            json!({"subscriptionId":"one"}),
+            "2026-12-31T04:30:00Z",
+        )
+        .unwrap();
+        let rows = feed_tx(&c, &buyer(), None).unwrap().items;
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .all(|r| r.category == "service" && !r.payload.to_string().contains('@'))
+        );
+        assert_eq!(unread_tx(&c, &seller()).unwrap(), 0);
+        c.execute(
+            "UPDATE market_notification_outbox SET delivered_channels='superseded'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(unread_tx(&c, &buyer()).unwrap(), 1);
+        assert_eq!(
+            feed_tx(&c, &buyer(), None).unwrap().items[0].object_kind,
+            "share_subscription"
+        );
     }
 
     #[test]

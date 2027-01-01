@@ -158,6 +158,42 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
     }
     url.set_query(None);
     url.set_fragment(None);
+    if item.event_kind == "chat_reply" {
+        let installation = field(&item.payload, "installationId")
+            .filter(|id| super::share_account::safe_id(id))?;
+        url.set_path("/");
+        url.query_pairs_mut().append_pair("chat", installation);
+        return Some(url.into());
+    }
+    if super::share_access::is_notice(item) {
+        url.domain()?;
+        if matches!(
+            item.event_kind.as_str(),
+            "share_free_ended" | "share_free_listed"
+        ) {
+            url.set_path("/share-market/");
+            if let [one] = item.payload["shares"].as_array()?.as_slice()
+                && item.event_kind == "share_free_listed"
+                && let Some(id) =
+                    field(one, "offerId").filter(|id| super::share_access::safe_id(id))
+            {
+                url.query_pairs_mut().append_pair("offer", id);
+            }
+            return Some(url.into());
+        }
+        url.set_path("/");
+        match item.payload["shares"].as_array()?.as_slice() {
+            [] => return None,
+            [one] if item.event_kind != "share_access_ended" => {
+                let id = field(one, "id").filter(|id| super::share_access::safe_id(id))?;
+                url.query_pairs_mut()
+                    .append_pair("focusKind", "share")
+                    .append_pair("focusId", id);
+            }
+            _ => url.set_query(Some("tab=mine")),
+        }
+        return Some(url.into());
+    }
     if item.event_kind == "client_console_down" {
         url.domain()?;
         url.set_path("/");
@@ -519,7 +555,7 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
             .append_pair("terminationId", field(&item.payload, "terminationId")?);
         return Some(url.to_string());
     }
-    if item.event_kind.starts_with("share_quota_") {
+    if super::share_access::is_rental_quota(item) {
         url.set_path("/share-market/");
         url.query_pairs_mut().append_pair("scope", "mine");
         if let Some(id) = field(&item.payload, "subscriptionId") {
@@ -552,6 +588,15 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.set_path("/account/wallet/");
         url.query_pairs_mut().append_pair("task", "sell");
         return Some(url.to_string());
+    }
+    if super::account_quota::is_notice(&item.event_kind) {
+        let id = field(&item.payload["shares"][0], "id")
+            .filter(|id| super::share_access::safe_id(id))?;
+        url.set_path("/");
+        url.query_pairs_mut()
+            .append_pair("focusKind", "share")
+            .append_pair("focusId", id);
+        return Some(url.into());
     }
     let provider = matches!(
         item.event_kind.as_str(),
@@ -609,6 +654,16 @@ pub(super) fn password_notice(item: &Claimed, dashboard: &str) -> market_copy::N
     }
 }
 
+pub(super) fn chat_email(notice: market_copy::Notice) -> (String, String, String) {
+    let footer = "聊天室是公开的，不要发密码、Key 或付款信息。 / This chat is public. Do not send passwords, keys or payment details.";
+    let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
+    (
+        format!("TokenSwitch: {}", notice.title),
+        layout(&notice, footer),
+        text,
+    )
+}
+
 pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String) {
     if item.event_kind == "owner_alert" {
         return super::owner_alert::render(item, dashboard);
@@ -620,6 +675,9 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         return (notice.title, html, text);
     }
     if let Some(notice) = market_copy::notice(item, dashboard) {
+        if item.event_kind == "chat_reply" {
+            return chat_email(notice);
+        }
         let footer = "请登录 TokenSwitch 查看最新详情。请勿分享登录验证码或付款凭证。 / Sign in to TokenSwitch for the latest details. Never share sign-in codes or payment credentials.";
         let text = format!("TokenSwitch\n\n{}\n\n{footer}", notice.text(false));
         return (
@@ -751,11 +809,11 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
             "Wallet funding needed",
             "Your available balance may not cover upcoming renewals or continued service. Review the current funding needs in your wallet.",
         ),
-        "share_quota_low" => (
+        "share_quota_low" if super::share_access::is_rental_quota(item) => (
             "Share allowance running low",
             "Less than 20% of the current allowance is left on this Share rental. Open the rental to see the balance, the reset time and whether an extra pack is available.",
         ),
-        "share_quota_exhausted" => (
+        "share_quota_exhausted" if super::share_access::is_rental_quota(item) => (
             "Share allowance used up",
             "This Share rental has used its current allowance, so new requests are refused until it resets. Open the rental to see the reset time and whether an extra pack is available.",
         ),
@@ -805,7 +863,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
     {
         rows.push(("Days paid", days.to_string()));
     }
-    if item.event_kind.starts_with("share_quota_")
+    if super::share_access::is_rental_quota(item)
         && let Some(share) = field(p, "share")
     {
         rows.push(("Share", share.into()));
@@ -964,7 +1022,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         }
     } else if item.event_kind == "market_maintenance" && url.is_some() {
         "查看详情 / View details"
-    } else if item.event_kind.starts_with("share_quota_") {
+    } else if super::share_access::is_rental_quota(item) {
         "View rental"
     } else if refund
         || matches!(

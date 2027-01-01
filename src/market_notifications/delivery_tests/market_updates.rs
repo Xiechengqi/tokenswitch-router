@@ -92,9 +92,16 @@ fn opted_out_bell_kinds_are_still_queued_but_external_delivery_is_disabled() {
         );
         expected.push(event);
     }
-    assert_eq!(expected.len(), 37);
+    assert_eq!(expected.len(), 44);
+    assert!(expected.iter().any(|kind| kind == "chat_reply"));
+    assert!(expected.iter().any(|kind| kind == "share_free_ended"));
+    assert!(expected.iter().any(|kind| kind == "share_free_listed"));
+    assert!(expected.iter().any(|kind| kind == "share_access_granted"));
+    assert!(expected.iter().any(|kind| kind == "share_access_ended"));
     assert!(expected.iter().any(|kind| kind == "client_console_down"));
     assert!(expected.iter().any(|kind| kind == "share_account_failed"));
+    assert!(expected.iter().any(|kind| kind == "share_account_low"));
+    assert!(expected.iter().any(|kind| kind == "share_account_used_up"));
     let mut actual: Vec<_> = feed_tx(&conn, "user", None)
         .unwrap()
         .items

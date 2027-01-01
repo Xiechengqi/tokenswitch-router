@@ -210,15 +210,15 @@ pub(crate) enum Route {
 
 pub(crate) fn route_tx(conn: &Connection, share: &str, now: i64) -> Result<Route, AppError> {
     use crate::share_route_probe::public_path_failure;
-    let mut query = conn.prepare(
-        "SELECT status,coalesce(reason,'') FROM share_health_checks
-         WHERE share_id=?1 AND status!='unknown' AND checked_at BETWEEN ?2 AND ?3
-         ORDER BY checked_at DESC,id DESC LIMIT 2",
-    )?;
-    let mut checks = query.query_map(params![share, now - ROUTE_VERDICT_SECS, now], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    let Some((status, reason)) = checks.next().transpose()? else {
+    let mut checks = conn.batch_rows(crate::db::By::Share,
+        "SELECT status,coalesce(reason,''),share_id FROM (
+            SELECT status,reason,share_id,row_number() OVER (PARTITION BY share_id ORDER BY checked_at DESC,id DESC) AS n
+            FROM share_health_checks WHERE share_id IN (SELECT value FROM json_each(?1))
+              AND status!='unknown' AND checked_at BETWEEN ?2 AND ?3
+        ) WHERE n<=2 ORDER BY n",
+        params![share, now - ROUTE_VERDICT_SECS, now],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.into_iter();
+    let Some((status, reason)) = checks.next() else {
         return Ok(Route::Offline);
     };
     if status == "healthy" {
@@ -233,7 +233,6 @@ pub(crate) fn route_tx(conn: &Connection, share: &str, now: i64) -> Result<Route
             | "probe_client_rejected"
     ) && checks
         .next()
-        .transpose()?
         .is_some_and(|(status, reason)| status == "unhealthy" && public_path_failure(&reason));
     Ok(
         if status == "unhealthy" && (public_path_failure(&reason) || blip) {
@@ -293,6 +292,14 @@ pub(crate) fn blocking_reason_tx(
     })))
 }
 
+const LAST_SUCCESS: &str = "SELECT MAX(at) AS success FROM (
+           SELECT MAX(checked_at) AS at FROM share_model_health_checks
+           WHERE share_id = ?1 AND app_type = ?2 AND status IN ('success', 'degraded')
+           UNION ALL
+           SELECT last_success_at FROM share_request_health_evidence
+           WHERE share_id = ?1 AND COALESCE(last_app_type, ?2) = ?2
+         )";
+
 /// The last time anything is known to have been served for this App: a probe,
 /// or a request, whichever model it used. In seconds.
 pub(crate) fn last_success_tx(
@@ -300,18 +307,8 @@ pub(crate) fn last_success_tx(
     share_id: &str,
     app: &str,
 ) -> Result<Option<i64>, AppError> {
-    conn.query_row(
-        "SELECT MAX(at) FROM (
-           SELECT MAX(checked_at) AS at FROM share_model_health_checks
-           WHERE share_id = ?1 AND app_type = ?2 AND status IN ('success', 'degraded')
-           UNION ALL
-           SELECT last_success_at FROM share_request_health_evidence
-           WHERE share_id = ?1 AND COALESCE(last_app_type, ?2) = ?2
-         )",
-        params![share_id, app],
-        |row| row.get(0),
-    )
-    .map_err(map_db("read last model success"))
+    conn.batch_scalar(crate::db::By::Share, LAST_SUCCESS, params![share_id, app])
+        .map_err(map_db("read last model success"))
 }
 
 /// Whether the last success is so recent that no model has failed three checks
@@ -321,16 +318,12 @@ pub(super) fn succeeded_recently_tx(
     share_id: &str,
     app: &str,
 ) -> Result<bool, AppError> {
-    let Some(success) = last_success_tx(conn, share_id, app)? else {
-        return Ok(false);
-    };
-    conn.query_row(
-        "SELECT NOT EXISTS(
+    conn.batch_scalar(crate::db::By::Share,
+        &format!("SELECT success IS NOT NULL AND NOT EXISTS(
            SELECT 1 FROM share_model_health_checks
-           WHERE share_id = ?1 AND app_type = ?2 AND status = 'failed' AND checked_at > ?3
-           GROUP BY requested_model HAVING COUNT(*) >= 3)",
-        params![share_id, app, success],
-        |row| row.get(0),
+           WHERE share_id = ?1 AND app_type = ?2 AND status = 'failed' AND checked_at > recent.success
+           GROUP BY requested_model HAVING COUNT(*) >= 3) FROM ({LAST_SUCCESS}) recent"),
+        params![share_id, app],
     )
     .map_err(map_db("read failures since the last success"))
 }
@@ -444,8 +437,8 @@ pub(crate) fn sample_model_tx(
 ) -> Result<Option<String>, AppError> {
     use crate::models::ShareProviderModelPolicy;
     let raw: Option<String> = conn
-        .query_row(
-            "SELECT app_runtimes_json, bindings_json FROM shares WHERE share_id=?1 AND app_type=?2",
+        .batch_row(crate::db::By::Share,
+            "SELECT app_runtimes_json, bindings_json,share_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1)) AND app_type=?2",
             params![share, app],
             |r| {
                 if share_read::bindings(share, r.get(1)?).is_some_and(|map| map.contains_key(app)) {
@@ -477,6 +470,7 @@ pub(crate) fn sample_model_tx(
     Ok((allowed && !model.trim().is_empty()).then(|| model.clone()))
 }
 
+#[derive(Clone)]
 pub(crate) struct DailyShare {
     pub installation: String,
     pub owner_email: String,
@@ -560,14 +554,18 @@ fn hidden(c: char) -> bool {
 }
 
 pub(crate) fn share_tx(conn: &Connection, share_id: &str) -> Result<Option<DailyShare>, AppError> {
+    conn.page_value(share_id, || read_share(conn, share_id))
+}
+
+fn read_share(conn: &Connection, share_id: &str) -> Result<Option<DailyShare>, AppError> {
     let row = conn
-        .query_row(
+        .batch_row(crate::db::By::Share,
             "SELECT installation_id, owner_email, app_type, parallel_limit,
                     capability_policy_json IS NOT NULL,
                     COALESCE(user_grants_json, '{}'), COALESCE(bindings_json, '{}'),
                     app_runtimes_json, app_providers_json, token_limit>=0 AND tokens_used>=token_limit,
-                    subdomain, expires_at, market_source_json, share_access_policy_version
-             FROM shares WHERE share_id = ?1",
+                    subdomain, expires_at, market_source_json, share_access_policy_version,share_id
+             FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
             params![share_id],
             |row| {
                 let version = share_read::version(row, 13, share_id)?;
@@ -659,8 +657,8 @@ pub(crate) fn unsellable_reason_tx(
     share_id: &str,
 ) -> Result<Option<&'static str>, AppError> {
     let (status, free): (String, bool) = conn
-        .query_row(
-            "SELECT share_status, COALESCE(free_access, 0) FROM shares WHERE share_id = ?1",
+        .batch_row(crate::db::By::Share,
+            "SELECT share_status, COALESCE(free_access, 0),share_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
             params![share_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -675,7 +673,7 @@ pub(crate) fn unsellable_reason_tx(
         return Ok(Some("free_access"));
     }
     let other: Option<&'static str> = conn
-        .query_row(
+        .batch_scalar::<i64>(crate::db::By::Share,
             "SELECT CASE
                 WHEN EXISTS(SELECT 1 FROM share_market_listings
                     WHERE share_id = ?1 AND status = 'active' AND deleted_at IS NULL)
@@ -685,7 +683,6 @@ pub(crate) fn unsellable_reason_tx(
                     WHERE lease.installation_id = shares.installation_id AND lease.released_at IS NULL) THEN 2
                 ELSE 0 END",
             params![share_id],
-            |row| row.get::<_, i64>(0),
         )
         .map(|kind| match kind {
             1 => Some("seat_listing"),
@@ -704,8 +701,8 @@ pub(crate) fn tariff_tx(
     share_id: &str,
 ) -> Result<Option<&'static str>, AppError> {
     let installation: String = conn
-        .query_row(
-            "SELECT installation_id FROM shares WHERE share_id = ?1",
+        .batch_row(crate::db::By::Share,
+            "SELECT installation_id,share_id FROM shares WHERE share_id IN (SELECT value FROM json_each(?1))",
             params![share_id],
             |row| row.get(0),
         )

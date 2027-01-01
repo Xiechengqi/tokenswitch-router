@@ -190,6 +190,7 @@ pub(crate) struct Wait {
     retry: OnceLock<Retry>,
     json_waited: StdMutex<Duration>,
     ready: Notify,
+    queueing: AtomicBool,
     sent: AtomicBool,
 }
 
@@ -250,6 +251,15 @@ impl Input {
 }
 
 impl Wait {
+    // The queue can outlast the 90s keepalive timer. Leave the HTTP status
+    // open until admission finishes, including a possible local 409.
+    pub(super) fn queueing(&self, active: bool) {
+        self.queueing.store(active, Ordering::Relaxed);
+        if !active && self.deadline.get().is_some_and(Option::is_some) {
+            self.ready.notify_one();
+        }
+    }
+
     fn stop(&self) -> Option<Duration> {
         self.retry.get()?.attempt.get()?.check.stop()
     }
@@ -260,6 +270,18 @@ impl Wait {
         } else if let Ok(mut waited) = self.json_waited.lock() {
             *waited += duration;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn budgets(
+        &self,
+        received: Instant,
+        config: &ProxyStreamConfig,
+    ) -> (Duration, Option<Duration>) {
+        (
+            self.elapsed(received).unwrap(),
+            self.stream.get().map(|s| s.remaining(config)),
+        )
     }
 
     fn elapsed(&self, received: Instant) -> Option<Duration> {
@@ -436,6 +458,9 @@ impl Wait {
                 self.ready.notified().await;
                 if let Some(Some(deadline)) = self.deadline.get() {
                     sleep_until(*deadline).await;
+                    while self.queueing.load(Ordering::Relaxed) {
+                        self.ready.notified().await;
+                    }
                 }
             } => {
                 if self.stop().is_none() {

@@ -1,9 +1,14 @@
 "use client";
 
 import * as React from "react";
-import { Modal } from "@heroui/react";
+import { lazyModule, preloadOnIntent } from "@/components/common/lazy-module";
 import { Info } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+const [MetricDetails, preloadDetails] = lazyModule(
+  async () => (await import("./share-metric-details")).MetricDetails,
+  { regions: ["clients", "market"] },
+);
 
 /** The clickable metric on a Share card: label, ⓘ and value, one button. */
 export const SHARE_METRIC_TRIGGER_CLASS =
@@ -26,6 +31,7 @@ export function ShareMetricDialog({ label, value, openLabel, heading, children }
         type="button"
         aria-haspopup="dialog"
         title={openLabel}
+        {...preloadOnIntent(preloadDetails)}
         onClick={() => setOpen(true)}
         className={cn(SHARE_METRIC_TRIGGER_CLASS, "flex-col items-start")}
       >
@@ -36,19 +42,7 @@ export function ShareMetricDialog({ label, value, openLabel, heading, children }
         <strong className="tabular-nums text-foreground">{value}</strong>
       </button>
       {open ? (
-        <Modal.Backdrop isOpen onOpenChange={setOpen}>
-          <Modal.Container placement="center">
-            <Modal.Dialog className="max-h-[90dvh] w-[min(26rem,94vw)] max-w-none">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <Modal.Heading className="min-w-0 break-words pr-10">{heading}</Modal.Heading>
-              </Modal.Header>
-              <Modal.Body className="min-h-0 overflow-y-auto">
-                <div className="grid min-w-0 gap-4 pt-2 text-sm text-foreground">{children}</div>
-              </Modal.Body>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+        <MetricDetails heading={heading} setOpen={setOpen}>{children}</MetricDetails>
       ) : null}
     </div>
   );

@@ -1214,7 +1214,7 @@ export function ShareUserGrantsEditor({
   };
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div data-user-limits tabIndex={-1} className="flex flex-wrap items-center justify-between gap-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
         <ShareEditSubheading hint={t("dashboard.userLimit.parallelScopeHint")}>
           {t("dashboard.userLimit.usersHeading")}
         </ShareEditSubheading>

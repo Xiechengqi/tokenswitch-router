@@ -169,6 +169,7 @@ pub(super) fn mine(c: &Connection, subs: &[Sub], ts: i64) -> Result<Book> {
 
 pub(super) fn selling(c: &Connection, offers: &[Offer], policy: &Policy, ts: i64) -> Result<Book> {
     let mut listings = views::active(c, policy)?;
+    views::prepare_offers(c, &listings);
     listings.extend(offers.iter().filter(|o| o.status == "paused").cloned());
     market(c, &listings, ts)
 }

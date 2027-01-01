@@ -113,22 +113,20 @@ pub(super) fn exit_clock(
     }
     // Service has run without a break since the last period that began with a
     // reservation; a renewal in time is debited directly.
-    let since: Option<i64> = c.query_row(
+    let since: Option<i64> = c.batch_scalar(
+        crate::db::By::Subscription,
         "SELECT MAX(applied_ms) FROM share_daily_lots WHERE subscription_id=?1 AND kind='base'
          AND hold_id IS NOT NULL AND status IN ('active','closed')",
         params![s.id],
-        |r| r.get(0),
     )?;
     let Some(since) = since else {
         return Ok(None);
     };
+    let mut spans = outage::spans(c, &s.share, ts - 60 * DAY_MS)?;
+    spans.retain(|span| span.to.is_none_or(|end| end > since));
     Ok(Some(Exit {
         breach: whole::breach(c, s, state)?,
-        ..Exit::new(
-            &outage::spans(c, &s.share, since.max(ts - 60 * DAY_MS))?,
-            since,
-            ts,
-        )
+        ..Exit::new(&spans, since, ts)
     }))
 }
 
@@ -159,11 +157,11 @@ pub(super) fn exit(c: &Connection, buyer: &orders::Buyer, id: &str, ts: i64) -> 
 
 /// The quota of a whole day: every lot that covers it.
 pub(super) fn quota_on(c: &Connection, sub: &str, day: i64) -> Result<i64> {
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Subscription,
         "SELECT COALESCE(SUM(daily_usd),0) FROM share_daily_lots WHERE subscription_id=?1
          AND status IN ('active','closed') AND ?2 BETWEEN first_day AND first_day+days-1",
         params![sub, day],
-        |r| r.get(0),
     )?)
 }
 

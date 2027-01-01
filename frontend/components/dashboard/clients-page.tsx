@@ -3,7 +3,8 @@
 import { useAuth } from "@/components/auth/auth-provider";
 import { markets, publicPages } from "@/lib/public-pages";
 import { PublicIntro } from "@/components/layout/public-intro";
-import { MarketGuide, useMarketGuide } from "@/components/market/guide/market-guide";
+import { MarketGuide } from "@/components/market/guide/market-guide";
+import { useMarketGuide } from "@/components/market/guide/use-market-guide";
 import { useSearchParams } from "next/navigation";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";

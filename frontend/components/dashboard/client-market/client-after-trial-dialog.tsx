@@ -10,7 +10,8 @@ import { Button, Modal } from "@heroui/react";
 import { Loader2, Wallet } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { InPlaceTopup } from "@/components/market/in-place-topup";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { InPlaceTopup, preloadTopup } from "@/components/market/lazy-in-place-topup";
 import { ApiError } from "@/lib/api";
 import { readAuthState } from "@/lib/auth";
 import { clearBalanceErrand } from "@/lib/balance-errand";
@@ -142,7 +143,7 @@ export function ClientAfterTrialDialog({
                 <Button className="min-h-11" variant="ghost" isDisabled={busy} onPress={close}>
                   {t("common.cancel")}
                 </Button>
-                <Button className="min-h-11" variant="primary" isDisabled={busy} onPress={() => void submit()}>
+                <Button className="min-h-11" variant="primary" isDisabled={busy} {...preloadOnIntent(to === "continue" ? preloadTopup : undefined)} onPress={() => void submit()}>
                   {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
                   {t(to === "continue" ? "clientMarket.afterTrial.continueAction" : "clientMarket.afterTrial.endAction")}
                 </Button>

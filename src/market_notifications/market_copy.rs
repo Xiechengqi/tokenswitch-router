@@ -614,6 +614,30 @@ pub(super) fn voucher_rate_copy(p: &Value) -> Option<LocalizedCopy> {
 }
 
 pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    if super::share_access::is_notice(item) {
+        return share_access_notice(item, dashboard);
+    }
+    if item.event_kind == "chat_reply" {
+        let p = &item.payload;
+        let name = display(p, "name").filter(|name| !name.contains('@'))?;
+        let count = p["count"].as_u64().filter(|n| *n > 0)?;
+        let client = display(p, "clientLabel").filter(|label| !label.contains('@'));
+        let (zh, en) = match client {
+            Some(label) => (format!("在 {label} 聊天室"), format!("in the {label} chat")),
+            None => ("在这个 Client 聊天室".into(), "in this Client chat".into()),
+        };
+        let title = if count == 1 {
+            format!("{name} {zh}回复了你 / {name} replied to you {en}")
+        } else {
+            format!("{name} {zh}回复了 {count} 条 / {name} sent {count} replies {en}")
+        };
+        return Some(Notice {
+            title,
+            cta: "查看回复 / View reply",
+            url: Some(email::destination(item, dashboard)?),
+            ..Notice::default()
+        });
+    }
     if item.event_kind == "client_console_down" {
         return console_notice(item, dashboard);
     }
@@ -715,6 +739,10 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             "管理租约 / Manage rental"
         }
         "client_termination_settled" | "client_termination_claim" => termination(&mut n, item),
+        "share_account_low" | "share_account_used_up" => {
+            account_quota(&mut n, p);
+            "调整每人的限额 / Adjust per-user limits"
+        }
         _ => return None,
     };
     if n.title.is_empty() {
@@ -970,4 +998,291 @@ fn account_notice(item: &Claimed, dashboard: &str, limit: usize) -> Option<Notic
         n.extra = Some((view, share));
     }
     Some(n)
+}
+
+fn grant_amount(s: &Value, field: &str) -> Option<String> {
+    let raw = s[field].as_str()?;
+    match s["unit"].as_str()? {
+        "picos" if field == "used" => Some(email::picos_usd(raw)?.replacen("USD ", "$", 1)),
+        "picos" => {
+            let scale = crate::share_value_pricing::PICOS_PER_USD;
+            let v = crate::share_value_pricing::unsigned_decimal(raw).ok()?;
+            let text = format!("${}.{:012}", v / scale, v % scale);
+            Some(text.trim_end_matches('0').trim_end_matches('.').to_owned())
+        }
+        "tokens" => {
+            let v = raw.parse::<u64>().ok()?;
+            let compact = crate::embed_usage::format_compact_number(v);
+            let other = if field == "used" { "limit" } else { "used" };
+            let exact = s[other]
+                .as_str()
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n != v && crate::embed_usage::format_compact_number(n) == compact);
+            Some(format!(
+                "{} tokens",
+                if exact { v.to_string() } else { compact }
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn share_access_notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
+    let shares = item.payload["shares"].as_array()?;
+    let first = shares.first()?;
+    let count = shares.len();
+    let name = |s: &Value| {
+        s["name"]
+            .as_str()
+            .filter(|s| super::share_account::valid_subdomain(s))
+            .unwrap_or("Share")
+            .to_owned()
+    };
+    let utc = |v: &Value| {
+        DateTime::from_timestamp_millis(v.as_i64()?)
+            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+    };
+    let share = name(first);
+    let mut n = Notice {
+        url: email::destination(item, dashboard),
+        ..Default::default()
+    };
+    let mut zh;
+    let mut en;
+    match item.event_kind.as_str() {
+        "share_free_ended" => {
+            n.cta = "看看 Share 市场 / Open Share market";
+            n.title = if count == 1 {
+                format!("{share} 不再免费开放 / {share} is no longer free to use")
+            } else {
+                format!("{count} 份 Share 不再免费开放 / {count} Shares are no longer free to use")
+            };
+            let (market, english) = if first["marketAvailable"] == true {
+                (
+                    "Share 市场里有别的可以租。",
+                    "Other Shares are available to rent.",
+                )
+            } else {
+                (
+                    "可以在 Share 市场设个上架提醒。",
+                    "You can set an alert in the Share market.",
+                )
+            };
+            zh = format!("新的请求会被拒绝。{market}");
+            en = format!("New requests are refused. {english}");
+            if count > 1 {
+                for s in shares {
+                    let label = name(s);
+                    zh.push_str(&format!("\n\n{label}"));
+                    en.push_str(&format!("\n\n{label}"));
+                }
+            }
+        }
+        "share_free_listed" => {
+            n.cta = "查看 / View";
+            n.title = if count == 1 {
+                format!(
+                    "你免费用过的 {share} 开始出租 / {share}, which you used for free, is now for rent"
+                )
+            } else {
+                format!(
+                    "你免费用过的 {count} 份 Share 开始出租 / {count} Shares you used for free are now for rent"
+                )
+            };
+            zh = String::new();
+            en = String::new();
+            for s in shares {
+                // The shop keeps mills for sub-dollar amounts and cents otherwise.
+                let fee = s["dailyUnits"]
+                    .as_str()?
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)?;
+                let cent = crate::market_common::MONEY_UNITS_PER_MINOR;
+                let price = crate::token_market::spend::units_usd(if fee >= 100 * cent {
+                    fee / cent * cent
+                } else {
+                    fee
+                });
+                if count > 1 {
+                    if !zh.is_empty() {
+                        zh.push_str("\n\n");
+                        en.push_str("\n\n");
+                    }
+                    let label = name(s);
+                    zh.push_str(&format!("{label}，"));
+                    en.push_str(&format!("{label}. "));
+                }
+                zh.push_str(&format!("每天 {price} 起。"));
+                en.push_str(&format!("From {price} a day."));
+                if s["trial"] == true {
+                    zh.push_str("可以先试用。");
+                    en.push_str(" A trial is available.");
+                }
+            }
+        }
+        "share_access_granted" => {
+            n.title = if count == 1 {
+                format!("你可以使用 {share} 了 / You can now use {share}")
+            } else {
+                format!("你可以使用 {count} 个新的 Share / You can now use {count} new Shares")
+            };
+            n.cta = "查看 Share / Open Share";
+            zh = "Share 的主人给你开通了使用权限。用你自己的 API Key 就能调用。".to_string();
+            en = "The owner of this Share gave you access. Call it with your own API key."
+                .to_string();
+            if count > 1 {
+                en = "The owners gave you access. Call these Shares with your own API key.".into();
+            }
+            for s in shares {
+                if count > 1 {
+                    let label = name(s);
+                    zh.push_str(&format!("\n\n{label}"));
+                    en.push_str(&format!("\n\n{label}"));
+                    if s["limit"].is_string() || s["expiresAtMs"].is_i64() {
+                        zh.push('。');
+                        en.push('.');
+                    }
+                }
+                if let Some(limit) = grant_amount(s, "limit") {
+                    let (period, english) = match s["period"].as_str()? {
+                        "day" => ("每天", "daily"),
+                        "week" => ("每周", "weekly"),
+                        "calendarMonth" => ("每个自然月", "each calendar month"),
+                        "sevenDays" => ("每 7 天", "every 7 days"),
+                        "thirtyDays" => ("每 30 天", "every 30 days"),
+                        "billingMonth" => ("每个计费月", "monthly"),
+                        "accountReset" => ("每个账号周期", "resets with the account"),
+                        "lifetime" => ("总共", "total"),
+                        _ => return None,
+                    };
+                    zh.push_str(&format!("额度：{period} {limit}。"));
+                    en.push_str(&format!(" Allowance: {limit}, {english}."));
+                }
+                if let Some(time) = utc(&s["expiresAtMs"]) {
+                    zh.push_str(&format!("有效期到 {time}。"));
+                    en.push_str(&format!(" Valid until {time}."));
+                }
+            }
+        }
+        "share_access_ended" => {
+            n.cta = "打开控制台 / Open dashboard";
+            zh = "新的请求会被拒绝。想继续用，请联系主人。".into();
+            en = "New requests are refused. Contact the owner if you still need it.".into();
+            if count > 1 {
+                n.title = format!(
+                    "{count} 个 Share 已停止对你开放 / Your access to {count} Shares has ended"
+                );
+                for s in shares {
+                    let label = name(s);
+                    let (reason, english) = if s["expired"] == true {
+                        ("已到期", "expired")
+                    } else {
+                        ("已停用", "turned off")
+                    };
+                    zh.push_str(&format!("\n\n{label}，{reason}"));
+                    en.push_str(&format!("\n\n{label}, {english}"));
+                }
+            } else if first["expired"] == true {
+                n.title = format!("{share} 的使用权限已到期 / Your access to {share} has expired");
+            } else {
+                n.title = format!("{share} 已停止对你开放 / Your access to {share} has ended");
+                zh = "主人关闭了你的使用权限，新的请求会被拒绝。想继续用，请联系主人。".into();
+                en="The owner turned off your access, so new requests are refused. Contact the owner if you still need it.".into();
+            }
+        }
+        "share_quota_low" | "share_quota_exhausted" => {
+            let limit = grant_amount(first, "limit")?;
+            let reset = utc(&first["resetsAtMs"]);
+            n.cta = "查看用量 / View usage";
+            if item.event_kind == "share_quota_low" {
+                n.title = format!(
+                    "{share} 的额度剩余不足 20% / Less than 20% of your allowance on {share} is left"
+                );
+                let used = grant_amount(first, "used")?;
+                zh = format!("已用 {used} / {limit}");
+                en = format!("{used} of {limit} used.");
+                if let Some(time) = reset {
+                    zh.push_str(&format!("，{time} 重置"));
+                    en.push_str(&format!(" Resets {time}."));
+                }
+                zh.push_str("。用完后新的请求会被拒绝。需要更多额度，请联系主人。");
+                en.push_str(
+                    " New requests are refused once it runs out. Ask the owner if you need more.",
+                );
+            } else {
+                n.title = format!("{share} 的额度已用完 / Your allowance on {share} is used up");
+                if let Some(time) = reset {
+                    zh = format!(
+                        "已用完 {limit}，新的请求会被拒绝，{time} 恢复。想提前恢复，请联系主人。"
+                    );
+                    en = format!(
+                        "{limit} used. New requests are refused until {time}. Ask the owner if you need more sooner."
+                    );
+                } else {
+                    zh = format!("已用完 {limit}，新的请求会被拒绝。需要更多额度，请联系主人。");
+                    en = format!(
+                        "{limit} used. New requests are refused. Ask the owner if you need more."
+                    );
+                }
+            }
+        }
+        _ => return None,
+    }
+    n.body(&zh, &en);
+    Some(n)
+}
+
+fn account_quota(n: &mut Notice, p: &Value) {
+    use chrono::Timelike;
+
+    let zh = "百分比是整个账号的，包括在别处的用量。";
+    let en = "The percentage covers the whole account, including use elsewhere.";
+    if let Some(end) = p["runsOutMs"]
+        .as_i64()
+        .and_then(DateTime::from_timestamp_millis)
+    {
+        n.body(
+            &format!("{zh}只是按这几天的平均速度推算，实际可能更早或更晚。"),
+            &format!("{en} This estimate uses the recent average. The quota may run out earlier or later."),
+        );
+        let when = if end <= Utc::now() {
+            "随时可能用完 / Could run out at any time".to_string()
+        } else {
+            let (zh, en) = [
+                ("凌晨", "early morning"),
+                ("上午", "morning"),
+                ("下午", "afternoon"),
+                ("晚上", "evening"),
+            ][(end.hour() / 6) as usize];
+            format!(
+                "约 {}{zh}（UTC） / Around the {en} of {} (UTC)",
+                end.format("%-m月%-d日"),
+                end.format("%b %-d")
+            )
+        };
+        n.row("预计用完 / Estimated to run out", Some(when));
+    } else {
+        n.body(zh, en);
+    }
+    n.row("套餐 / Plan", display(p, "plan"));
+    let period = if p["window"] == "30_day" {
+        "本期已用 / 30-day usage"
+    } else {
+        "本周已用 / Weekly usage"
+    };
+    n.row(
+        period,
+        p["usedPercent"]
+            .as_f64()
+            .map(|v| format!("{}%", (v * 10.0).floor() / 10.0)),
+    );
+    n.row("重置 / Resets", reset(p));
+    let shares = p["shares"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| display(s, "name"))
+        .collect::<Vec<_>>();
+    n.row("Share", Some(shares.join(", ")));
 }

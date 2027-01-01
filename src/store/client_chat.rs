@@ -83,7 +83,7 @@ pub(crate) fn ensure_termination_chat_tx(
     Ok(())
 }
 
-fn termination_chat_participant_tx(
+pub(crate) fn termination_chat_participant_tx(
     conn: &Connection,
     installation: &str,
     user: &str,
@@ -1440,6 +1440,8 @@ impl AppStore {
                 &owner_email,
                 now,
             )?;
+        } else {
+            crate::market_notifications::chat_reply::on_message_tx(&tx, seq, now);
         }
         tx.commit()
             .map_err(|error| AppError::Internal(format!("commit chat message failed: {error}")))?;
@@ -1595,6 +1597,7 @@ impl AppStore {
             )
             .map_err(|error| AppError::Internal(format!("delete chat message failed: {error}")))?;
             cancel_deleted_message_delivery_tx(&tx, message_id, now)?;
+            crate::market_notifications::chat_reply::on_delete_tx(&tx, message.1, now);
         }
         tx.commit()
             .map_err(|error| AppError::Internal(format!("commit chat delete failed: {error}")))?;
@@ -3044,6 +3047,9 @@ fn upsert_visit_tx(
         ],
     )
     .map_err(|error| AppError::Internal(format!("record chat room visit failed: {error}")))?;
+    if let Some(through) = last_read_seq.filter(|seq| *seq > 0) {
+        crate::market_notifications::chat_reply::on_read_tx(conn, user_id, room_id, through, now);
+    }
     Ok(())
 }
 

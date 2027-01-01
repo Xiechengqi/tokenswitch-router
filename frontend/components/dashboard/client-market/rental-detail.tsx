@@ -32,7 +32,9 @@ import { formatWalletUnits } from "@/lib/market-wallet-money";
 import { formatUsdMoney } from "@/lib/market-money";
 import type { MessageKey } from "@/lib/i18n";
 import { CLIENT_MARKET_POLL_MS, endReasonText, leaseChangeText } from "./host-utils";
-import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import type { ClientAfterTrialTarget } from "./client-after-trial-dialog";
+import { ClientAfterTrialDialog, preloadAfterTrial, preloadTermination } from "./lazy-dialogs";
 import { ClientEgressLine, useBilledTime } from "./online-shop";
 import { ClientAiReachStatus } from "./client-ai-reach";
 
@@ -200,7 +202,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                 ...(billedTime(rental) ? [{ label: t("clientRentals.billedHours"), value: billedTime(rental) }] : []),
                 ...(trialChoice ? [{
                   label: t("clientMarket.mine.afterTrial"),
-                  value: <button type="button" className="rounded text-left font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-accent" onClick={changeTrial}>
+                  value: <button type="button" className="rounded text-left font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-accent" {...preloadOnIntent(preloadAfterTrial)} onClick={changeTrial}>
                     {t(rental.afterTrial === "end" ? "clientMarket.mine.afterTrialEnd" : "clientMarket.mine.afterTrialContinue")}
                     <span className="ml-1 text-xs font-normal text-muted-foreground">· {t("clientMarket.mine.change")}</span>
                   </button>,
@@ -264,7 +266,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
                   variant="outline"
                   size="sm"
                   className="justify-self-start"
-                  onPress={() => onTerminationOpen(row.terminationId!)}
+                  {...preloadOnIntent(preloadTermination)} onPress={() => onTerminationOpen(row.terminationId!)}
                 >
                   {t("clientRentals.discussion")}
                 </Button>
@@ -405,7 +407,7 @@ export function RentalDetail({ id, refreshKey, onChanged, onTerminationOpen, onF
               </Button>
             ) : null}
           </div>
-          <ClientAfterTrialDialog target={afterTrial} onClose={() => setAfterTrial(null)} onChanged={changed} />
+          {afterTrial && <ClientAfterTrialDialog target={afterTrial} onClose={() => setAfterTrial(null)} onChanged={changed} />}
         </>
       ) : null}
     </div>

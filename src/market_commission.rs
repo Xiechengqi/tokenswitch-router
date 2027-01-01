@@ -25,7 +25,7 @@ pub(crate) struct Terms {
 }
 
 pub(crate) fn terms_at_tx(conn: &Connection, at: &str) -> Result<Terms, AppError> {
-    conn.query_row("SELECT version, rate_bps, effective_at FROM market_commission_policies p
+    conn.cached_row("SELECT version, rate_bps, effective_at FROM market_commission_policies p
         WHERE julianday(effective_at) <= julianday(?1)
           AND NOT EXISTS (SELECT 1 FROM market_commission_policy_cancellations c WHERE c.policy_version = p.version)
         ORDER BY julianday(effective_at) DESC, version DESC LIMIT 1", params![at],

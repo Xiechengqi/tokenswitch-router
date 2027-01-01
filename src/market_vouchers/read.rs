@@ -644,8 +644,9 @@ pub(super) fn get(
             // `buyer`: the largest face total one new order may have now, the
             // account's per-order cap, and why buying is stopped, if it is.
             let buyer = trust::buyer_allowance_tx(c, user, time)?.view();
+            let (mintable, token_reserve) = mint_capacity(c, user, time)?;
             Ok(
-                json!({"remainingIssueMinor":cards::remaining_issue_minor(c,user,&p)?,"policy":p,"mintableUnits":mintable(c,user,time)?.to_string(),"facesMinor":FACES,
+                json!({"remainingIssueMinor":cards::remaining_issue_minor(c,user,&p)?,"policy":p,"mintableUnits":mintable.to_string(),"tokenReserve":token_reserve,"facesMinor":FACES,
             "outflowsOpen":market_open(&w),"pricing":pricing_json(&pricing),"buyer":buyer}),
             )
         }

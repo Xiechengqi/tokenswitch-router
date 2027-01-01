@@ -6,7 +6,7 @@ import { Bell, Check, CheckCheck, Loader2, RefreshCw, Settings2 } from "lucide-r
 import { useAuth } from "@/components/auth/auth-provider";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { DASHBOARD_ACCOUNT_NOTIFICATIONS_PATH, shareDailyHref } from "@/lib/dashboard-nav";
-import { canMarkNotificationRead, clientNotificationActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareTrialAction,
+import { canMarkNotificationRead, clientNotificationActions, getNotifications, hasQuotaFit, isChannelNotice, localizedNotice, markNotificationRead, notificationAmount, notificationCategoryKey, notificationKindKey, notificationHref, shareAccessActionKey, shareTrialAction,
   reconcileNotificationPage, updateNotificationRead, type NotificationFeed, type UserNotification } from "@/lib/user-notifications";
 import { retiredAlertLabel } from "@/lib/alerting";
 import { formatWalletUnits } from "@/lib/market-wallet-money";
@@ -250,7 +250,7 @@ export function NotificationsBell() {
             const order = item.eventKind === "voucher_order_updated";
             const clientActions = clientNotificationActions(item);
             const dailyGroup = item.objectKind === "share_daily" && Array.isArray(item.payload.items);
-            const alertCopy = localizedNotice(item, locale);
+            const alertCopy = localizedNotice(item, locale, clock.at);
             const quotaSummary = (item.eventKind === "share_daily_sold" || item.eventKind === "share_daily_started") && alertCopy?.summary;
             const buyerEmail = item.payload.role === "provider" && typeof item.payload.buyerEmail === "string" ? item.payload.buyerEmail : null;
             const waiting = item.eventKind === "share_daily_order_waiting" || (item.eventKind === "share_daily_paused" && item.payload.waitingStart === true);
@@ -355,7 +355,7 @@ export function NotificationsBell() {
                     {trial ? alertWords(trial.zh, trial.en) : t(sellerListings ? "notificationCenter.viewListings" : "shareMarket.fit.action")}
                   </a>
                 ) : channelNotice || item.category !== "system" || session?.isAdmin ? (
-                  <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t("notificationCenter.view")}</a>
+                  <a href={notificationHref(item)} className="mt-1 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{t(shareAccessActionKey(item))}</a>
                 ) : null}
                 {advice ? (
                   <a href={advice.href} className="ml-3 inline-flex h-9 items-center text-xs text-primary underline underline-offset-2 focus-visible:outline-offset-[-2px]">{alertWords("看这份包月", "View subscription")}</a>

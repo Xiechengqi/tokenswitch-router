@@ -152,6 +152,10 @@ jobs:
           npm run test:agent-detection
           npm run test:share-settings
           npm run test:share-value-quota
+          npm run test:operational-status
+          npm run test:share-dashboard-utils
+          npm run test:voucher-market
+          npm run test:model-price-effectivity
 
       - name: Audit frontend contracts
         working-directory: frontend

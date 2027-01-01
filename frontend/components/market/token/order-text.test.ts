@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { emptyRouteReason, names } from "./order-text";
 
+test("a running order can limit the remaining balance", () => {
+  assert.equal(names((zh) => zh).token_market_balance_busy, "运行中的请求可能用完余额");
+  assert.equal(names((_, en) => en).token_market_balance_busy, "Running requests may use up the balance");
+});
+
 test("the route list and empty decision explain supplier limits in both languages", () => {
   const zh = names((text) => text);
   const en = names((_, text) => text);

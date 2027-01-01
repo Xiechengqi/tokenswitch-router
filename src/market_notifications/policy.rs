@@ -43,11 +43,20 @@ pub(super) fn notice_current_tx(
     item: &Claimed,
     time: &str,
 ) -> Result<bool, AppError> {
+    if item.event_kind == "chat_reply" {
+        return Ok(chat_reply::current_tx(conn, item, time)?.is_some());
+    }
+    if share_access::is_notice(item) {
+        return Ok(share_access::current_tx(conn, item, time)?.is_some());
+    }
     if item.event_kind == "client_console_down" {
         return Ok(client_console::current_tx(conn, item, time, None)?.is_some());
     }
     if item.event_kind == "share_account_failed" {
         return Ok(share_account::current_tx(conn, item, time)?.is_some());
+    }
+    if account_quota::is_notice(&item.event_kind) {
+        return Ok(account_quota::current_tx(conn, item, time, None)?.is_some());
     }
     if item.event_kind == "owner_alert" {
         return Ok(!owner_alert::current_tx(conn, item, time)?.is_empty());
@@ -381,7 +390,7 @@ pub(super) fn notice_current_tx(
                 !full && limit > 0 && used >= limit * 4 / 5
             })
         }
-        "share_quota_low" | "share_quota_exhausted" => conn.query_row(
+        _ if share_access::is_rental_quota(item) => conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM share_market_subscriptions WHERE id=?1 AND renter_user_id=?2 AND status='active_prepaid')",
             params![field("subscriptionId"),item.recipient_user_id],|r|r.get(0)).map_err(db_error("recheck Share quota notice")),
         "client_termination_settled" if field("reason")==Some("client_unreachable") && field("role")==Some("buyer") => {

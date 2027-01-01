@@ -13,6 +13,7 @@ import { ShareRecentErrorsPanel } from "@/components/dashboard/share-edit/share-
 import { ShareModerationEvents } from "@/components/dashboard/share-moderation-events";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PolicyEditorContext, useSharePolicyEditors, type PolicyClient } from "./share-edit/share-policy-editors";
+import { scrollInModalBody } from "@/lib/scroll-in-modal";
 import type { ShareView } from "@/lib/types";
 
 export { FieldGroup } from "@/components/dashboard/share-edit/share-edit-shared";
@@ -20,6 +21,7 @@ export { FieldGroup } from "@/components/dashboard/share-edit/share-edit-shared"
 type ShareEditDialogProps = {
   share: ShareView | null;
   policyClient?: PolicyClient;
+  focusLimits?: boolean;
   onClose: () => void;
   onSaved: (result: { appliedSynchronously: boolean }) => Promise<void>;
 };
@@ -28,12 +30,24 @@ export function ShareEditDialog(props: ShareEditDialogProps) {
   return <ShareSettingsDialog key={props.share?.shareId || ""} {...props} />;
 }
 
-function ShareSettingsDialog({ share, policyClient, onClose, onSaved }: ShareEditDialogProps) {
+function ShareSettingsDialog({ share, focusLimits, policyClient, onClose, onSaved }: ShareEditDialogProps) {
   const { t } = useLocaleText();
   const policies = useSharePolicyEditors();
   const form = useShareEditForm({ share, t, onSaved, onClose, policies });
   const liveShare = form?.liveShare || share;
   const readOnly = !!liveShare && !liveShare.canManage;
+  const body = React.useRef<HTMLDivElement>(null);
+  const limitsReady = focusLimits && !readOnly && !!form?.shareApp;
+  React.useEffect(() => {
+    if (!limitsReady) return;
+    const frame = requestAnimationFrame(() => {
+      const heading = body.current?.querySelector<HTMLElement>("[data-user-limits]");
+      if (!heading) return;
+      heading.focus({ preventScroll: true });
+      scrollInModalBody(heading);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [limitsReady]);
 
   return (
     <PolicyEditorContext.Provider value={policyClient && liveShare?.canManage ? {
@@ -61,7 +75,7 @@ function ShareSettingsDialog({ share, policyClient, onClose, onSaved }: ShareEdi
                 {readOnly && liveShare ? (
                   <ShareEditReadView share={liveShare} t={t} />
                 ) : liveShare && form ? (
-                  <div className="grid grid-cols-[minmax(0,1fr)] gap-7">
+                  <div ref={body} className="grid grid-cols-[minmax(0,1fr)] gap-7">
                     <ShareEditStatusBanner share={liveShare} t={t} refresh={() => {
                       if (form.error === liveShare.activeEdit?.errorMessage) form.setError("");
                       return onSaved({ appliedSynchronously: false });

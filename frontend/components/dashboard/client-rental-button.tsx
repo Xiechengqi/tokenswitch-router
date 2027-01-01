@@ -11,24 +11,25 @@ import { requestWorkspace } from "@/lib/client-workspace";
  * of them leaves for the Client market.
  */
 import * as React from "react";
-import { Modal, toast } from "@heroui/react";
+import { toast } from "@heroui/react";
 import { KeyRound, Loader2 } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ClientTerminationDialog } from "@/components/market/client-termination-dialog";
+import { lazyModule, preloadOnIntent } from "@/components/common/lazy-module";
 import type { MessageKey } from "@/lib/i18n";
-import { getCurrentClientSellerItems } from "@/lib/client-seller-summary";
 import {
   getOnlineListing,
   onlineMarketError,
   type OnlineListing,
-  type OnlineSellerItem,
 } from "@/lib/online-client-market";
 import type { ClientRentalMode } from "@/lib/client-rental-mode";
 import type { DashboardClient } from "@/lib/types";
-import { useClientCheckout } from "./client-market/client-checkout";
 import { onlineListingRentable } from "./client-market/host-utils";
-import { MyClientRentals } from "./client-market/my-rentals";
-import { SellerWorkspace } from "./client-market/seller-workspace";
+import { ClientCheckout, preloadClientCheckout, preloadSellerWorkspace, rentalRegions } from "./client-market/lazy-dialogs";
+
+const [ClientRentalDialog, preloadRental] = lazyModule(
+  async () => (await import("./client-rental-dialog")).ClientRentalDialog,
+  { regions: rentalRegions },
+);
 
 const LABEL: Record<ClientRentalMode, MessageKey> = {
   manage: "clientRentals.manage",
@@ -51,7 +52,7 @@ export function ClientRentalButton({
   const { t } = useLocaleText();
   const installationId = client.installation.id;
   const [open, setOpen] = React.useState<{ mode: "manage" | "mine"; highlightId: string | null } | null>(null);
-  const [rent, setRent] = React.useState<{ listing: OnlineListing; request: number } | null>(null);
+  const [rent, setRent] = React.useState<{ listing: OnlineListing } | null>(null);
   const [loading, setLoading] = React.useState(false);
   const controlId = client.rental?.controlId;
   const selfRental = mode === "manage" && !!client.rental?.selfRental;
@@ -67,7 +68,7 @@ export function ClientRentalButton({
       // The board does not carry the listing; checkout needs its current revision.
       const listing = await getOnlineListing(installationId);
       if (!listing || !onlineListingRentable(listing)) toast.danger(t("clientRentals.rentUnavailable"));
-      else setRent((current) => ({ listing, request: (current?.request ?? 0) + 1 }));
+      else setRent({ listing });
     } catch (cause) {
       toast.danger(onlineMarketError(cause, t));
     } finally {
@@ -88,6 +89,10 @@ export function ClientRentalButton({
         data-no-row-drawer
         aria-label={t(LABEL[mode])}
         aria-haspopup="dialog"
+        {...preloadOnIntent(mode === "rent" ? preloadClientCheckout : () => {
+          preloadRental();
+          if (mode === "manage") preloadSellerWorkspace();
+        })}
         disabled={loading}
         onClick={(event) => {
           event.stopPropagation();
@@ -103,9 +108,10 @@ export function ClientRentalButton({
         <span>{t(LABEL[mode])}</span>
       </button>
       {rent ? (
-        <RentCheckout
-          listing={rent.listing}
-          request={rent.request}
+        <ClientCheckout
+          authenticated
+          listings={[rent.listing]}
+          request={rent}
           onReceipt={(leaseId, state) => {
             setRent(null);
             toast.success(t(state === "starting" ? "clientMarket.mine.orderOpening" : "clientMarket.mine.ordered"));
@@ -116,158 +122,13 @@ export function ClientRentalButton({
       {open ? (
         <ClientRentalDialog
           mode={open.mode}
+          title={t(LABEL[open.mode])}
           installationId={installationId}
           name={name}
           highlightId={open.highlightId}
           withTenantCard={selfRental}
           onClose={() => setOpen(null)}
         />
-      ) : null}
-    </>
-  );
-}
-
-/** Checkout for one listing, opened again for every press. */
-function RentCheckout({
-  listing,
-  request,
-  onReceipt,
-}: {
-  listing: OnlineListing;
-  request: number;
-  onReceipt: (leaseId: string, state?: string) => void;
-}) {
-  const listings = React.useMemo(() => [listing], [listing]);
-  const checkout = useClientCheckout({ listings, authenticated: true, onReceipt });
-  const openRef = React.useRef(checkout.open);
-  openRef.current = checkout.open;
-  React.useEffect(() => {
-    openRef.current(listing);
-  }, [listing, request]);
-  return checkout.dialog;
-}
-
-function ClientRentalDialog({
-  mode,
-  installationId,
-  name,
-  highlightId,
-  withTenantCard,
-  onClose,
-}: {
-  mode: "manage" | "mine";
-  installationId: string;
-  name: string;
-  highlightId: string | null;
-  /** The owner rents their own Client: show its rental card below the seller tools. */
-  withTenantCard: boolean;
-  onClose: () => void;
-}) {
-  const { t } = useLocaleText();
-  const [termination, setTermination] = React.useState<string | null>(null);
-  return (
-    <>
-      <Modal.Backdrop isOpen onOpenChange={(next) => !next && onClose()}>
-        <Modal.Container placement="center" className="p-0 sm:p-4">
-          <Modal.Dialog className="light flex h-dvh w-full max-w-none flex-col overflow-hidden rounded-none bg-card text-card-foreground sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[30rem] sm:rounded-2xl">
-            <Modal.CloseTrigger />
-            <Modal.Header>
-              <div className="min-w-0 pr-8">
-                <Modal.Heading>{t(LABEL[mode])}</Modal.Heading>
-                <p className="mt-1 truncate text-xs text-muted-foreground" title={name}>{name}</p>
-              </div>
-            </Modal.Header>
-            <Modal.Body className="grid min-h-0 min-w-0 flex-1 content-start gap-4 overflow-y-auto overscroll-contain">
-              {mode === "manage" ? (
-                <>
-                  <SellerTools installationId={installationId} onTerminationOpen={setTermination} />
-                  {withTenantCard ? (
-                    <MyClientRentals onEnter={onClose} revision={0} highlightId={null} installationId={installationId} onTerminationOpen={setTermination} />
-                  ) : null}
-                </>
-              ) : (
-                <TenantRental onEnter={onClose} installationId={installationId} highlightId={highlightId} onTerminationOpen={setTermination} />
-              )}
-            </Modal.Body>
-          </Modal.Dialog>
-        </Modal.Container>
-      </Modal.Backdrop>
-      <ClientTerminationDialog terminationId={termination} onClose={() => setTermination(null)} />
-    </>
-  );
-}
-
-function SellerTools({ installationId, onTerminationOpen }: { installationId: string; onTerminationOpen: (id: string) => void }) {
-  const { t } = useLocaleText();
-  const [listings, setListings] = React.useState<OnlineListing[]>([]);
-  const [items, setItems] = React.useState<OnlineSellerItem[]>([]);
-  const [loaded, setLoaded] = React.useState(false);
-  const [error, setError] = React.useState("");
-  const [version, reload] = React.useReducer((n: number) => n + 1, 0);
-  React.useEffect(() => {
-    const control = new AbortController();
-    void Promise.all([
-      getOnlineListing(installationId, control.signal),
-      getCurrentClientSellerItems({ installationId, signal: control.signal }),
-    ])
-      .then(([listing, seller]) => {
-        if (control.signal.aborted) return;
-        setListings(listing ? [listing] : []);
-        setItems(seller);
-        setError("");
-        setLoaded(true);
-      })
-      .catch((cause) => {
-        if (control.signal.aborted) return;
-        setError(onlineMarketError(cause, t));
-        setLoaded(true);
-      });
-    return () => control.abort();
-  }, [installationId, version]);
-  if (error) return <p role="alert" className="text-sm text-destructive">{error}</p>;
-  return (
-    <SellerWorkspace
-      listings={listings}
-      items={items}
-      record={listings[0]?.rentalRecord}
-      loaded={loaded}
-      addOpen={false}
-      initialInstallation={null}
-      onAddOpen={() => undefined}
-      onAddClose={() => undefined}
-      onChanged={reload}
-      onTerminationOpen={onTerminationOpen}
-      installationId={installationId}
-    />
-  );
-}
-
-function TenantRental({
-  onEnter,
-  installationId,
-  highlightId,
-  onTerminationOpen,
-}: {
-  onEnter: () => void;
-  installationId: string;
-  highlightId: string | null;
-  onTerminationOpen: (id: string) => void;
-}) {
-  const { t } = useLocaleText();
-  const [count, setCount] = React.useState<number | null>(null);
-  return (
-    <>
-      <MyClientRentals onEnter={onEnter}
-        revision={0}
-        highlightId={highlightId}
-        installationId={installationId}
-        onTerminationOpen={onTerminationOpen}
-        onLoaded={setCount}
-      />
-      {count === 0 ? (
-        <p className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
-          {t("clientRentals.mineEmpty")}
-        </p>
       ) : null}
     </>
   );

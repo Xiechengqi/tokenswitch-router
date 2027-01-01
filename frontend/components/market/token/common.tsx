@@ -363,6 +363,7 @@ export type SchedulingStats = {
   failures: { model: string; supplier: string; effect: string; reason: string; count: number }[];
 };
 export type Ledger = {
+  conversation?: import("./conversation").Conversation | null;
   /** The last 30 days, by settlement day in UTC. */
   daily?: import("./trend").DailyRow[];
   /** Today, in days since 1970. */

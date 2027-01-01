@@ -46,27 +46,31 @@ fn impact(
     share: &DailyShare,
     date: Date,
 ) -> Result<Option<Value>> {
-    let (buyers, last): (i64, Option<i64>) = c.query_row(
-        &format!(
-            "SELECT COUNT(DISTINCT buyer_user_id),MAX(period_first_day+period_days)
-             FROM share_daily_subscriptions s
-             WHERE share_id=?1 AND installation_id=?2 AND provider_user_id=?3 AND {}
-               AND period_first_day+period_days>?4 AND (?7 IS NULL OR offer_id=?7)
-               AND EXISTS(SELECT 1 FROM share_daily_offers o WHERE o.id=s.offer_id
-                 AND lower(o.provider_email)=?5 AND o.app_type=?6)",
-            views::PAYING_BUYERS
-        ),
-        params![
-            id,
-            share.installation,
-            seller,
-            day_of(date.at_ms),
-            share.owner_email,
-            share.app,
-            offer
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let rows = c.batch_rows(By::Share, &format!(
+        "SELECT s.buyer_user_id,s.period_first_day+s.period_days,s.installation_id,s.offer_id,
+                lower(o.provider_email),o.app_type,s.share_id
+         FROM (SELECT * FROM share_daily_subscriptions WHERE share_id IN (SELECT value FROM json_each(?1))
+           AND provider_user_id=?2 AND {}) s JOIN share_daily_offers o ON o.id=s.offer_id
+         WHERE s.period_first_day IS NOT NULL", views::PAYING_BUYERS),
+        params![id,seller], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?;
+    let mut buyers = std::collections::HashSet::new();
+    let last = rows
+        .into_iter()
+        .filter_map(|(buyer, end, client, listing, email, app)| {
+            if client != share.installation
+                || offer.is_some_and(|o| o != listing)
+                || end <= day_of(date.at_ms)
+                || email != share.owner_email
+                || app != share.app
+            {
+                return None;
+            }
+            buyers.insert(buyer);
+            Some(end)
+        })
+        .max();
+    let buyers = buyers.len();
     Ok(last
         .and_then(|end| end.checked_mul(DAY_MS))
         .map(|end| json!({"kind":date.kind,"atMs":date.at_ms,"buyers":buyers,"lastEndMs":end})))

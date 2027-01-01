@@ -216,8 +216,8 @@ pub(crate) fn publish(
     Ok(())
 }
 pub(crate) fn local(c: &Connection, id: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT prices_json FROM supplier_price_overlays WHERE installation_id=?1",
+    Ok(c.batch_row(crate::db::By::Client,
+        "SELECT prices_json,installation_id FROM supplier_price_overlays WHERE installation_id IN (SELECT value FROM json_each(?1))",
         params![id],
         |r| r.get(0),
     )

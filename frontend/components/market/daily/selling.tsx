@@ -14,6 +14,7 @@ import { ChevronDown, Coins, Gauge, Loader2, Plus, Search, Users, Wallet, X } fr
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
 import { RentalStat } from "@/components/dashboard/share-market/rental-ui";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
+import { ShareFreeUsers } from "@/components/dashboard/share-free-users";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { PROVIDER_ACCESS_HREF } from "@/lib/dashboard-nav";
 import { providerCategoryKeyLabel } from "@/lib/provider-presentation";
@@ -91,7 +92,7 @@ export function TermsFields({
           <span className="inline-flex items-center gap-2 text-sm text-slate-700">
             <input
               id={prefix + "-rate"}
-              className={cn(field, "h-10 w-24 text-base tabular-nums")}
+              className={cn(field, "w-24 text-base tabular-nums")}
               inputMode="decimal"
               autoComplete="off"
               aria-invalid={rate.rate === null}
@@ -449,7 +450,7 @@ function Create({ reviews, approval, shares: listable, policy, shop, focus, canc
         </fieldset>
         <div className="grid gap-2">
           <label htmlFor="daily-share" className={label}>{w("用哪个 Share", "Which Share")}</label>
-          <select id="daily-share" className={cn(field, "h-10 w-full pr-8")} value={share.shareId} onChange={(event) => { choose(event.target.value); setTerms({ ...terms, allowWebSearch: undefined }); }}>
+          <select id="daily-share" className={cn(field, "w-full pr-8")} value={share.shareId} onChange={(event) => { choose(event.target.value); setTerms({ ...terms, allowWebSearch: undefined }); }}>
             {shares.map((candidate) => (
               <option key={candidate.shareId} value={candidate.shareId}>
                 {planName(candidate, w)}（{candidate.shareName}）{blocked(candidate) ? w(" · 暂不能卖", " · not sellable") : idleText(candidate.spare, w)}
@@ -496,6 +497,7 @@ function Create({ reviews, approval, shares: listable, policy, shop, focus, canc
           </p>
         )}
         {task.error ? <Alert status="danger">{task.error}</Alert> : null}
+        <ShareFreeUsers shareId={share.shareId} action="list" />
         <div className="flex gap-2">
           <Button variant="primary" className="min-h-11 flex-1" isDisabled={task.busy || set === null || !!blocked(share)} onPress={() => void list()}>
             {task.busy ? <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : null}

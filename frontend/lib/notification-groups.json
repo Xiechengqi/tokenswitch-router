@@ -18,7 +18,7 @@
   {
     "id": "usage",
     "bell": true,
-    "kinds": ["share_daily_quota_low", "share_daily_quota_used", "share_quota_low", "share_quota_exhausted"]
+    "kinds": ["share_daily_quota_low", "share_daily_quota_used", "share_quota_low", "share_quota_exhausted", "share_account_low", "share_account_used_up"]
   },
   {
     "id": "balance",
@@ -32,6 +32,7 @@
     "id": "subscriptions",
     "bell": true,
     "kinds": [
+      "share_access_granted", "share_access_ended", "share_free_ended", "share_free_listed",
       "share_daily_failed", "share_daily_renewal", "share_daily_paused", "share_daily_ended",
       "share_daily_declined", "share_daily_exit_available", "share_pool_reached",
       "share_pool_bound", "share_pool_failed"
@@ -58,6 +59,6 @@
   {
     "id": "requests",
     "bell": true,
-    "kinds": ["market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched"]
+    "kinds": ["market_access_requested", "market_access_approved", "market_access_rejected", "market_alert_matched", "chat_reply"]
   }
 ]

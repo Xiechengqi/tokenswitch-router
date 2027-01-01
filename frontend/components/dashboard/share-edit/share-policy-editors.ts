@@ -1,26 +1,12 @@
 "use client";
 
 import * as React from "react";
-import type { DashboardClient } from "@/lib/types";
-import { clientOpsAccess } from "../client-ops";
-import { clientTunnelDisplayUrl } from "../share-dashboard-utils";
+import type { PolicyClient } from "../client-ops";
 import type { ShareEditDraft } from "./share-edit-draft";
 import { mergePolicyNotices, policyReviewPlan, type PolicyReview } from "./share-policy-review";
 
-export type PolicyClient = { clientId: string; url: string };
+export { policyClientForShare, type PolicyClient } from "../client-ops";
 export type PolicyEditor = { dirty: boolean; valid: boolean; save: () => Promise<void>; review?: PolicyReview };
-
-export function policyClientForShare(client?: DashboardClient): PolicyClient | undefined {
-  if (!client || !clientOpsAccess(client, false).console) return;
-  try {
-    const url = new URL(clientTunnelDisplayUrl(client.clientTunnel?.tunnelUrl));
-    if (url.protocol === "https:" || url.protocol === "http:") {
-      return { clientId: client.rental?.controlId || client.installation.id, url: url.href };
-    }
-  } catch {
-    // Older or incomplete tunnel records can still display their published policies.
-  }
-}
 
 export function useSharePolicyEditors() {
   const editors = React.useRef(new Map<string, PolicyEditor>());

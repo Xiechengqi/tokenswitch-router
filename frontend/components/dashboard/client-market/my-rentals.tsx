@@ -4,14 +4,15 @@ import { MaintenanceLine } from "@/components/market/maintenance";
 import { canEnter, workspaceChanged, workspaceEntry, workspaceStep, workspaceWindow } from "@/lib/client-workspace";
 import { bindVisibleInterval } from "@/lib/visible-interval";
 import { useDashboardData } from "../dashboard-data";
-import { ShareConnectDialog } from "../share-connect-dialog";
-import { RentalDetailDrawer, useRentalDrawer } from "./rental-detail-drawer";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { ShareConnectDialog, preloadShareConnect, preloadConnectionTests } from "../lazy-share-connect";
+import { ClientAfterTrialDialog, RentalDetailDrawer, preloadAfterTrial, preloadRentalDrawer } from "./lazy-dialogs";
 import type { ClientRentalSummary } from "@/lib/client-rentals";
 import { clientTerminationHref } from "@/lib/client-termination";
 import type { DashboardClient, ShareView } from "@/lib/types";
 import { shareOperationalSummary } from "../operational-status";
 import { canConnectShare } from "@/lib/share-onboarding";
-import { offline, type useRentedWorkspaces } from "./use-rented-workspaces";
+import { offline, useRentalDrawer, type useRentedWorkspaces } from "./use-rented-workspaces";
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
 import { Check, Copy, ExternalLink, Loader2, Settings2, TriangleAlert } from "lucide-react";
@@ -19,8 +20,8 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { ProviderContactButton } from "@/components/common/provider-contacts";
 import { leaseSeller } from "@/lib/seller-contact";
 import { useClientConsole } from "@/components/dashboard/client-console";
-import { ClientConsoleIcon } from "@/components/dashboard/client-ops-menu";
-import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "@/components/dashboard/share-market/market-share-card";
+import { ClientConsoleIcon } from "../client-console/client-console-icon";
+import { MarketShareCardMetric, MARKET_SHARE_CARD_GRID_CLASS } from "../share-market/card-metric";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { outageDuration, trialDuration } from "@/lib/client-checkout";
 import { formatUsdMoney } from "@/lib/market-money";
@@ -29,7 +30,7 @@ import { knownReclaimReason } from "@/lib/online-client-market";
 import { reclaimComingText } from "./seller-record";
 import { clientDisplayName, clientLeaseTerm, clientLeaseTermText, clientReclaimBannerKey, getCurrentOnlineLeases, type OnlineLease } from "@/lib/online-client-market";
 import { cn } from "@/lib/utils";
-import { ClientAfterTrialDialog, type ClientAfterTrialTarget } from "./client-after-trial-dialog";
+import type { ClientAfterTrialTarget } from "./client-after-trial-dialog";
 import { CLIENT_MARKET_POLL_MS, leaseChangeText } from "./host-utils";
 import { LeaseActions } from "./lease-actions";
 import { MoveHint, useMoveCard, useWorkspaceMoves } from "./workspace-move";
@@ -153,7 +154,7 @@ function Rentals({ onEnter, revision, highlightId, onTerminationOpen, installati
           />
         ))}
       </div>
-      <ClientAfterTrialDialog target={afterTrial} onClose={() => setAfterTrial(null)} onChanged={bump} />
+      {afterTrial && <ClientAfterTrialDialog target={afterTrial} onClose={() => setAfterTrial(null)} onChanged={bump} />}
       {dialog}
     </section>
   );
@@ -334,7 +335,7 @@ function RentalCard({
                 <button
                   type="button"
                   className={cn("max-w-full rounded text-left text-xs font-semibold text-accent hover:underline", focusRing)}
-                  onClick={changeTrial}
+                  {...preloadOnIntent(preloadAfterTrial)} onClick={changeTrial}
                 >
                   {t(trialOnly ? "clientMarket.mine.afterTrialEnd" : "clientMarket.mine.afterTrialContinue")}
                   <span className="ml-1 font-normal text-muted-foreground">· {t("clientMarket.mine.change")}</span>
@@ -361,7 +362,7 @@ function RentalCard({
         ) : null}
         {board ? (
           <button type="button" className={cn("inline-flex h-9 grow items-center justify-center gap-1.5 rounded-lg border border-input bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50", focusRing)}
-            onClick={board.manage}>
+            {...preloadOnIntent(preloadRentalDrawer)} onClick={board.manage}>
             <Settings2 className="size-3.5" aria-hidden />
             {t("clientRentals.manage")}
           </button>
@@ -435,6 +436,10 @@ function WorkspaceSetup({ step, share, connect, add }: {
         ) : step === "add" ? add : (
           <Button size="sm" className="h-9 max-w-full" variant={step === "test" ? "outline" : "primary"}
             isDisabled={!share || shareOperationalSummary(share).state === "disabled"}
+            {...preloadOnIntent(() => {
+              preloadShareConnect();
+              if (step === "test") preloadConnectionTests();
+            })}
             onPress={() => share && connect(share, step === "test")}>
             {t(step === "connect" ? "dashboard.connect" : "dashboard.connectDialog.goTest")}
           </Button>
@@ -469,7 +474,7 @@ function WorkspaceLinks({ lease, items, connect }: {
       {(all ? items : items.slice(0, 2)).map(share => <div key={share.shareId} className="flex min-w-0 items-center gap-2">
         <span className="min-w-0 flex-1 truncate">{share.subdomain || share.shareName}</span>
         <Button variant="outline" size="sm" isDisabled={shareOperationalSummary(share).state === "disabled"}
-          onPress={() => connect(share)}>{t("dashboard.connect")}</Button>
+          {...preloadOnIntent(preloadShareConnect)} onPress={() => connect(share)}>{t("dashboard.connect")}</Button>
       </div>)}
       {items.length > 2 && <Button variant="ghost" size="sm" onPress={() => setAll(!all)}>{t(all ? "workspace.less" : "workspace.more", { count: items.length })}</Button>}
     </> : !lease.setup && <p className="leading-5 text-muted-foreground">{t(lease.shareIds?.length || lease.shareUrl ? "workspace.sync" : "workspace.setup")}</p>}
@@ -512,7 +517,7 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
     {pending && <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-300 bg-slate-50 p-3 text-sm">
       <p role="status" className="min-w-0 flex-1">{pendingMessage}</p>
       {!stopped && model.delayed && <Button onPress={model.restart}>{t("common.retry")}</Button>}
-      <Button variant="ghost" onPress={() => manage(pending)}>{t("clientRentals.manage")}</Button>
+      <Button variant="ghost" {...preloadOnIntent(preloadRentalDrawer)} onPress={() => manage(pending)}>{t("clientRentals.manage")}</Button>
       <Button variant="ghost" onPress={cancel}>{t(stopped ? "common.close" : "workspace.later")}</Button>
     </div>}
     <div className="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-3">
@@ -520,7 +525,7 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
         <h4 className="break-all font-semibold">{row.clientSubdomain || row.installationId || row.id}</h4>
         <p>{t(row.status === "free" ? "shareMarket.free" : `rentalAudit.status.${row.status}`)}</p>
         {row.attention !== "none" && <p className="text-amber-800">{t(`rentalAudit.attention.${row.attention}`)}</p>}
-        <Button variant="outline" className="h-9" onPress={() => drawer.open(row.id)}>{t("clientRentals.manage")}</Button>
+        <Button variant="outline" className="h-9" {...preloadOnIntent(preloadRentalDrawer)} onPress={() => drawer.open(row.id)}>{t("clientRentals.manage")}</Button>
       </article>)}
       {rows.map(lease => <RentalCard key={lease.leaseId} lease={lease} moves={moves} highlighted={id === lease.leaseId}
         board={{ attention: byLease.get(lease.leaseId)?.attention, manage: () => manage(lease.leaseId) }} onEnter={cancel}
@@ -529,6 +534,6 @@ export function RentedWorkspaces({ model, clients, shares, connect, market }: {
     </div>
     {drawer.id && <RentalDetailDrawer key={drawer.id} id={drawer.id} onClose={drawer.close}
       market={!!market} onChanged={market?.onChanged ?? retry} />}
-    <ClientAfterTrialDialog target={trial} onClose={() => setTrial(null)} onChanged={retry} />
+    {trial && <ClientAfterTrialDialog target={trial} onClose={() => setTrial(null)} onChanged={retry} />}
   </section>;
 }

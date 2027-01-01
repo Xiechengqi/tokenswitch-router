@@ -14,7 +14,9 @@ import { Dropdown } from "@heroui/react";
 import { ChevronDown, Loader2, PencilLine, Power, RotateCw, ScrollText, Terminal, Wrench, Trash2, Unplug } from "lucide-react";
 import * as React from "react";
 import { useClientConsole } from "@/components/dashboard/client-console";
-import { ClientLifecycleDialog } from "./client-lifecycle";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { preloadConfirm } from "@/components/common/lazy-confirm-dialog";
+import { ClientLifecycleDialog, preloadLifecycle, preloadLogs, preloadSubdomain } from "./lazy-board";
 import { clientOpsAccess } from "@/components/dashboard/client-ops";
 import { useClientRestart, useClientShutdown } from "@/components/dashboard/client-process-ops";
 import { clientUpgradeInput, UpgradeStateIcon, useClientUpgrade } from "@/components/dashboard/client-upgrade-button";
@@ -23,22 +25,12 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { clientWebTerminalUrl } from "@/lib/client-web-view";
 import type { DashboardClient } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ClientConsoleIcon } from "./client-console/client-console-icon";
+export { ClientConsoleIcon };
 
 const HOVER_OPEN_DELAY_MS = 120;
 // Long enough to cross the gap between the trigger and the menu.
 const HOVER_CLOSE_DELAY_MS = 200;
-
-export function ClientConsoleIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={className}>
-      <rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.25" />
-      <path d="M5.5 12.5h5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-      <path d="M8 12.5V14" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-      <path d="M4.5 6.25h7" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-      <path d="M4.5 8.75h4.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-    </svg>
-  );
-}
 
 /**
  * Open state for a menu that opens on hover and on press. "hover" menus close
@@ -238,7 +230,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                         id="logs"
                         textValue={t("clientLogs.button")}
                         className="gap-2 text-sm font-medium"
-                        onAction={onOpenLogs}
+                        {...preloadOnIntent(preloadLogs)} onAction={onOpenLogs}
                       >
                         <ScrollText className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden />
                         {t("clientLogs.button")}
@@ -267,7 +259,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                         aria-label={upgrade.ariaLabel}
                         isDisabled={upgrade.disabled}
                         className="items-start gap-2 text-sm font-medium"
-                        onAction={upgrade.request}
+                        {...preloadOnIntent(preloadConfirm)} onAction={upgrade.request}
                       >
                         <span className={cn("mt-0.5", upgradeIconTone)}><UpgradeStateIcon state={upgrade.state} /></span>
                         <span className="grid min-w-0 gap-0.5">
@@ -285,7 +277,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                         textValue={restart.label}
                         isDisabled={restart.disabled}
                         className="items-start gap-2 text-sm font-medium"
-                        onAction={restart.request}
+                        {...preloadOnIntent(preloadConfirm)} onAction={restart.request}
                       >
                         <span className={cn("mt-0.5", restartIconTone)}>
                           {restart.busy
@@ -305,7 +297,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                         id="change-subdomain"
                         textValue={t("dashboard.subdomainChange.action")}
                         className="gap-2 text-sm font-medium"
-                        onAction={onOpenSubdomainChange}
+                        {...preloadOnIntent(preloadSubdomain)} onAction={onOpenSubdomainChange}
                       >
                         <PencilLine className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden />
                         {t("dashboard.subdomainChange.action")}
@@ -321,7 +313,7 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                       textValue={t("dashboard.clientShutdown")}
                       isDisabled={shutdown.disabled}
                       className="gap-2 text-sm font-medium text-rose-700"
-                      onAction={shutdown.request}
+                      {...preloadOnIntent(preloadConfirm)} onAction={shutdown.request}
                     >
                       <Power className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden />
                       {t("dashboard.clientShutdown")}
@@ -330,10 +322,10 @@ export function ClientOpsMenu({ client, onOpenSubdomainChange, onOpenLogs }: {
                 ) : null}
                 {access.uninstall || access.delist ? (
                   <Dropdown.Section>
-                    {access.uninstall && <Dropdown.Item id="uninstall" textValue={t("lifecycle.uninstall")} className="gap-2 text-sm font-medium text-rose-700" onAction={() => setAction("uninstall")}>
+                    {access.uninstall && <Dropdown.Item id="uninstall" textValue={t("lifecycle.uninstall")} className="gap-2 text-sm font-medium text-rose-700" {...preloadOnIntent(preloadLifecycle)} onAction={() => setAction("uninstall")}>
                       <Trash2 aria-hidden className="size-3.5" />{t("lifecycle.uninstall")}
                     </Dropdown.Item>}
-                    {access.delist && <Dropdown.Item id="delist" textValue={t("lifecycle.delist")} className="gap-2 text-sm font-medium text-rose-700" onAction={() => setAction("delist")}>
+                    {access.delist && <Dropdown.Item id="delist" textValue={t("lifecycle.delist")} className="gap-2 text-sm font-medium text-rose-700" {...preloadOnIntent(preloadLifecycle)} onAction={() => setAction("delist")}>
                       <Unplug aria-hidden className="size-3.5" />{t("lifecycle.delist")}
                     </Dropdown.Item>}
                   </Dropdown.Section>

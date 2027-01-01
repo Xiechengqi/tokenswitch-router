@@ -149,9 +149,12 @@ export function buildDashboardHref(route: DashboardRoute, params?: URLSearchPara
 }
 
 /** A public card location, independent of the sender's filters, drawer and rental flow. */
+export function shareCardHref(shareId: string) {
+  return buildDashboardHref(DASHBOARD_CLIENTS_PATH, new URLSearchParams({ focusKind: "share", focusId: shareId }));
+}
+
 export function shareCardUrl(origin: string, shareId: string) {
-  const params = new URLSearchParams({ focusKind: "share", focusId: shareId });
-  return new URL(buildDashboardHref(DASHBOARD_CLIENTS_PATH, params), origin).href;
+  return new URL(shareCardHref(shareId), origin).href;
 }
 
 export function pathnameForDashboardShell(pathname: string): DashboardShellActive {

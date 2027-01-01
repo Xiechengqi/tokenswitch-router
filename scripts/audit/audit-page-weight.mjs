@@ -8,12 +8,14 @@ if (!existsSync(out)) {
   process.exit(1);
 }
 
-// Final measured gzip totals plus 10%, rounded up. Update only after measuring
-// a real production-shape export; never loosen them to hide a regression.
+// Home and market budgets use the measured gzip total for initial scripts
+// and styles in a production export plus 5%. The vouchers budget is unchanged.
+// Never loosen these budgets to hide a regression.
 const budgets = {
-  "/share-market/": 842242,
-  "/token-market/": 540925,
-  "/client-market/": 798855,
+  "/": 735000,
+  "/share-market/": 545000,
+  "/token-market/": 532000,
+  "/client-market/": 560000,
   "/vouchers/": 524264,
 };
 

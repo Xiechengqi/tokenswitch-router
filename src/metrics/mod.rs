@@ -1,4 +1,5 @@
 pub mod collector;
+pub(crate) mod llm_held;
 mod llm_targets;
 pub(crate) use llm_targets::label as alert_label;
 pub mod llm_unserved;
@@ -377,6 +378,12 @@ impl MetricsRegistry {
                 .llm_targets(snapshot.window_end)
                 .await
                 .inspect_err(|error| warn!(%error, "LLM target window unavailable"))
+                .ok();
+            snapshot.held = self
+                .store
+                .llm_held(snapshot.window_end)
+                .await
+                .inspect_err(|error| warn!(%error, "LLM held replies unavailable"))
                 .ok();
         }
         let supply = self
@@ -1796,6 +1803,21 @@ fn build_alert_conditions(
         conditions
             .unavailable_kinds
             .insert("llm_target_failing".into());
+    }
+    if let Some(held) = &llm.held {
+        for (share, details) in &held.firing {
+            push_entity(
+                llm_held::KIND,
+                "share",
+                share,
+                "warning",
+                "Replies arrive all at once",
+                "Long replies arrive all at once on a Share",
+                details.clone(),
+            );
+        }
+    } else {
+        conditions.unavailable_kinds.insert(llm_held::KIND.into());
     }
     if let Some(rows) = supply {
         for (model, details) in market_routes::unavailable_details(rows) {

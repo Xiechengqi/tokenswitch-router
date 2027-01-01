@@ -172,9 +172,9 @@ struct Key {
 
 fn load_tx(c: &Connection, buyer: Option<&str>, id: &str) -> Result<Key> {
     let row = c
-        .query_row(
-            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm,allow_web_search FROM token_market_keys
-            WHERE id=?1 AND (?2 IS NULL OR buyer=?2) AND revoked_ms IS NULL",
+        .batch_row(crate::db::By::Key,
+            "SELECT label,scope_json,limit_units,limit_period,expires_ms,paused,revision,max_coefficient_ppm,allow_web_search,id FROM token_market_keys
+            WHERE id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR buyer=?2) AND revoked_ms IS NULL",
             params![id, buyer],
             |r| {
                 Ok((
@@ -258,11 +258,11 @@ pub(super) fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
     if let Some(sub) = overflow::subscription(c, id)? {
         return overflow::spent_tx(c, &sub, since, None);
     }
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Key,
         "SELECT coalesce(sum(gross),0) FROM token_market_daily
         WHERE audience='key' AND subject=?1 AND settlement_day>=?2",
         params![id, since],
-        |r| r.get(0),
     )?)
 }
 
@@ -272,11 +272,11 @@ fn held_tx(c: &Connection, buyer: &str, id: &str, replacing: Option<&str>) -> Re
     if let Some(sub) = overflow::subscription(c, id)? {
         return overflow::held_tx(c, &sub, buyer, replacing);
     }
-    Ok(c.query_row(
+    Ok(c.batch_scalar(
+        crate::db::By::Key,
         "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders
-        WHERE buyer=?1 AND key_id=?2 AND settlement_seq IS NULL AND id IS NOT ?3",
-        params![buyer, id, replacing],
-        |r| r.get(0),
+        WHERE buyer=?2 AND key_id=?1 AND settlement_seq IS NULL AND id IS NOT ?3",
+        params![id, buyer, replacing],
     )?)
 }
 
@@ -335,23 +335,28 @@ pub(super) fn admit_tx(
 pub(super) async fn list(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
     let u = control::reader(&state, &h, false).await?;
     let network = supply::Snapshot::new(&state).await;
-    let c = state.store.conn.lock().await;
-    // Keep elapsed time and spending on the same side of a UTC reset.
-    let ts = now();
-    let capped: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM token_market_keys WHERE buyer=?1
+    state
+        .store
+        .clone()
+        .read(move |c| {
+            // Keep elapsed time and spending on the same side of a UTC reset.
+            let ts = now();
+            let capped: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM token_market_keys WHERE buyer=?1
         AND max_coefficient_ppm IS NOT NULL AND revoked_ms IS NULL AND NOT paused)",
-        params![u.user_id],
-        |r| r.get(0),
-    )?;
-    let prices = if capped {
-        supply::price_book(&c, &state.store, &network, ts, |_| true)?
-    } else {
-        Default::default()
-    };
-    Ok(Json(
-        json!({"nowMs":ts, "items":rows(&c, &u.user_id, ts, &prices)?}),
-    ))
+                params![u.user_id],
+                |r| r.get(0),
+            )?;
+            let prices = if capped {
+                supply::price_book(c, &state.store, &network, ts, |_| true)?
+            } else {
+                Default::default()
+            };
+            Ok(Json(
+                json!({"nowMs":ts, "items":rows(c, &u.user_id, ts, &prices)?}),
+            ))
+        })
+        .await
 }
 
 /// Require the explicit Router session bearer and check its origin. This
@@ -376,15 +381,11 @@ pub(super) async fn reveal(
 }
 
 pub(super) fn recent_models(c: &Connection, id: &str, now: i64) -> Result<Vec<String>> {
-    Ok(c.prepare(
-        "SELECT model FROM token_market_orders INDEXED BY token_market_orders_key
-        WHERE key_id=?1 AND started_ms>=?2 AND settled_ms>=?3 AND status='success'
-        GROUP BY model ORDER BY max(settlement_seq) DESC",
-    )?
-    .query_map(params![id, now - 8 * DAY_MS, now - 7 * DAY_MS], |r| {
-        r.get(0)
-    })?
-    .collect::<crate::db::Result<_>>()?)
+    Ok(c.batch_rows(crate::db::By::Key,
+        "SELECT model,key_id FROM token_market_orders INDEXED BY token_market_orders_key
+         WHERE key_id IN (SELECT value FROM json_each(?1)) AND started_ms>=?2 AND settled_ms>=?3 AND status='success'
+         GROUP BY key_id,model ORDER BY max(settlement_seq) DESC",
+        params![id,now-8*DAY_MS,now-7*DAY_MS],|r|r.get(0))?)
 }
 
 /// A cheaper busy or cooling offer still fits. An empty scope or a model
@@ -480,6 +481,14 @@ pub(super) fn rows(
             ))
         })?
         .collect::<crate::db::Result<Vec<_>>>()?;
+    if c.is_page() {
+        c.page_keys(crate::db::By::Key, found.iter().map(|r| r.0.as_str()));
+        let mut subs = Vec::new();
+        for (id, ..) in &found {
+            subs.extend(overflow::subscription(c, id)?);
+        }
+        c.page_keys(crate::db::By::Subscription, subs.iter().map(String::as_str));
+    }
     found
         .into_iter()
         .map(|(id, suffix, created, current, used)| {

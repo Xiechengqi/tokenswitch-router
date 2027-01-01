@@ -3,7 +3,9 @@
 import * as React from "react";
 import { Button, toast } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
-import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
+import { ConfirmAlertDialog, preloadConfirm } from "@/components/common/lazy-confirm-dialog";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { preloadAfterTrial } from "./lazy-dialogs";
 import { DASHBOARD_ACCOUNT_WALLET_PATH } from "@/lib/dashboard-nav";
 import { formatUsdMoney } from "@/lib/market-money";
 import { formatUnitsCentsDown, formatUnitsCentsUp } from "@/lib/market-wallet-money";
@@ -96,7 +98,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
         {ready && (!autoRenew && endingAt ? <p className="basis-full">{t("clientMarket.price.ends", { date: priceDate(endingAt, locale) })}</p>
           : waiting && <p className="basis-full">{t("clientMarket.price.warning")}</p>)}
         {ready && (waiting || !autoRenew) && <Button ref={renew} size="sm" variant="primary" className={button}
-          isDisabled={!!busy} onPress={() => setReview(true)}>{label}</Button>}
+          isDisabled={!!busy} {...preloadOnIntent(preloadConfirm)} onPress={() => setReview(true)}>{label}</Button>}
         {ready && autoRenew && (drawer || change.agreedAt != null) &&
           <Button size="sm" variant="outline" className={button} isDisabled={!!busy}
             onPress={() => void run("renew", false)}>{t("marketWallet.renewal.stop")}</Button>}
@@ -115,7 +117,7 @@ export function LeaseExpiry({ lease, continueTrial, onChanged, drawer, moved, hi
       {when && !waiting && <p role="status" className="min-w-0 basis-full font-medium leading-5 sm:grow sm:basis-auto">{t("clientMarket.expiry.warning", { when })}</p>}
       {!change && !reclaimEffectiveAt && contractId && (continueTrial || contractStatus === "active") && (
         <Button ref={renew} size="sm" variant={drawer ? "primary" : "outline"} className={button} isDisabled={!!busy} isPending={busy === "renew"}
-          onPress={continueTrial ?? (() => void run("renew"))}>
+          {...preloadOnIntent(continueTrial && preloadAfterTrial)} onPress={continueTrial ?? (() => void run("renew"))}>
           {t(continueTrial ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew")}
         </Button>
       )}

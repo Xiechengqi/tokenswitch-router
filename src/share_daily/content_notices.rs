@@ -26,7 +26,7 @@ fn model_key(c: &Connection, raw: &str) -> Result<String> {
     let raw = raw.trim().to_ascii_lowercase();
     for candidate in crate::model_price_catalog::identity_candidates(&raw) {
         if let Some(key) = c
-            .query_row(
+            .cached_row(
                 "SELECT CASE source WHEN 'derived' THEN pattern ELSE price_key END
                  FROM model_price_aliases WHERE match_kind='exact' AND pattern=?1
              UNION ALL SELECT price_key FROM model_price_catalog WHERE price_key=?1 LIMIT 1",
@@ -137,28 +137,75 @@ pub(super) fn stored(s: &Sub) -> Result<State> {
         .unwrap_or_default())
 }
 
+fn window(s: &Sub, state: &State, ts: i64) -> (i64, i64) {
+    (
+        state
+            .since
+            .max(s.created)
+            .max(s.first_day.unwrap_or(0) * DAY_MS),
+        ts.min(renewal::end_ms(s) - 1),
+    )
+}
+
+fn observation(s: &Sub, start: i64, end: i64) -> String {
+    json!([s.email, s.share, start, end, s.id, s.seq]).to_string()
+}
+
+pub(super) fn prepare<'a>(
+    c: &Connection,
+    subs: impl Iterator<Item = &'a Sub>,
+    ts: i64,
+) -> Result<()> {
+    if c.is_page() {
+        let mut windows = Vec::new();
+        for s in subs.filter(|s| {
+            !s.trial && matches!(s.status.as_str(), "active" | "renewing") && s.sold.is_some()
+        }) {
+            let (start, end) = window(s, &stored(s)?, ts);
+            windows.push(observation(s, start, end));
+        }
+        c.page_keys(By::Observation, windows.iter().map(String::as_str));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_impact(c: &Connection, offers: &[Offer], ts: i64) -> Result<()> {
+    if c.is_page() {
+        let mut subs = Vec::new();
+        for o in offers {
+            subs.extend(
+                active(c, &o.share, ts)?
+                    .into_iter()
+                    .filter(|s| s.offer == o.id && s.content_state.is_some()),
+            );
+        }
+        c.page_keys(By::Subscription, subs.iter().map(|s| s.id.as_str()));
+        prepare(c, subs.iter(), ts)?;
+    }
+    Ok(())
+}
+
 // The filter applies to the exact requested ID. Keep successful IDs across
 // log retention, reading completed days once and the open day only as needed.
 fn observe(c: &Connection, s: &Sub, state: &mut State, live: Option<&Live>, ts: i64) -> Result<()> {
     let Some(sold) = &s.sold else { return Ok(()) };
-    let start = state
-        .since
-        .max(s.created)
-        .max(s.first_day.unwrap_or(0) * DAY_MS);
-    let end = ts.min(renewal::end_ms(s) - 1);
+    let (start, end) = window(s, state, ts);
     let filter = live.and_then(|v| v.filter.as_ref());
     if filter.is_some() || day_of(start) < day_of(end) {
-        let models = rows(c,
-            "SELECT DISTINCT trim(request_model) FROM share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
-             WHERE user_email=?1 AND share_id=?2 AND created_at BETWEEN ?3/1000 AND ?4/1000
-               AND COALESCE(started_at_ms,created_at*1000) BETWEEN max(?3,(SELECT applied_ms FROM share_daily_lots
-                 WHERE subscription_id=?5 AND period_seq=?6 AND kind='base' AND status IN ('active','closed'))) AND ?4
+        let models = c.batch_rows(By::Observation,
+            "WITH input AS (SELECT value AS key, value->>0 AS email,value->>1 AS share,value->>2 AS start,
+              value->>3 AS end_ms,value->>4 AS sub,value->>5 AS seq FROM json_each(?1))
+             SELECT DISTINCT trim(request_model),w.key FROM input w
+             CROSS JOIN share_request_logs l INDEXED BY idx_share_request_logs_user_email_created
+             WHERE user_email=w.email AND share_id=w.share AND created_at BETWEEN w.start/1000 AND w.end_ms/1000
+               AND COALESCE(started_at_ms,created_at*1000) BETWEEN max(w.start,(SELECT applied_ms FROM share_daily_lots
+                 WHERE subscription_id=w.sub AND period_seq=w.seq AND kind='base' AND status IN ('active','closed'))) AND w.end_ms
                AND is_health_check=0
                AND status_code BETWEEN 200 AND 299 AND usage_state!='pending' AND trim(request_model)!=''
                AND COALESCE(stream_status,'') IN ('','completed','success','response.completed')
                AND NOT EXISTS(SELECT 1 FROM token_market_attempts WHERE id=l.request_id)
                AND NOT EXISTS(SELECT 1 FROM token_market_orders WHERE id=l.request_id)",
-            params![s.email,s.share,start,end,s.id,s.seq], |r|r.get::<_,String>(0))?;
+            params![observation(s,start,end)], |r|r.get::<_,String>(0))?;
         state.used.extend(models);
         state.since = start.max(day_of(end) * DAY_MS);
     }
@@ -191,15 +238,14 @@ pub(super) fn current(c: &Connection, s: &Sub, ts: i64) -> Result<State> {
 }
 
 fn active(c: &Connection, share: &str, ts: i64) -> Result<Vec<Sub>> {
-    rows(
-        c,
+    Ok(c.batch_rows(By::Share,
         &format!(
-            "SELECT {SUB} FROM share_daily_subscriptions WHERE share_id=?1 AND kind='paid'
+            "SELECT {SUB},share_id FROM share_daily_subscriptions WHERE share_id IN (SELECT value FROM json_each(?1)) AND kind='paid'
         AND status='active' AND period_first_day+period_days>?2 ORDER BY id"
         ),
         params![share, day_of(ts)],
         sub_row,
-    )
+    )?)
 }
 
 /// A period sold before this was recorded takes what runs now as what was

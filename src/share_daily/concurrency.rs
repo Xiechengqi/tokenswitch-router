@@ -11,6 +11,25 @@ pub(crate) struct Grant {
     pub limit: usize,
 }
 
+pub(crate) enum Admission {
+    Immediate,
+    Ordinary,
+    Daily(Grant),
+}
+
+// A single daily buyer or a trial has no shared grant. Keep their original
+// admission without another ACL read or treating them as an ordinary caller.
+pub(crate) fn admission(grants: &BTreeMap<String, ShareUserGrant>, email: &str) -> Admission {
+    if grants
+        .get(email)
+        .is_some_and(|g| g.policy.daily_quota && g.manager == ShareGrantManager::RouterShareMarket)
+    {
+        shared_grant(grants, email).map_or(Admission::Immediate, Admission::Daily)
+    } else {
+        Admission::Ordinary
+    }
+}
+
 fn paid(g: &ShareUserGrant) -> bool {
     g.active
         && g.role == "shareto"
@@ -167,12 +186,16 @@ pub(crate) fn flush(c: &Connection, ts: i64) {
 fn counts(c: &Connection, share: &str, day: i64, entitlement: Option<&str>) -> Result<Counts> {
     let key = subject(share, day);
     let mut total = Counts::default();
-    for raw in rows(
-        c,
-        "SELECT detail_json FROM share_daily_events WHERE subject=?1 AND (?2 IS NULL OR actor=?2)",
-        params![key, entitlement],
-        |r| r.get::<_, String>(0),
+    for (actor, raw) in c.batch_rows(
+        By::Share,
+        "SELECT e.actor,e.detail_json,k.value FROM json_each(?1) k JOIN share_daily_events e
+         ON e.subject='daily-queue:'||k.value||':'||?2",
+        params![share, day],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )? {
+        if entitlement.is_some_and(|id| id != actor) {
+            continue;
+        }
         let part = serde_json::from_str(&raw)
             .map_err(|e| AppError::Internal(format!("daily queue counts: {e}")))?;
         total.add(&part);

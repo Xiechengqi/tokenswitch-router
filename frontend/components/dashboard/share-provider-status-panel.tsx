@@ -1,5 +1,8 @@
 import { cn } from "@/lib/utils";
-import type { ShareMarketProviderHealthState } from "@/lib/types";
+import { forecastText } from "@/lib/account-forecast";
+import { shareCardHref } from "@/lib/dashboard-nav";
+import { shareEnabledApps, SHARE_APP_LABELS } from "@/lib/share-app";
+import type { ShareView, ShareMarketProviderHealthState } from "@/lib/types";
 
 export type ShareProviderStatusPanelView = {
   primaryLine: string;
@@ -77,5 +80,30 @@ export function ShareProviderStatusPanel({
       </span>
       {view.healthLabel ? <span className="min-w-0 whitespace-pre-line break-words text-[10px] font-medium" title={view.panelTitle}>{view.healthLabel}</span> : null}
     </Tag>
+  );
+}
+
+export function ShareAccountForecast({ share, locale, onEdit }: {
+  share: ShareView; locale: string; onEdit: () => void;
+}) {
+  if (!share.accountForecasts?.length) return null;
+  const apps = shareEnabledApps(share);
+  const editable = share.canManage && share.canEditSettings !== false && share.activeEdit?.status !== "pending";
+  return (
+    <div className="text-xs leading-relaxed text-amber-800">
+      {share.accountForecasts.map(f => (
+        <span className="[&:not(:last-of-type)]:block" key={f.apps.join()}>
+          {apps.length > f.apps.length && `${f.apps.map(a => SHARE_APP_LABELS[a]).join(" / ")} · `}
+          {forecastText(f, locale)}
+        </span>
+      ))}
+      {editable && (
+        <a href={shareCardHref(share.shareId)} data-no-row-drawer
+          className="ml-1 inline-block rounded-sm font-medium underline underline-offset-2 hover:text-amber-950 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={event => { event.preventDefault(); event.stopPropagation(); onEdit(); }}>
+          {locale.startsWith("zh") ? "调整每人的限额" : "Adjust per-user limits"}
+        </a>
+      )}
+    </div>
   );
 }

@@ -47,7 +47,7 @@ fn recent_tx(c: &Connection, now: i64) -> Result<Vec<(String, String, String)>, 
     .collect::<crate::db::Result<_>>()?)
 }
 
-fn safe_id(id: &str) -> bool {
+pub(super) fn safe_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains('@') && !id.contains(char::is_control)
 }
 

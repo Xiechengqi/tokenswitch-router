@@ -9,7 +9,12 @@ fn advice(c: &Connection, id: &str, ts: i64) -> Value {
     listing_advice::review(c, &offer(c, id).unwrap(), ts).unwrap()
 }
 
-fn peer(c: &Connection, name: &str, terms: offers::Terms, level: Option<&str>) -> String {
+pub(super) fn peer(
+    c: &Connection,
+    name: &str,
+    terms: offers::Terms,
+    level: Option<&str>,
+) -> String {
     match level {
         Some(level) => delivered(c, name, level, T),
         None => share(c, name),

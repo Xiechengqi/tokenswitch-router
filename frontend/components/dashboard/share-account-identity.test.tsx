@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ClientProvidersPanel, ShareProvidersPanel } from "./share-providers-panel";
 import { shareAccountPresentation } from "./share-account-presentation";
-import { ShareProviderStatusPanel } from "./share-provider-status-panel";
+import { ShareAccountForecast, ShareProviderStatusPanel } from "./share-provider-status-panel";
 import { modelRoutingShareAccountView } from "@/lib/model-routing";
 import { ShareStatusBadge } from "./drawer-panels";
 import { OwnedShareOptionIdentity } from "./share-market/market-share-identity";
@@ -109,4 +109,27 @@ test("unavailable Shares use the localized status in the dashboard and picker", 
     <LocaleProvider><OwnedShareOptionIdentity share={share as ShareMarketOwnedShare} /></LocaleProvider>,
   );
   assert.match(picker, /Unavailable/);
+});
+
+test("a Share shows only a supplied forecast and only an editor can adjust limits", () => {
+  const now = Date.now();
+  const share = source("demo", true);
+  for (const locale of ["en", "zh-CN"]) {
+    const zh = locale === "zh-CN";
+    const render = (value: ShareView) => renderToStaticMarkup(
+      <ShareAccountForecast share={value} locale={locale} onEdit={() => assert.fail()} />,
+    );
+    assert.equal(render(share), "");
+    const accountForecasts: ShareView["accountForecasts"] = [{ apps: ["codex"], window: "seven_day",
+      observedMs: now, usedPercent: 65, runsOutMs: now + 86400000, resetsAtMs: now + 5 * 86400000 }];
+    const owner = render({ ...share, accountForecasts });
+    assert.ok(owner.includes(zh ? "平均速度" : "recent average"));
+    assert.ok(owner.includes(zh ? "调整每人的限额" : "Adjust per-user limits"));
+    assert.ok(owner.includes("focusId=demo"));
+    assert.doesNotMatch(render({ ...share, accountForecasts, canEditSettings: false }), /href=/);
+    accountForecasts[0] = { ...accountForecasts[0], usedPercent: 100, runsOutMs: null };
+    const admin = render({ ...share, accountForecasts, canManage: false });
+    assert.ok(admin.includes(zh ? "本周额度已用完" : "weekly quota is used up"));
+    assert.doesNotMatch(admin, /href=/);
+  }
 });

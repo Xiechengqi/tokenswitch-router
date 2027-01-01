@@ -3,7 +3,7 @@ import { workspaceIntent, workspaceRequested } from "@/lib/client-workspace";
 import { RentedWorkspaces } from "./client-market/my-rentals";
 import { useRentedWorkspaces } from "./client-market/use-rented-workspaces";
 
-import { Button, Card, Drawer, toast } from "@heroui/react";
+import { Button, Card, toast } from "@heroui/react";
 import { ChevronDown, Copy, LayoutGrid, ListFilter, MessageCircle, Plus, Search, Server, Star, X } from "lucide-react";
 import * as React from "react";
 import Link from "next/link";
@@ -11,10 +11,13 @@ import { useRouter } from "next/navigation";
 import { connectRequested, readConnectIntent } from "@/lib/share-onboarding";
 import { useRentalConnect } from "./use-rental-connect";
 import { canConnectShare } from "@/lib/share-onboarding";
-import { ShareConnectDialog } from "@/components/dashboard/share-connect-dialog";
-import { ClientOnlineHeatmap } from "@/components/dashboard/client-online-heatmap";
-import { ShareModelHealthHeatmap } from "@/components/dashboard/share-model-health-heatmap";
-import { ShareEditStatusBanner } from "./share-edit/share-edit-section";
+import { preloadOnIntent } from "@/components/common/lazy-module";
+import { ShareConnectDialog, preloadShareConnect } from "./lazy-share-connect";
+import { EmptyBlock } from "./empty-block";
+import {
+  BoardDrawers, ClientLogsDialog, ClientSubdomainChangeDialog, InstallGuideDialog, ShareEditDialog,
+  ReservedAddressesDialog, preloadDrawers, preloadInstall, preloadReserved, preloadShareEdit,
+} from "./lazy-board";
 import { ShareCard } from "@/components/dashboard/share-card";
 import { ShareOfferRow } from "./share-offer-row";
 import type { GuideShareOffer, MarketGuideResponse } from "@/components/market/guide/compare";
@@ -33,10 +36,9 @@ import {
   shareInStatusTab,
   type BoardView,
 } from "@/components/dashboard/board-share-view";
-import { ReservedClientAddresses } from "./client-lifecycle";
 import { PendingClients } from "./pending-clients";
 import { ClientConsoleButton, ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
-import { policyClientForShare } from "./share-edit/share-policy-editors";
+import { policyClientForShare } from "./client-ops";
 import { ClientProcessBadge } from "@/components/dashboard/client-process-ops";
 import { clientOfflineDeadline, clientOperationalSummary, OperationalDiagnosis, operationalReasonLabel, operationalStateLabel, shareIsEnabled, shareOperationalSummary, summarizeShareAvailability, useStableOperationalRanks } from "@/components/dashboard/operational-status";
 import { FocusBar } from "./focus-bar";
@@ -45,27 +47,18 @@ import { useDashboardViewState } from "@/components/dashboard/dashboard-view-sta
 import { useOperationVerification } from "@/components/dashboard/operation-verification";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
-  ClientLinkedSharesPanel,
   clientOwnerEmail,
   clientPlatformLabel,
   clientTunnelDisplayUrl,
-  ClientProvidersPanel,
-  DrawerSection,
   drawerDialogClassName,
-  EmptyBlock,
   formatAgeDaysOrHours,
   clientRunningDurationLabel,
   clientRunningDurationMs,
   clientTotalTokensLabel,
   clientTotalTokensUsed,
-  ShareEditDialog,
-  ShareEmailUsagePanel,
-  ShareModelHealthChecks,
-  ShareProviderRequestsPanel,
-  ShareProvidersPanel,
   shareApiParts,
   sortClients,
-} from "@/components/dashboard/data-tables";
+} from "@/components/dashboard/share-dashboard-utils";
 import type { DashboardClient, DashboardPendingClient, ShareView } from "@/lib/types";
 import { cn, formatDateTime, formatRelativeTime, preferredScrollBehavior } from "@/lib/utils";
 import { usePersistentState } from "@/lib/use-persistent-state";
@@ -74,17 +67,14 @@ import { CompactRegionMultiSelect } from "@/components/common/compact-region-mul
 import { useClientChat } from "@/components/chat/client-chat";
 import { useAuth } from "@/components/auth/auth-provider";
 import { buildClientInstallCommand, buildClientUninstallCommand } from "@/lib/client-install";
-import { InstallGuideDialog } from "@/components/dashboard/install-guide-dialog";
 
 import { ClientRentalButton } from "@/components/dashboard/client-rental-button";
 import { clientRentalMode } from "@/lib/client-rental-mode";
 import { gatewayAddRouteHref } from "@/lib/dashboard-nav";
 import { getShareMarketCatalog } from "@/lib/api";
-import { listingIdleCount } from "@/components/dashboard/share-market/market-utils";
+import { listingIdleCount } from "./share-market/seat-availability";
 import { ClientLinkButton } from "@/components/dashboard/client-link-button";
 import { useShareFavorites } from "@/components/dashboard/use-share-favorites";
-import { ClientSubdomainChangeDialog } from "@/components/dashboard/client-subdomain-change-dialog";
-import { ClientLogsDialog } from "@/components/dashboard/client-logs-dialog";
 import { useModelRoutingController } from "@/components/dashboard/model-hub-controller";
 import {
   clientListTabFromQuery,
@@ -195,11 +185,21 @@ function ClientHeaderInlineButton({
   );
 }
 
+function ReservedClientAddresses() {
+  const { t } = useLocaleText();
+  const [open, setOpen] = React.useState(false);
+  return <>
+    <Button size="sm" variant="outline" className="shrink-0 text-xs" {...preloadOnIntent(preloadReserved)} onPress={() => setOpen(true)}>{t("lifecycle.reserved")}</Button>
+    {open && <ReservedAddressesDialog setOpen={setOpen} />}
+  </>;
+}
+
 function ClientDetailsButton({ onOpen }: { onOpen: () => void }) {
   const { t } = useLocaleText();
   return (
     <ClientHeaderInlineButton
       aria-label={t("dashboard.details")}
+      {...preloadOnIntent(preloadDrawers)}
       onClick={onOpen}
       className="inline-flex h-6 shrink-0 items-center rounded-full border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
     >
@@ -286,7 +286,7 @@ const ShareScroller = React.memo(function ShareScroller({
   offers: ReadonlyMap<string, GuideShareOffer>;
   totalCount?: number;
   onOpenShare: (share: ShareView) => void;
-  onEditShare: (share: ShareView) => void;
+  onEditShare: (share: ShareView, focusLimits?: boolean) => void;
   onConnectShare: (share: ShareView) => void;
 }) {
   const { t } = useLocaleText();
@@ -294,6 +294,16 @@ const ShareScroller = React.memo(function ShareScroller({
 
   const { enabledCount, availableCount, issueCount, degradedCount } = summarizeShareAvailability(shares);
   const disabledCount = shares.length - enabledCount;
+
+  // Delegate on the grid so the shared Share card stays independent of board dialogs.
+  function preloadCard(event: React.SyntheticEvent) {
+    const target = event.target;
+    if (!(target instanceof Element) || !target.closest("[data-share-id]")) return;
+    const button = target.closest("button");
+    if (button?.hasAttribute("data-connect-share")) preloadShareConnect();
+    else if (button?.matches("[data-no-row-drawer][aria-label]:not([data-no-card-open],[data-favorite-share])")) preloadShareEdit();
+    else if (!target.closest("button,a,[data-no-row-drawer]")) preloadDrawers();
+  }
 
   return (
     <div className="grid min-w-0 gap-3 rounded-lg bg-slate-50/80 p-3">
@@ -317,7 +327,8 @@ const ShareScroller = React.memo(function ShareScroller({
           {disabledCount > 0 ? <span>{disabledCount} {t("common.disabled")}</span> : null}
         </div>
       </div>
-        <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4" aria-label={t("dashboard.shares")}>
+        <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4" aria-label={t("dashboard.shares")}
+          onPointerOver={preloadCard} onFocus={preloadCard} onPointerDown={preloadCard}>
           {shares.map((share) => (
             <ShareCard
               key={share.shareId}
@@ -353,7 +364,7 @@ function ClientCard({
   summaryShares?: ShareView[];
   onOpenClient: (client: DashboardClient) => void;
   onOpenShare: (share: ShareView) => void;
-  onEditShare: (share: ShareView) => void;
+  onEditShare: (share: ShareView, focusLimits?: boolean) => void;
   onConnectShare: (share: ShareView) => void;
   expanded: boolean;
   onToggleExpanded?: () => void;
@@ -625,7 +636,7 @@ export function ClientBoard({
   const { trackOperation } = useOperationVerification();
   const [selectedClientId, setSelectedClientId] = React.useState("");
   const [selectedShareId, setSelectedShareId] = React.useState("");
-  const [editingShare, setEditingShare] = React.useState<ShareView | null>(null);
+  const [editingShare, setEditingShare] = React.useState<{ share: ShareView; focusLimits?: boolean } | null>(null);
   const [connectShare, setConnectShare] = React.useState<{ shareId: string; image?: import("@/lib/share-onboarding").ImageTestIntent; test?: boolean } | null>(null);
   const [subdomainChangeTargetId, setSubdomainChangeTargetId] = React.useState("");
   const [logClientId, setLogClientId] = React.useState("");
@@ -1041,7 +1052,7 @@ export function ClientBoard({
       focus.clearFocus();
     }
   }, [focus, selectedShareId]);
-  const openEditShare = React.useCallback((share: ShareView) => setEditingShare(share), []);
+  const openEditShare = React.useCallback((share: ShareView, focusLimits?: boolean) => setEditingShare({ share, focusLimits }), []);
   const closeEditShare = React.useCallback(() => setEditingShare(null), []);
   const closeConnectDialog = React.useCallback((open: boolean) => { if (!open) setConnectShare(null); }, []);
   const handleSaved = React.useCallback(async ({ appliedSynchronously }: { appliedSynchronously: boolean }) => {
@@ -1099,8 +1110,7 @@ export function ClientBoard({
     [offlineOwnClients, subdomainChangeTarget],
   );
   const selectedShare = selectedShareId ? shareById.get(selectedShareId) || null : null;
-  const editingShareId = editingShare?.shareId || "";
-  const currentEditingShare = editingShareId ? shareById.get(editingShareId) || editingShare : null;
+  const currentEditingShare = editingShare && (shareById.get(editingShare.share.shareId) || editingShare.share);
   const policyClient = currentEditingShare?.installationId
     ? clientById.get(currentEditingShare.installationId)
     : undefined;
@@ -1232,6 +1242,7 @@ export function ClientBoard({
             <button
               type="button"
               className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              {...preloadOnIntent(preloadInstall)}
               onClick={() => setInstallOpen(true)}
             >
               <Plus aria-hidden className="h-3 w-3" />
@@ -1537,6 +1548,11 @@ export function ClientBoard({
         </div>
       ) : null}
 
+      {(selectedClient || selectedShare) && <BoardDrawers>{({
+        Drawer, DrawerSection, ClientLinkedSharesPanel, ClientProvidersPanel, ClientOnlineHeatmap,
+        ShareProvidersPanel, ShareModelHealthHeatmap, ShareEditStatusBanner, ShareEmailUsagePanel,
+        ShareProviderRequestsPanel, ShareModelHealthChecks,
+      }) => <>
       <Drawer.Backdrop isOpen={!!selectedClient} onOpenChange={closeClientDrawer}>
         <Drawer.Content placement="right">
           <Drawer.Dialog className={drawerDialogClassName}>
@@ -1684,39 +1700,41 @@ export function ClientBoard({
           </Drawer.Dialog>
         </Drawer.Content>
       </Drawer.Backdrop>
+      </>}</BoardDrawers>}
 
-      <ShareEditDialog
+      {currentEditingShare && <ShareEditDialog
         share={currentEditingShare}
+        focusLimits={editingShare?.focusLimits}
         policyClient={policyEditorClient}
         onClose={closeEditShare}
         onSaved={handleSaved}
-      />
-      <ShareConnectDialog
+      />}
+      {currentConnectShare && canConnectShare(currentConnectShare) && <ShareConnectDialog
         share={currentConnectShare}
         initialTab={connectShare?.test ? "test" : "setup"}
         clientLeaseId={connectLeaseId}
         autoImage={connectShare?.image}
         directApiUrl={routingShareById.get(connectShareId)?.directApiUrl}
-        open={!!currentConnectShare && canConnectShare(currentConnectShare)}
+        open
         onOpenChange={closeConnectDialog}
-      />
-      <ClientSubdomainChangeDialog
+      />}
+      {subdomainChangeTarget && <ClientSubdomainChangeDialog
         target={subdomainChangeTarget}
         offlineClients={subdomainChangeSources}
-        open={!!subdomainChangeTarget}
+        open
         onOpenChange={(open) => !open && setSubdomainChangeTargetId("")}
         onCompleted={async () => {
           setSubdomainChangeTargetId("");
           await onChanged?.();
         }}
-      />
-      <ClientLogsDialog
+      />}
+      {logClient?.logCollectionEnabled && <ClientLogsDialog
         client={logClient}
-        open={!!logClient?.logCollectionEnabled}
+        open
         onOpenChange={(open) => !open && setLogClientId("")}
-      />
-      <InstallGuideDialog
-        open={installOpen}
+      />}
+      {installOpen && <InstallGuideDialog
+        open
         onOpenChange={setInstallOpen}
         titleKey="dashboard.joinClient"
         descriptionKey="dashboard.installClientHint"
@@ -1729,7 +1747,7 @@ export function ClientBoard({
           },
           { labelKey: "dashboard.uninstallCommand", command: buildClientUninstallCommand() },
         ]}
-      />
+      />}
     </section>
   );
 }

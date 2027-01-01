@@ -39,10 +39,11 @@ import {
   shareOutputThroughput,
   resolveShareAppRuntime,
   shareDisplayTitle,
+  shareEditPendingLabel,
   shareExpiryProgress,
   expiryTitle,
   type CoreShareApp,
-} from "@/components/dashboard/data-tables";
+} from "@/components/dashboard/share-dashboard-utils";
 import type { ShareRequestLog, ShareView } from "@/lib/types";
 import {
   cn,
@@ -59,12 +60,11 @@ import {
   shareEnabledApps,
   SHARE_APP_LABELS,
 } from "@/lib/share-app";
-import { shareEditPendingLabel } from "@/components/dashboard/share-edit/share-edit-section";
 import { ShareCardLinkButton } from "./share-card-link-button";
 import { ShareOfferRow } from "./share-offer-row";
 import type { GuideShareOffer } from "@/components/market/guide/compare";
 import { ShareGatewayCooldown } from "./share-gateway-cooldown";
-import { ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
+import { ShareAccountForecast, ShareProviderStatusPanel } from "@/components/dashboard/share-provider-status-panel";
 import { SubscriptionUsageMeters } from "@/components/dashboard/subscription-usage-meters";
 import { ShareMetricDialog, ShareMetricRow } from "@/components/dashboard/share-metric-dialog";
 import { visibleUsage } from "@/lib/subscription-usage";
@@ -119,7 +119,7 @@ export const ShareCard = React.memo(function ShareCard({
   standalone?: boolean;
   highlighted?: boolean;
   onOpen: (share: ShareView) => void;
-  onEdit: (share: ShareView) => void;
+  onEdit: (share: ShareView, focusLimits?: boolean) => void;
   onConnect: (share: ShareView) => void;
 }) {
   const { locale, t } = useLocaleText();
@@ -399,6 +399,7 @@ export const ShareCard = React.memo(function ShareCard({
         </div>
 
         <ShareProviderStatusPanel view={providerPanelView} wrapPrimaryLine />
+        {!standalone && <ShareAccountForecast share={share} locale={locale} onEdit={() => onEdit(share, true)} />}
         <ShareGatewayCooldown items={share.gatewayCooldowns} t={t} />
 
         <div className="grid content-start gap-2 text-[11px]">

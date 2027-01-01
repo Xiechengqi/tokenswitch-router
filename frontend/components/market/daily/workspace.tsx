@@ -20,6 +20,7 @@ import type { Groups as GroupsComponent } from "./pools";
 import { marketTarget, offerParams, poolParams, takeIntent, viewOf, type View } from "./route";
 import type { Selling as SellingComponent } from "./selling";
 import { Shop } from "./shop";
+import { isEmptyShop } from "./shop-summary";
 import type { Subscriptions as SubscriptionsComponent } from "./subscriptions";
 import { openingTool } from "./tools";
 
@@ -95,8 +96,10 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const [query, setQuery] = React.useState(() => new URLSearchParams(typeof window === "undefined" ? address : window.location.search));
   const tool = useTool(address);
   const target = marketTarget(query, catalog.data?.items);
-  const [wanted, want] = React.useState(target.dailyUsd ?? 30);
-  const [whole, rentWhole] = React.useState(target.whole);
+  const [pickedDaily, want] = React.useState<number>();
+  const [pickedWhole, rentWhole] = React.useState<boolean>();
+  const wanted = pickedDaily ?? target.dailyUsd ?? 30;
+  const whole = pickedWhole ?? target.whole;
   const [buying, buy] = React.useState<Item>();
   const [trying, tryOut] = React.useState<Item>();
   const [buyLinkFailed, setBuyLinkFailed] = React.useState(false);
@@ -121,11 +124,11 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   const missingSubscription = useMissing(focus, subscription === undefined ? undefined : subscription === null);
   const running = mine.data?.items.filter((s) => s.status !== "ended" && s.status !== "closing").length;
   const items: { id: View; label: React.ReactNode; ariaLabel: string }[] = [{ id: "catalog", label: w("选购", "Shop"), ariaLabel: w("选购", "Shop") }];
-  const waiting = pools.data?.items.filter(runningPool).length;
+  const waiting = pools.data?.items.filter(runningPool);
   items.push({
     id: "pools",
     ariaLabel: w("拼团", "Groups"),
-    label: <>{w("拼团", "Groups")}<Count of={waiting} /></>,
+    label: <>{w("拼团", "Groups")}<Count of={waiting?.length} /></>,
   });
   if (authed)
     items.push(
@@ -144,11 +147,15 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
 
   React.useEffect(() => {
     const next = new URLSearchParams(window.location.search);
-    const { dailyUsd, whole } = marketTarget(next);
+    const { dailyUsd, whole, offer } = marketTarget(next);
     setQuery(next);
     setBuyLinkFailed(false);
     if (dailyUsd) want(dailyUsd);
     if (dailyUsd || whole) rentWhole(whole);
+    if (offer && !dailyUsd && !whole) {
+      want(undefined);
+      rentWhole(undefined);
+    }
   }, [address]);
 
   // Consume a press only once the viewer's own list is ready. The dialog
@@ -206,7 +213,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     catalog.refresh();
   };
   const intro = {
-    catalog: w("选好每天要用多少，直接比 30 天的价格。", "Say how much you need a day and compare what 30 days cost."),
+    catalog: isEmptyShop(catalog) ? "" : w("选好每天要用多少，直接比 30 天的价格。", "Say how much you need a day and compare what 30 days cost."),
     pools: w("凑够人，车主才去买账号。没成团或没按时上线，冻结的钱全额退回。", "The seller buys the account once enough buyers have joined. If it does not happen, all reserved money is released."),
     mine: w("看用量，改额度，用不了的时间自动退款。", "Watch your usage, change the quota. Downtime is refunded by itself."),
     selling: w("把一个 Share 每天的额度分着卖，或者整个租给一个人。", "Sell a Share's daily quota in parts, or rent all of it to one buyer."),
@@ -248,6 +255,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
             loading={catalog.loading}
             error={catalog.error}
             refresh={changed}
+            recruiting={pools.error ? 0 : waiting?.filter((pool) => pool.status === "open" && !poolFull(pool) && poolDeadline(pool) > Date.now()).length ?? 0}
+            openPools={() => show("pools")}
             linkedOffer={linked?.id}
             wanted={whole ? WHOLE : wanted}
             whole={whole}
@@ -335,9 +344,8 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
   );
 }
 
-/** Keeps its place while the number loads, so the row does not wrap later. */
 function Count({ of }: { of?: number }) {
-  return <span className="ml-1.5 inline-block min-w-[1ch] tabular-nums text-slate-500">{of || null}</span>;
+  return of ? <span className="ml-1.5 tabular-nums text-slate-500">{of}</span> : null;
 }
 
 /** Seats somebody still has under the old product. */

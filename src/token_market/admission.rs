@@ -125,9 +125,9 @@ impl Review {
         // A reapproval after a lapsed grant is independent. Earlier reviews
         // can never spring back to life when the seller renews later.
         let v = c
-            .query_row(
-                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,created_ms
-            FROM token_market_verifications v WHERE share_id=?1 ORDER BY id DESC LIMIT 1",
+            .batch_row(crate::db::By::Share,
+                "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,created_ms,share_id
+            FROM token_market_verifications v WHERE share_id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC",
                 params![id],
                 |r| {
                     Ok((
