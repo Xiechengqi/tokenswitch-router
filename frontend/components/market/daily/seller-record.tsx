@@ -5,7 +5,7 @@ import { useLocaleText } from "@/components/i18n/locale-provider";
 import { providerRankingHref } from "@/lib/dashboard-nav";
 import { cn } from "@/lib/utils";
 import { Facts, label, sub, useWords } from "./common";
-import { duration, forcedRefundCount, forcedRefundText, type SellerProfile, type SellerRecord } from "./model";
+import { duration, forcedRefundCount, forcedRefundText, rankComparison, type SellerProfile, type SellerRecord } from "./model";
 
 export function SellerName({ profile }: { profile: SellerProfile }) {
   const { t } = useLocaleText();
@@ -57,6 +57,7 @@ export function SellerHistory({ record, profile, compact, className }: { record?
   if ("total" in claims && claims.medianResponseMs !== null) {
     rows.push([t("shareMarket.record.median"), duration(claims.medianResponseMs, w)]);
   }
+  const { single, total } = rankComparison(profile?.rankedCount);
   return (
     <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-3 wrap-anywhere">
       <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3">
@@ -67,7 +68,11 @@ export function SellerHistory({ record, profile, compact, className }: { record?
         <p className={cn(sub, "flex min-w-0 flex-wrap items-center gap-x-1")}>
           {t("shareMarket.catalog.seller")}
           <SellerName profile={profile} />
-          {profile.rankPosition != null && <span>· {t("shareMarket.record.rank", { rank: profile.rankPosition })}</span>}
+          {profile.rankPosition != null && !single && (
+            <span>· {total == null
+              ? t("shareMarket.record.rank", { rank: profile.rankPosition })
+              : t("shareMarket.record.rankOf", { rank: profile.rankPosition, count: total })}</span>
+          )}
         </p>
       )}
       <Facts rows={rows} />

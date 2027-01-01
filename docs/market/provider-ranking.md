@@ -104,6 +104,8 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 | `GET /v1/account/market-provider` | 登录账户的供应商资料、最新名次、门槛和中断明细 |
 | `PUT /v1/account/market-provider/display-name` | 修改公开名称，留空恢复默认名 |
 
+- 列表和个人接口的 `generation.rankedCount` 是该代 `market_provider_rank_entries` 中 `rank_state='ranked'` 的行数，档案后来退役也计入。
+- `quality.paidBuyerCount` 是 `independentBuyerCount` 中跨市场去重后最高权重为 1000 的买家数，发布时写入 `metrics_json`，旧代次没有此项时省略。
 - `inventory.dailyShareCount` 是每日挂售数，`dailyAvailableCount` 是其中可买数。`activeShareCount`、`availableShareSeats` 保留旧车位口径。`hasShareMarket` 表示每日额度或旧车位任一在售。`tokenShareCount` 按 Share 去重，非零时 `hasTokenMarket` 为真。旧代次缺少的这些计数按 0 读取。
 - `inventory.seatsRetired` 跟随每日额度销售开关，开启时返回 `true`，关闭时省略。开启后 Share 可买数只计每日挂售，空闲旧车位单列。只剩旧车位时隐藏「探索推荐」，排名和顺序不变。
 - `inventory.tokenReadyCount` 是在售 Token Share 中能接单的个数。Router 每分钟采样，同一 Share 只要有一个报价为 `ready` 或 `busy` 就计一次。其他状态和未采到的挂售都不计。市场未开放或暂停接新单时，采样结果为空，能接单数为 0。只公开数量，不公开 Share 标识或停单原因。
@@ -123,9 +125,9 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 
 ## Share 商品中的卖家
 
-商品详情、购买、试用、拼团、换购和卖家预览在「卖家记录」下显示卖家名称，点名称在新标签页打开对应的供应商详情。有正式名次时加「供应商第 N 名」。我的订阅在联系按钮旁显示名称。选购列表行和卡片头保持原样。
+商品详情、购买、试用、拼团、换购和卖家预览在「卖家记录」下显示卖家名称，点名称在新标签页打开对应的供应商详情。有正式名次且至少两家上榜时加「供应商第 N 名，共 M 家」，仅一家时省略名次，旧接口缺总数时沿用「供应商第 N 名」。我的订阅在联系按钮旁显示名称。选购列表行和卡片头保持原样。
 
-以下位置可有 `sellerProfile`，仅含公开编号 `id`、名称 `displayName`、官方标记 `official` 和可选的 `rankPosition`。仅 `rank_state='ranked'` 时返回名次。官方名称沿用供应商页的翻译。
+以下位置可有 `sellerProfile`，仅含公开编号 `id`、名称 `displayName`、官方标记 `official` 和可选的 `rankPosition`、`rankedCount`。仅 `rank_state='ranked'` 且有名次时一并返回名次和同代上榜总数。官方名称沿用供应商页的翻译。
 
 | GET 接口 | 字段位置 |
 |---|---|
@@ -137,7 +139,9 @@ Router 启动后给 Client 留出 3 分钟重连。后台只查看最近一代�
 
 ## 前端导航
 
-`/providers/?market=share|token|client` 记录市场筛选，`provider=<公开编号>` 打开详情。选全部或 Share 时，`sort=price` 和 Share 摘要都用商店的 `cheapest` 从匹配且可买的挂售中选最低实际折扣，优先无用量偏差、稳定的挂售，整租也用折扣。`sort=uptime` 按其中最高的近 7 天可用率排序。没有可比数据的排最后，同分保留榜单顺序。名次仍显示原排名。默认或无效的排序按排名显示。搜索词只在页面内使用，搜索框的 × 只清空搜索词，空状态的「清除筛选」同时重置市场和排序。
+仅一家上榜时，列表、详情和「我的排名」显示「暂不排名」，隐藏名次和升降，评分和排序不变。至少两家时，详情和「我的排名」在名次旁显示总数，缺总数时沿用原展示。正式上榜的列表行和各家详情显示买家数及其中的付费情况，缺付费数时只显示买家数，收集中的列表行仍显示进度。
+
+`/providers/?market=share|token|client` 记录市场筛选，`provider=<公开编号>` 打开详情。选全部或 Share 时，`sort=price` 和 Share 摘要都用商店的 `cheapest` 从匹配且可买的挂售中选最低实际折扣，优先无用量偏差、稳定的挂售，整租也用折扣。`sort=uptime` 按其中最高的近 7 天可用率排序。没有可比数据的排最后，同分保留榜单顺序。排序和筛选不会改变名次或上榜总数。默认或无效的排序按排名显示。搜索词只在页面内使用，搜索框的 × 只清空搜索词，空状态的「清除筛选」同时重置市场和排序。
 
 选全部或 Client 时，列表显示实时可用台数和最低可租月价。最低价各组都需批准时才标注“新租客需批准”。只看 Client 时，排序下拉沿用「排名」和「价格低」两项。选「价格低」（`sort=price`）时按最低可租月价升序排列，免费在前，暂无可租的排最后，同价保留排名顺序。`sort=uptime` 在此视图按排名显示，切回 Share 后恢复。
 

@@ -705,6 +705,7 @@ export default {
  "shareMarket.record.preview": "买家看到的你的记录",
  "shareMarket.record.privacy": "结算不足 7 天显示新卖家。满期不足 5 次不显示比例。续订和申诉各自至少有两位买家才显示数字。撤回的申诉不算，超时按 72 小时算。",
  "shareMarket.record.rank": "供应商第 {rank} 名",
+ "shareMarket.record.rankOf": "供应商第 {rank} 名，共 {count} 家",
  "shareMarket.record.refunds": "90 天内 {count} 次被判退或超时退款",
  "shareMarket.record.renewals": "续订",
  "shareMarket.record.scope": "Share 市场，最近 90 天，只算付费订阅",

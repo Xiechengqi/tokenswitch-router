@@ -705,6 +705,7 @@ export default {
  "shareMarket.record.preview": "What buyers see about you",
  "shareMarket.record.privacy": "Sellers are new for 7 days. Rates start at 5 eligible terms. Renewal and claim counts each require 2 buyers. We skip withdrawals and count timeouts as 72 hours.",
  "shareMarket.record.rank": "Supplier rank #{rank}",
+ "shareMarket.record.rankOf": "Supplier rank #{rank} of {count}",
  "shareMarket.record.refunds": "{count} forced refunds in 90 days",
  "shareMarket.record.renewals": "Renewals",
  "shareMarket.record.scope": "Share Market, last 90 days, paid subscriptions only",

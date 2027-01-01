@@ -1,23 +1,27 @@
 import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createElement } from "react";
+import React, { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ApiError } from "@/lib/api";
 import { regionForMessageKey, routeMessageRegions } from "@/lib/i18n";
 import { interpolate, messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { SellerRentalRecord } from "@/lib/online-client-market";
-import type { MarketProvider, MarketProviderClientOffer, MarketProviderDailySupply, MarketProviderOffers } from "@/lib/types";
+import { providerRankMessagesEn, providerRankMessagesZh } from "@/lib/provider-rank-messages";
+import type { MarketProvider, MarketProviderClientOffer, MarketProviderDailySupply, MarketProviderOffers, MarketProviderRankGeneration, MyMarketProvider } from "@/lib/types";
 import { choices, cost, forcedRefundCount, forcedRefundText, money, percent, type Words } from "@/components/market/daily/model";
 import { InterruptionTag } from "@/components/market/daily/tag";
 import { isSeatLink, marketTarget } from "@/components/market/daily/route";
 import { ClientSellerRecord } from "./client-market/seller-record-block";
-import { ProviderClientSupply } from "./providers-page";
+import { RankMark } from "./provider-rank-parts";
+import { ProviderStandingCard } from "./provider-standing-card";
+import { ProviderClientSupply, ProviderDetailDialog, ProviderRankRow } from "./providers-page";
 import {
   actorBoundValue,
   availableShares,
   basisPointsScore,
+  buyerCountText,
   canReuseProviderOffers,
   clientOfferText,
   clientReclaimText,
@@ -148,6 +152,108 @@ const translate = (locale: "en" | "zh-CN") => (key: MessageKey, values?: Message
   interpolate(messages[locale][key], values);
 const zh = translate("zh-CN");
 const en = translate("en");
+
+test("buyer counts distinguish missing data, free and paid buyers without repeating the total in detail", () => {
+  for (const [count, paid, chinese, english, detailZh, detailEn] of [
+    [3, 0, "3 个买家，都未付费", "3 buyers, none paid", "3，都未付费", "3, none paid"],
+    [12, 5, "12 个买家，5 个付费", "12 buyers, 5 paid", "12，5 个付费", "12, 5 paid"],
+    [8, 8, "8 个买家，都付费", "8 buyers, all paid", "8，都付费", "8, all paid"],
+    [3, undefined, "3 个买家", "3 buyers", "3", "3"],
+    [1, 1, "1 个买家，已付费", "1 buyer, paid", "1，已付费", "1, paid"],
+    [1, 0, "1 个买家，未付费", "1 buyer, not paid", "1，未付费", "1, not paid"],
+    [1, undefined, "1 个买家", "1 buyer", "1", "1"],
+    [0, 0, "0 个买家", "0 buyers", "0", "0"],
+  ] as const) {
+    const row = provider("seller", { independentBuyerCount: count });
+    if (paid != null) row.quality.paidBuyerCount = paid;
+    assert.equal(buyerCountText(row, zh), chinese);
+    assert.equal(buyerCountText(row, en), english);
+    assert.equal(buyerCountText(row, zh, "detail"), detailZh);
+    assert.equal(buyerCountText(row, en, "detail"), detailEn);
+  }
+});
+
+for (const locale of ["zh-CN", "en"] as const) {
+  test(`rank marks, rows, details and account standings use the published total in ${locale}`, ctx => {
+    const chinese = locale === "zh-CN";
+    const t = translate(locale);
+    const label = chinese ? "暂不排名" : "Not ranked yet";
+    const hint = chinese ? "只有 1 家达到排名条件，没有可比的对象，所以不显示名次。综合评分照常计算。"
+      : "Only one supplier meets the ranking conditions, so there is nothing to compare it with. Its score is still calculated.";
+    const ownHint = chinese ? "目前只有你达到排名条件，还没有可比的，所以不显示名次。"
+      : "You are the only supplier that meets the ranking conditions, so no position is shown yet.";
+    const total = chinese ? "共 2 家" : "of 2";
+    const change = t("providers.rankChange.up", { count: 1 });
+    const row = provider("Maple", { rankState: "ranked", rankPosition: 1, rankChange: 1, scoreBps: 6640, independentBuyerCount: 3 });
+    row.quality.paidBuyerCount = 0;
+    assert.ok(isFormallyRanked(row));
+    const collecting = provider("Pine", { independentBuyerCount: 1 });
+    assert.deepEqual(filterMarketProviders([row, collecting], {}), [row, collecting]);
+
+    // Seed the server render with the chosen locale and the account response, without a fetch.
+    const useState = React.useState;
+    let account: MyMarketProvider | undefined;
+    ctx.mock.method(React, "useState", (initial: unknown) => {
+      if (initial === null && account) {
+        const view = account;
+        account = undefined;
+        return useState(view);
+      }
+      return useState(initial === "en" ? locale : initial);
+    });
+    const render = (children: ReactElement) => renderToStaticMarkup(createElement(LocaleProvider, { children }));
+    for (const rankedCount of [1, 2, undefined]) {
+      const generation: MarketProviderRankGeneration = {
+        id: "published", algorithmVersion: "provider-rank-v5", publishedAt: row.joinedAt, stale: false,
+        weights: { serviceQuality: 45, effectiveChoice: 30, fulfillment: 15, supplyBreadth: 10 },
+        minimumIndependentBuyers: 3, minimumObservationDays: 7, rankedCount,
+      };
+      const mark = render(createElement(RankMark, { provider: row, rankedCount, inline: true }));
+      const listRow = (item: MarketProvider) => render(createElement(ProviderRankRow, {
+        provider: item, generation, summaryItems: [], sort: "rank", onOpen() {},
+      }));
+      const list = listRow(row);
+      const detail = render(createElement(ProviderDetailDialog, {
+        providerId: row.id, summary: row, generation, detail: null, loading: false, error: "", onClose() {},
+      }));
+      account = {
+        profile: { ...row, defaultDisplayName: "Supplier" }, standing: row, generation,
+        downtime: [], displayNameMinChars: 2, displayNameMaxChars: 32,
+      };
+      const own = render(createElement(ProviderStandingCard));
+      for (const html of [mark, list, detail, own]) {
+        assert.equal(html.includes(label), rankedCount === 1);
+        assert.equal(html.replace(/<[^>]*>/g, "").includes("#1"), rankedCount !== 1);
+        assert.equal(html.includes("bg-gradient-to-br"), rankedCount !== 1);
+        assert.equal(html.includes(change), rankedCount !== 1);
+      }
+      for (const html of [list, detail, own]) assert.ok(html.includes("66.4 / 100"));
+      for (const html of [detail, own]) assert.equal(html.includes(total), rankedCount === 2);
+      assert.equal(detail.includes(hint), rankedCount === 1);
+      assert.equal(own.includes(ownHint), rankedCount === 1);
+      assert.ok(detail.includes(t("providers.component.effectiveChoice")));
+      assert.ok(detail.includes(chinese ? ">3，都未付费<" : ">3, none paid<"));
+      assert.ok(list.includes(chinese ? ">3 个买家，都未付费<" : ">3 buyers, none paid<"));
+      const pending = listRow(collecting);
+      assert.ok(pending.includes(t("providers.collecting")));
+      assert.ok(pending.includes(t("providers.progress.buyers", { count: 1, min: 3 })));
+      assert.ok(!pending.includes(label) && !pending.includes(buyerCountText(collecting, t)));
+    }
+  });
+}
+
+test("the effective choice explanation and ranking copy agree in both provider catalogs", () => {
+  assert.match(zh("providers.method.window.effectiveChoice"), /买家少时这一项会很低，不代表服务差。$/);
+  assert.match(en("providers.method.window.effectiveChoice"), /This stays low while there are few buyers\. It does not mean poor service\.$/);
+  for (const [locale, source] of [["en", providerRankMessagesEn], ["zh-CN", providerRankMessagesZh]] as const) {
+    for (const key of Object.keys(source) as Array<keyof typeof source>) {
+      if (/\.buyers\.|\.onlyRanked|\.rankTotal|\.window\.effectiveChoice/.test(key)) {
+        assert.equal(messages[locale][key], source[key], key);
+        assert.equal(regionForMessageKey(key), "providers");
+      }
+    }
+  }
+});
 
 test("only public admin and timeout refunds appear on cards, provider rows and standings", () => {
   const claims = { total: 10, sellerRefunds: 4, adminRefunds: 0, timeouts: 1, rejected: 3, medianResponseMs: 80571 };

@@ -56,12 +56,24 @@ fn only_keys(value: &Value, allowed: &[&str]) {
 }
 
 pub(super) fn check_profile(profile: &Value) {
-    only_keys(profile, &["id", "displayName", "official", "rankPosition"]);
+    only_keys(
+        profile,
+        &[
+            "id",
+            "displayName",
+            "official",
+            "rankPosition",
+            "rankedCount",
+        ],
+    );
     assert!(profile["id"].as_str().unwrap().starts_with("mp_"));
     assert!(!profile["displayName"].as_str().unwrap().is_empty());
     assert!(profile["official"].is_boolean());
     if let Some(rank) = profile.get("rankPosition") {
-        assert!(rank.as_i64().unwrap() > 0);
+        let total = profile["rankedCount"].as_i64().unwrap();
+        assert!((1..=total).contains(&rank.as_i64().unwrap()));
+    } else {
+        assert!(profile.get("rankedCount").is_none());
     }
 }
 
@@ -77,6 +89,8 @@ async fn cached_shop_follows_live_names_status_and_official_identity_without_rep
     check_profile(profile);
     assert!(profile.get("rankPosition").is_none());
     let before = body(get(&state, "").await).await;
+    assert_eq!(before["generation"]["rankedCount"], 0);
+    assert_eq!(before["providers"][0]["quality"]["paidBuyerCount"], 0);
     assert_eq!(before["providers"][0]["rankState"], "collecting");
     assert_eq!(
         profile["displayName"],
@@ -490,7 +504,9 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
     let state = published().await;
     let mut counts = Vec::new();
     let mut catalog_counts = Vec::new();
+    let mut list_counts = Vec::new();
     for size in [1, 10] {
+        let ranked = if size == 1 { 1 } else { 2 };
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let mut c = state.store.conn.lock().await;
@@ -533,8 +549,17 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
                 )
                 .unwrap();
             }
-            c.execute("UPDATE market_provider_rank_entries SET rank_state='ranked',rank_position=1
-                WHERE market_provider_id IN (SELECT id FROM market_provider_profiles WHERE user_id='seller')", []).unwrap();
+            // The original seller moves from first of one to second of two.
+            c.execute(
+                "UPDATE market_provider_rank_entries AS e SET rank_state='ranked',
+                rank_position=CASE WHEN p.user_id='seller' THEN ?1 ELSE 1 END
+                FROM market_provider_profiles p WHERE p.id=e.market_provider_id
+                AND p.user_id IN ('seller','private-1')
+                AND e.generation_id=(SELECT id FROM market_provider_rank_generations
+                    WHERE state='published' ORDER BY published_at DESC LIMIT 1)",
+                params![ranked],
+            )
+            .unwrap();
             c.query_log = Some(log.clone());
         }
         *state.store.market_provider_offers.lock().await = Default::default();
@@ -563,7 +588,7 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
         state.store.share_daily_catalog.lock().await.clear();
         let shop = catalog(&state).await;
         {
-            let sql = log.lock().unwrap();
+            let mut sql = log.lock().unwrap();
             assert_eq!(
                 sql.iter()
                     .filter(|q| q.contains("market_provider_rank_entries"))
@@ -571,14 +596,17 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
                 1
             );
             catalog_counts.push(sql.len());
+            sql.clear();
         }
         let list = body(get(&state, "").await).await;
+        list_counts.push(log.lock().unwrap().len());
+        assert_eq!(list["generation"]["rankedCount"], ranked);
         let items = shop["items"].as_array().unwrap();
         assert_eq!(items.len(), size);
         assert!(
             items
                 .iter()
-                .any(|item| item["sellerProfile"]["rankPosition"] == 1)
+                .any(|item| item["sellerProfile"]["rankPosition"] == ranked)
         );
         for item in items {
             let profile = &item["sellerProfile"];
@@ -604,6 +632,9 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
                 profile.get("rankPosition").is_some(),
                 public["rankState"] == "ranked"
             );
+            if public["rankState"] == "ranked" {
+                assert_eq!(profile["rankedCount"], list["generation"]["rankedCount"]);
+            }
         }
         let text = shop.to_string();
         for private in [
@@ -620,6 +651,7 @@ async fn ten_times_as_many_sellers_and_offers_take_the_same_number_of_queries() 
     }
     assert_eq!(counts[0], counts[1]);
     assert_eq!(catalog_counts[0], catalog_counts[1]);
+    assert_eq!(list_counts[0], list_counts[1]);
 }
 
 #[test]

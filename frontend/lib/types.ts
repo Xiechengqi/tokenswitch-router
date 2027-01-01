@@ -3575,6 +3575,7 @@ export type ClientMarketProvider = {
 
 export type MarketProviderRankGeneration = {
   id: string;
+  rankedCount?: number;
   algorithmVersion: string;
   publishedAt: string;
   stale: boolean;
@@ -3632,6 +3633,7 @@ export type MarketProvider = {
     hasClientMarket: boolean;
   };
   quality: {
+    paidBuyerCount?: number;
     shareProbeSuccesses: number;
     shareProbeTotal: number;
     shareServiceSeconds: number;

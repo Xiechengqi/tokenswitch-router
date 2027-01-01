@@ -9,6 +9,7 @@
 import * as React from "react";
 import { ArrowDown, ArrowUp, BadgeCheck, Check, PauseCircle, Sparkles } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { rankComparison } from "@/components/market/daily/model";
 import { isFormallyRanked, rankProgress, showExploration } from "@/components/dashboard/providers-page-utils";
 import type { MarketProvider, MarketProviderDailySupply, MarketProviderRankGeneration } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -75,12 +76,19 @@ export function RankChange({ change }: { change?: number }) {
 }
 
 /** `inline` keeps the mark on one line, with the rank change beside it, for single-line rows. */
-export function RankMark({ provider, inline = false }: { provider: MarketProvider; inline?: boolean }) {
+export function RankMark({ provider, rankedCount, inline = false, showTotal = false }: {
+  provider: MarketProvider;
+  rankedCount?: number;
+  inline?: boolean;
+  showTotal?: boolean;
+}) {
   const { t } = useLocaleText();
-  if (!isFormallyRanked(provider)) {
+  const ranked = isFormallyRanked(provider);
+  const { single, total } = rankComparison(rankedCount);
+  if (!ranked || single) {
     return (
       <span className={cn("inline-flex items-center whitespace-nowrap rounded-full bg-muted px-2.5 text-xs font-medium text-muted-foreground", inline ? "h-6" : "min-h-7")}>
-        {t("providers.collecting")}
+        {t(ranked ? "providers.onlyRanked.label" : "providers.collecting")}
       </span>
     );
   }
@@ -99,6 +107,9 @@ export function RankMark({ provider, inline = false }: { provider: MarketProvide
         <span className={cn("text-xs font-medium", leader ? "text-white/80" : "text-muted-foreground")}>#</span>
         {provider.rankPosition}
       </span>
+      {showTotal && total != null ? (
+        <span className="text-xs tabular-nums text-muted-foreground">{t("providers.rankTotal", { count: total })}</span>
+      ) : null}
       <RankChange change={provider.rankChange} />
     </span>
   );
