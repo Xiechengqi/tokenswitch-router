@@ -2471,8 +2471,7 @@ async fn dashboard_my_requests(
     ))
 }
 
-/// Keep live events the viewer sent: tagged with their email, or matching one
-/// of their persisted logs (some paths learn the requester only at the end).
+/// Only fall back to a persisted request id when the live event has no email.
 fn own_request_events(
     mut snapshot: RecentTrafficSnapshot,
     ticker_shares: &[DashboardTickerShare],
@@ -2481,12 +2480,9 @@ fn own_request_events(
 ) -> Vec<RecentRequestEvent> {
     let logged: std::collections::HashSet<&str> =
         logs.iter().map(|log| log.request_id.as_str()).collect();
-    let own = |event: &RecentRequestEvent| {
-        logged.contains(event.request_id.as_str())
-            || event
-                .user_email
-                .as_deref()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(email))
+    let own = |event: &RecentRequestEvent| match event.user_email.as_deref().map(str::trim) {
+        None | Some("") => logged.contains(event.request_id.as_str()),
+        Some(requester) => is_requester(requester, Some(email)),
     };
     snapshot.events.retain(|event| own(event));
     snapshot.recent_events.retain(|event| own(event));
@@ -3152,59 +3148,42 @@ fn confirmed_ticker_events(
     (events, snapshot.country_counts.clone())
 }
 
-/// Strips session ids and masks other people's emails in every request log the
-/// dashboard ships. The full email is kept for an admin, for a manager of the
-/// Share, and for the requester themself; everyone else, signed in or not,
-/// sees `r***r@example.com`.
+/// Strips session ids and masks other people's emails in dashboard request
+/// logs and in-flight counts. Admins, Share managers and requesters themselves
+/// keep the full email. Everyone else sees `r***r@example.com`.
 fn apply_dashboard_request_log_visibility(
     response: &mut DashboardResponse,
     viewer_is_admin: bool,
     viewer_email: Option<&str>,
 ) {
-    let share_log_access = response
-        .shares
-        .iter()
-        .map(|share| {
-            let can_view_all = viewer_is_admin || share.can_manage;
-            (share.share_id.clone(), can_view_all)
-        })
-        .collect::<HashMap<_, _>>();
-    let can_view_all = |share_id: &str| {
-        share_log_access
-            .get(share_id)
-            .copied()
-            .unwrap_or(viewer_is_admin)
-    };
+    if viewer_is_admin {
+        return;
+    }
+    let mut managed = HashSet::new();
     for share in &mut response.shares {
-        if !can_view_all(&share.share_id) {
-            remove_share_request_session_ids(&mut share.recent_requests);
-            for log in &mut share.recent_requests {
-                hide_image_account_details(log);
-                mask_dashboard_requester(
-                    &mut log.user_email,
-                    &mut log.client_version,
-                    viewer_email,
-                );
+        if share.can_manage {
+            managed.insert(share.share_id.as_str());
+            continue;
+        }
+        for counts in share.active_requests_by_user.values_mut() {
+            // Different requesters can share a masked key within the same App.
+            for (email, count) in std::mem::take(counts) {
+                let key = visible_requester_email(&email, viewer_email);
+                *counts.entry(key).or_default() += count;
             }
         }
+        mask_dashboard_logs(&mut share.recent_requests, viewer_email);
+        mask_dashboard_health_errors(share, viewer_email);
     }
 
     for share in &mut response.ticker_shares {
-        if !can_view_all(&share.share_id) {
-            remove_share_request_session_ids(&mut share.recent_requests);
-            for log in &mut share.recent_requests {
-                hide_image_account_details(log);
-                mask_dashboard_requester(
-                    &mut log.user_email,
-                    &mut log.client_version,
-                    viewer_email,
-                );
-            }
+        if !managed.contains(share.share_id.as_str()) {
+            mask_dashboard_logs(&mut share.recent_requests, viewer_email);
         }
     }
 
     for event in &mut response.recent_request_events {
-        if !can_view_all(&event.share_id) {
+        if !managed.contains(event.share_id.as_str()) {
             mask_dashboard_requester(
                 &mut event.user_email,
                 &mut event.client_version,
@@ -3214,22 +3193,101 @@ fn apply_dashboard_request_log_visibility(
     }
 }
 
+fn mask_dashboard_logs(logs: &mut [ShareRequestLogEntry], viewer_email: Option<&str>) {
+    for log in logs {
+        log.session_id = None;
+        mask_request_log_details(log, viewer_email);
+        mask_dashboard_requester(&mut log.user_email, &mut log.client_version, viewer_email);
+    }
+}
+
+fn mask_dashboard_health_errors(share: &mut crate::models::ShareView, viewer_email: Option<&str>) {
+    // A route failure can also be copied into either summary.
+    for reason in [
+        &mut share.operational_summary.primary_reason,
+        &mut share.service_readiness.primary_blocker,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        mask_requester_text(reason.current_value.as_mut(), viewer_email);
+    }
+    if let Some(route) = &mut share.route_health {
+        mask_requester_text(Some(&mut route.reason), viewer_email);
+        mask_requester_text(route.previous_failure_reason.as_mut(), viewer_email);
+    }
+    for check in &mut share.recent_model_health_checks {
+        mask_requester_text(check.error_message.as_mut(), viewer_email);
+    }
+    let health = &mut share.model_health;
+    for checks in [&mut health.claude, &mut health.codex, &mut health.gemini] {
+        for check in checks {
+            mask_requester_text(check.error_message.as_mut(), viewer_email);
+        }
+    }
+    let apps = &mut share.app_runtimes;
+    let runtimes = [
+        &mut share.upstream_provider,
+        &mut apps.claude,
+        &mut apps.codex,
+        &mut apps.gemini,
+        &mut apps.kiro,
+        &mut apps.cursor,
+        &mut apps.antigravity,
+        &mut apps.copilot,
+    ];
+    let providers = &mut share.app_providers;
+    let providers = [
+        &mut providers.claude,
+        &mut providers.codex,
+        &mut providers.gemini,
+    ];
+    let runtime_health = runtimes
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.health.as_mut());
+    let provider_health = providers
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.health.as_mut());
+    for entry in runtime_health.chain(provider_health) {
+        mask_requester_text(entry.reason.as_mut(), viewer_email);
+    }
+}
+
 // Client family is public for the logo. Keep the exact version with the full identity.
 fn mask_dashboard_requester(
     email: &mut Option<String>,
     version: &mut Option<String>,
     viewer_email: Option<&str>,
 ) {
-    if !is_requester(email, viewer_email) {
+    if !is_requester(email.as_deref().unwrap_or_default(), viewer_email) {
         *version = None;
     }
     mask_foreign_request_email(email, viewer_email);
 }
 
-fn is_requester(email: &Option<String>, viewer_email: Option<&str>) -> bool {
-    viewer_email.map(str::trim).is_some_and(|viewer| {
-        !viewer.is_empty() && viewer.eq_ignore_ascii_case(email.as_deref().unwrap_or("").trim())
-    })
+fn is_requester(email: &str, viewer_email: Option<&str>) -> bool {
+    viewer_email
+        .map(str::trim)
+        .is_some_and(|viewer| !viewer.is_empty() && viewer.eq_ignore_ascii_case(email.trim()))
+}
+
+fn visible_requester_email(email: &str, viewer_email: Option<&str>) -> String {
+    if is_requester(email, viewer_email) {
+        email.to_owned()
+    } else {
+        crate::store::mask_email(email.trim())
+    }
+}
+
+// Diagnostics can repeat an address even when the structured email is absent.
+fn mask_requester_text(text: Option<&mut String>, viewer_email: Option<&str>) {
+    if let Some(text) = text.filter(|text| text.contains('@')) {
+        *text = crate::notifications::replace_email_like_tokens(text, |email| {
+            visible_requester_email(email, viewer_email)
+        });
+    }
 }
 
 /// Masks a requester email unless it is the viewer's own.
@@ -3237,13 +3295,15 @@ fn mask_foreign_request_email(email: &mut Option<String>, viewer_email: Option<&
     let Some(value) = email.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return;
     };
-    if !is_requester(email, viewer_email) {
+    if !is_requester(value, viewer_email) {
         *email = Some(crate::store::mask_email(value));
     }
 }
 
-fn hide_image_account_details(log: &mut ShareRequestLogEntry) {
+fn mask_request_log_details(log: &mut ShareRequestLogEntry, viewer_email: Option<&str>) {
+    mask_requester_text(log.error_message.as_mut(), viewer_email);
     if let Some(summary) = log.image_summary.as_mut() {
+        mask_requester_text(summary.reason.as_mut(), viewer_email);
         summary.upstream_request_id = None;
         summary.subscription_credits = None;
     }
@@ -6261,16 +6321,16 @@ mod tests {
             body_capture_reason: "buffered".into(),
             request_source: "user".into(),
         }];
-        apply_recent_error_email_visibility(&mut errors, false);
+        apply_recent_error_email_visibility(&mut errors, false, None);
         assert_eq!(errors[0].caller_email.as_deref(), Some("a***e@example.com"));
         assert_eq!(
             errors[0].body_text,
             r#"{"error":{"code":"tokenswitch_rate_limited"}}"#
         );
-        apply_recent_error_email_visibility(&mut errors, true);
+        apply_recent_error_email_visibility(&mut errors, true, None);
         assert_eq!(errors[0].caller_email.as_deref(), Some("a***e@example.com"));
         errors[0].caller_email = Some("alice@example.com".into());
-        apply_recent_error_email_visibility(&mut errors, true);
+        apply_recent_error_email_visibility(&mut errors, true, None);
         assert_eq!(errors[0].caller_email.as_deref(), Some("alice@example.com"));
     }
 
@@ -7036,6 +7096,22 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_my_requests_rejects_conflicting_live_email_for_a_logged_id() {
+        let mut log = share_log("same-id", 1);
+        log.user_email = Some("me@example.com".into());
+        let other = live_event("same-id", Some("other@example.com"), None, None);
+        let snapshot = RecentTrafficSnapshot {
+            recent_events: vec![other.clone()],
+            events: vec![other],
+            country_counts: HashMap::new(),
+        };
+        let events = own_request_events(snapshot, &[ticker_share(vec![])], &[log], "me@example.com");
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(text.contains("me@example.com"));
+        assert!(!text.contains("other@example.com"));
+    }
+
+    #[test]
     fn own_request_events_keep_only_the_viewers_requests() {
         let mut mine_logged = share_log("mine-logged", 2);
         mine_logged.user_email = Some("me@example.com".into());
@@ -7713,6 +7789,52 @@ mod tests {
         assert_eq!(detail_logs.len(), 2);
         assert_eq!(detail_logs[0].request_id, "req-own");
         assert!(detail_logs.iter().all(|log| log.session_id.is_none()));
+    }
+
+    #[tokio::test]
+    async fn dashboard_visibility_masks_route_errors_and_their_copies_per_share() {
+        let (_dir, state) = llm_metrics_state().await;
+        let store = &state.store;
+        crate::store::tests::insert_installation(store, "client").await;
+        crate::store::tests::insert_share(store, "client", "s", "demo", "active").await;
+        let mut response = store
+            .dashboard_snapshot(&state.config, &state.server_geo, &state.proxy, None)
+            .await
+            .unwrap();
+        let message = "用户alice@example.com额度不足";
+        let reason: crate::models::OperationalReason = serde_json::from_value(serde_json::json!({
+            "code": "health_check_failed", "severity": "warning", "currentValue": message
+        }))
+        .unwrap();
+        let share = &mut response.shares[0];
+        share.operational_summary.primary_reason = Some(reason.clone());
+        share.service_readiness.primary_blocker = Some(reason);
+        share.route_health = Some(crate::models::ShareRouteHealth {
+            checked_at: 1,
+            status: "unknown".into(),
+            reason: message.into(),
+            previous_failure_reason: Some(message.into()),
+            consecutive_failures: 1,
+        });
+        let mut runtime = crate::store::tests::test_upstream_provider("model");
+        runtime.health = Some(crate::models::ShareProviderHealth {
+            reason: Some(message.into()),
+            ..Default::default()
+        });
+        share.app_runtimes.codex = Some(runtime);
+        let mut managed = share.clone();
+        managed.share_id = "managed".into();
+        managed.can_manage = true;
+        response.shares.push(managed);
+        apply_dashboard_request_log_visibility(&mut response, false, Some("owner@example.test"));
+        let public = serde_json::to_string(&response.shares[0]).unwrap();
+        assert!(!public.contains("alice@example.com"));
+        assert!(public.contains("用户a***e@example.com额度不足"));
+        assert!(
+            serde_json::to_string(&response.shares[1])
+                .unwrap()
+                .contains(message)
+        );
     }
 
     #[test]
@@ -9051,7 +9173,7 @@ async fn share_usage_by_email(
     headers: HeaderMap,
     Path(share_id): Path<String>,
     Query(query): Query<ShareUsageByEmailQuery>,
-) -> Result<Json<crate::models::ShareUsageByEmailResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     let visibility = share_email_visibility(&state, &headers, &share_id).await?;
     let mut usage = state
         .store
@@ -9060,7 +9182,7 @@ async fn share_usage_by_email(
     for row in &mut usage.rows {
         visibility.mask_string(&mut row.email);
     }
-    Ok(Json(usage))
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(usage)))
 }
 
 /// Current limits, periods and usage are public in both Token and USD units.
@@ -13072,19 +13194,12 @@ async fn list_share_image_generation_request_logs(
     headers: HeaderMap,
     Path(share_id): Path<String>,
     Query(query): Query<ImageGenerationRequestLogsQuery>,
-) -> Result<Json<ImageGenerationRequestLogsResponse>, AppError> {
-    let view = image_request_log_view_context(&state, &headers, &share_id).await?;
-    let visibility = share_email_visibility(&state, &headers, &share_id).await?;
-
-    let mut logs = state
-        .store
-        .list_image_generation_request_logs_for_share(&share_id, query.limit.unwrap_or(10).min(10))
-        .await?;
-    apply_image_generation_log_visibility(&mut logs, &view);
-    for log in &mut logs {
-        visibility.mask(&mut log.created_by_email);
-    }
-    Ok(Json(ImageGenerationRequestLogsResponse { logs }))
+) -> Result<impl IntoResponse, AppError> {
+    let logs = visible_image_logs(&state, &headers, &share_id, query).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(ImageGenerationRequestLogsResponse { logs }),
+    ))
 }
 
 async fn list_share_request_logs(
@@ -13092,7 +13207,7 @@ async fn list_share_request_logs(
     headers: HeaderMap,
     Path(share_id): Path<String>,
     Query(query): Query<ShareRequestLogsQuery>,
-) -> Result<Json<ShareRequestLogsResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     state
         .store
         .get_share_for_test(&share_id)
@@ -13118,16 +13233,19 @@ async fn list_share_request_logs(
     remove_share_request_session_ids(&mut page.logs);
     for log in &mut page.logs {
         if !visibility.reveal_all {
-            hide_image_account_details(log);
+            mask_request_log_details(log, visibility.viewer_email.as_deref());
         }
         visibility.mask(&mut log.user_email);
     }
-    Ok(Json(ShareRequestLogsResponse {
-        responses_timings: state.proxy.responses_timings(&share_id, &page.logs),
-        logs: page.logs,
-        next_cursor: page.next_cursor,
-        has_more: page.has_more,
-    }))
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(ShareRequestLogsResponse {
+            responses_timings: state.proxy.responses_timings(&share_id, &page.logs),
+            logs: page.logs,
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        }),
+    ))
 }
 
 async fn share_catalog(
@@ -13182,21 +13300,28 @@ async fn list_share_recent_errors(
             query,
         )
         .await?;
-    apply_recent_error_email_visibility(&mut page.errors, page.reveal_email);
+    apply_recent_error_email_visibility(
+        &mut page.errors,
+        page.reveal_email,
+        session.as_ref().map(|actor| actor.email.as_str()),
+    );
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 fn apply_recent_error_email_visibility(
     errors: &mut [crate::store::ShareRequestErrorSnapshot],
     reveal_email: bool,
+    viewer_email: Option<&str>,
 ) {
     if reveal_email {
         return;
     }
     for error in errors {
-        if let Some(email) = error.caller_email.as_deref() {
-            error.caller_email = Some(crate::store::mask_email(email));
-        }
+        mask_foreign_request_email(&mut error.caller_email, viewer_email);
+        mask_requester_text(error.path.as_mut(), viewer_email);
+        mask_requester_text(error.content_type.as_mut(), viewer_email);
+        // The snapshot scrubber redacts JSON values but preserves object keys.
+        mask_requester_text(Some(&mut error.body_text), viewer_email);
     }
 }
 
@@ -13205,15 +13330,9 @@ async fn list_share_image_generation_jobs_compat(
     headers: HeaderMap,
     Path(share_id): Path<String>,
     Query(query): Query<ImageGenerationRequestLogsQuery>,
-) -> Result<Json<ImageGenerationJobsCompatResponse>, AppError> {
-    let view = image_request_log_view_context(&state, &headers, &share_id).await?;
-
-    let mut logs = state
-        .store
-        .list_image_generation_request_logs_for_share(&share_id, query.limit.unwrap_or(10).min(10))
-        .await?;
-    apply_image_generation_log_visibility(&mut logs, &view);
-    let jobs = logs
+) -> Result<impl IntoResponse, AppError> {
+    let jobs = visible_image_logs(&state, &headers, &share_id, query)
+        .await?
         .into_iter()
         .map(|log| ImageGenerationJobCompatEntry {
             job_id: log.request_id,
@@ -13237,7 +13356,10 @@ async fn list_share_image_generation_jobs_compat(
             user_country: log.user_country,
         })
         .collect();
-    Ok(Json(ImageGenerationJobsCompatResponse { jobs }))
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(ImageGenerationJobsCompatResponse { jobs }),
+    ))
 }
 
 struct ImageRequestLogViewContext {
@@ -13245,26 +13367,43 @@ struct ImageRequestLogViewContext {
     can_view_result_url: bool,
 }
 
-async fn image_request_log_view_context(
+async fn visible_image_logs(
     state: &ServerState,
     headers: &HeaderMap,
     share_id: &str,
-) -> Result<ImageRequestLogViewContext, AppError> {
-    let current_user_email = extract_session_email(state, headers).await?;
+    query: ImageGenerationRequestLogsQuery,
+) -> Result<Vec<ImageGenerationRequestLogEntry>, AppError> {
+    let viewer_email = extract_session_email(state, headers).await?;
     let share = state
         .store
         .get_share_for_test(share_id)
         .await?
         .ok_or_else(|| AppError::NotFound("share not found".into()))?;
 
-    let is_owner = current_user_email
-        .as_deref()
-        .map(|email| share.owner_email.eq_ignore_ascii_case(email))
-        .unwrap_or(false);
-    Ok(ImageRequestLogViewContext {
+    let is_owner = crate::share_account_identity::is_share_owner(
+        Some(&share.owner_email),
+        viewer_email.as_deref(),
+    );
+    let reveal_all = match viewer_email.as_deref() {
+        Some(email) => is_owner || state.dynamic.read().await.is_admin(email),
+        None => false,
+    };
+    let view = ImageRequestLogViewContext {
         can_view_prompt: is_owner,
         can_view_result_url: is_owner,
-    })
+    };
+    let mut logs = state
+        .store
+        .list_image_generation_request_logs_for_share(share_id, query.limit.unwrap_or(10).min(10))
+        .await?;
+    apply_image_generation_log_visibility(&mut logs, &view);
+    if !reveal_all {
+        for log in &mut logs {
+            mask_foreign_request_email(&mut log.created_by_email, viewer_email.as_deref());
+            mask_requester_text(log.error_message.as_mut(), viewer_email.as_deref());
+        }
+    }
+    Ok(logs)
 }
 
 fn apply_image_generation_log_visibility(
