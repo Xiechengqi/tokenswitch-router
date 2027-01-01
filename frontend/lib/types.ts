@@ -1756,6 +1756,8 @@ export type BuddyCreditBoundary = {
 };
 
 export type ShareUpstreamProvider = {
+  /** Display only. Taken from the provider bound to this App, not the runtime report. */
+  providerIdentity?: PublicProviderIdentity;
   quotaBlocked?: boolean;
   health?: { healthy?: boolean; lastStatusCode?: number; lastRequestAtMs?: number };
   providerName?: string;

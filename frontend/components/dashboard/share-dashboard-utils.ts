@@ -1,6 +1,7 @@
 "use client";
 
 import { requestFilterSummary } from "@/lib/provider-request-filter";
+import { apiProviderFamily } from "@/lib/provider-presentation";
 import { buddyAccountQuota } from "@/lib/buddy-quota-summary";
 
 import * as React from "react";
@@ -605,13 +606,6 @@ const API_KEY_PROVIDER_TYPES = new Set([
   "ollama_cloud",
 ]);
 
-const API_KEY_PROVIDER_DEFAULT_URLS: Record<string, string> = {
-  nvidia: "https://integrate.api.nvidia.com/v1",
-  deepseek_api: "https://api.deepseek.com",
-  openrouter: "https://openrouter.ai/api",
-  ollama_cloud: "https://ollama.com",
-};
-
 const MODEL_MAPPING_METADATA = new Set([
   "single",
   "mode",
@@ -632,41 +626,13 @@ function isBuddyOAuthRuntime(runtime?: ShareUpstreamProvider) {
   return providerType === "workbuddy_oauth" || providerType === "codebuddy_oauth";
 }
 
-function normalizedProviderName(runtime?: ShareUpstreamProvider) {
-  return String(runtime?.providerName || "")
-    .trim()
-    .toLowerCase();
-}
-
-function resolvedApiKeyProviderType(runtime?: ShareUpstreamProvider) {
-  const providerType = normalizedProviderType(runtime);
-  if (API_KEY_PROVIDER_TYPES.has(providerType)) return providerType;
-  const providerName = normalizedProviderName(runtime);
-  if (providerName.includes("nvidia")) return "nvidia";
-  if (providerName.includes("deepseek") && providerName.includes("api"))
-    return "deepseek_api";
-  if (providerName.includes("openrouter")) return "openrouter";
-  if (providerName.includes("ollama")) return "ollama_cloud";
-  const apiUrl = String(runtime?.apiUrl || "")
-    .trim()
-    .toLowerCase();
-  if (apiUrl.includes("integrate.api.nvidia.com")) return "nvidia";
-  if (apiUrl.includes("api.deepseek.com")) return "deepseek_api";
-  if (apiUrl.includes("openrouter.ai")) return "openrouter";
-  if (apiUrl.includes("ollama.com")) return "ollama_cloud";
-  return "";
-}
-
 export function runtimeApiUrl(runtime?: ShareUpstreamProvider) {
   const direct = String(runtime?.apiUrl || "").trim();
-  if (direct && !isOfficialMarker(direct)) return direct;
-  const providerType = resolvedApiKeyProviderType(runtime);
-  return API_KEY_PROVIDER_DEFAULT_URLS[providerType] || "";
+  return direct !== "-" && !isOfficialMarker(direct) ? direct : "";
 }
 
 export function hasConcreteApiUrl(runtime?: ShareUpstreamProvider) {
-  const apiUrl = runtimeApiUrl(runtime);
-  return Boolean(apiUrl && !isOfficialMarker(apiUrl));
+  return Boolean(runtimeApiUrl(runtime));
 }
 
 export function runtimeLooksOAuth(runtime?: ShareUpstreamProvider) {
@@ -687,6 +653,8 @@ export function runtimeLooksOAuth(runtime?: ShareUpstreamProvider) {
 }
 
 export function isOllamaCloudRuntime(runtime?: ShareUpstreamProvider) {
+  const family = runtime?.providerIdentity?.familyId;
+  if (family) return family === "family.ollama_device" || family === "family.ollama_cloud";
   const text = [
     runtime?.providerType,
     runtime?.providerName,
@@ -833,12 +801,13 @@ export function isAppLevelQuotaBlockedModelHealth(
 }
 
 export function runtimeEndpointSummary(runtime?: ShareUpstreamProvider) {
-  if (!runtime) return "";
   const apiUrl = runtimeApiUrl(runtime);
-  return apiUrl && !isOfficialMarker(apiUrl) ? apiUrl : "";
+  return apiUrl && isApiProviderRuntime(runtime) ? apiUrl : "";
 }
 
 export function isCursorApiKeyRuntime(runtime?: ShareUpstreamProvider) {
+  const family = runtime?.providerIdentity?.familyId;
+  if (family) return family === "family.cursor_api_key";
   return (
     String(runtime?.providerType || "")
       .trim()
@@ -847,22 +816,19 @@ export function isCursorApiKeyRuntime(runtime?: ShareUpstreamProvider) {
 }
 
 export function isApiProviderRuntime(runtime?: ShareUpstreamProvider) {
-  if (
-    !runtime ||
-    isCursorApiKeyRuntime(runtime) ||
-    runtimeLooksOAuth(runtime)
-  ) {
-    return false;
-  }
-  if (resolvedApiKeyProviderType(runtime)) {
-    return true;
-  }
-  return hasConcreteApiUrl(runtime);
+  const api = apiProviderFamily(runtime?.providerIdentity);
+  if (api !== undefined) return api;
+  if (!runtime || isCursorApiKeyRuntime(runtime) || runtimeLooksOAuth(runtime)) return false;
+  // Older reports identify API sources only by type, display name or a real URL.
+  const name = runtime.providerName?.toLowerCase() ?? "";
+  return hasConcreteApiUrl(runtime)
+    || API_KEY_PROVIDER_TYPES.has(normalizedProviderType(runtime))
+    || API_KEY_PROVIDER_TYPES.has(runtime.kind?.trim().toLowerCase() ?? "")
+    || name.includes("nvidia") || name.includes("openrouter") || name.includes("ollama")
+    || (name.includes("deepseek") && name.includes("api"));
 }
 
-export function providerApiEndpoint(runtime?: ShareUpstreamProvider) {
-  return runtimeEndpointSummary(runtime) || "-";
-}
+export const providerApiEndpoint = runtimeEndpointSummary;
 
 export function countdownStr(resetsAt?: string, now = Date.now()) {
   if (!resetsAt) return "";
@@ -1019,8 +985,16 @@ export function formatQuotaUsageAmount(
 type OAuthRuntimeKey = "kiro" | "cursor" | "antigravity" | "copilot";
 
 export function oauthRuntimeKeyFromProvider(
-  value?: Partial<ShareUpstreamProvider & ShareAppProvider>,
+  value?: ShareUpstreamProvider,
 ): OAuthRuntimeKey | undefined {
+  const family = value?.providerIdentity?.familyId;
+  if (family) {
+    if (family === "family.kiro_oauth") return "kiro";
+    if (family === "family.cursor_oauth") return "cursor";
+    if (family === "family.github_copilot") return "copilot";
+    if (family === "family.antigravity_oauth" || family === "family.antigravity_cli") return "antigravity";
+    return undefined;
+  }
   if (
     String(value?.providerType || "")
       .trim()
@@ -1033,7 +1007,6 @@ export function oauthRuntimeKeyFromProvider(
     value?.kind,
     value?.providerName,
     value?.providerType,
-    value?.name,
   ]
     .filter(Boolean)
     .join(" ")
@@ -1049,12 +1022,10 @@ export function oauthRuntimeKeyFromProvider(
 export function mergeStandaloneOAuthRuntime(
   runtime?: ShareUpstreamProvider,
   appRuntimes?: ShareAppRuntimes,
-  provider?: Partial<ShareUpstreamProvider & ShareAppProvider>,
 ) {
-  const key = oauthRuntimeKeyFromProvider(provider || runtime);
+  const key = oauthRuntimeKeyFromProvider(runtime);
   const standalone = key ? appRuntimes?.[key] : undefined;
-  if (!runtime) return standalone;
-  if (!standalone) return runtime;
+  if (!runtime || !standalone) return runtime;
   return {
     ...runtime,
     accountLabel: runtime.accountLabel || standalone.accountLabel,
@@ -1074,6 +1045,7 @@ export function shareAppProviderRuntime(
   provider: ShareAppProvider,
 ): ShareUpstreamProvider {
   return {
+    providerIdentity: provider.providerIdentity,
     providerName: provider.name,
     kind: provider.kind,
     app: provider.app,
@@ -1106,22 +1078,11 @@ export function resolveShareAppRuntime(share: ShareView, app: CoreShareApp) {
   const runtimes = share.appRuntimes;
   const boundProviderId = boundProviderIdForApp(share, app);
   const providers = share.appProviders?.[app] || [];
-  const provider =
-    providers.find((item) => item.id === boundProviderId) ||
-    providers.find((item) => item.isCurrent) ||
-    providers[0];
-  if (provider) {
-    return mergeStandaloneOAuthRuntime(
-      shareAppProviderRuntime(provider),
-      runtimes,
-      provider,
-    );
-  }
-  const slotRuntime = runtimes?.[app];
-  if (slotRuntime) {
-    return mergeStandaloneOAuthRuntime(slotRuntime, runtimes);
-  }
-  return slotRuntime;
+  const provider = boundProviderId
+    ? providers.find((item) => item.id === boundProviderId)
+    : providers.find((item) => item.isCurrent) || providers[0];
+  const runtime = provider ? shareAppProviderRuntime(provider) : runtimes?.[app];
+  return mergeStandaloneOAuthRuntime(runtime, runtimes);
 }
 
 export function utilizationPercentForDisplay(
@@ -1209,8 +1170,7 @@ export function quotaSummary(
   locale: AppLocale = "en",
   now = Date.now(),
 ) {
-  if (!runtime || (hasConcreteApiUrl(runtime) && !runtimeLooksOAuth(runtime)))
-    return "";
+  if (!runtime || providerApiEndpoint(runtime)) return "";
   const quota = runtime.quota;
   const status = String(quota?.status || "").toLowerCase();
   const buddy = isBuddyOAuthRuntime(runtime);
@@ -1412,7 +1372,7 @@ export function providerQuotaStatusLine(
   now = Date.now(),
 ) {
   if (!runtime) return "-";
-  if (hasConcreteApiUrl(runtime) && !runtimeLooksOAuth(runtime)) {
+  if (providerApiEndpoint(runtime)) {
     return runtime.providerName || runtime.kind || "-";
   }
   const summary = quotaSummary(runtime, locale, now);
@@ -1444,7 +1404,7 @@ export function providerAccountTierLabel(runtime?: ShareUpstreamProvider) {
       "Cursor API Key"
     );
   }
-  if (hasConcreteApiUrl(runtime) && !runtimeLooksOAuth(runtime)) {
+  if (providerApiEndpoint(runtime)) {
     return runtime.providerName || runtime.kind || "-";
   }
   const plan = String(

@@ -5,10 +5,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { ClientProvidersPanel, ShareProvidersPanel } from "./share-providers-panel";
 import { shareAccountPresentation } from "./share-account-presentation";
+import {
+  isApiProviderRuntime, isOfficialRuntime, providerAccountTierLabel, providerApiEndpoint,
+  providerQuotaStatusLine, quotaSummary, resolveShareAppRuntime,
+} from "./share-dashboard-utils";
+import { resolveShareProviderLogo, shareProviderLogoEntries } from "./share-provider-logo";
 import { ShareAccountForecast, ShareProviderStatusPanel } from "./share-provider-status-panel";
+import { shareInterfaceGroups } from "@/lib/provider-request-filter";
+import marks from "@/lib/generated/provider-marks.json";
 import { modelRoutingShareAccountView } from "@/lib/model-routing";
 import { ShareStatusBadge } from "./drawer-panels";
 import { OwnedShareOptionIdentity } from "./share-market/market-share-identity";
+import { marketProviderStatusView } from "./share-market/market-utils";
 import { messages } from "@/lib/i18n-all";
 import type { ShareMarketOwnedShare, ShareView, UserModelRoutingShare } from "@/lib/types";
 
@@ -38,6 +46,128 @@ function source(shareId: string, owner: boolean, revealAccount = owner): ShareVi
     appRuntimes: { cursor: { kind: "cursor_oauth", accountLabel: revealAccount ? `${shareId}-account@example.test` : "m***d@example.test" } },
   };
 }
+
+const codingPlanQuota = { status: "ok", plan: "GLM Coding Plan", tiers: [{ label: "5h", utilization: 42 }] };
+for (const [familyId, api, name = "Source", quota] of [
+  ["family.custom_http", true], ["family.openrouter", true], ["family.openai_api_key", true],
+  ["family.zhipu_glm_cn", true, "Zhipu", codingPlanQuota], ["family.opencode_zen", true, "OpenCode Zen"],
+  ["family.anthropic_api_key", true], ["family.nvidia", true], ["family.deepseek_api", true],
+  ["family.ollama_cloud", true], ["family.ollama_device", false], ["family.deepseek_account", false],
+  ["family.openai_oauth", false], ["family.claude_oauth", false],
+] as const) {
+  test(`${familyId} keeps its logo and account layout when the upstream URL is withheld`, () => {
+    const { category, icon } = marks.families[familyId];
+    const identity = { schemaVersion: 1, familyId, category, icon, displayName: name, catalogVersion: "1", revision: 1 };
+    for (const apiUrl of ["https://seller-upstream.invalid/v1", undefined]) {
+      const share = source("fixture", !!apiUrl, true);
+      const details = {
+        app: "codex", kind: familyId === "family.openrouter" ? "openrouter" : "codex",
+        providerType: "codex", apiUrl, quota, accountLabel: "Account", subscriptionLevel: api ? undefined : "Plus",
+        models: [{ actualModel: "model-kept" }],
+      };
+      share.providerIdentity = identity;
+      share.appRuntimes = { codex: { kind: api ? "codex" : "official_oauth", quota: { plan: "Unrelated plan" } } };
+      share.appProviders = { codex: [
+        { id: "wrong", app: "codex", isCurrent: true, name: "Wrong", kind: api ? "oauth" : "openrouter" },
+        { ...details, id: "provider-fixture", name, providerIdentity: identity },
+      ] };
+      const runtime = resolveShareAppRuntime(share, "codex");
+      const policy = shareInterfaceGroups(share).get("app:codex")![0];
+      assert.equal(policy.bound?.providerIdentity?.familyId, familyId);
+      assert.equal(runtime?.providerIdentity?.familyId, familyId);
+      assert.equal(isApiProviderRuntime(runtime), api);
+      assert.equal(isOfficialRuntime(policy.runtime), !api);
+      assert.equal(providerApiEndpoint(runtime), api && apiUrl ? apiUrl : "");
+      assert.equal(resolveShareProviderLogo(shareProviderLogoEntries(share)[0].provider)?.key, icon);
+
+      const card = shareAccountPresentation(runtime, "en");
+      const hub = modelRoutingShareAccountView({
+        shareId: "fixture", shareName: "Fixture", subdomain: "fixture", directApiUrl: "https://fixture.test",
+        access: apiUrl ? "owner" : "shared", canViewAccountIdentity: true, freeAccess: false, isOnline: true,
+        providerIdentity: identity, apps: ["codex"], appCapabilities: [{ ...details, providerName: name }],
+      }, "codex", "en", { passthrough: "All", unavailable: "Unavailable" });
+      const summary = quota ? "GLM Coding Plan · 5h 42%" : name;
+      if (quota) {
+        assert.equal(quotaSummary(runtime), apiUrl ? "" : summary);
+        assert.equal(providerQuotaStatusLine(runtime), apiUrl ? name : summary);
+        assert.equal(providerAccountTierLabel(runtime), apiUrl ? name : quota.plan);
+      }
+      for (const view of [card, hub]) {
+        assert.equal(view.primaryMonospace, api && !!apiUrl);
+        assert.equal(view.primaryLine, api ? apiUrl ?? summary : "Plus");
+        assert.equal(view.identityLine, api ? (apiUrl ? "-" : "") : "Account");
+      }
+      const drawer = renderToStaticMarkup(<LocaleProvider><ShareProvidersPanel share={share} /></LocaleProvider>);
+      const panel = renderToStaticMarkup(<ShareProviderStatusPanel view={{ ...card, modelsLine: "model-kept", toneClassName: "" }} />);
+      for (const html of [drawer, panel, renderToStaticMarkup(<ShareProviderStatusPanel view={hub} />)]) {
+        assert.match(html, /model-kept/);
+        assert.match(html, /min-h-\[4\.125rem\]/);
+        assert.equal(html.includes("seller-upstream.invalid"), api && !!apiUrl);
+        assert.equal(html.includes(">Account<"), !api);
+        if (api && !apiUrl) {
+          assert.ok(html.includes(">" + summary + "<"));
+          assert.doesNotMatch(html, /https?:\/\/|>\s*-?\s*<\/span>|(?:aria-label|title)=""|<button|font-mono/);
+        }
+      }
+    }
+  });
+}
+
+test("a missing binding never selects the current provider", () => {
+  const share = source("missing", true);
+  share.bindings = { codex: "absent" };
+  share.appProviders!.codex![0].isCurrent = true;
+  assert.equal(resolveShareAppRuntime(share, "codex"), undefined);
+  const drawer = renderToStaticMarkup(<LocaleProvider><ShareProvidersPanel share={share} /></LocaleProvider>);
+  assert.doesNotMatch(drawer, /Cursor|missing-account/);
+});
+
+test("legacy API hints classify without manufacturing a default address", () => {
+  for (const kind of ["openrouter", "nvidia", "deepseek_api"]) {
+    assert.equal(isApiProviderRuntime({ kind }), true);
+    assert.equal(providerApiEndpoint({ kind }), "");
+    assert.equal(providerApiEndpoint({ kind, apiUrl: " - " }), "");
+  }
+  assert.equal(isApiProviderRuntime({ kind: "openrouter", providerType: "codex" }), true);
+  assert.equal(isApiProviderRuntime({ kind: "codex", apiUrl: "https://seller-upstream.invalid" }), true);
+  assert.equal(isApiProviderRuntime({ kind: "official_oauth", apiUrl: "https://api.deepseek.com" }), false);
+});
+
+test("the market preserves the public API label and its existing account row", () => {
+  const view = marketProviderStatusView({
+    supportedApps: ["codex"],
+    appCapabilities: [{ app: "codex", providerType: "codex", providerFamily: "api", providerName: "Public API",
+      modelMode: "passthrough", healthState: "healthy", accountHint: "unused-account" }],
+  }, "en", { passthrough: "All", unknown: "Unknown" });
+  assert.equal(view.primaryLine, "Public API");
+  assert.equal(view.identityLine, "-");
+  assert.equal(view.primaryMonospace, false);
+  assert.doesNotMatch(JSON.stringify(view), /https?:|unused-account/);
+  const plan = marketProviderStatusView({
+    supportedApps: ["codex"],
+    appCapabilities: [{ app: "codex", providerType: "zhipu_glm_cn", providerFamily: "other", providerName: "Zhipu",
+      modelMode: "passthrough", healthState: "healthy", quota: codingPlanQuota }],
+  }, "en", { passthrough: "All", unknown: "Unknown" });
+  assert.equal(plan.primaryLine, "GLM Coding Plan · 5h 42%");
+});
+
+test("a shared account in the same Client bundle cannot replace the owner's endpoint", () => {
+  const owner = source("owner", true);
+  const shared = source("shared", false, true);
+  for (const share of [owner, shared]) {
+    const provider = share.appProviders!.codex![0];
+    provider.kind = "openrouter";
+    provider.name = "API";
+    provider.apiUrl = share.canManage ? "https://seller-upstream.invalid/v1" : undefined;
+    provider.models = [{ actualModel: share.shareId + "-model" }];
+  }
+  for (const shares of [[owner, shared], [shared, owner]]) {
+    const html = renderToStaticMarkup(<LocaleProvider><ClientProvidersPanel shares={shares} /></LocaleProvider>);
+    assert.equal(html.match(/seller-upstream\.invalid/g)?.length, 2, "owner's endpoint and title");
+    assert.match(html, /shared-model/);
+    assert.match(html, /owner-model/);
+  }
+});
 
 test("Client provider groups keep each Share's identity scope and standalone runtime", () => {
   const owner = source("owner", true);

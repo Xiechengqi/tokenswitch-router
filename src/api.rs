@@ -3202,6 +3202,13 @@ fn mask_dashboard_logs(logs: &mut [ShareRequestLogEntry], viewer_email: Option<&
 }
 
 fn mask_dashboard_health_errors(share: &mut crate::models::ShareView, viewer_email: Option<&str>) {
+    visit_dashboard_health_errors(share, |text| mask_requester_text(text, viewer_email));
+}
+
+pub(crate) fn visit_dashboard_health_errors(
+    share: &mut crate::models::ShareView,
+    mask: impl Fn(Option<&mut String>),
+) {
     // A route failure can also be copied into either summary.
     for reason in [
         &mut share.operational_summary.primary_reason,
@@ -3210,19 +3217,19 @@ fn mask_dashboard_health_errors(share: &mut crate::models::ShareView, viewer_ema
     .into_iter()
     .flatten()
     {
-        mask_requester_text(reason.current_value.as_mut(), viewer_email);
+        mask(reason.current_value.as_mut());
     }
     if let Some(route) = &mut share.route_health {
-        mask_requester_text(Some(&mut route.reason), viewer_email);
-        mask_requester_text(route.previous_failure_reason.as_mut(), viewer_email);
+        mask(Some(&mut route.reason));
+        mask(route.previous_failure_reason.as_mut());
     }
     for check in &mut share.recent_model_health_checks {
-        mask_requester_text(check.error_message.as_mut(), viewer_email);
+        mask(check.error_message.as_mut());
     }
     let health = &mut share.model_health;
     for checks in [&mut health.claude, &mut health.codex, &mut health.gemini] {
         for check in checks {
-            mask_requester_text(check.error_message.as_mut(), viewer_email);
+            mask(check.error_message.as_mut());
         }
     }
     let apps = &mut share.app_runtimes;
@@ -3251,7 +3258,7 @@ fn mask_dashboard_health_errors(share: &mut crate::models::ShareView, viewer_ema
         .flatten()
         .filter_map(|p| p.health.as_mut());
     for entry in runtime_health.chain(provider_health) {
-        mask_requester_text(entry.reason.as_mut(), viewer_email);
+        mask(entry.reason.as_mut());
     }
 }
 
@@ -13209,12 +13216,9 @@ async fn list_share_request_logs(
     Path(share_id): Path<String>,
     Query(query): Query<ShareRequestLogsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    state
-        .store
-        .get_share_for_test(&share_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("share not found".into()))?;
     let visibility = share_email_visibility(&state, &headers, &share_id).await?;
+    let (_, hosts) =
+        log_upstream_access(&state, &share_id, visibility.viewer_email.as_deref()).await?;
     let mut page = state
         .store
         .share_history_page(
@@ -13233,6 +13237,7 @@ async fn list_share_request_logs(
         .await?;
     remove_share_request_session_ids(&mut page.logs);
     for log in &mut page.logs {
+        hosts.mask_log(log);
         if !visibility.reveal_all {
             mask_request_log_details(log, visibility.viewer_email.as_deref());
         }
@@ -13368,6 +13373,24 @@ struct ImageRequestLogViewContext {
     can_view_result_url: bool,
 }
 
+async fn log_upstream_access(
+    state: &ServerState,
+    share_id: &str,
+    viewer: Option<&str>,
+) -> Result<(bool, crate::share_account_identity::UpstreamHosts), AppError> {
+    use crate::share_account_identity::{UpstreamHosts, is_share_owner};
+    let share = state
+        .store
+        .get_share_for_test(share_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("share not found".into()))?;
+    if is_share_owner(Some(&share.owner_email), viewer) {
+        return Ok((true, UpstreamHosts::default()));
+    }
+    let hosts = UpstreamHosts::from_metadata(None, &share.app_runtimes, &share.app_providers);
+    Ok((false, hosts))
+}
+
 async fn visible_image_logs(
     state: &ServerState,
     headers: &HeaderMap,
@@ -13375,16 +13398,7 @@ async fn visible_image_logs(
     query: ImageGenerationRequestLogsQuery,
 ) -> Result<Vec<ImageGenerationRequestLogEntry>, AppError> {
     let viewer_email = extract_session_email(state, headers).await?;
-    let share = state
-        .store
-        .get_share_for_test(share_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("share not found".into()))?;
-
-    let is_owner = crate::share_account_identity::is_share_owner(
-        Some(&share.owner_email),
-        viewer_email.as_deref(),
-    );
+    let (is_owner, hosts) = log_upstream_access(state, share_id, viewer_email.as_deref()).await?;
     let reveal_all = match viewer_email.as_deref() {
         Some(email) => is_owner || state.dynamic.read().await.is_admin(email),
         None => false,
@@ -13398,10 +13412,14 @@ async fn visible_image_logs(
         .list_image_generation_request_logs_for_share(share_id, query.limit.unwrap_or(10).min(10))
         .await?;
     apply_image_generation_log_visibility(&mut logs, &view);
-    if !reveal_all {
+    if !is_owner {
         for log in &mut logs {
-            mask_foreign_request_email(&mut log.created_by_email, viewer_email.as_deref());
-            mask_requester_text(log.error_message.as_mut(), viewer_email.as_deref());
+            hosts.mask(Some(&mut log.provider_name));
+            hosts.mask(log.error_message.as_mut());
+            if !reveal_all {
+                mask_foreign_request_email(&mut log.created_by_email, viewer_email.as_deref());
+                mask_requester_text(log.error_message.as_mut(), viewer_email.as_deref());
+            }
         }
     }
     Ok(logs)

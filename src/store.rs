@@ -34043,17 +34043,26 @@ fn load_user_model_routing_response(
             Some(email),
             now_ms,
         );
-        if !can_view_account_identity {
-            let aliases = crate::share_account_identity::AccountAliases::from_metadata(
-                share.upstream_provider.as_ref(),
-                &share.app_runtimes,
-                &share.app_providers,
-            );
+        if access != "owner" {
+            use crate::share_account_identity::{
+                AccountAliases, UpstreamHosts, project_routing_capability,
+            };
+            let hosts = UpstreamHosts::for_share(&share);
+            hosts.mask(Some(&mut provider_identity.display_name));
+            let aliases = (!can_view_account_identity).then(|| {
+                AccountAliases::from_metadata(
+                    share.upstream_provider.as_ref(),
+                    &share.app_runtimes,
+                    &share.app_providers,
+                )
+            });
             for capability in &mut app_capabilities {
-                capability.provider_id = None;
-                crate::share_account_identity::project_routing_capability(capability, &aliases);
+                project_routing_capability(capability, &hosts, aliases.as_ref());
             }
-            provider_identity.display_name = aliases.display_text(&provider_identity.display_name);
+            if let Some(aliases) = aliases {
+                provider_identity.display_name =
+                    aliases.display_text(&provider_identity.display_name);
+            }
         }
         // Read-only projection of the same evidence used by Share cards. The
         // current monitor observes one representative App: do not infer health
