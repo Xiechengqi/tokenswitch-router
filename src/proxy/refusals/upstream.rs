@@ -2,6 +2,7 @@
 //! an overflow grant or anything taken from the upstream response.
 use super::*;
 use crate::db::{Connection, params};
+use crate::provider_presentation::CUSTOM_SOURCE;
 use crate::share_account_identity::{AccountAliases, viewer_has_share_access};
 use crate::share_daily::usage;
 use hashlink::LinkedHashMap;
@@ -117,7 +118,7 @@ fn alternative(
     let quotas = usage::routing_quotas(c, &h.buyer, now)?;
     // Another supplier may not answer the same models at all.
     let own = crate::share_market::daily::share_tx(c, &h.share)?;
-    let Some(own) = own.filter(|s| !s.custom) else {
+    let Some(own) = own.filter(|s| s.reported.category != CUSTOM_SOURCE) else {
         return Ok(None);
     };
     let mut stmt = c.prepare(
@@ -174,7 +175,7 @@ fn alternative(
         }
         if let Some(s) = crate::share_market::daily::share_tx(c, &id)?
             && s.app == h.app
-            && !s.custom
+            && s.reported.category != CUSTOM_SOURCE
             && s.reported.family_id == own.reported.family_id
             && !s.quota_blocked
             && !s.authentication_failed
