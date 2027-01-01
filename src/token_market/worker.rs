@@ -172,13 +172,18 @@ pub(super) fn health_signals(
         .collect()
 }
 
-async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<()> {
-    let rejected = state.store.token_market_rejections.drain();
-    let network = if rejected.iter().any(|(_, _, price)| price.is_some()) {
+async fn spend_notices(
+    state: &ServerState,
+    cursor: &mut Option<i64>,
+    pending: &mut spend::Pending,
+) -> Result<()> {
+    spend::collect_rejections(pending, state.store.token_market_rejections.drain());
+    let network = if spend::needs_prices(pending) {
         Some(supply::Snapshot::new(state).await)
     } else {
         None
     };
+    let mut remaining = pending.clone();
     let c = state.store.conn.lock().await;
     let next = atomic(&c, |c| {
         let ts = now();
@@ -186,7 +191,7 @@ async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<
             Some(start) => *start,
             None => spend::initial_cursor_tx(c, ts)?,
         };
-        spend::scan_tx(c, start, rejected, ts, |models| {
+        spend::scan_tx(c, start, &mut remaining, ts, |models| {
             supply::price_book(
                 c,
                 &state.store,
@@ -196,6 +201,7 @@ async fn spend_notices(state: &ServerState, cursor: &mut Option<i64>) -> Result<
             )
         })
     })?;
+    *pending = remaining;
     *cursor = Some(next);
     Ok(())
 }
@@ -396,6 +402,7 @@ pub(crate) fn start(state: ServerState) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut spend_cursor = None;
+        let mut pending = spend::Pending::default();
         let mut price_watch = None;
         let mut listing_ends = None;
         loop {
@@ -421,7 +428,7 @@ pub(crate) fn start(state: ServerState) {
                     Err(e) => tracing::warn!(error=%e,"market price notice scan failed"),
                 }
             }
-            if let Err(e) = spend_notices(&metrics, &mut spend_cursor).await {
+            if let Err(e) = spend_notices(&metrics, &mut spend_cursor, &mut pending).await {
                 tracing::warn!(error=%e,"token spending notice scan failed");
             }
             if let Err(e) = metrics.metrics.prune_routes(now()).await {

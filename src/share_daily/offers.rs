@@ -89,19 +89,20 @@ pub(super) fn ready(c: &Connection, o: &Offer, ts: i64) -> Result<DailyShare> {
     Ok(share.expect("presence checked"))
 }
 
-pub(super) fn check_ready(
+fn unavailable(reason: &str) -> AppError {
+    conflict(
+        "DAILY_SHARE_UNAVAILABLE",
+        "This Share cannot take orders right now",
+        json!({"reason": reason}),
+    )
+}
+
+/// A temporary interruption doesn't take the offer off the market.
+pub(super) fn check_listing<'a>(
     c: &Connection,
     o: &Offer,
-    share: Option<&DailyShare>,
-    ts: i64,
-) -> Result<()> {
-    let unavailable = |reason: &str| {
-        conflict(
-            "DAILY_SHARE_UNAVAILABLE",
-            "This Share cannot take orders right now",
-            json!({"reason": reason}),
-        )
-    };
+    share: Option<&'a DailyShare>,
+) -> Result<&'a DailyShare> {
     let share = share.ok_or_else(|| unavailable("share_missing"))?;
     if share.installation != o.installation || share.owner_email != o.seller_email {
         return Err(unavailable("share_changed"));
@@ -109,6 +110,16 @@ pub(super) fn check_ready(
     if let Some(reason) = obstacle(c, &o.share, &o.installation, Some(&o.id), o.whole)? {
         return Err(unavailable(reason));
     }
+    Ok(share)
+}
+
+pub(super) fn check_ready(
+    c: &Connection,
+    o: &Offer,
+    share: Option<&DailyShare>,
+    ts: i64,
+) -> Result<()> {
+    let share = check_listing(c, o, share)?;
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
     if let Some(reason) = daily::blocking_reason_tx(c, &o.share, &share.app, at)? {
         return Err(unavailable(&reason));

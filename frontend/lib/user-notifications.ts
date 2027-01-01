@@ -232,6 +232,10 @@ function shareAccessNotice({ eventKind, payload }: UserNotification, locale: str
   }
   if (eventKind === "share_free_listed") {
     const title = interpolate(copy[group ? "notificationCenter.access.freeListedGroup" : "notificationCenter.access.freeListed"], values);
+    if (payload.rentalsPaused === true) {
+      const paused = zh ? "现在暂停了新的租用。" : "New rentals are paused right now.";
+      return { title, summary: group ? [paused, ...shares.map(name)].join("\n") : paused };
+    }
     const rows = [];
     for (const s of shares) {
       if (typeof s.dailyUnits !== "string" || !/^[1-9]\d{0,14}$/.test(s.dailyUnits)) return null;
@@ -374,7 +378,7 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
   // A renewal asked for before the custom source check ran out names its deadline.
   if (category !== "system" && !presence && !overflowLimit && typeof payload.validUntilMs !== "number" && !(eventKind === "topup_closed_unpaid" && payload.channel === "perpay")
     && !(eventKind === "voucher_seller_changed" && typeof payload.rate === "string")
-    && !["client_lease_down", "client_lease_back", "client_lease_exit_free",
+    && !["market_access_approved", "client_lease_down", "client_lease_back", "client_lease_exit_free",
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "client_termination_claim", "renewal_upcoming_shortfall",
     "contract_suspended", "contract_terminating_soon", "contract_resumed",
@@ -418,18 +422,19 @@ export function clientNotificationActions(item: UserNotification): { label: Mess
 export function clientLeaseActions({ eventKind, payload, ended }: UserNotification): { label: MessageKey; href: string }[] | null {
   if (ended || typeof payload.leaseId !== "string" || !payload.leaseId) return null;
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
-  const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
+  const canShop = !("rentalsPaused" in payload) || payload.rentalsPaused === false;
+  const shop = canShop ? [{ label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const] : [];
   if (eventKind === "client_lease_expiring" || eventKind === "client_price_increase") {
     if (payload.term === "idle") return [{ label: "clientMarket.idle.keep", href }];
     const backup = { label: "clientMarket.expiry.backup", href: href + "&leaseAction=backup" } as const;
     if (payload.term === "price" || eventKind === "client_price_increase") return [
-      { label: "clientMarket.price.review", href: href + "&leaseAction=renew" }, backup, shop,
+      { label: "clientMarket.price.review", href: href + "&leaseAction=renew" }, backup, ...shop,
     ];
-    if (payload.term !== "monthly" && payload.term !== "trial") return [backup, shop];
+    if (payload.term !== "monthly" && payload.term !== "trial") return [backup, ...shop];
     return [{
       label: payload.term === "trial" ? "clientMarket.afterTrial.continueTitle" : "clientMarket.expiry.renew",
       href: href + "&leaseAction=renew",
-    }, backup, shop];
+    }, backup, ...shop];
   }
   const manage = { label: "clientRentals.manage", href } as const;
   if (eventKind === "client_price_changed") return [manage];
@@ -441,12 +446,12 @@ export function clientLeaseActions({ eventKind, payload, ended }: UserNotificati
     if (eventKind === "client_lease_restored") return [manage];
   }
   if (eventKind === "client_lease_exit_free" || eventKind === "client_lease_changed") {
-    return [{ label: "online.end", href: href + "&leaseAction=end" }, shop];
+    return [{ label: "online.end", href: href + "&leaseAction=end" }, ...shop];
   }
   if (["client_lease_down", "client_lease_back", "renewal_upcoming_shortfall",
     "contract_suspended", "contract_terminating_soon", "contract_resumed"].includes(eventKind)) return [manage];
   if (eventKind === "client_termination_settled" && payload.role === "buyer") {
-    return [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }];
+    return canShop ? [manage, { label: "clientMarket.expiry.rentAgain", href: "/client-market/?view=catalog&scope=all" }] : [manage];
   }
   return null;
 }
@@ -459,6 +464,9 @@ export function hasQuotaFit({ eventKind, objectKind, payload, ended }: UserNotif
 
 export function shareTrialAction({ eventKind, objectKind, payload }: UserNotification) {
   if (objectKind !== "share_daily" || eventKind !== "share_daily_ended" || payload.trial !== true) return null;
+  if (payload.rentalsPaused === true) {
+    return { href: "/share-market/", zh: "打开 Share 市场", en: "Open Share market" };
+  }
   const { offerId, minDailyUsd } = payload;
   if (typeof offerId !== "string" || !/^[ -~]{1,320}$/.test(offerId) ||
       typeof minDailyUsd !== "number" || !Number.isSafeInteger(minDailyUsd) || minDailyUsd <= 0) {
@@ -490,6 +498,7 @@ export function notificationHref(item: UserNotification): string {
     const { shares } = item.payload;
     if (item.eventKind === "share_free_ended") return shareMarketHref();
     if (item.eventKind === "share_free_listed") {
+      if (item.payload.rentalsPaused === true) return shareMarketHref();
       const offer = Array.isArray(shares) && shares.length === 1 && dailyId(shares[0]?.offerId);
       return shareMarketHref() + (offer ? "?offer=" + encodeURIComponent(offer) : "");
     }
@@ -583,7 +592,8 @@ export function notificationHref(item: UserNotification): string {
     if (hasQuotaFit(item)) return `${href}&adjust=fit`;
     if (item.eventKind === "share_daily_down" && typeof item.payload.overflowLimitUsd === "number") return `${href}&adjust=overflow`;
     if (Number(item.payload.overflowLimitUsd) > 0) return href;
-    return item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used" ? `${href}&adjust=1` : href;
+    return item.payload.canAdd === true && (item.eventKind === "share_daily_quota_low" || item.eventKind === "share_daily_quota_used")
+      ? `${href}&adjust=1` : href;
   }
   if (item.objectKind === "share_pool") return "/share-market/?view=pools";
   if (item.objectKind === "market_access_request") {
@@ -603,7 +613,7 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
   }
   if (item.objectKind === "token_balance") {
-    if (item.ended) return "/account/wallet/";
+    if (item.ended || item.payload.tokenActions === false) return "/account/wallet/";
     const available = typeof item.payload.availableUnits === "string" ? item.payload.availableUnits : "0";
     const perDay = typeof item.payload.perDayUnits === "string" ? item.payload.perDayUnits : "0";
     return walletTopupHref(suggestedTokenTopupUnits(available, perDay), "/token-market/?view=keys");
@@ -625,7 +635,7 @@ export function notificationHref(item: UserNotification): string {
     const price = item.objectKind === "token_price";
     if (price && item.payload.official) return "/token-market/";
     const sub = item.payload.subscriptionId;
-    if (item.ended) return typeof sub === "string" && sub ? shareDailyHref("mine", sub) : "/token-market/?view=keys";
+    if (item.ended || item.payload.tokenActions === false) return typeof sub === "string" && sub ? shareDailyHref("mine", sub) : "/token-market/?view=keys";
     return typeof sub === "string" && sub
       ? `${shareDailyHref("mine", sub)}&adjust=overflow`
       : `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}${price ? "&focus=price" : ""}`;

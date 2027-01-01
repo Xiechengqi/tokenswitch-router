@@ -216,7 +216,7 @@ pub(crate) fn recheck(c: &Connection, buyer: &str, payload: &mut Value, ts: i64)
         return Ok(());
     };
     let daily = payload["planAdvice"]["dailyUsd"].as_i64().unwrap_or(0);
-    if !views::buyable(c, buyer, id, daily, ts)? {
+    if crate::market_payments::rentals_paused_tx(c)? || !views::buyable(c, buyer, id, daily, ts)? {
         payload["planAdvice"].take();
     }
     Ok(())

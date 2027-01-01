@@ -130,7 +130,8 @@ impl Change {
 
 #[derive(Default)]
 pub(super) struct Batch {
-    pub paid: BTreeSet<String>,
+    // First unprocessed settlement cursor for each buyer.
+    pub paid: BTreeMap<String, i64>,
     // (buyer, key) -> refused model and the cap at that instant
     pub rejected: BTreeMap<(String, String), BTreeMap<String, i64>>,
 }
@@ -237,7 +238,6 @@ impl Batch {
     pub(super) fn scan_tx(
         self,
         c: &Connection,
-        cursor: i64,
         now: i64,
         book: impl FnOnce(&BTreeSet<String>) -> Result<supply::PriceBook>,
     ) -> Result<()> {
@@ -276,7 +276,7 @@ impl Batch {
                 }
             }
         }
-        for buyer in self.paid {
+        for (buyer, cursor) in self.paid {
             for change in changes(c, &buyer, now)? {
                 if change.last <= cursor
                     || change.price <= change.before
@@ -424,7 +424,9 @@ pub(crate) fn copy_for(
                 format!("{more} more.")
             });
         }
-        if items.first().is_some_and(|i| i.subscription_id.is_none()) {
+        if payload["tokenActions"] != false
+            && items.first().is_some_and(|i| i.subscription_id.is_none())
+        {
             lines.push(
                 match (zh, event == "token_price_blocked") {
                     (true, true) => "可提高上限，或换一个模型。",

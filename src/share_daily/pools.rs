@@ -169,8 +169,11 @@ fn pool_row(r: &Row<'_>) -> crate::db::Result<Pool> {
 }
 
 fn pool(c: &Connection, id: &str) -> Result<Pool> {
-    c.query_row(
-        &format!("SELECT {POOL} FROM share_daily_pools WHERE id=?1"),
+    c.batch_row(
+        By::Pool,
+        &format!(
+            "SELECT {POOL},id FROM share_daily_pools WHERE id IN (SELECT value FROM json_each(?1))"
+        ),
         params![id],
         pool_row,
     )
@@ -212,14 +215,14 @@ fn member_row(r: &Row<'_>) -> crate::db::Result<Member> {
 
 /// Everyone still in, in the order they came.
 fn members(c: &Connection, pool: &str) -> Result<Vec<Member>> {
-    rows(
-        c,
+    Ok(c.batch_rows(
+        By::Pool,
         &format!(
-            "SELECT {MEMBER} FROM share_daily_pool_members WHERE pool_id=?1 AND status='held' ORDER BY created_ms,id"
+            "SELECT {MEMBER},pool_id FROM share_daily_pool_members WHERE pool_id IN (SELECT value FROM json_each(?1)) AND status='held' ORDER BY created_ms,id"
         ),
         params![pool],
         member_row,
-    )
+    )?)
 }
 
 fn taken(members: &[Member]) -> i64 {
@@ -386,6 +389,17 @@ fn admit(c: &Connection, p: &Pool, buyer: &Buyer, daily: i64, ts: i64) -> Result
             FinanceScope::Provider(&p.seller),
         ],
     )
+}
+
+pub(crate) fn can_join(c: &Connection, buyer: &Buyer, id: &str, ts: i64) -> Result<bool> {
+    let p = pool(c, id)?;
+    let min = p.terms.min_daily_usd.max(policy(c)?.min_daily_usd);
+    let left = p.terms.total_daily_usd - taken(&members(c, id)?);
+    let Some(&daily) = orders::choices(min, left).last() else {
+        return Ok(false);
+    };
+    admit(c, &p, buyer, daily, ts)?;
+    Ok(true)
 }
 
 fn price(p: &Pool, daily: i64) -> i64 {

@@ -38,6 +38,22 @@ pub(super) fn current_listings_tx(
     current(conn, &item.recipient_user_id, &item.payload, ts)
 }
 
+pub(super) fn token_open(c: &Connection, user: &str, event: &str, p: &Value) -> Option<bool> {
+    if !matches!(
+        event,
+        "token_balance_low"
+            | "token_balance_out"
+            | "token_key_limit_low"
+            | "token_key_limit_used"
+            | "token_price_blocked"
+            | "token_price_up"
+    ) || (event == "token_price_up" && p.get("official").is_some())
+    {
+        return Some(true);
+    }
+    crate::token_market::buyer_open_tx(c, user).ok()
+}
+
 pub(super) fn notice_current_tx(
     conn: &Connection,
     item: &Claimed,
@@ -125,6 +141,15 @@ pub(super) fn notice_current_tx(
             &item.event_kind,
             &item.payload,
         );
+    }
+    if token_open(
+        conn,
+        &item.recipient_user_id,
+        &item.event_kind,
+        &item.payload,
+    ) == Some(false)
+    {
+        return Ok(false);
     }
     if item.event_kind.starts_with("token_balance_") {
         let at = DateTime::parse_from_rfc3339(time)

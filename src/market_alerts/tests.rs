@@ -228,6 +228,8 @@ fn continents_match_the_frontend_source() {
 
 fn market_db() -> Connection {
     let c = crate::test_support::database().unwrap();
+    c.execute("UPDATE token_market_settings SET enabled=1", [])
+        .unwrap();
     for name in ["ann", "bob", "seller"] {
         user(&c, name);
     }
@@ -992,4 +994,31 @@ fn voucher_demand_counts_people_without_identity() {
     assert_eq!(items[0]["people"], 2);
     let text = json!(items).to_string();
     assert!(!text.contains("ann") && !text.contains("bob") && !text.contains("user_id"));
+}
+
+#[test]
+fn token_alerts_restart_the_two_matches_after_the_buyer_is_allowed_back() {
+    let c = market_db();
+    let a = insert(&c, "ann", "token", &json!({}), T);
+    let hit = |step: i64| {
+        atomic(&c, |c| {
+            worker::writeback_tx(c, &a, (true, None, false), T + step * 60_000)
+        })
+        .unwrap()
+    };
+    hit(0);
+    c.execute(
+        "INSERT INTO token_market_blocks VALUES('buyer','ann','private owner note')",
+        [],
+    )
+    .unwrap();
+    hit(1);
+    hit(2);
+    assert_eq!(outbox(&c, &a.id), 0);
+    c.execute("DELETE FROM token_market_blocks", []).unwrap();
+    hit(3);
+    assert_eq!(outbox(&c, &a.id), 0);
+    hit(4);
+    hit(5);
+    assert_eq!(outbox(&c, &a.id), 1);
 }

@@ -5,7 +5,7 @@ import { interpolate, type AppLocale } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
 import { chatSystemEventText } from "./chat-system-event";
 import { nextChatCursor, sortRooms } from "./client-chat-helpers";
-import { chatScrollTop } from "./client-chat-room-panel";
+import { chatResizeScrollTop, chatScrollTop } from "./client-chat-room-panel";
 
 function notice(locale: AppLocale, changes?: unknown, subdomain = "coding--sample") {
   return chatSystemEventText({
@@ -125,4 +125,15 @@ test("a room switch or an aborted request discards pending scroll and focus", ()
   assert.equal(chatScrollTop(pending, "b", scroll), null);
   controller.abort();
   assert.equal(chatScrollTop(pending, "a", scroll), null);
+});
+
+test("chat resizes follow the previous bottom until the reader scrolls up", () => {
+  const scroll = { scrollHeight: 1500, scrollTop: 1000, clientHeight: 463 };
+  assert.equal(chatResizeScrollTop(500, scroll), 1037);
+  assert.equal(chatResizeScrollTop(500, { ...scroll, clientHeight: 380 }), 1120);
+  assert.equal(chatResizeScrollTop(463, { ...scroll, scrollTop: 1037, clientHeight: 500 }), 1000);
+  assert.equal(chatResizeScrollTop(500, { ...scroll, scrollTop: 921 }), 1037);
+  assert.equal(chatResizeScrollTop(500, { ...scroll, scrollTop: 920 }), null);
+  assert.equal(chatResizeScrollTop(463, { ...scroll, scrollTop: 500, clientHeight: 500 }), null);
+  assert.equal(chatResizeScrollTop(463, scroll), null);
 });

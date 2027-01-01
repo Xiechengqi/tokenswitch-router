@@ -472,6 +472,50 @@ fn access_request_link(
     }
 }
 
+/// An approval records the seller's decision. It does not reserve stock.
+pub(crate) fn approved_rental_tx(
+    c: &Connection,
+    user: &str,
+    p: &serde_json::Value,
+    ts: i64,
+) -> Option<bool> {
+    let target = p["targetKind"].as_str()?;
+    let id = p["targetId"].as_str().filter(|id| !id.is_empty())?;
+    match target {
+        TARGET_CLIENT_HOST => {
+            if crate::market_payments::rentals_paused_tx(c).ok()? {
+                return Some(false);
+            }
+            c.batch_scalar(crate::db::By::Client,
+                "SELECT availability='available' FROM online_client_supply WHERE installation_id=?1",
+                params![id]).ok()
+        }
+        TARGET_DAILY_OFFER | TARGET_DAILY_POOL => {
+            let buyer = crate::share_daily::orders::Buyer {
+                id: user.to_owned(),
+                email: c
+                    .cached_row(
+                        "SELECT email_normalized FROM users WHERE id=?1",
+                        params![user],
+                        |r| r.get(0),
+                    )
+                    .ok()?,
+            };
+            let check = if target == TARGET_DAILY_OFFER {
+                crate::share_daily::orders::can_rent
+            } else {
+                crate::share_daily::can_join
+            };
+            match check(c, &buyer, id, ts) {
+                Ok(available) => Some(available),
+                Err(AppError::Coded { .. }) => Some(false),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn access_request_payload(
     tx: &Connection,
     audience: &str,
@@ -2788,6 +2832,34 @@ mod tests {
                 .id,
             request.id
         );
+
+        let check = |kind: &str, id: &str| {
+            approved_rental_tx(
+                &c.page(),
+                "buyer",
+                &serde_json::json!({"targetKind":kind,"targetId":id}),
+                now.timestamp_millis(),
+            )
+        };
+        let available = || check(TARGET_CLIENT_HOST, "client-offer");
+        assert_eq!(available(), Some(true));
+        assert_eq!(check(TARGET_CLIENT_HOST, "missing"), None);
+        assert_eq!(check("share_seat", "client-offer"), None);
+        c.execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
+        assert_eq!(available(), Some(false));
+        c.execute("UPDATE market_finance_control SET new_orders_paused=0", [])
+            .unwrap();
+        assert_eq!(available(), Some(true));
+        crate::test_support::online_lease(
+            &c,
+            "another-lease",
+            "client-offer",
+            "supplier",
+            "other",
+            &now.to_rfc3339(),
+        );
+        assert_eq!(available(), Some(false));
     }
 
     #[test]

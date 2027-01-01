@@ -9,7 +9,9 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
         }
         "share_daily_self_use" | "share_daily_private_use" => "查看挂售 / View listings",
         "share_daily_ended" if p["trial"] == true => {
-            if trial_offer(p).is_some() {
+            if p["rentalsPaused"] == true {
+                "打开 Share 市场 / Open Share market"
+            } else if trial_offer(p).is_some() {
                 "查看并购买 / View and buy"
             } else {
                 "看看其他 Share / Browse Shares"
@@ -31,6 +33,9 @@ pub(crate) fn action(event: &str, p: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn trial_offer(p: &Value) -> Option<(&str, i64)> {
+    if p["rentalsPaused"] == true {
+        return None;
+    }
     let daily = p["minDailyUsd"].as_i64().filter(|n| *n > 0)?;
     Some((email::field(p, "offerId")?, daily))
 }
@@ -288,7 +293,7 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
                 format!("You used all {usd} of your trial quota."),
             )
         }
-        ("trial_failed", _) if p["canRetry"] == true => (
+        ("trial_failed", _) if p["canRetry"] == true && p["rentalsPaused"] != true => (
             "这次不算，可以再试。".into(),
             "This attempt does not count. You can try again.".into(),
         ),
@@ -310,7 +315,10 @@ fn trial_body(reason: &str, p: &Value) -> (String, String) {
         zh.push_str("新请求会被拒绝。");
         en.push_str(" New requests will be rejected.");
     }
-    if let Some((_, daily)) = trial_offer(p)
+    if p["rentalsPaused"] == true {
+        zh += "现在暂停了新的租用。";
+        en += " New rentals are paused right now.";
+    } else if let Some((_, daily)) = trial_offer(p)
         && let Some(cents) = p["startingPriceCents"].as_i64()
     {
         let price = format!("${}.{:02}", cents / 100, cents % 100);

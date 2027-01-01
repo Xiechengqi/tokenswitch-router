@@ -14,7 +14,7 @@ pub(crate) mod admission;
 pub(crate) mod authority;
 mod billing;
 mod conversations;
-pub(crate) use billing::{MATURITY_MS, buyer_pause_tx};
+pub(crate) use billing::{MATURITY_MS, buyer_open_tx, buyer_pause_tx};
 mod demand;
 mod estimates;
 mod evidence;
