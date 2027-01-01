@@ -546,7 +546,7 @@ fn proceeds(ppm: i64, fee: i64, zh: bool) -> String {
     }
 }
 
-fn line(item: &Value, zh: bool) -> Option<String> {
+fn line(item: &Value, zh: bool, external: bool) -> Option<String> {
     let model = item["model"].as_str()?;
     let shares = item["shares"]
         .as_array()?
@@ -556,7 +556,7 @@ fn line(item: &Value, zh: bool) -> Option<String> {
         .join(if zh { "、" } else { ", " });
     if let Some(value) = item.get("official") {
         let change: official_prices::Change = serde_json::from_value(value.clone()).ok()?;
-        let text = change.line(model, zh, true, item["discountChanged"] == true)?;
+        let text = change.line(model, zh, true, item["discountChanged"] == true, external)?;
         return Some(if zh {
             format!("{text}涉及 {shares}。")
         } else {
@@ -581,47 +581,46 @@ fn line(item: &Value, zh: bool) -> Option<String> {
     };
     let from = item["fromPpm"].as_i64()?;
     let fee = item["feeBps"].as_i64()?;
-    let at = DateTime::from_timestamp_millis(item["atMs"].as_i64()?)?;
+    let when = official_prices::effective_time(item["atMs"].as_i64()?, zh, external)?;
     let amount = format!("${:.2}", to as f64 / from as f64);
     let (old, new) = (proceeds(from, fee, zh), proceeds(to, fee, zh));
     // A rate ratio alone no longer estimates a dollar payout when the list price moved too.
     if item["officialChanged"] == true {
         return Some(if zh {
-            format!(
-                "{what}到手从 {old}变成 {new}，{}（UTC）起生效。涉及 {shares}。",
-                at.format("%-m月%-d日 %H:%M")
-            )
+            format!("{what}到手从 {old}变成 {new}，{when}。涉及 {shares}。")
         } else {
             format!(
-                "Your rate for {what} fell from {old} to {new} on {}. Affected Shares include {shares}.",
-                at.format("%b %-d at %H:%M UTC")
+                "Your rate for {what} fell from {old} to {new} on {when}. Affected Shares include {shares}."
             )
         });
     }
     Some(if zh {
-        let when = at.format("%-m月%-d日 %H:%M");
         format!(
-            "{what}到手从 {old}变成 {new}，{when}（UTC）起生效。同样的用量，以前到手 $1，现在约 {amount}。涉及 {shares}。"
+            "{what}到手从 {old}变成 {new}，{when}。同样的用量，以前到手 $1，现在约 {amount}。涉及 {shares}。"
         )
     } else {
-        let when = at.format("%b %-d at %H:%M UTC");
         format!(
             "{what}: your rate fell from {old} to {new} on {when}. The same usage that earned $1 now earns about {amount}. Affected Shares: {shares}."
         )
     })
 }
 
+#[cfg(test)]
 pub(crate) fn text(p: &Value) -> (String, String) {
+    text_for(p, false)
+}
+
+pub(crate) fn text_for(p: &Value, external: bool) -> (String, String) {
     let body = |zh| {
         let mut lines: Vec<_> = p["items"]
             .as_array()
             .into_iter()
             .flatten()
             .take(5)
-            .filter_map(|item| line(item, zh))
+            .filter_map(|item| line(item, zh, external))
             .collect();
         let prices = p["prices"].as_array().map_or(&[][..], Vec::as_slice);
-        lines.extend(prices.iter().take(5).filter_map(|v| line(v, zh)));
+        lines.extend(prices.iter().take(5).filter_map(|v| line(v, zh, external)));
         let more = p["more"].as_u64().unwrap_or(0) + prices.len().saturating_sub(5) as u64;
         if let Some(n) = Some(more).filter(|&n| n > 0) {
             lines.push(if zh {
