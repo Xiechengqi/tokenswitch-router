@@ -165,11 +165,11 @@ export function ProviderFinancePanel() {
       {schedule.rows.length > 0 && (
         <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="provider-upcoming-title">
           <h4 id="provider-upcoming-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("earningSettlement.upcoming")}</h4>
-          <dl className="grid min-w-0 grid-cols-1 gap-x-10 gap-y-1 text-sm sm:grid-cols-2 xl:grid-cols-3">
+          <dl className="grid min-w-0 grid-cols-1 gap-y-1 sm:flex sm:flex-wrap sm:gap-x-8 sm:gap-y-3">
             {schedule.rows.map(({ date, amountUnits }) => (
-              <div key={date ?? "processing"} className="flex min-w-0 items-baseline justify-between gap-2">
-                <dt>{income.creditDate(date)}</dt>
-                <dd className="min-w-0 text-right tabular-nums [overflow-wrap:anywhere]">{money(amountUnits)}</dd>
+              <div key={date ?? "processing"} className="flex min-w-0 items-baseline justify-between gap-2 sm:block">
+                <dt className="text-sm sm:text-xs sm:text-muted-foreground">{income.creditDate(date)}</dt>
+                <dd className="min-w-0 text-right text-sm tabular-nums [overflow-wrap:anywhere] sm:mt-1 sm:text-left sm:font-medium">{money(amountUnits)}</dd>
               </div>
             ))}
           </dl>
