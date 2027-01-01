@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { FinancialConfirmCancelled } from "./financial-confirm";
 import { interpolate, messages, type AppLocale, type MessageKey, type MessageValues } from "./i18n-all";
+import { moneyErrorText } from "./money-errors";
 import {
   buyQuantityLimit,
   voucherCheckoutOrders,
@@ -16,7 +18,9 @@ import {
   voucherOrderNext,
   voucherOrderOpen,
   validVoucherOrderLinks,
+  voucherRead,
   voucherRecovery,
+  voucherRevealReason,
   voucherReopenReason,
   voucherSellerStep,
   voucherSellerText,
@@ -26,11 +30,35 @@ import {
   voucherWaiting,
   voucherWithdrawal,
   type Order,
+  type VoucherAccess,
   type VoucherOrderLimitReason,
   type VoucherOrderStage,
 } from "./market-vouchers";
 
 const pricing = { minMultiplierBps: 5_000, maxMultiplierBps: 15_000, usdCnyRateMicros: 6_690_000 };
+
+test("reveal prompts prioritize the full selection and count only fresh codes toward 24 hours", () => {
+  assert.equal(voucherRevealReason(40_000, 40_000, 50_000), null);
+  assert.equal(voucherRevealReason(40_000, 40_000, 10_000), "day");
+  assert.equal(voucherRevealReason(49_900, 9_900, 10_000), null);
+  assert.equal(voucherRevealReason(40_000, 10_000, 10_000), "day");
+  assert.equal(voucherRevealReason(100, 100, 0), "day");
+  assert.equal(voucherRevealReason(40_000, 0, 0), null);
+  assert.equal(voucherRevealReason(50_000, 0, 0), "batch");
+  assert.equal(voucherRevealReason(50_000, 50_000, 10_000), "batch");
+  assert.equal(voucherRevealReason(49_900, 49_900), null);
+  assert.equal(voucherRevealReason(50_000, 50_000), "batch");
+});
+
+test("policy accepts a missing or nonnegative integer reveal threshold only", async (context) => {
+  const settings = { policy: { version: 1 }, mintableUnits: "0", remainingIssueMinor: 0 };
+  let revealFreeMinor: unknown;
+  context.mock.method(globalThis, "fetch", async () => Response.json({ ...settings, revealFreeMinor }));
+  for (revealFreeMinor of [undefined, 0, 49_900, 50_000])
+    assert.equal((await voucherRead<VoucherAccess>("policy")).revealFreeMinor, revealFreeMinor);
+  for (revealFreeMinor of [null, -1, 0.5, "100", true, Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(voucherRead("policy"), /Invalid voucher settings/);
+});
 
 test("prices are whole percentages of face value within the policy and server limits", () => {
   assert.equal(parseVoucherPercent("95", pricing), 9500);
@@ -208,6 +236,12 @@ test("voucher reads accept either link and older records, and reject invalid lin
 });
 
 const translate = (locale: AppLocale) => (key: MessageKey, values?: MessageValues) => interpolate(messages[locale][key], values);
+
+test("cancelled flips show the localized cancellation on the card", () => {
+  const cancelled = new FinancialConfirmCancelled();
+  assert.equal(moneyErrorText(cancelled, translate("zh-CN")), "已取消。");
+  assert.equal(moneyErrorText(cancelled, translate("en")), "Cancelled.");
+});
 
 test("seller text distinguishes first sales, small samples and low on-time rates", () => {
   const zh = translate("zh-CN");

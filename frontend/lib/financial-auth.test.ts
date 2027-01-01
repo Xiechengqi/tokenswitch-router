@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, createHash, verify } from "node:crypto";
 import test from "node:test";
 import { isFinancialWrite, signedFinancialFetch } from "./financial-auth";
-import { registerFinancialConfirmHost, type FinancialPasswordRequest } from "./financial-confirm";
+import { askFinancialPassword, FinancialConfirmCancelled, registerFinancialConfirmHost, type FinancialPasswordRequest } from "./financial-confirm";
 
 const pair = generateKeyPairSync("ed25519");
 const device = { authDeviceId: "browser-test", privateKey: pair.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") };
@@ -120,6 +120,29 @@ test("cancelling the password prompt fails the operation without resending", asy
     await assert.rejects(signedFinancialFetch("https://router.invalid/v1/market-wallet/transfers", { method: "POST", body: "{}" }, "token", device, () => {}), /cancelled/i);
     assert.equal(calls, 1);
   } finally { unregister(); globalThis.fetch = original; }
+});
+
+test("overlapping code views get separate password prompts even if the first is cancelled", async () => {
+  const shown: string[] = [];
+  let open = false;
+  const unregister = registerFinancialConfirmHost({
+    askPassword: async ({ action }) => {
+      assert.equal(open, false);
+      open = true;
+      shown.push(action);
+      await Promise.resolve();
+      open = false;
+      return shown.length === 1 ? null : "second";
+    },
+    requirePassword: () => {},
+  });
+  try {
+    const first = askFinancialPassword({ action: "financialConfirm.do.voucherReveal" });
+    const second = askFinancialPassword({ action: "financialConfirm.do.voucherRevealHandoff" });
+    const [, password] = await Promise.all([assert.rejects(first, FinancialConfirmCancelled), second]);
+    assert.equal(password, "second");
+    assert.deepEqual(shown, ["financialConfirm.do.voucherReveal", "financialConfirm.do.voucherRevealHandoff"]);
+  } finally { unregister(); }
 });
 
 test("an account without a password is sent to set one", async () => {

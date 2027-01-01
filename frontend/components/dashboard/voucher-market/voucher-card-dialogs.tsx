@@ -2,14 +2,17 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { Download } from "lucide-react";
+import { MoneyError } from "@/components/wallet/money-error";
 import {
   downloadText,
   faceLabel,
   money,
   voucherDefaultMultiplierBps,
+  voucherRevealReason,
   voucherUnitPrice,
   type Card,
   type Listing,
+  type VoucherAccess,
   type VoucherCode,
   type VoucherPaymentProfile,
   type VoucherPricing,
@@ -19,8 +22,10 @@ import {
   actionButton,
   chip,
   CopyButton,
+  errorLine,
   field,
   useVText,
+  useVoucherView,
   type Actions,
 } from "./voucher-controls";
 import {
@@ -34,8 +39,6 @@ import {
  * their codes, or redeem them back into the balance. Each one works on the
  * cards as they were when it opened; the server refuses stale ones. */
 
-/** At or above this total, revealing codes asks for the password (server LARGE_AMOUNT_MINOR). */
-const PASSWORD_REVEAL_MINOR = 50_000;
 const amberNote =
   "rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800";
 const notes = "grid list-disc gap-1 pl-5 text-xs text-slate-500";
@@ -228,6 +231,10 @@ export function ExportCodesDialog({
   } | null>(null);
   const total = faceTotal(cards);
   const unseen = cards.filter((c) => !c.revealedAt);
+  // Flips don't reload the grid. Read the current threshold when the dialog opens.
+  const access = useVoucherView<VoucherAccess>("policy", 0);
+  const reason = voucherRevealReason(total, faceTotal(unseen), access.data?.revealFreeMinor);
+  const checkWindow = unseen.length > 0 && reason !== "batch";
 
   async function reveal() {
     const command = {
@@ -360,7 +367,7 @@ export function ExportCodesDialog({
       title={t(`Export ${cards.length} code(s)`, `导出 ${cards.length} 张卡密`)}
       work={work}
       onCancel={onCancel}
-      canSubmit={cards.length > 0}
+      canSubmit={cards.length > 0 && !(checkWindow && access.loading)}
       onSubmit={() => void reveal()}
       submit={
         handOff
@@ -447,12 +454,27 @@ export function ExportCodesDialog({
           [t("Face value", "面额合计"), money(total), true],
         ]}
       />
+      {checkWindow && access.error ? (
+        <div role="alert" className={cn(errorLine, "flex flex-wrap items-center justify-between gap-2")}>
+          <MoneyError>{access.error}</MoneyError>
+          <Button size="sm" variant="outline" className={actionButton} onPress={access.retry}>
+            {t("Retry", "重试")}
+          </Button>
+        </div>
+      ) : null}
       <ul className={notes}>
-        {total >= PASSWORD_REVEAL_MINOR ? (
+        {reason === "batch" ? (
           <li>
             {t(
               "Showing $500 or more at once asks for your password.",
               "一次查看合计 $500 及以上需要输入登录密码。",
+            )}
+          </li>
+        ) : reason === "day" ? (
+          <li>
+            {t(
+              "Codes first shown in the past 24 hours add up to $500 or more, so your password is needed.",
+              "过去 24 小时首次查看的卡密合计满 $500，需要输入登录密码。",
             )}
           </li>
         ) : null}
