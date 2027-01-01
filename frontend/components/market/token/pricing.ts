@@ -179,6 +179,20 @@ export function allowsOffer(m: Offer, scope: KeyScope | null, cap?: number | nul
   return !!m.price && (cap == null || m.coefficientPpm <= cap) && (!scope || list === null || !!list?.includes(m.model));
 }
 
+/** One choice per model. Suppliers can charge different prices for it. */
+export function fallbackPrices(offers: Offer[], scope: KeyScope | null) {
+  const prices = new Map<string, Set<string>>();
+  for (const offer of offers) {
+    const base = offer.price?.rates["standard/base"];
+    if (!base || !allowsOffer(offer, scope)) continue;
+    const { model, coefficientPpm } = offer;
+    const rows = prices.get(model) ?? new Set<string>();
+    rows.add(rate(base.input, coefficientPpm) + " / " + rate(base.output, coefficientPpm));
+    prices.set(model, rows);
+  }
+  return prices;
+}
+
 type ScopeStatus = "listed" | "retired" | "capped" | "offline";
 export type ScopeTag = {
   model: string | null;

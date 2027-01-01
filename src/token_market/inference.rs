@@ -1,3 +1,5 @@
+mod fallback;
+
 use super::*;
 use crate::{
     ServerState,
@@ -497,7 +499,7 @@ fn purchase(
 ) -> keep_open::Call {
     entry.run(move |progress| {
         Box::pin(async move {
-            execute(
+            route(
                 &state,
                 b,
                 peer,
@@ -729,6 +731,7 @@ fn suspect(state: &ServerState, a: &Attempt, http: u16, refusal: failure::Refusa
         });
 }
 enum Admission {
+    PreferFallback,
     Replay(Value),
     New(Box<Attempt>, String, Option<keys::Scope>),
 }
@@ -740,7 +743,7 @@ pub(super) fn conversation_tag(secret: &str, buyer: &str, raw: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute(
+async fn route(
     state: &ServerState,
     b: Buyer,
     peer: SocketAddr,
@@ -794,38 +797,6 @@ async fn execute(
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
-    let edit_key = || {
-        format!(
-            "{}?view=keys&edit={}",
-            KeySite::Market.url(&state.config),
-            b.key
-        )
-    };
-    let request_error = |error| {
-        match error {
-            AppError::Coded {
-                code: "model_temporarily_unavailable",
-                details,
-                ..
-            } if details["reason"] != "supplier_scope" && details["trial"] != "busy" => {
-                return availability_error(&model, details, zh);
-            }
-            _ => {}
-        }
-        if let AppError::Coded {
-            code: "token_market_price_limit",
-            ref details,
-            ..
-        } = error
-            && let Some(cap) = details["maxCoefficientPpm"].as_i64()
-        {
-            state
-                .store
-                .token_market_rejections
-                .record_price(&b.uid, &b.key, &model, cap);
-        }
-        spend::request_error(state, h, &b.key, &model, error)
-    };
     let mut session = None;
     for name in [
         "session_id",
@@ -850,11 +821,6 @@ async fn execute(
         .as_ref()
         .map(|s| hash(json!(["home", b.uid, s]).to_string()));
     let session = session.map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string()));
-    let marks = if session.is_some() {
-        request.marks()
-    } else {
-        Vec::new()
-    };
     // Two keys may serve unrelated programs that pick the same value.
     let idem = header_text(h, "idempotency-key")?.unwrap_or_else(|| Uuid::new_v4().to_string());
     let idem = hash(json!([b.key, idem]).to_string());
@@ -871,6 +837,104 @@ async fn execute(
                 .proxy_stream
                 .max_request_lifetime_secs
                 .clamp(30, 1800) as i64);
+    fallback::Purchase {
+        state,
+        buyer: &b,
+        peer,
+        origin,
+        headers: h,
+        scope,
+        progress,
+        body_bytes,
+        has_secrets,
+        conversation,
+        session,
+        home,
+        tool,
+        idem,
+        fingerprint,
+        deadline,
+        requested: model,
+        pace,
+        paced_drops: false,
+    }
+    .run(request)
+    .await
+}
+
+async fn execute(
+    p: &mut fallback::Purchase<'_>,
+    request: &request::Request,
+    route: &mut fallback::Route,
+) -> Result<Option<Response>> {
+    let (state, b, h) = (p.state, p.buyer, p.headers);
+    let (deadline, body_bytes, scope) = (p.deadline, p.body_bytes, &p.scope);
+    let (session, home) = (&p.session, &p.home);
+    let limits = &state.store.token_market_limits;
+    let zh = crate::proxy::chinese(h.get(header::ACCEPT_LANGUAGE));
+    let api = request.api;
+    let model = request.model.clone();
+    let switched = model != p.requested;
+    let idem = if switched {
+        billing::fallback_idem(&p.idem)
+    } else {
+        p.idem.clone()
+    };
+    let mut suggest = false;
+    let edit_key = || {
+        format!(
+            "{}?view=keys&edit={}",
+            KeySite::Market.url(&state.config),
+            b.key
+        )
+    };
+    let request_error = |error, suggest: bool| {
+        match error {
+            AppError::Coded {
+                code: "model_temporarily_unavailable",
+                details,
+                ..
+            } if details["reason"] != "supplier_scope" && details["trial"] != "busy" => {
+                let mut e = availability_error(&model, details, zh);
+                if suggest
+                    && fallback::unavailable_error(&e)
+                    && let AppError::Coded { message, .. } = &mut e
+                {
+                    message.push_str(if zh {
+                        "可为这把密钥设置备用模型，没货时自动换用。"
+                    } else {
+                        " Set a fallback model for this key to use when supply runs out. "
+                    });
+                    message.push_str(&edit_key());
+                }
+                return e;
+            }
+            _ => {}
+        }
+        if let AppError::Coded {
+            code: "token_market_price_limit",
+            ref details,
+            ..
+        } = error
+            && let Some(cap) = details["maxCoefficientPpm"].as_i64()
+        {
+            state
+                .store
+                .token_market_rejections
+                .record_price(&b.uid, &b.key, &model, cap);
+        }
+        spend::request_error(state, h, &b.key, &model, error)
+    };
+    let mut marks = if session.is_some() {
+        request.marks()
+    } else {
+        Vec::new()
+    };
+    // Both models share the requested model's affinity record. A different
+    // first mark invalidates the old signed prefix, even on the same account.
+    if switched && let Some(first) = marks.first_mut() {
+        *first = hash(json!([model, first]).to_string());
+    }
     let mut allowed = scope.clone();
     let mut search_enabled = request.search.is_some() && b.session.is_none();
     let mut ceiling = None;
@@ -887,7 +951,7 @@ async fn execute(
     };
     let mut ticket = None;
     let mut rate_error = None;
-    if let Some((at, error)) = pace {
+    if let Some((at, error)) = p.pace.take() {
         let since = tokio::time::Instant::now();
         ticket = at.and_then(|t| join(queue::Capacity::Pace(t)));
         if let Some(slot) = &ticket
@@ -900,7 +964,6 @@ async fn execute(
             rate_error = Some(error);
         }
     }
-    let mut paced_drops = false;
     let tag = std::cell::OnceCell::<String>::new();
     let mut waited_for_restart = false;
     let admitted = loop {
@@ -920,11 +983,13 @@ async fn execute(
             let mut outside = None;
             let mut result = atomic(&c, |c| {
                 let ts = now();
-                verify(c, &b, ts)?;
-                if let Some(v) = billing::replay_tx(c, &b.uid, &idem, &fingerprint)? {
+                verify(c, b, ts)?;
+                if let Some(v) = billing::replay_tx(c, &b.uid, &p.idem, &p.fingerprint)?
+                    && v["orderId"].as_str() != route.previous.as_deref()
+                {
                     return Ok(Admission::Replay(v));
                 }
-                if cancelled(c, &b.uid, &b.key, &idem)? {
+                if cancelled(c, &b.uid, &b.key, &p.idem)? {
                     return Err(AppError::coded_conflict(
                         "token_intent_stopped",
                         "Purchase already stopped",
@@ -935,6 +1000,19 @@ async fn execute(
                     Some(_) => None,
                     None => Some(keys::usable_tx(c, &b.key, ts)?),
                 };
+                if let Some(rules) = &rules
+                    && b.overflow.is_none()
+                {
+                    suggest = rules.fallback().is_none();
+                    if switched {
+                        if rules.fallback() != Some(&model) {
+                            return Err(inactive());
+                        }
+                    } else if !route.second {
+                        route.fallback =
+                            rules.fallback().filter(|&m| m != model).map(str::to_owned);
+                    }
+                }
                 search_enabled &= rules.as_ref().and_then(|r| r.allow_web_search) == Some(true);
                 let required = request.search.as_ref().is_some_and(|s| s.required);
                 if required && !search_enabled {
@@ -951,9 +1029,19 @@ async fn execute(
                     }
                     return Err(search::unavailable(&model, Some(&edit_key()), zh));
                 }
-                let configured = supply::products(c)?
-                    .into_iter()
-                    .find(|p| p.model == model && p.enabled);
+                let configured = supply::products(c)?.into_iter().find(|p| p.model == model);
+                if let Some(retired) = configured.as_ref().filter(|p| !p.enabled)
+                    && !switched
+                    && !route.second
+                    && route.fallback.is_some()
+                    && rate_error.is_none()
+                {
+                    route.retry = rules
+                        .as_ref()
+                        .and_then(|r| r.scope.as_ref())
+                        .is_none_or(|s| retired.sources.keys().any(|id| s.allows(id, &model)));
+                }
+                let configured = configured.filter(|p| p.enabled);
                 let product = configured
                     .as_ref()
                     .and_then(|p| p.variant(api))
@@ -962,15 +1050,15 @@ async fn execute(
                         let visible = configured
                             .and_then(|p| keys::Scope::narrow(allowed.as_ref(), p))
                             .and_then(|p| keys::Scope::narrow(key_scope, p));
-                        model_error(&state.config, &request, visible, zh)
+                        model_error(&state.config, request, visible, zh)
                     })?;
                 known.set(true);
                 if let Some(error) = rate_error.take() {
                     return Err(error);
                 }
                 let drops = limits::restriction_tx(c, &b.uid, ts)?;
-                if drops.is_some() && !paced_drops {
-                    paced_drops = true;
+                if drops.is_some() && !p.paced_drops {
+                    p.paced_drops = true;
                     if let Some((at, error)) = limits.pace(&b.uid, drops, zh) {
                         drop_delay = Some(at);
                         return Err(error);
@@ -982,7 +1070,7 @@ async fn execute(
                     [],
                     |r| r.get(0),
                 )?;
-                if let Some(raw) = &conversation {
+                if let Some(raw) = &p.conversation {
                     tag.get_or_init(|| conversation_tag(&secret, &b.uid, raw));
                 }
                 let full = (scope.is_some() || rules.as_ref().is_some_and(|r| r.scope.is_some()))
@@ -1001,6 +1089,12 @@ async fn execute(
                 }
                 let mut terms =
                     supply::best_quote(supply::quotes(c, &state.store, &product, ts)?, ceiling)?;
+                if !switched && !route.second && !route.checked {
+                    route.checked = true;
+                    if route.prefer(c, b, &p.requested, api, tag.get().map(String::as_str), ts)? {
+                        return Ok(Admission::PreferFallback);
+                    }
+                }
                 if b.session.is_some() {
                     let supplier = product.sources.keys().next().ok_or_else(inactive)?;
                     if header_text(h, "x-token-market-quote")?.as_deref()
@@ -1096,7 +1190,7 @@ async fn execute(
                         buyer: &b.uid,
                         key: &b.key,
                         idem: &idem,
-                        hash: &fingerprint,
+                        hash: &p.fingerprint,
                         model: &model,
                         terms: &terms,
                         deadline,
@@ -1106,8 +1200,14 @@ async fn execute(
                     ceiling,
                     &funding,
                     tag.get().map(String::as_str),
-                    tool,
+                    p.tool,
                 )?;
+                if switched {
+                    c.execute(
+                        "UPDATE token_market_orders SET requested_model=?2 WHERE id=?1",
+                        params![id, p.requested],
+                    )?;
+                }
                 if request.search.is_some() {
                     let state = if rules.as_ref().and_then(|r| r.allow_web_search) == Some(true) {
                         2
@@ -1124,7 +1224,7 @@ async fn execute(
                     prefer_pdf: request.needs_pdf(),
                     may_wait: budget > 0,
                     waited_ms,
-                    class: traffic(&request),
+                    class: traffic(request),
                     trace: Some(&trace),
                     closed,
                     resting,
@@ -1194,6 +1294,9 @@ async fn execute(
                 _ => None,
             };
             if !closed && let Some(capacity) = wait_for {
+                if matches!(capacity, queue::Capacity::Model(_)) {
+                    route.wait_until();
+                }
                 if let Some(slot) = &mut ticket {
                     slot.still_busy(capacity);
                 } else {
@@ -1274,19 +1377,33 @@ async fn execute(
             // created. A fresh iteration rechecks the Key, quote and capacity.
             waited_for_restart = true;
             budget = 0;
-            if let Some(_place) = queue::QUEUE.hold(&b.uid, body_bytes)
-                && state.wait_for_shares(returning).await
-            {
-                allowed = scope.clone();
-                ceiling = None;
-                search_enabled = request.search.is_some() && b.session.is_none();
-                continue;
+            if let Some(_place) = queue::QUEUE.hold(&b.uid, body_bytes) {
+                let wait = state.wait_for_shares(returning);
+                let back = match route.wait_until() {
+                    Some(end) => tokio::time::timeout_at(end, wait).await.unwrap_or(false),
+                    None => wait.await,
+                };
+                if back {
+                    allowed = scope.clone();
+                    ceiling = None;
+                    search_enabled = request.search.is_some() && b.session.is_none();
+                    continue;
+                }
             }
-            return Ok(crate::proxy::restarting(&api.path(&model, request.stream)));
+            route.retry = matches!(&result, Err(e) if fallback::unavailable_error(e));
+            return Ok(Some(crate::proxy::restarting(
+                &api.path(&model, request.stream),
+            )));
         }
         if let Some(slot) = &ticket {
             let since = tokio::time::Instant::now();
-            if slot.wait().await {
+            let ready = match route.until.filter(|_| !route.second) {
+                Some(end) => tokio::time::timeout_at(end, slot.wait())
+                    .await
+                    .unwrap_or(false),
+                None => slot.wait().await,
+            };
+            if ready {
                 waited_ms += since.elapsed().as_millis() as i64;
                 budget = 0;
                 continue;
@@ -1294,6 +1411,12 @@ async fn execute(
             ticket.take();
         }
         if matches!(&result,Err(e) if e.code()==Some(scheduler::WAIT)) {
+            if let Some(end) = route.wait_until() {
+                budget = budget.min(
+                    end.saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis() as i64,
+                );
+            }
             waited_ms += tokio::select! {
                 _ = state.metrics.run_health.drain.stop.cancelled() => 0,
                 ms = capacity_wait(&b.uid, budget, body_bytes) => ms,
@@ -1304,20 +1427,13 @@ async fn execute(
         let result = result.map_err(|e| admission_error(e, trial_paid_ready, zh));
         let seen = tag.get().map(String::as_str);
         match &result {
-            Ok(Admission::New(a, ..)) => record(
-                state,
-                &b,
-                &request,
-                trace,
-                1,
-                Some(&a.order),
-                Ok(&a.id),
-                seen,
-            ),
+            Ok(Admission::New(a, ..)) => {
+                record(state, b, request, trace, 1, Some(&a.order), Ok(&a.id), seen)
+            }
             Err(e) if known.get() => record(
                 state,
-                &b,
-                &request,
+                b,
+                request,
                 trace,
                 1,
                 None,
@@ -1360,46 +1476,66 @@ async fn execute(
                         details["redeemableVoucherUnits"] = json!(units);
                     }
                 }
-                return Err(request_error(error));
+                route.retry |= fallback::unavailable_error(&error)
+                    || (switched
+                        && matches!(
+                            error.code(),
+                            Some(
+                                "model_not_found"
+                                    | "api_not_supported"
+                                    | "market_price_unavailable"
+                                    | "token_market_price_limit"
+                                    | "token_market_model_not_allowed"
+                            )
+                        ));
+                return Err(request_error(error, suggest));
             }
         };
     };
     let (a, secret, scope) = match admitted {
+        Admission::PreferFallback => return Ok(None),
         Admission::Replay(v) => {
             let mut response = (StatusCode::ACCEPTED, Json(&v)).into_response();
             if let Some(id) = v["orderId"].as_str().and_then(|s| s.parse().ok()) {
                 response.headers_mut().insert("x-tokenswitch-order-id", id);
             }
-            return Ok(response);
+            if let Some(model) = v["fallbackModel"].as_str().and_then(|s| s.parse().ok()) {
+                response.headers_mut().insert(fallback::HEADER, model);
+            }
+            return Ok(Some(response));
         }
         Admission::New(a, secret, scope) => (*a, secret, scope),
     };
-    let order = keep_open::Order::new(
+    let mut order = keep_open::Order::new(
         api,
         request.stream,
         &a.order,
         request.dropped.join(","),
         &request.model,
     );
-    let order = match progress {
+    order.fallback = switched;
+    let order = match p.progress {
         Some(p) => p.admit(order),
         None => &order,
     };
+    let watch_start = route.fallback.is_some();
+    let prior = (watch_start && !route.second).then(|| a.order.clone());
     let plan = Generation {
+        watch_start,
         body_bytes,
         language: crate::proxy::Language::from(h.get(header::ACCEPT_LANGUAGE)),
         search_enabled,
-        has_secrets,
+        has_secrets: p.has_secrets,
         // A cache key can be shared across conversations. Only an explicit
         // session can scope a pause, independently of supplier affinity.
         moderation_session: crate::request_moderation::feedback::session(h)
             .map(|s| hash(json!([b.uid, b.key, api, model, s]).to_string())),
         request,
-        session,
-        home,
+        session: session.clone(),
+        home: home.clone(),
         tag: tag.into_inner(),
         marks,
-        origin,
+        origin: p.origin.clone(),
         deadline,
         scope,
         waited_ms,
@@ -1408,26 +1544,34 @@ async fn execute(
     // Once admitted, even a failed request has a durable order the
     // buyer can inspect. Pre-admission errors intentionally have no ID.
     let preview = b.session.is_some();
-    let mut response = forward(state, &b, peer, a, secret, plan, order)
-        .await
-        .unwrap_or_else(|error| {
-            let error = request_error(error);
-            if preview {
-                return error.into_response();
-            }
-            inference_error(&state.config, &api.path(&model, false), error)
-        });
+    let result = forward(state, b, p.peer, a, secret, plan, order).await;
+    let unavailable = result.as_ref().is_err_and(fallback::unavailable_error);
+    if let Some(id) = prior
+        && unavailable
+        && fallback::failed_unpaid(state, &id).await
+    {
+        route.previous = Some(id);
+        route.retry = true;
+    }
+    let mut response = result.unwrap_or_else(|error| {
+        let error = request_error(error, suggest);
+        if preview {
+            return error.into_response();
+        }
+        inference_error(&state.config, &api.path(&model, false), error)
+    });
     order.add_headers(&mut response);
-    Ok(response)
+    Ok(Some(response))
 }
 
-struct Generation {
+struct Generation<'a> {
+    watch_start: bool,
     body_bytes: usize,
     language: crate::proxy::Language,
     search_enabled: bool,
     has_secrets: bool,
     moderation_session: Option<String>,
-    request: request::Request,
+    request: &'a request::Request,
     session: Option<String>,
     /// The same conversation whatever the model or Key, for routing.
     home: Option<String>,
@@ -1449,10 +1593,11 @@ async fn forward(
     peer: SocketAddr,
     mut a: Attempt,
     secret: String,
-    plan: Generation,
+    plan: Generation<'_>,
     order: &keep_open::Order,
 ) -> Result<Response> {
     let Generation {
+        watch_start,
         body_bytes,
         language,
         search_enabled,
@@ -1753,7 +1898,7 @@ async fn forward(
                                         prefer_pdf: input.needs_pdf(),
                                         may_wait: budget > 0,
                                         waited_ms,
-                                        class: traffic(&input),
+                                        class: traffic(input),
                                         trace: Some(&trace),
                                         closed: state.metrics.closed_buyer(&b.uid),
                                         resting,
@@ -1806,7 +1951,7 @@ async fn forward(
                         record(
                             state,
                             b,
-                            &input,
+                            input,
                             trace,
                             position,
                             Some(&a.order),
@@ -1862,6 +2007,28 @@ async fn forward(
                 guard.settled();
                 return Err(order_error(&state.store, &a).await?);
             }
+            // Until the first upstream byte we can still replace a broken
+            // stream. Preserve response extensions used by delivery metering.
+            let r = if watch_start {
+                let (parts, body) = r.into_parts();
+                let mut input = body.into_data_stream();
+                let first = tokio::select! {
+                    reason = stop(&state.store, &guard.token, &a.order, deadline) => Err(reason),
+                    item = input.next() => item.and_then(|v| v.ok()).ok_or("stream_error"),
+                };
+                let first = match first {
+                    Ok(bytes) => bytes,
+                    Err(reason) => {
+                        interrupt(&state.store, &a, reason).await?;
+                        guard.settled();
+                        return Err(order_error(&state.store, &a).await?);
+                    }
+                };
+                let body = futures_util::stream::once(async { Ok(first) }).chain(input);
+                Response::from_parts(parts, Body::from_stream(body))
+            } else {
+                r
+            };
             relay(state.store.clone(), a, r, guard, deadline, comparison)
         } else {
             let bytes = tokio::select! {
@@ -3701,7 +3868,12 @@ pub(crate) mod tests {
         let body = payload(response).await;
         assert_eq!(body["code"], "model_temporarily_unavailable");
         assert_eq!(body["details"], json!({"reason":"no_supply"}));
-        assert_eq!(body["message"], "目前没有卖家能提供 m。");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("目前没有卖家能提供 m。可为这把密钥设置备用模型")
+        );
     }
 
     #[tokio::test]
@@ -3739,7 +3911,9 @@ pub(crate) mod tests {
             assert!(!response.headers().contains_key(header::RETRY_AFTER));
             let body = payload(response).await;
             assert_eq!(body["details"], json!({"reason":"no_supply"}));
-            assert_eq!(body["message"], "目前没有卖家能提供 m。");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.starts_with("目前没有卖家能提供 m。可为这把密钥设置备用模型"));
+            assert!(message.ends_with(&format!("?view=keys&edit={id}")));
         }
         let c = state.store.conn.lock().await;
         let n: i64 = c.query_row("SELECT sum(requests) FROM token_market_refusals WHERE reason='model_temporarily_unavailable'",
@@ -4778,13 +4952,25 @@ pub(super) fn intent_tx(
     let idem = hash(json!([key, nonce]).to_string());
     let order = c
         .query_row(
-            "SELECT id FROM token_market_orders WHERE buyer=?1 AND key_id=?2 AND idem=?3",
-            params![buyer, key, idem],
-            |r| r.get::<_, String>(0),
+            "SELECT id, CASE WHEN status IN ('failed','interrupted') AND paid_units=0 AND cancel_ms IS NULL
+                THEN EXISTS(SELECT 1 FROM token_market_keys WHERE id=?2 AND fallback_model IS NOT NULL)
+                ELSE 0 END
+             FROM token_market_orders WHERE buyer=?1 AND key_id=?2 AND idem IN (?3,?4)
+             ORDER BY status IN ('failed','interrupted'), idem=?4 DESC LIMIT 1",
+            params![buyer, key, idem, billing::fallback_idem(&idem)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_,bool>(1)?)),
         )
         .optional()?;
-    if let Some(id) = order {
+    if let Some((id, between_orders)) = order {
         if action == "cancel" {
+            if between_orders {
+                // The second admission checks this same marker under the write lock.
+                c.execute(
+                    "INSERT OR IGNORE INTO token_market_stopped_intents VALUES(?1,?2,?3,?4)",
+                    params![buyer, key, idem, ts],
+                )?;
+                return Ok(json!({"orderId":id,"status":"stopped","accepted":true}));
+            }
             return cancel_report(c, buyer, Some(key), &id, ts);
         }
         let accepted = false;

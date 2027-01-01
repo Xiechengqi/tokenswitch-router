@@ -42,6 +42,7 @@ pub(super) struct Request {
     pub dropped: Vec<String>,
     documents: documents::Documents,
     pub bounds: super::billing::Bounds,
+    text_quarters: u64,
     /// No first byte is expected soon.
     pub slow: bool,
 }
@@ -246,6 +247,7 @@ impl Reader {
             dropped: self.fields.into_iter().collect(),
             documents: self.documents,
             slow: head.slow,
+            text_quarters: text,
             bounds: super::billing::Bounds {
                 input_estimate: estimate,
                 input_cap: cap.max(estimate),
@@ -703,6 +705,25 @@ pub(super) fn parse(body: &[u8]) -> Result<Request> {
 }
 
 impl Request {
+    pub fn retarget(&mut self, model: &str) {
+        // Gemini carries the model only in Api::path. The other protocols
+        // include its bytes in the validated input bounds.
+        if self.api != Api::Gemini {
+            let text = self.text_quarters.saturating_sub(weigh(&self.model)) + weigh(model);
+            self.bounds.input_cap = self
+                .bounds
+                .input_cap
+                .saturating_sub(self.model.len() as u64)
+                + model.len() as u64;
+            self.bounds.input_estimate =
+                self.bounds.input_estimate - self.text_quarters.div_ceil(4) + text.div_ceil(4);
+            self.text_quarters = text;
+            self.bounds.input_cap = self.bounds.input_cap.max(self.bounds.input_estimate);
+            self.doc["model"] = json!(model);
+        }
+        self.model = model.into();
+    }
+
     fn turns(api: super::Api) -> &'static str {
         match api {
             super::Api::Responses => "input",

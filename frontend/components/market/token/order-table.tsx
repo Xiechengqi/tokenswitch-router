@@ -201,6 +201,11 @@ export function OrderTable({
                 ) : null}
               </span>
               <ChevronRight aria-hidden className="hidden size-4 text-slate-400 md:order-7 md:block" />
+              {!seller && !admin && o.requestedModel && (
+                <span className="col-span-full min-w-0 text-xs leading-5 text-slate-600 [overflow-wrap:anywhere] md:order-8">
+                  {w(`${o.requestedModel} 没货，改用 ${o.model}`, `${o.requestedModel} was unavailable, used ${o.model}`)}
+                </span>
+              )}
             </button>
           </li>
         );

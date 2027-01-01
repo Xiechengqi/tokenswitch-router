@@ -119,6 +119,7 @@ pub(crate) fn configure_tx(
         label: format!("Share {share}").chars().take(80).collect(),
         scope: None,
         max_coefficient_ppm: None,
+        fallback_model: Some(None),
         limit_units: Some(
             usd.checked_mul(USD)
                 .ok_or_else(|| invalid("invalid daily limit"))?,

@@ -174,6 +174,7 @@ export type KeyState = "active" | "price_blocked" | "paused" | "expired" | "exha
  * list allows everything there, including what is added later. */
 export type KeyScope = Record<string, string[] | null>;
 export type KeyRules = {
+  fallbackModel?: string | null;
   allowWebSearch?: boolean;
   label: string;
   scope: KeyScope | null;
@@ -223,6 +224,7 @@ export type Summary = {
   unsettledSince?: number;
 };
 export type Order = {
+  requestedModel?: string | null;
   trialValueUnits?: string | null;
   searchCount?: number;
   searchState?: number;
