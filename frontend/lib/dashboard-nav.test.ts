@@ -8,6 +8,7 @@ import {
   pathnameForDashboardShell,
   shareMarketHref,
   shareCardUrl,
+  shareLimitsHref,
   shareLimitsId,
   shareLimitsTarget,
   accountNavHrefFromPathname, isAccountNavHref, PROVIDER_ACCESS_HREF, PROVIDER_INCOME_HREF, providerCenterTab,
@@ -206,4 +207,12 @@ test("market alert hrefs dispatch per market and drop junk", () => {
   // Never reflect a payload URL: unknown markets and junk fields go home.
   assert.equal(marketAlertHref("mars", { link: "https://evil.example" }), "/");
   assert.equal(marketAlertHref("client", {}), "/client-market/");
+});
+
+test("usage and notifications open only the requested Share's limit editor", () => {
+  const id = "a/b&c+?action=other";
+  const url = new URL(shareLimitsHref(id), "https://router.test");
+  assert.equal(url.pathname, "/");
+  assert.deepEqual([...url.searchParams], [["limits", id]]);
+  assert.equal(shareLimitsId(url.search), id);
 });

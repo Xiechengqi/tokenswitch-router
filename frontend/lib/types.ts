@@ -1218,7 +1218,36 @@ export type ProviderInstallationUsage = UsageTokenTotals & {
   shares: ProviderShareUsage[];
 };
 
+type ProviderUsageTotals = UsageTokenTotals & {
+  requests: number;
+  failedRequests: number;
+  cancelledRequests: number;
+};
+
+type ProviderUsageGroup = ProviderUsageTotals & { count: number };
+
+export type ProviderFailureReason = "busy" | "quota" | "limited" | "denied" | "request" | "timeout" | "upstream" | "other";
+
+export type ProviderUsagePerson = ProviderUsageTotals & {
+  email: string;
+  kind?: UsageCallerRow["kind"] | "unnamed";
+  lastMs: number;
+  failureReasons: Partial<Record<ProviderFailureReason, number>>;
+  daily: (UsageValue & { date: string; totalTokens: number })[];
+  shares: (ConversationSource & UsageValue & { totalTokens: number; failedRequests: number })[];
+  sharesRest: number;
+  models: UsageModelRow[];
+  modelsRest: number;
+};
+
 export type ProviderUsageResponse = UsageSummary & {
+  // Older routers only provide the installation breakdown.
+  failedRequests?: number;
+  cancelledRequests?: number;
+  split?: Record<"owner" | "others" | "tokenMarket" | "unnamed", ProviderUsageGroup>;
+  people?: ProviderUsagePerson[];
+  peopleTotal?: number;
+  peopleRest?: ProviderUsageGroup;
   installations: ProviderInstallationUsage[];
   /** Absent from routers older than the provider trend. */
   daily?: UsageDailyBucket[];

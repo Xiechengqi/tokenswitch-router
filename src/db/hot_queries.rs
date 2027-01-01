@@ -265,3 +265,42 @@ fn consumer_overview_and_detail_seek_the_buyers_time_range() {
             && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"), "{plan}");
     }
 }
+
+#[test]
+fn provider_usage_seeks_each_shares_time_range() {
+    let c = crate::test_support::database().unwrap();
+    let (logs, gateway) = crate::usage_account::provider_queries();
+    for (sql, args, index) in [
+        (
+            logs,
+            params!["s", 100, 200, 0],
+            "idx_share_request_logs_share_id",
+        ),
+        (
+            gateway,
+            params![
+                "s",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                i64::MAX
+            ],
+            "idx_gateway_request_observations_share_time",
+        ),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(&format!(
+                "{index} (share_id=? AND created_at>? AND created_at<?)"
+            )) && !plan.contains("SCAN ")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
+}
