@@ -1080,6 +1080,7 @@ pub struct AppStore {
     pub(crate) share_daily_hourly: Arc<StdRwLock<(i64, Vec<serde_json::Value>)>>,
     pub(crate) token_market_estimates: Arc<StdRwLock<crate::token_market::EstimateBook>>,
     pub(crate) token_market_speed: Arc<StdRwLock<crate::token_market::SpeedBook>>,
+    pub(crate) token_market_limits: Arc<crate::token_market::BuyerLimits>,
     pub(crate) token_market_keys: crate::token_market::KeyVault,
     pub(crate) exposures: Arc<crate::secret_protection::Cache>,
     pub(crate) token_market_rejections: Arc<crate::token_market::spend::Rejections>,
@@ -2000,6 +2001,7 @@ impl AppStore {
         Ok(Self {
             backups,
             market_email: Arc::new(crate::token_market::email(&config.tunnel_domain)),
+            token_market_limits: Arc::default(),
             token_market_keys: crate::token_market::KeyVault::load(&conn, &config.data_dir)?,
             exposures: Default::default(),
             token_market_rejections: Arc::default(),
@@ -2294,6 +2296,7 @@ impl AppStore {
         Ok(Self {
             backups: crate::database_backup::Backups::disabled(),
             market_email: Arc::new("token@localhost".into()),
+            token_market_limits: Arc::default(),
             token_market_keys: crate::token_market::KeyVault::for_test(),
             exposures: Default::default(),
             token_market_rejections: Arc::default(),

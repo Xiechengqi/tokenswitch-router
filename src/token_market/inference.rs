@@ -581,7 +581,10 @@ fn traffic(request: &request::Request) -> &'static str {
         "stream"
     }
 }
-async fn capacity_wait(buyer: &str, ms: i64) -> i64 {
+async fn capacity_wait(buyer: &str, ms: i64, bytes: usize) -> i64 {
+    let Some(_place) = queue::QUEUE.hold(buyer, bytes) else {
+        return 0;
+    };
     let Some(_waiter) = Waiter::acquire(buyer) else {
         return 0;
     };
@@ -603,10 +606,20 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
         },
         AppError::RateLimited { .. }
         | AppError::Coded {
-            code: trial::BUSY | billing::BALANCE_BUSY,
+            code:
+                trial::BUSY | billing::BALANCE_BUSY | limits::RATE | limits::PARALLEL | limits::DROP,
             ..
         } => "rate_limited",
         _ => error.code().unwrap_or("rejected"),
+    }
+}
+
+// Keep the specific buyer limit on the route, even though all three
+// belong to the same refusal category for supply accounting.
+fn route_reason(error: &AppError) -> &'static str {
+    match error.code() {
+        Some(code @ (limits::RATE | limits::PARALLEL | limits::DROP)) => code,
+        _ => refusal_reason(error),
     }
 }
 
@@ -716,6 +729,9 @@ async fn execute(
     };
     let api = request.api;
     let model = request.model.clone();
+    let limits = &state.store.token_market_limits;
+    let pace = limits.pace(&b.uid, None, zh);
+    let body_bytes = raw.len();
     // Check what survived request normalization before any hold, order or wait.
     let has_secrets = match crate::secret_protection::market(
         &state.store,
@@ -810,11 +826,36 @@ async fn execute(
     let mut ceiling = None;
     let mut budget = wait_budget(deadline);
     let mut waited_ms = 0;
-    let mut ticket: Option<queue::Ticket<'_>> = None;
+    let join = |capacity| {
+        queue::QUEUE.join_body(
+            &state.metrics.run_health.drain.stop,
+            &b.uid,
+            capacity,
+            deadline - now(),
+            body_bytes,
+        )
+    };
+    let mut ticket = None;
+    let mut rate_error = None;
+    if let Some((at, error)) = pace {
+        let since = tokio::time::Instant::now();
+        ticket = at.and_then(|t| join(queue::Capacity::Pace(t)));
+        if let Some(slot) = &ticket
+            && slot.wait().await
+        {
+            waited_ms += since.elapsed().as_millis() as i64;
+        } else {
+            // Still honor a replay or a cancelled intent and never record a
+            // caller-supplied model name unless it is published.
+            rate_error = Some(error);
+        }
+    }
+    let mut paced_drops = false;
     let tag = std::cell::OnceCell::<String>::new();
     let mut waited_for_restart = false;
     let admitted = loop {
         let mut trial_paid_ready = None;
+        let mut drop_delay = None;
         let mut returning = Vec::new();
         let trace = Trace::default();
         // An unknown model name is the caller's own text. Keep none of it.
@@ -839,17 +880,6 @@ async fn execute(
                         "Purchase already stopped",
                         json!({}),
                     ));
-                }
-                let (active,count):(i64,i64)=c.query_row("SELECT (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND settlement_seq IS NULL),
-                (SELECT count(*) FROM token_market_orders WHERE buyer=?1 AND started_ms>?2)",params![b.uid,ts-60000],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                if active >= 16
-                    || count >= 120
-                    || ((active > 0 || count >= 6) && billing::free_drops_tx(c, &b.uid, ts)? >= 10)
-                {
-                    return Err(AppError::RateLimited {
-                        message: "Token Market request limit".into(),
-                        retry_after_secs: 1,
-                    });
                 }
                 let rules = match b.session {
                     Some(_) => None,
@@ -885,6 +915,18 @@ async fn execute(
                         model_error(&state.config, &request, visible, zh)
                     })?;
                 known.set(true);
+                if let Some(error) = rate_error.take() {
+                    return Err(error);
+                }
+                let drops = limits::restriction_tx(c, &b.uid, ts)?;
+                if drops.is_some() && !paced_drops {
+                    paced_drops = true;
+                    if let Some((at, error)) = limits.pace(&b.uid, drops, zh) {
+                        drop_delay = Some(at);
+                        return Err(error);
+                    }
+                }
+                limits.parallel_tx(c, &b.uid, drops, zh)?;
                 let secret: String = c.query_row(
                     "SELECT scope_secret FROM token_market_settings WHERE id=1",
                     [],
@@ -925,7 +967,10 @@ async fn execute(
                 // supplier. Allocation verifies it before this transaction commits.
                 let items =
                     crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
-                if !waited_for_restart && ticket.is_none() && b.overflow.is_none() {
+                // Waiting for a rate turn is not a seller wait. Such a request
+                // may still wait for a restarting Client.
+                let queued = ticket.as_ref().is_some_and(|t| !t.paced());
+                if !waited_for_restart && !queued && b.overflow.is_none() {
                     snapshot.returning = Some((state.recovery.clone(), state.restart_age_ms()));
                 }
                 let mut projection = supply::evaluate(
@@ -1079,11 +1124,17 @@ async fn execute(
                 Ok(Admission::New(Box::new(attempt), secret, allowed.clone()))
             });
             // Register after rollback, before a finisher can take the lock.
-            let wait_for = match &result {
-                Err(e) if matches!(e.code(), Some(trial::BUSY | billing::BALANCE_BUSY)) => {
+            let wait_for = match (&result, drop_delay) {
+                (Err(_), Some(at)) => at.map(queue::Capacity::Pace),
+                (Err(e), _)
+                    if matches!(
+                        e.code(),
+                        Some(trial::BUSY | billing::BALANCE_BUSY | limits::PARALLEL | limits::DROP)
+                    ) =>
+                {
                     Some(queue::Capacity::Buyer(b.uid.clone()))
                 }
-                Err(e)
+                (Err(e), _)
                     if refusal_reason(e) == "market_busy"
                         || (trial_paid_ready.is_some()
                             && e.code() == Some("model_temporarily_unavailable")) =>
@@ -1096,23 +1147,14 @@ async fn execute(
                 if let Some(slot) = &mut ticket {
                     slot.still_busy(capacity);
                 } else {
-                    ticket = queue::QUEUE.join(
-                        &state.metrics.run_health.drain.stop,
-                        &b.uid,
-                        capacity,
-                        deadline - now(),
-                    );
-                    if let Some(slot) = &mut ticket
-                        && trace
-                            .borrow()
-                            .iter()
-                            .any(|x| x.state == "busy" && x.reason.as_deref() == Some("probing"))
-                    {
-                        slot.limit_wait();
-                    }
+                    ticket = join(capacity);
                 }
                 if let Some(slot) = &mut ticket
-                    && matches!(&result, Err(e) if e.code() == Some(billing::BALANCE_BUSY))
+                    && (matches!(&result, Err(e) if e.code() == Some(billing::BALANCE_BUSY))
+                        || trace
+                            .borrow()
+                            .iter()
+                            .any(|x| x.state == "busy" && x.reason.as_deref() == Some("probing")))
                 {
                     slot.limit_wait();
                 }
@@ -1175,7 +1217,9 @@ async fn execute(
             // created. A fresh iteration rechecks the Key, quote and capacity.
             waited_for_restart = true;
             budget = 0;
-            if state.wait_for_shares(returning).await {
+            if let Some(_place) = queue::QUEUE.hold(&b.uid, body_bytes)
+                && state.wait_for_shares(returning).await
+            {
                 allowed = scope.clone();
                 ceiling = None;
                 search_enabled = request.search.is_some() && b.session.is_none();
@@ -1195,7 +1239,7 @@ async fn execute(
         if matches!(&result,Err(e) if e.code()==Some(scheduler::WAIT)) {
             waited_ms += tokio::select! {
                 _ = state.metrics.run_health.drain.stop.cancelled() => 0,
-                ms = capacity_wait(&b.uid, budget) => ms,
+                ms = capacity_wait(&b.uid, budget, body_bytes) => ms,
             };
             budget = 0;
             continue;
@@ -1220,7 +1264,7 @@ async fn execute(
                 trace,
                 1,
                 None,
-                Err(refusal_reason(e)),
+                Err(route_reason(e)),
                 seen,
             ),
             _ => {}
@@ -1271,6 +1315,7 @@ async fn execute(
         None => &order,
     };
     let plan = Generation {
+        body_bytes,
         language: crate::proxy::Language::from(h.get(header::ACCEPT_LANGUAGE)),
         search_enabled,
         has_secrets,
@@ -1306,6 +1351,7 @@ async fn execute(
 }
 
 struct Generation {
+    body_bytes: usize,
     language: crate::proxy::Language,
     search_enabled: bool,
     has_secrets: bool,
@@ -1336,6 +1382,7 @@ async fn forward(
     order: &keep_open::Order,
 ) -> Result<Response> {
     let Generation {
+        body_bytes,
         language,
         search_enabled,
         has_secrets,
@@ -1690,7 +1737,7 @@ async fn forward(
                 waited_ms = tokio::select! {
                     _=guard.token.cancelled()=>0,
                     _=state.metrics.run_health.drain.stop.cancelled()=>0,
-                    ms=capacity_wait(&b.uid,budget)=>ms,
+                    ms=capacity_wait(&b.uid,budget,body_bytes)=>ms,
                 };
             };
             if let Some(next) = next {
@@ -3879,6 +3926,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn buyer_limits_keep_their_messages_and_retry_time_in_every_protocol() {
+        let config = crate::proxy::tests::proxy_test_config("buyer-limits");
+        for path in [
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1beta/models/gemini:generateContent",
+        ] {
+            for zh in [true, false] {
+                for (error, code, retry, message) in [
+                    (
+                        limits::too_fast(600, 11, zh),
+                        limits::RATE,
+                        "11",
+                        if zh {
+                            "请求太快：每个账号每分钟最多 600 个。请 11 秒后再试。"
+                        } else {
+                            "Too many requests: each account can send up to 600 per minute. Try again in 11 seconds."
+                        },
+                    ),
+                    (
+                        limits::too_many(64, zh),
+                        limits::PARALLEL,
+                        "5",
+                        if zh {
+                            "同时进行的请求太多：每个账号最多 64 个。请等前面的请求结束后再试。"
+                        } else {
+                            "Too many requests at once: each account can run up to 64. Try again after one finishes."
+                        },
+                    ),
+                    (
+                        limits::dropped(12, 20, zh),
+                        limits::DROP,
+                        "20",
+                        if zh {
+                            "24 小时内有 12 次回答到一半就断开，没有付费，暂时只能同时 1 个、每分钟 6 个请求。减少中途断开后会自动恢复。"
+                        } else {
+                            "12 answers were cut off unpaid in the last 24 hours, so requests are limited to 1 at a time and 6 per minute for now. This lifts on its own once fewer are cut off."
+                        },
+                    ),
+                ] {
+                    assert_eq!(refusal_reason(&error), "rate_limited");
+                    assert_eq!(route_reason(&error), code);
+                    let response = inference_error(&config, path, error);
+                    assert_eq!(response.status(), 429);
+                    assert_eq!(response.headers()[header::RETRY_AFTER], retry);
+                    let body = payload(response).await;
+                    assert_eq!(body["code"], code);
+                    assert_eq!(body["message"], message);
+                    assert_eq!(body["error"]["message"], message);
+                    if path.contains("/v1beta/") {
+                        assert_eq!(body["error"]["code"], 429);
+                        assert_eq!(body["error"]["status"], "RESOURCE_EXHAUSTED");
+                    } else {
+                        assert_eq!(body["error"]["type"], "rate_limit_error");
+                        assert_eq!(body["error"]["code"], code);
+                        if path == "/v1/messages" {
+                            assert_eq!(body["type"], "error");
+                        } else {
+                            assert!(body["error"]["param"].is_null());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn trial_capacity_errors_are_localized_and_retryable_in_every_protocol() {
         let state = market_state();
         for path in ["/v1/messages", "/v1/responses", "/v1/chat/completions"] {
@@ -4290,7 +4405,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelling_a_wait_releases_its_per_buyer_slot() {
         let held: Vec<_> = (0..3).map(|_| Waiter::acquire("one").unwrap()).collect();
-        let pending = tokio::spawn(capacity_wait("one", 500));
+        let pending = tokio::spawn(capacity_wait("one", 500, 1));
         tokio::task::yield_now().await;
         assert!(Waiter::acquire("one").is_none());
         assert!(Waiter::acquire("two").is_some());

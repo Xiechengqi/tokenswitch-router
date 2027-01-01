@@ -146,6 +146,9 @@ export function names(w: Words): Record<string, string> {
     token_market_balance_busy: w("运行中的请求可能用完余额", "Running requests may use up the balance"),
     token_market_balance_low: w("余额不足", "Balance too low"),
     token_market_paused: w("市场暂停", "Market paused"),
+    token_market_rate_limit: w("超过账号每分钟请求上限", "Account request rate exceeded"),
+    token_market_parallel_limit: w("超过账号并发上限", "Too many simultaneous account requests"),
+    token_market_drop_limit: w("免费断开过多，账号暂时受限", "Account limited after too many unpaid disconnections"),
     rate_limited: w("请求过于频繁", "Too many requests"),
     probing: w("正在试探恢复", "Recovery probe running"),
     window_exhausted: w("上游额度用完", "Upstream quota used up"),
@@ -183,8 +186,10 @@ export function names(w: Words): Record<string, string> {
 }
 /** These refusals can have a routing decision with no candidates. */
 export function emptyRouteReason(labels: Record<string, string>, reason: string | null) {
-  if (reason === "model_temporarily_unavailable" || reason === "market_busy" || reason === "token_market_supplier_scope")
-    return labels[reason];
+  if (
+    reason === "model_temporarily_unavailable" || reason === "market_busy" || reason === "token_market_supplier_scope" ||
+    reason === "token_market_rate_limit" || reason === "token_market_parallel_limit" || reason === "token_market_drop_limit"
+  ) return labels[reason];
 }
 /** The codes whose name contains what someone typed, such as "超时" for every timeout. */
 export function codesLike(labels: Record<string, string>, text: string) {

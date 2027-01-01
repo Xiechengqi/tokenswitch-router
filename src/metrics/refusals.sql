@@ -5,7 +5,9 @@ WITH routes AS NOT MATERIALIZED (
            order_id IS NULL AND reason IN ('model_temporarily_unavailable', 'market_busy') AS supply,
            order_id IS NULL AND reason IN ('token_market_balance_low', 'token_market_key_limit',
                                           'token_market_price_limit', 'token_market_search_unavailable',
-                                          'token_market_supplier_scope', 'rate_limited') AS limited
+                                          'token_market_supplier_scope', 'rate_limited',
+                                          'token_market_rate_limit','token_market_parallel_limit',
+                                          'token_market_drop_limit') AS limited
     FROM token_route_decisions
     WHERE at_ms >= ?1 AND at_ms < ?2
 ), totals AS (
@@ -26,7 +28,9 @@ WITH routes AS NOT MATERIALIZED (
 -- SQLite takes the bare columns from the row with the single max(), so seq
 -- breaks ties between refusals in the same millisecond.
 SELECT t.model, t.refused, t.busy, t.limits, t.admitted, t.minutes,
-       t.last_order, t.last_supply, t.last_refusal, r.reason, r.candidates, max(r.seq)
+       t.last_order, t.last_supply, t.last_refusal,
+       CASE WHEN r.reason IN ('token_market_rate_limit','token_market_parallel_limit','token_market_drop_limit')
+            THEN 'rate_limited' ELSE r.reason END, r.candidates, max(r.seq)
 FROM totals t JOIN routes r ON r.model = t.model
     AND r.at_ms = coalesce(t.last_supply, t.last_refusal)
     AND (r.supply OR (t.last_supply IS NULL AND r.limited))

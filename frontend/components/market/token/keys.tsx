@@ -243,6 +243,21 @@ function OfferChanged() {
   );
 }
 
+type BuyerLimits = { perMinute: number; parallel: number };
+
+export function AccountLimits({ limits, w }: { limits?: BuyerLimits; w: Words }) {
+  if (!limits) return null;
+  const { perMinute, parallel } = limits;
+  return (
+    <p className={muted}>
+      {w(
+        `每个账号每分钟最多 ${perMinute} 个请求、同时 ${parallel} 个，超出的会先排队。`,
+        `Each account can send up to ${perMinute} requests a minute, ${parallel} at a time. Extra requests wait in line.`,
+      )}
+    </p>
+  );
+}
+
 export function Keys({
   catalog,
   warn,
@@ -259,7 +274,7 @@ export function Keys({
   openUsage: (id: string) => void;
 }) {
   const w = useWords();
-  const keys = useData<{ items: KeyInfo[]; nowMs: number }>("me/keys", version, 30000);
+  const keys = useData<{ items: KeyInfo[]; nowMs: number; limits?: BuyerLimits }>("me/keys", version, 30000);
   const { items = [], nowMs = Date.now() } = keys.data ?? {};
   // The key as it was when the editor opened. A later poll must not hand its
   // revision to values that were typed against the older one.
@@ -331,6 +346,7 @@ export function Keys({
           <CopyValue hideLabel label={w("API 地址", "API address")} value={catalog.baseUrl} />
         </div>
       ) : null}
+      <AccountLimits limits={keys.data?.limits} w={w} />
       {items.length ? (
         <ul className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           {items.map((k) => (

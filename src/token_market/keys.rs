@@ -353,7 +353,7 @@ pub(super) async fn list(State(state): State<ServerState>, h: HeaderMap) -> Resu
                 Default::default()
             };
             Ok(Json(
-                json!({"nowMs":ts, "items":rows(c, &u.user_id, ts, &prices)?}),
+                json!({"nowMs":ts, "items":rows(c, &u.user_id, ts, &prices)?, "limits":state.store.token_market_limits.as_ref()}),
             ))
         })
         .await
