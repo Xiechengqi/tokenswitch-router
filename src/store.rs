@@ -15464,20 +15464,12 @@ impl AppStore {
             .into_iter()
             .filter(|target| active_subdomains.contains(&target.subdomain))
             .collect::<Vec<_>>();
-        let client = reqwest::Client::builder()
-            .user_agent("tokenswitch-router/0.1 share-log-recovery")
-            .timeout(StdDuration::from_secs(5))
-            .build()
-            .map_err(|error| {
-                AppError::Internal(format!("build share log recovery client failed: {error}"))
-            })?;
         let results = stream::iter(targets.into_iter().map(|target| {
             let store = self.clone();
             let config = config.clone();
-            let client = client.clone();
             async move {
                 let result = store
-                    .recover_share_request_logs_for_target(&config, &client, &target)
+                    .recover_share_request_logs_for_target(&config, &target)
                     .await;
                 (target, result)
             }
@@ -15513,7 +15505,6 @@ impl AppStore {
     async fn recover_share_request_logs_for_target(
         &self,
         config: &Config,
-        client: &reqwest::Client,
         target: &ShareRouteTarget,
     ) -> Result<(usize, usize), AppError> {
         let mut cursor = self
@@ -15525,7 +15516,6 @@ impl AppStore {
             let response = fetch_share_request_logs_from_route(
                 self,
                 config,
-                client,
                 &target.subdomain,
                 &target.share_id,
                 &target.installation_id,
@@ -15584,15 +15574,9 @@ impl AppStore {
         installation: &str,
         cursor: u64,
     ) -> Result<(usize, u64, bool), AppError> {
-        let client = reqwest::Client::builder()
-            .timeout(StdDuration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
         let page = fetch_share_request_logs_from_route(
             self,
             config,
-            &client,
             subdomain,
             share,
             installation,
@@ -18411,7 +18395,6 @@ pub struct AdminAuditEntry {
 async fn fetch_share_request_logs_from_route(
     store: &AppStore,
     config: &Config,
-    client: &reqwest::Client,
     subdomain: &str,
     share_id: &str,
     installation_id: &str,
@@ -18439,7 +18422,7 @@ async fn fetch_share_request_logs_from_route(
     let response = store
         .tunnel_gets
         .authorize(
-            client.get(&url),
+            crate::tunnel_http::logs(&url, image_history)?,
             &path,
             installation_id,
             &control_secret,

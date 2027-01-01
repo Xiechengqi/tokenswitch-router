@@ -33,9 +33,7 @@ impl AlertStore {
         if !policy.enabled {
             return Ok(Vec::new());
         }
-        let store = self.clone();
-        spawn_blocking(move || {
-            let conn = store.open()?;
+        run(&self.pool, move |conn| {
             let err = |e| AppError::Internal(format!("read undelivered alerts: {e}"));
             let mut query = conn.prepare(&format!(
                 "SELECT {INCIDENT_COLUMNS} FROM alert_incidents i
