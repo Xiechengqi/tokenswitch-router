@@ -6770,13 +6770,20 @@ mod tests {
             assert_eq!(body.contains(requester), owner);
             assert_eq!(
                 json["recentRequestEvents"][0]["userEmail"],
-                if owner { requester } else { "r***r@example.test" }
+                if owner {
+                    requester
+                } else {
+                    "r***r@example.test"
+                }
             );
         };
         check("browser_missing", false).await;
         assert!(state.dashboard_cache.get("anonymous").is_some());
         check(&cookie, true).await;
-        store.revoke_session_by_access_token("visitor").await.unwrap();
+        store
+            .revoke_session_by_access_token("visitor")
+            .await
+            .unwrap();
         check(&cookie, false).await;
     }
 

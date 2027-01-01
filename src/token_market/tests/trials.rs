@@ -1057,7 +1057,7 @@ async fn every_account_and_global_review_allows_paid_permits_and_replacement() {
             CREATE TEMP VIEW share_daily_lots AS SELECT 'pay' id,'pay' buyer_user_id,'pay' provider_user_id;
             CREATE TEMP VIEW share_daily_pool_members AS SELECT 'pool' id,'pool' pool_id,'pay' buyer_user_id;
             CREATE TEMP VIEW share_daily_pools AS SELECT 'pool' id,'s' provider_user_id;
-            CREATE TEMP VIEW market_platform_contracts AS SELECT * FROM share_daily_lots;
+            CREATE TEMP VIEW market_platform_contracts AS SELECT *,'share' product_kind,'pay' product_ref,'active' status,'automatic' renewal_policy,0 current_period_sequence FROM share_daily_lots;
             CREATE TEMP VIEW market_platform_service_evidence AS SELECT 'pay' id,'pay' contract_id;
             CREATE TEMP VIEW share_addon_orders AS SELECT 'pay' id,'pay' contract_id;
             CREATE TEMP VIEW client_market_terminations AS SELECT * FROM share_daily_lots;
