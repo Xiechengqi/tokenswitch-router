@@ -15,7 +15,11 @@ use crate::store::{
     automatic_share_probe, model_probe_actual_model,
 };
 
+mod recheck;
+pub(crate) use recheck::Rechecks;
+
 const SLOT_SECONDS: i64 = 30 * 60;
+pub(crate) const RECHECK_SOURCE: &str = "tokenswitch-router-cycle:recheck-";
 const SLOT_RESULT_GRACE_SECONDS: i64 = 5 * 60;
 pub(crate) const MODEL_HEALTH_EVIDENCE_FRESHNESS_SECS: i64 =
     2 * SLOT_SECONDS + SLOT_RESULT_GRACE_SECONDS;
@@ -49,7 +53,13 @@ struct PreparedTarget {
 struct ClaimedTarget {
     target: ShareRouteTarget,
     selected: SelectedApp,
-    claim_token: String,
+    claim: Claim,
+}
+
+#[derive(Debug, Clone)]
+enum Claim {
+    Slot(String),
+    Recheck { epoch: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -177,11 +187,17 @@ pub async fn run_cycle(
     proxy: &ProxyRegistry,
     config: &Config,
     client: &reqwest::Client,
+    rechecks: &mut Rechecks,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let slot_start = floor_slot(now.timestamp());
     let cycle_id = format!("utc-{slot_start}");
     let source = format!("tokenswitch-router-cycle:{cycle_id}");
+    // The Client caches results by cycle. Retries of a batch share its ID,
+    // while a new check must not replay the original failure.
+    let retry_id = format!("recheck-{}", now.timestamp());
+    let retry_source = format!("{RECHECK_SOURCE}{}", now.timestamp());
+    let pending = rechecks.refresh(store, slot_start, now.timestamp()).await;
     let active_subdomains = proxy
         .active_subdomains()
         .await
@@ -194,7 +210,7 @@ pub async fn run_cycle(
         .filter(|target| active_subdomains.contains(&target.subdomain))
         .map(|target| (target.installation_id, target.subdomain))
         .collect::<HashMap<_, _>>();
-    let mut grouped = BTreeMap::<String, Vec<PreparedTarget>>::new();
+    let mut grouped = BTreeMap::<(String, bool), Vec<PreparedTarget>>::new();
 
     for target in store.list_share_route_targets().await? {
         let selected = select_app(&target);
@@ -215,7 +231,7 @@ pub async fn run_cycle(
         if limit.is_some_and(|end| waits_for_limit(end, slot_start)) {
             continue;
         }
-        if probe_waits_for_request_evidence(
+        let deferred = probe_waits_for_request_evidence(
             store,
             &target.share_id,
             &probe_epoch_id,
@@ -224,8 +240,13 @@ pub async fn run_cycle(
         )
         .await
             && (limit.is_some()
-                || !limit_just_ended(store, &target.share_id, &probe_epoch_id).await)
-        {
+                || !limit_just_ended(store, &target.share_id, &probe_epoch_id).await);
+        let recheck = limit.is_none()
+            && active_subdomains.contains(&target.subdomain)
+            && pending.get(&target.share_id).is_some_and(|check| {
+                rechecks.claim(&target, &selected, check, now.timestamp(), deferred)
+            });
+        if deferred && !recheck {
             continue;
         }
         let prepared = PreparedTarget {
@@ -234,14 +255,17 @@ pub async fn run_cycle(
             probe_epoch_id,
         };
         grouped
-            .entry(prepared.target.installation_id.clone())
+            .entry((prepared.target.installation_id.clone(), recheck))
             .or_default()
             .push(prepared);
     }
 
-    stream::iter(grouped.into_iter().map(|(installation_id, targets)| {
-        let cycle_id = &cycle_id;
-        let source = &source;
+    stream::iter(grouped.into_iter().map(|((installation_id, recheck), targets)| {
+        let (cycle_id, source) = if recheck {
+            (&retry_id, &retry_source)
+        } else {
+            (&cycle_id, &source)
+        };
         let mut route_candidates = Vec::new();
         if let Some(client_route) = client_routes.get(&installation_id) {
             route_candidates.push(client_route.clone());
@@ -270,7 +294,7 @@ pub async fn run_cycle(
                     break;
                 }
                 let claimed =
-                    match claim_prepared_targets(store, chunk, slot_start, claim_now, source).await
+                    match claim_prepared_targets(store, chunk, slot_start, claim_now, source, recheck).await
                     {
                         Ok(claimed) => claimed,
                         Err(error) => {
@@ -337,12 +361,23 @@ async fn claim_prepared_targets(
     slot_start: i64,
     now: i64,
     source: &str,
+    recheck: bool,
 ) -> Result<Vec<ClaimedTarget>> {
     let mut claimed = Vec::with_capacity(targets.len());
     for target in targets {
         let Some(probe) = target.selected.probe.as_ref() else {
             continue;
         };
+        if recheck {
+            claimed.push(ClaimedTarget {
+                target: target.target.clone(),
+                selected: target.selected.clone(),
+                claim: Claim::Recheck {
+                    epoch: target.probe_epoch_id.clone(),
+                },
+            });
+            continue;
+        }
         let Some(claim_token) = store
             .claim_share_model_health_slot(
                 &target.target.share_id,
@@ -361,7 +396,7 @@ async fn claim_prepared_targets(
         claimed.push(ClaimedTarget {
             target: target.target.clone(),
             selected: target.selected.clone(),
-            claim_token,
+            claim: Claim::Slot(claim_token),
         });
     }
     Ok(claimed)
@@ -809,15 +844,24 @@ async fn run_installation_batch(
             checked_at,
             source: source.to_string(),
         };
-        match store
-            .finish_share_model_health_slot(
-                &target.target.share_id,
-                slot_start,
-                &target.claim_token,
-                finish,
-            )
-            .await
-        {
+        let recorded = match &target.claim {
+            Claim::Slot(token) => {
+                store
+                    .finish_share_model_health_slot(
+                        &target.target.share_id,
+                        slot_start,
+                        token,
+                        finish,
+                    )
+                    .await
+            }
+            Claim::Recheck { epoch } => {
+                store
+                    .finish_share_model_recheck(&target.target.share_id, epoch, finish)
+                    .await
+            }
+        };
+        match recorded {
             Ok(true) => {
                 tracing::debug!(share_id = %target.target.share_id, retries = result.retry_count, "Share model health result recorded");
             }
@@ -858,13 +902,16 @@ async fn finish_failure(
     failure_domain: &str,
     status_code: Option<u16>,
 ) -> Result<()> {
+    let Claim::Slot(token) = &target.claim else {
+        return Ok(());
+    };
     let probe = target.selected.probe.as_ref();
     let epoch = selected_epoch_input(&target.target, &target.selected);
     store
         .finish_share_model_health_slot(
             &target.target.share_id,
             slot_start,
-            &target.claim_token,
+            token,
             ShareModelHealthSlotResult {
                 installation_id: target.target.installation_id.clone(),
                 capacity_pool_id: target.target.capacity_pool_id.clone(),
@@ -1331,7 +1378,7 @@ mod tests {
         ClaimedTarget {
             target,
             selected,
-            claim_token: "claim-test".into(),
+            claim: Claim::Slot("claim-test".into()),
         }
     }
 
@@ -1679,7 +1726,7 @@ mod tests {
                     api_type: "openai",
                     probe: None,
                 },
-                claim_token: "claim".into(),
+                claim: Claim::Slot("claim".into()),
             };
             let now = Utc::now().timestamp();
             run_installation_batch(

@@ -355,9 +355,9 @@ test("seller cards allow missing fields and use the affected count and known res
   const model = { ...offer, outageReason: "model_unavailable", outageResetMs: null };
   assert.equal(
     sellingOutage(model, HOUR, zh, at)!.fix,
-    "在 Client 里检查上游账号和模型设置。修好后用自己的 Key 调一次这个 Share，成功后立即恢复；否则等下次检测，最多 30 分钟。",
+    "在 Client 里检查上游账号和模型设置。系统会在发现中断后约 3、6、12 分钟复查。修好后也可以用自己的 Key 调用这个 Share，成功后自动恢复。",
   );
-  assert.match(sellingOutage(model, HOUR, en, at)!.fix, /^Check the upstream account and model settings/);
+  assert.match(sellingOutage(model, HOUR, en, at)!.fix, /recheck about 3, 6 and 12 minutes/);
   assert.equal(outageReason("model_unavailable", zh), "模型检测连续失败");
   assert.equal(outageReason("model_unavailable", en), "Model checks keep failing");
 });

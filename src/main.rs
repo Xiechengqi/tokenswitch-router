@@ -905,6 +905,7 @@ async fn run() -> Result<()> {
                 .user_agent("tokenswitch-router/0.1 share-model-health")
                 .timeout(crate::share_model_health::BATCH_REQUEST_TIMEOUT)
                 .build()?;
+            let mut rechecks = crate::share_model_health::Rechecks::default();
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -914,6 +915,7 @@ async fn run() -> Result<()> {
                     &model_health_proxy,
                     &model_health_config,
                     &client,
+                    &mut rechecks,
                     chrono::Utc::now(),
                 )
                 .await

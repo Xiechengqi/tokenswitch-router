@@ -37,33 +37,91 @@ struct Watched {
 static WATCHED: LazyLock<RwLock<HashMap<String, Watched>>> = LazyLock::new(Default::default);
 static SEEN: LazyLock<Mutex<HashMap<String, Evidence>>> = LazyLock::new(Default::default);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Evidence {
-    /// Failures since the last success, oldest first. Once there are enough
-    /// of them inside the window the list stays as it is until something works.
-    failures: Vec<i64>,
-    success: i64,
-    /// The latest failure found no tunnel to the seller's device.
+#[derive(Clone, Copy)]
+struct Failure {
+    at: i64,
     offline: bool,
-    /// Unlike the streak start, this must follow every subsequent failure.
-    last_status: Option<u16>,
+    status: u16,
 }
+
+#[derive(Clone, Default)]
+struct Streak {
+    /// Freeze the start once the threshold is met, but keep tracking the end.
+    times: Vec<i64>,
+    last: Option<Failure>,
+}
+impl Streak {
+    fn push(&mut self, failure: Failure, needed: usize, window: i64) {
+        self.last = Some(failure);
+        if self.times.len() < needed {
+            self.times.retain(|earlier| failure.at - earlier <= window);
+            self.times.push(failure.at);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    all: Streak,
+    /// Keep counting upstream failures even after a mixed streak is full.
+    upstream: Streak,
+    last_offline: Option<i64>,
+    success: i64,
+}
+
+#[derive(Default)]
+struct Requests {
+    since: Option<i64>,
+    offline: bool,
+    reconnected_from: Option<i64>,
+    worked: i64,
+}
+
 impl Evidence {
-    fn failed(&mut self, at: i64, needed: usize, window: i64, offline: bool) {
-        self.offline = offline;
-        if self.failures.len() < needed {
-            self.failures.retain(|earlier| at - earlier <= window);
-            self.failures.push(at);
+    fn failed(&mut self, failure: Failure, needed: usize, window: i64) {
+        self.all.push(failure, needed, window);
+        if failure.offline {
+            self.last_offline = Some(failure.at);
+        } else {
+            self.upstream.push(failure, needed, window);
+        }
+    }
+    fn assess(&mut self, needed: usize, route: daily::Route, probe: Option<i64>) -> Requests {
+        let mut reconnected_from = None;
+        if let daily::Route::Online {
+            confirmed_ms: Some(checked),
+        } = route
+            && self.last_offline.is_some_and(|at| checked > at)
+        {
+            // The threshold may have been crossed and the tunnel restored
+            // between two worker ticks. Keep that interval for the ledger.
+            reconnected_from = self
+                .since(needed)
+                .filter(|_| self.all.times[needed - 1] < checked);
+            self.all.clone_from(&self.upstream);
+            self.last_offline = None;
+        }
+        if let (Some(last), Some(at)) = (self.all.last, probe)
+            && at > last.at
+        {
+            self.worked(at);
+        }
+        Requests {
+            since: self.since(needed),
+            offline: self.all.last.is_some_and(|last| last.offline),
+            reconnected_from,
+            worked: self.success.max(probe.unwrap_or(0)),
         }
     }
     fn worked(&mut self, at: i64) {
-        self.failures.clear();
-        self.last_status = None;
-        self.success = self.success.max(at);
+        *self = Self {
+            success: self.success.max(at),
+            ..Self::default()
+        };
     }
     /// When the failing streak began, if there is one.
     fn since(&self, needed: usize) -> Option<i64> {
-        (needed > 0 && self.failures.len() >= needed).then(|| self.failures[0])
+        (needed > 0 && self.all.times.len() >= needed).then(|| self.all.times[0])
     }
 }
 
@@ -127,7 +185,7 @@ pub(crate) fn account_refusal(status: u16, code: Option<&str>) -> bool {
 }
 
 pub(super) fn last_failure(share: &str) -> Option<u16> {
-    SEEN.lock().ok()?.get(share)?.last_status
+    Some(SEEN.lock().ok()?.get(share)?.all.last?.status)
 }
 
 /// The account ran into one of its provider's limits, or the renter into the
@@ -175,17 +233,23 @@ pub(crate) fn observe(
         if worked {
             evidence.worked(now());
         } else {
-            evidence.failed(now(), needed, window, code == Some(OFFLINE));
-            evidence.last_status = Some(
-                if matches!(
-                    terminal,
-                    Some("timeout" | "transport_error" | "protocol_error")
-                ) || code == Some("tokenswitch_share_client_abuse")
-                {
-                    0
-                } else {
-                    status
+            let status = if matches!(
+                terminal,
+                Some("timeout" | "transport_error" | "protocol_error")
+            ) || code == Some("tokenswitch_share_client_abuse")
+            {
+                0
+            } else {
+                status
+            };
+            evidence.failed(
+                Failure {
+                    at: now(),
+                    status,
+                    offline: code == Some(OFFLINE),
                 },
+                needed,
+                window,
             );
         }
     }
@@ -216,7 +280,7 @@ pub(crate) fn failure_count(share: &str) -> usize {
     SEEN.lock()
         .unwrap()
         .get(share)
-        .map_or(0, |e| e.failures.len())
+        .map_or(0, |e| e.all.times.len())
 }
 
 pub(super) fn refresh(c: &Connection) -> Result<Vec<String>> {
@@ -290,6 +354,68 @@ pub(super) fn current(c: &Connection, share: &str) -> Result<Option<(i64, String
     .optional()?)
 }
 
+pub(crate) struct Recheck {
+    pub started_ms: i64,
+    pub app: String,
+    pub slot_settled: bool,
+}
+
+/// One page for the model worker. The stored cause can outlive a change
+/// in connectivity, credentials or account limits.
+pub(crate) fn pending_rechecks(
+    c: &Connection,
+    slot: i64,
+    now: i64,
+) -> Result<HashMap<String, Recheck>> {
+    let open = rows(c,
+        "SELECT o.share_id,o.started_ms,s.outcome IN ('success','failure'),
+             (SELECT MAX(last_failed_at)*1000 FROM share_model_health_state WHERE share_id=o.share_id)
+         FROM share_daily_outages o LEFT JOIN share_model_health_slots s
+             ON s.share_id=o.share_id AND s.slot_start=?1
+         WHERE o.ended_ms IS NULL AND o.reason IN ('requests_failing','model_unavailable')
+           AND s.outcome IS NOT 'pending' AND s.status IS NOT 'quota_blocked'",
+        params![slot],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<bool>>(2)?, r.get::<_, Option<i64>>(3)?)),
+    )?;
+    c.page_keys(By::Share, open.iter().map(|(id, ..)| id.as_str()));
+    let mut pending = HashMap::new();
+    for (id, started_ms, settled, failed) in open {
+        let Some(share) = daily::share_tx(c, &id)? else {
+            continue;
+        };
+        if share.authentication_failed
+            || share.quota_blocked
+            || limits::view(&share, now * 1000).reset.is_some()
+            || !matches!(daily::route_tx(c, &id, now)?, daily::Route::Online { .. })
+        {
+            continue;
+        }
+        let (last, worked) = SEEN
+            .lock()
+            .ok()
+            .and_then(|seen| seen.get(&id).map(|e| (e.all.last, e.success)))
+            .unwrap_or_default();
+        let failed = failed
+            .unwrap_or(0)
+            .max(started_ms)
+            .max(last.map_or(0, |f| f.at));
+        if last.is_some_and(|f| f.offline || f.status == 401)
+            || worked.max(last_success(c, &id, &share.app)?.unwrap_or(0)) > failed
+        {
+            continue;
+        }
+        pending.insert(
+            id,
+            Recheck {
+                started_ms,
+                app: share.app,
+                slot_settled: settled.unwrap_or(false),
+            },
+        );
+    }
+    Ok(pending)
+}
+
 /// Keep provider and binding diagnostics on the seller's side.
 pub(super) fn buyer_reason(reason: &str) -> &'static str {
     match reason {
@@ -339,6 +465,15 @@ pub(crate) fn awaiting_refresh(c: &Connection, share: &str, ts: i64) -> Result<b
     )
 }
 
+fn last_success(c: &Connection, share: &str, app: &str) -> Result<Option<i64>> {
+    let probe: Option<i64> = c.batch_scalar(
+        By::Share,
+        "SELECT MAX(last_success_at)*1000 FROM share_model_health_state WHERE share_id=?1",
+        params![share],
+    )?;
+    Ok(probe.max(daily::last_success_tx(c, share, app)?.map(|at| at * 1000)))
+}
+
 pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
     let app: Option<String> = c
         .query_row(
@@ -349,52 +484,30 @@ pub(super) fn evaluate(c: &Connection, share: &str, ts: i64) -> Result<()> {
         .optional()?;
     let Some(app) = app else { return Ok(()) };
     let at = DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now);
-    let mut reported = daily::blocking_reason_tx(c, share, &app, at)?;
+    let route = daily::route_tx(c, share, at.timestamp())?;
+    let mut reported = daily::blocking_reason_for_route_tx(c, share, &app, at, route)?;
     if let Some(reason) = &reported
         && whole::limit_reached(c, share, reason, ts)?
     {
         // A whole rental hitting its own limit does not restore the public URL.
-        reported = (daily::route_tx(c, share, at.timestamp())? == daily::Route::Entry)
-            .then(|| ROUTER_ENTRY.into());
+        reported = (route == daily::Route::Entry).then(|| ROUTER_ENTRY.into());
     }
     let model_since = if reported.as_deref() == Some("model_unavailable") {
         daily::model_unavailable_since_tx(c, share, &app, at)?
     } else {
         None
     };
-    let probe: Option<i64> = c.query_row(
-        "SELECT MAX(last_success_at)*1000 FROM share_model_health_state WHERE share_id=?1",
-        params![share],
-        |r| r.get(0),
-    )?;
-    let served = daily::last_success_tx(c, share, &app)?;
-    let probe = probe.max(served.map(|at| at * 1000));
+    let probe = last_success(c, share, &app)?;
     let needed = usize::try_from(policy(c)?.outage_failures).unwrap_or(3);
-    let evidence = SEEN
+    let requests = SEEN
         .lock()
         .ok()
-        .and_then(|mut seen| {
-            let evidence = seen.get_mut(share)?;
-            if let (Some(last), Some(probe)) = (evidence.failures.last(), probe)
-                && probe > *last
-            {
-                evidence.worked(probe);
-            }
-            Some(evidence.clone())
-        })
-        .unwrap_or_default();
-    let failing_since = evidence.since(needed);
-    judge(
-        c,
-        share,
-        reported
-            .as_deref()
-            .or_else(|| (failing_since.is_some() && evidence.offline).then_some(OFFLINE)),
-        failing_since,
-        model_since,
-        evidence.success.max(probe.unwrap_or(0)),
-        ts,
-    )
+        .and_then(|mut seen| Some(seen.get_mut(share)?.assess(needed, route, probe)))
+        .unwrap_or_else(|| Requests {
+            worked: probe.unwrap_or(0),
+            ..Default::default()
+        });
+    judge(c, share, reported.as_deref(), requests, model_since, ts)
 }
 
 /// Moves the cursor to `ts` and opens or closes the one running outage.
@@ -404,11 +517,17 @@ fn judge(
     c: &Connection,
     share: &str,
     reported: Option<&str>,
-    failing_since: Option<i64>,
+    requests: Requests,
     probe_since: Option<i64>,
-    worked: i64,
     ts: i64,
 ) -> Result<()> {
+    let Requests {
+        since: failing_since,
+        offline,
+        reconnected_from,
+        worked,
+    } = requests;
+    let reported = reported.or_else(|| (failing_since.is_some() && offline).then_some(OFFLINE));
     let seen = evaluated_ms(c, share)?;
     if seen >= ts {
         return Ok(());
@@ -426,9 +545,11 @@ fn judge(
     }
     // A restarted Router has forgotten the requests but not the outage they
     // proved. It lasts until something works again.
-    let still_failing = running
-        .as_ref()
-        .is_some_and(|(from, reason)| reason == REQUESTS && worked <= *from);
+    let still_failing = running.as_ref().is_some_and(|(from, reason)| {
+        reason == REQUESTS
+            && worked <= *from
+            && !reconnected_from.is_some_and(|start| start <= *from)
+    });
     let reported = match reported {
         Some(ROUTER_ENTRY) if still_failing || failing_since.is_some() => None,
         Some(ROUTER_ENTRY)
@@ -461,6 +582,13 @@ fn judge(
     .map(|since| since.max(worked));
     let reason = reported.unwrap_or(REQUESTS);
     match (since, &running) {
+        (None, None) => {
+            if let Some(from) = reconnected_from
+                && from.max(free_from) < ts
+            {
+                start(c, share, from.max(free_from), Some(ts), OFFLINE)?;
+            }
+        }
         (Some(from), None) => {
             start(c, share, from.max(free_from), None, reason)?;
         }
@@ -476,10 +604,15 @@ fn judge(
             }
         }
         // Failing requests can open an outage before the seller's cause is known.
-        (Some(_), Some((from, was))) if was == REQUESTS && reported.is_some() => {
+        (Some(_), Some((from, was)))
+            if was == REQUESTS && reported.is_some()
+                || was == OFFLINE
+                    && reconnected_from.is_some()
+                    && matches!(reason, REQUESTS | "model_unavailable") =>
+        {
             c.execute(
                 "UPDATE share_daily_outages SET reason=?3 WHERE share_id=?1 AND started_ms=?2",
-                params![share, from, reported],
+                params![share, from, reason],
             )?;
         }
         _ => {}
@@ -671,7 +804,19 @@ pub(super) fn judge_for_test(
     worked: i64,
     ts: i64,
 ) {
-    judge(c, share, reported, failing_since, None, worked, ts).unwrap()
+    judge(
+        c,
+        share,
+        reported,
+        Requests {
+            since: failing_since,
+            worked,
+            ..Default::default()
+        },
+        None,
+        ts,
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -686,32 +831,52 @@ pub(super) fn judge_with_probe_for_test(
         c,
         share,
         Some("model_unavailable"),
-        None,
+        Requests {
+            worked,
+            ..Default::default()
+        },
         probe_since,
-        worked,
         ts,
     )
     .unwrap()
 }
 
 #[cfg(test)]
+mod recovery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fail(seen: &mut Evidence, at: i64, offline: bool) {
+        seen.failed(
+            Failure {
+                at,
+                offline,
+                status: if offline { 503 } else { 502 },
+            },
+            3,
+            5 * MINUTE_MS,
+        );
+    }
 
     #[test]
     fn a_streak_needs_enough_failures_inside_the_window_and_no_success() {
         let window = 5 * MINUTE_MS;
         let mut seen = Evidence::default();
-        seen.failed(0, 3, window, false);
-        seen.failed(window + 1, 3, window, false);
-        seen.failed(window + 2, 3, window, false);
+        fail(&mut seen, 0, false);
+        fail(&mut seen, window + 1, false);
+        fail(&mut seen, window + 2, false);
         assert_eq!(seen.since(3), None, "the first failure is too old");
-        seen.failed(window + 3, 3, window, false);
+        fail(&mut seen, window + 3, false);
         assert_eq!(seen.since(3), Some(window + 1));
         // Later failures do not move the start.
-        seen.failed(window * 9, 3, window, true);
+        fail(&mut seen, window * 9, true);
         assert_eq!(seen.since(3), Some(window + 1));
-        assert!(seen.offline, "the latest failure names the cause");
+        assert!(
+            seen.all.last.unwrap().offline,
+            "the latest failure names the cause"
+        );
         seen.worked(window * 10);
         assert_eq!(seen.since(3), None);
         assert_eq!(seen.success, window * 10);
