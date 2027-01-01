@@ -745,6 +745,13 @@ fn summary(
     Ok(view)
 }
 
+pub(super) fn overflow_notice_limit(c: &Connection, s: &Sub, ts: i64) -> Result<Option<i64>> {
+    if !s.can_continue(ts) {
+        return Ok(None);
+    }
+    crate::token_market::overflow::notice_limit(c, &s.buyer, &s.id, s.overflow_key.as_deref())
+}
+
 pub(super) fn overflow(c: &Connection, s: &Sub, ts: i64) -> Result<Value> {
     if !s.can_continue(ts) {
         return Ok(Value::Null);
@@ -825,7 +832,10 @@ pub(super) fn mine(c: &Connection, buyer: &orders::Buyer, ts: i64) -> Result<Val
         .map(|s| summary(c, s, false, ts, plan.get(&s.id), None, speeds.get(&s.id)))
         .collect::<Result<Vec<_>>>()?;
     attach_sellers(c, &buyer.id, &mut items, ts)?;
-    Ok(json!({"items": items, "renewalSummary": plan.summary()}))
+    Ok(json!({
+        "items": items, "renewalSummary": plan.summary(),
+        "tokenPaused": crate::token_market::buyer_pause_tx(c, &buyer.id)?,
+    }))
 }
 
 pub(super) fn buyer_detail(c: &Connection, user: &str, id: &str, ts: i64) -> Result<Value> {

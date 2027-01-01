@@ -1,11 +1,28 @@
 import type { KeyInfo, Model, Spend, Words } from "./common";
 import { messages, type AppLocale } from "@/lib/i18n";
-import { hasTrial } from "./spend-copy";
+import { hasTrial, spendShowsBalanceWarning } from "./spend-copy";
 
 export function pauseText(w: Words, reason: unknown) {
   const locale = w("zh-CN", "en") as AppLocale;
   if (reason === "market_closed") return messages[locale]["market.token.closed"];
   if (reason === "token_market_buyer_paused") return messages[locale]["market.token.buyerPaused"];
+}
+
+/** The preview can report a refusal before the next spend poll. Only that
+ * fallback speaks about an individual request and its charge. */
+export function pauseNotice(w: Words, open: boolean | undefined, spend?: Spend, refusal?: string) {
+  const copy = messages[w("zh-CN", "en") as AppLocale];
+  const pause = open === false ? "market_closed" : spend?.paused;
+  const market = (pause ?? refusal) === "market_closed";
+  const reason = pause
+    ? copy[market ? "market.token.closedNotice" : "market.token.buyerPausedNotice"]
+    : pauseText(w, refusal);
+  if (!reason) return;
+  return {
+    reason,
+    text: reason + (spendShowsBalanceWarning(spend) ? w("", " ") + copy["market.token.pausedLow"] : ""),
+    keyLabel: copy[market ? "market.token.keyMarketPaused" : "market.token.keyRequestsPaused"],
+  };
 }
 
 export type Step = "key" | "funds" | "connect";

@@ -160,6 +160,7 @@ export function Orders({
   user = "",
   initialConversation = "",
   spend,
+  pause,
   receipt,
   dismissReceipt,
   version,
@@ -170,6 +171,7 @@ export function Orders({
   user?: string;
   initialConversation?: string;
   spend?: Spend;
+  pause?: string;
   receipt: string;
   dismissReceipt: () => void;
   version: number;
@@ -377,7 +379,9 @@ export function Orders({
           )}
         </Alert>
       ) : null}
-      {!seller && !admin && (spend && spend.level !== "ok" ? (
+      {buyer && (pause ? (
+        <Alert status="warning">{pause}</Alert>
+      ) : spend && spend.level !== "ok" ? (
         <LowBalance view="usage" spend={spend} />
       ) : !spend && data?.wallet && BigInt(data.wallet.availableUnits) < 864000n ? (
         <LowBalance view="usage" shortfall={(864000n - BigInt(data.wallet.availableUnits)).toString()} />

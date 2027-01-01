@@ -14,7 +14,7 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
-import { pauseText } from "./first-call";
+import { pauseNotice } from "./first-call";
 import { FirstCallGuide, PreviewRefusal, useFirstCall } from "./first-call-guide";
 import { hasTrial, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
@@ -184,9 +184,9 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     version,
   });
   const [refusal, reportRefusal] = React.useState<string>();
-  React.useEffect(() => reportRefusal(undefined), [catalog.data]);
-  const pause = pauseText(w, refusal) ?? (catalog.data?.open === false ? t("market.token.closedNotice") : undefined);
-  const guided = !!progress && !!catalog.data && (!!pause || (catalog.data.open && catalog.data.models.length > 0));
+  React.useEffect(() => reportRefusal(undefined), [details]);
+  const pause = pauseNotice(w, catalog.data?.open, spend, refusal);
+  const guided = !!progress && catalog.data?.open && catalog.data.models.length > 0;
   const intro: Record<View, string> = {
     catalog: t("market.token.catalogIntro"),
     keys: w("创建 Key，限定额度和模型，再接入你的工具。", "Create a key, cap its spending and models, then connect your tools."),
@@ -223,12 +223,11 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           {w("正在加载市场…", "Loading market…")}
         </p>
       )}
-      {view === "catalog" && guided ? (
-        pause ? <Alert status="warning">{pause}</Alert> :
-          <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess} />
-      ) : null}
       {view === "catalog" ? (
-        <PreviewRefusal.Provider value={reportRefusal}>
+        <PreviewRefusal.Provider value={{ reportRefusal, pauseReason: pause?.reason }}>
+          {pause ? <Alert status="warning">{pause.text}</Alert> : guided ? (
+            <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess} />
+          ) : null}
           <Models
             data={catalog.data}
             selection={{ id: offer, select }}
@@ -237,7 +236,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
             low={low}
             spend={spend}
             // The guide says the same, with the way to fix it.
-            warnLow={warn && !guided}
+            warnLow={warn && !guided && !pause}
             user={user}
             usage={{ use: pickUse(linkedUse, savedUse, !!mine), mine }}
             chooseUse={chooseUse}
@@ -247,6 +246,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
       ) : view === "keys" && data ? (
         <LazyKeys
           catalog={data}
+          pause={pause}
           warn={warn}
           spend={spend}
           version={version}
@@ -280,6 +280,7 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
           keyId={usageKey}
           user={user}
           initialConversation={usage.mode === "usage" ? usage.conversation : undefined}
+          pause={pause?.text}
           spend={spend}
           version={version}
           refresh={bump}

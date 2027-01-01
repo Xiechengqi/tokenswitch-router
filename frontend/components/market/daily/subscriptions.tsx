@@ -296,12 +296,13 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
       refresh();
     });
   const active = s.status === "active";
+  const { rentalsPaused, tokenPaused } = React.useContext(DailyBuyer);
   const interrupted = s.outage && !!s.outageReason;
   const overflow = active && !s.whole ? s.overflow : null;
   const quota = subscriptionQuota(s, now);
-  const market = useData<Catalog>(overflow?.limitUsd && (quota !== "normal" || coversOutage(s)) ? "models" : null, 0, 60_000);
+  const market = useData<Catalog>(!tokenPaused && overflow?.limitUsd && (quota !== "normal" || coversOutage(s)) ? "models" : null, 0, 60_000);
   const unsold = unsoldModels(s.models, market.data?.models);
-  const { state, waiting, changedService, outage, paid, halt, fallback, continuing } = subscriptionState(s, now, quota, w, t, clock.at, unsold);
+  const { state, waiting, changedService, outage, paid, halt, fallback, continuing } = subscriptionState(s, now, quota, w, t, clock.at, unsold, tokenPaused);
   const showSettingOnly = interrupted && (overflow?.accountUnavailable || !continuationReason(s));
   const notice = fallback && fallback !== "prompt" && quota !== "exhausted" ? continuationMessage(s, fallback, t, w, clock.at) : null;
   const spent = money(overflow?.spentUnits ?? 0);
@@ -322,7 +323,6 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
     select({ day: today, open: true, scroll: true });
   }, [today]);
   const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
-  const { rentalsPaused } = React.useContext(DailyBuyer);
   const expandable = canExpand(s) && !s.pending;
   const key = fitKey(s);
   const [visibleKey, showFit] = React.useState<string | null>(key);
@@ -361,7 +361,7 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
   const left = Math.max(0, s.currentDailyUsd - usedToday).toFixed(2);
   const reset = duration(s.resetsAtMs - now, w);
   const remaining = w(`还剩 $${left}，${reset}后重置`, `$${left} left, resets in ${reset}`);
-  const prompt = !showSettingOnly && fallback === "prompt" && (
+  const prompt = !tokenPaused && !showSettingOnly && fallback === "prompt" && (
     <div className="flex flex-wrap items-center gap-2 text-xs text-amber-900">
       {t(overflow?.outage ? "shareMarket.overflow.accountPrompt" : overflow?.account ? "shareMarket.overflow.outagePrompt" : "shareMarket.overflow.bothPrompt")}
       <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.open")}</Button>
@@ -398,14 +398,14 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
       {notice ? (
         <Notice compact tone={continuing ? "sky" : "danger"}
           title={notice.title}
-          action={fallback === "off" ? (
+          action={tokenPaused ? null : fallback === "off" ? (
             <Button size="sm" variant="outline" className="h-9" isDisabled={task.busy} onPress={enableOutage}>{t("shareMarket.overflow.continue")}</Button>
           ) : fallback === "balance" ? (
             <a className="button button--outline h-9 text-sm" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("shareMarket.overflow.topUp")}</a>
           ) : null}
         >{notice.detail}{alternative}</Notice>
       ) : outage ? (
-        <Notice tone="danger" title={outage.title} action={
+        <Notice tone="danger" title={outage.title} action={!tokenPaused &&
           <a className="button button--outline h-9 text-sm" href="/token-market/">{outage.action}</a>
         }>
           {outage.detail}{alternative}
@@ -418,13 +418,13 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
             : quota === "exhausted" ? w("今日额度已用完，新请求会被拒绝", "Today's quota is used up; new requests are refused") : w("今日额度已用 80% 以上", "Over 80% of today's quota is used")}
           action={
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              {overflow && !limit && (
+              {!tokenPaused && overflow && !limit && (
                 <Button size="sm" variant="outline" className="h-9" onPress={() => setSettings(true)}>{t("shareMarket.overflow.enable")}</Button>
               )}
               {halt === "balance" && <a className="button button--outline h-9 text-sm" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("shareMarket.overflow.topUp")}</a>}
               {s.pending ? null : expandable ? (
                 <Button size="sm" variant="primary" className="h-9" isDisabled={rentalsPaused} onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
-              ) : limit ? null : (
+              ) : limit || tokenPaused ? null : (
                 <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
               )}
               <Button size="sm" variant="ghost" className="h-9" onPress={showUsage}>
@@ -521,13 +521,16 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
               {expanded && !interrupted && <p className={cn(sub, "tabular-nums")}>{remaining}</p>}
             </>
           ) : null}
-          {showPeriod && overflow && (
+          {showPeriod && overflow && (!tokenPaused || !!limit) && (
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <span className={sub}>{showSettingOnly ? w("按量设置", "Pay-as-you-go settings") : t("shareMarket.overflow.title")}</span>
               <Button size="sm" variant="outline" className="h-9" onPress={() => setSettings(true)}>
-                {!limit ? t("shareMarket.overflow.stop") : showSettingOnly ? w(`每天最多 $${limit}`, `Up to $${limit}/day`) : t("shareMarket.overflow.summary", { limit })}
+                {!limit ? t("shareMarket.overflow.stop") : showSettingOnly || tokenPaused ? w(`每天最多 $${limit}`, `Up to $${limit}/day`) : t("shareMarket.overflow.summary", { limit })}
               </Button>
             </div>
+          )}
+          {showPeriod && !!limit && tokenPaused && quota === "normal" && !s.outage && (
+            <p className={sub}>{t(`shareMarket.overflow.why.${tokenPaused}`)}</p>
           )}
           {expanded && prompt}
           {summary && summary.length > 0 && (

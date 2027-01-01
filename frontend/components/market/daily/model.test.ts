@@ -148,6 +148,16 @@ test("official limits require a separate opt-in and only the server flag selects
   assert.equal(outageContinuation(s, null), undefined);
 });
 
+test("a Token pause takes precedence over every spending halt only with a configured limit", () => {
+  const setting = { revision: 1, limitUsd: 5, exhausted: true, outOfBalance: true };
+  for (const pause of ["market_closed", "buyer_paused"] as const) {
+    assert.equal(overflowHalt(null, ["m"], ["m"], pause), null);
+    assert.equal(overflowHalt({ revision: 0 }, ["m"], ["m"], pause), null);
+    assert.equal(overflowHalt(setting, ["m"], ["m"], pause), pause);
+  }
+  assert.equal(overflowHalt(setting, ["m"], ["m"], null), "limit");
+});
+
 test("the card never says it is paying when the next request would be refused", () => {
   const offer = (model: string, over = {}) => ({ model, price: {}, available: 1, busy: 0, ...over });
   const on = { revision: 1, limitUsd: 5 };

@@ -354,18 +354,14 @@ fn collect(
             };
             p["reason"] = json!(reason);
             if account.is_some() || reason == "offline" {
-                let setting = views::overflow(c, &sub(c, id)?, ts)?;
-                if !setting.is_null() {
+                let s = sub(c, id)?;
+                if let Some(limit) = views::overflow_notice_limit(c, &s, ts)? {
                     let consent = if account.is_some() {
-                        "account"
+                        s.overflow_account
                     } else {
-                        "outage"
+                        s.overflow_outage
                     };
-                    p["overflowLimitUsd"] = if setting[consent] == true {
-                        json!(setting["limitUsd"].as_i64().unwrap_or(0))
-                    } else {
-                        json!(0)
-                    };
+                    p["overflowLimitUsd"] = json!(if consent { limit } else { 0 });
                 }
             }
         } else {

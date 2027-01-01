@@ -3,6 +3,7 @@
 import { resourceRateInput } from "../../../lib/resource-prices";
 import { actual, honest, type Burn } from "../actual-price";
 import { modelName } from "../token/model-groups";
+import type { TokenPause } from "../token/common";
 import type { Feedback } from "../claims";
 import type { Spare } from "./spare";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
@@ -586,8 +587,9 @@ export function overflowPrices(models: string[], sold: (Sold & { coefficientPpm:
 }
 
 /** Why pay-as-you-go would refuse the next request, or null when it would pay. */
-export function overflowHalt(overflow: Overflow | null | undefined, models: string[], unsold: string[]) {
+export function overflowHalt(overflow: Overflow | null | undefined, models: string[], unsold: string[], tokenPaused?: TokenPause | null) {
   if (!overflow?.limitUsd) return null;
+  if (tokenPaused) return tokenPaused;
   if (overflow.exhausted) return "limit" as const;
   if (overflow.outOfBalance) return "balance" as const;
   return models.length && unsold.length === models.length ? ("unsold" as const) : null;

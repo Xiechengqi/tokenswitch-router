@@ -5,7 +5,7 @@ import { Check, Minus, Plus } from "lucide-react";
 import { VerificationBadge } from "@/components/common/market-verification";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
-import { useWords } from "@/components/market/token/common";
+import { useWords, type TokenPause } from "@/components/market/token/common";
 import { priceParts, type Burn } from "../actual-price";
 import { PriceParts } from "../usage-comparison";
 import { discountText } from "./share";
@@ -21,7 +21,7 @@ import { percent, planName, STEP, type Hourly, type Item, type Offered, type Pol
 export { discountText, useWords };
 export { InterruptionTag, Tag };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
-export const DailyBuyer = React.createContext<{ rentalsPaused?: boolean; items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
+export const DailyBuyer = React.createContext<{ rentalsPaused?: boolean; tokenPaused?: TokenPause | null; items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
