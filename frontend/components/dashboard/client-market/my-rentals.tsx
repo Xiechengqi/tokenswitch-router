@@ -1,5 +1,7 @@
 "use client";
 import { MaintenanceLine } from "@/components/market/maintenance";
+import { useWords } from "@/components/market/token/common";
+import Link from "next/link";
 // Shared rental card for Client → Mine and the installation-specific dialog.
 import { canEnter, workspaceChanged, workspaceEntry, workspaceStep, workspaceWindow } from "@/lib/client-workspace";
 import { bindVisibleInterval } from "@/lib/visible-interval";
@@ -181,6 +183,7 @@ function RentalCard({
   onTerminationOpen: (id: string) => void;
 }) {
   const { locale, t } = useLocaleText();
+  const w = useWords();
   const move = useMoveCard(lease, moves);
   const step = move.blocked ? undefined : workspaceStep(lease, disconnected);
   const called = lease.setup?.called;
@@ -192,6 +195,9 @@ function RentalCard({
   const items = (lease.shareIds ?? []).flatMap(id => shares.find(s => s.shareId === id && canConnectShare(s)) ?? []);
   const name = clientDisplayName({ title: lease.title, label: lease.alias });
   const ready = !move.blocked && canEnter(lease);
+  const online = items.filter((s) => s.isOnline && s.shareStatus === "active");
+  const selling = online.find((s) => lease.tokenShareIds?.includes(s.shareId));
+  const target = selling ?? online[0];
   const active = lease.state === "active";
   const starting = lease.state === "starting";
   // Anything else (ending, cleaning) is on its way out.
@@ -299,6 +305,13 @@ function RentalCard({
       {!paused && !move.blocked && (change || outage?.exitFree || reclaimAt) && <MoveHint />}
       <LeaseExpiry key={lease.priceChange?.version} lease={lease} moved={move.blocked} hint={!change && !outage?.exitFree && !reclaimAt} onChanged={onChanged} continueTrial={trialOnly && showAfterTrial ? changeTrial : undefined} />
       <ClientAiReachStatus reach={lease.aiReach} />
+      {ready && target && (
+        <Link href={"/token-market/?view=selling&share=" + encodeURIComponent(target.shareId)}
+          className={cn("justify-self-start rounded text-xs leading-5 text-sky-800 underline underline-offset-2 hover:text-sky-950", focusRing)}>
+          {selling ? w("正在 Token 市场卖", "Selling on the Token Market")
+            : w("把用不完的额度按用量卖掉", "Sell your unused quota by usage")}
+        </Link>
+      )}
 
       {active && <IdleRelease lease={lease} onChanged={onChanged} />}
       {lease.endReason === "idle" && lease.idleDays ? (

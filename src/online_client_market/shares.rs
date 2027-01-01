@@ -21,6 +21,7 @@ pub(crate) fn check_nonce(
         && !action.contains("share")
         && !action.contains("quota")
         && !action.contains("edit")
+        && action != "get_installation_market_sales"
     {
         return Ok(());
     }
@@ -100,16 +101,49 @@ pub(crate) fn bind_share(
     }
     Ok(())
 }
+/// The arguments are SQL expressions, never values from a request. A binding
+/// survives release, so it must never fall back to the physical workspace.
+pub(crate) fn share_workspace_sql(installation: &str, share: &str) -> String {
+    use crate::store::client_web_sessions::LEASE_ACCESS;
+    format!("CASE
+        WHEN EXISTS(SELECT 1 FROM online_client_share_bindings WHERE share_id={share})
+        THEN EXISTS(SELECT 1 FROM online_client_share_bindings b JOIN online_client_leases r ON r.id=b.lease_id
+                    WHERE b.share_id={share} AND r.installation_id={installation} AND {LEASE_ACCESS})
+        ELSE NOT EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id={installation} AND released_at IS NULL)
+        END")
+}
+
 pub(crate) fn allow_traffic(
     c: &Connection,
     installation: &str,
     share: &str,
 ) -> Result<bool, AppError> {
-    use crate::store::client_web_sessions::LEASE_ACCESS;
-    let matched:bool=c.query_row(&format!("SELECT CASE
-     WHEN EXISTS(SELECT 1 FROM online_client_share_bindings WHERE share_id=?2)
-      THEN EXISTS(SELECT 1 FROM online_client_share_bindings b JOIN online_client_leases r ON r.id=b.lease_id
-         WHERE b.share_id=?2 AND r.installation_id=?1 AND {LEASE_ACCESS})
-      ELSE NOT EXISTS(SELECT 1 FROM online_client_leases WHERE installation_id=?1 AND released_at IS NULL) END"),params![installation,share],|r|r.get(0)).market()?;
-    Ok(matched)
+    static SQL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("SELECT {}", share_workspace_sql("?1", "?2")));
+    c.query_row(&SQL, params![installation, share], |r| r.get(0))
+        .market()
+}
+
+/// Indefinite rentals also have a rolling local grant. Only expose a fixed end.
+pub(crate) fn rented_shares(
+    c: &Connection,
+    buyer: &str,
+) -> Result<HashMap<String, Value>, AppError> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT b.share_id,coalesce(r.host_label,r.alias),{}
+         FROM online_client_leases r JOIN online_client_share_bindings b ON b.lease_id=r.id
+         JOIN online_client_quotes q ON q.id=r.quote_id
+         {LEASE_TERM_JOINS} {}
+         WHERE r.buyer_id=?1 AND r.released_at IS NULL",
+        expiry::fixed_ending_at(),
+        price_changes::PRICE_JOIN
+    ))?;
+    Ok(stmt
+        .query_map(params![buyer], |row| {
+            Ok((
+                row.get(0)?,
+                json!({"name":row.get::<_,String>(1)?, "endingAt":row.get::<_,Option<i64>>(2)?}),
+            ))
+        })?
+        .collect::<crate::db::Result<_>>()?)
 }

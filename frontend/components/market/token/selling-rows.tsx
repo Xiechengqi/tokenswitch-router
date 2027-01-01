@@ -33,7 +33,7 @@ import { cardClass, focusRing } from "./route-table";
 import { ScheduleLine, scheduleText } from "./schedule-editor";
 import { reviewable, SourceReview } from "./source-review";
 import { firstToken, seconds } from "./speed";
-import { availableText, demandDetail, extraApiOffers, lead, listingChanges, listingHint, offersOf, offerText, supplyState, targetId } from "./supply-state";
+import { availableText, demandDetail, extraApiOffers, lead, listingChanges, listingHint, offersOf, offerText, rentedClientText, supplyState, targetId } from "./supply-state";
 import { cn } from "@/lib/utils";
 
 export function periodNames(w: Words): Record<ShareTokenPeriod, string> {
@@ -62,9 +62,10 @@ export function limitText(w: Words, p?: ShareUserPolicy) {
 
 /** Logo and name of a Share. The link opens its card. */
 export function ShareName({ s, mark = true }: { s: Supply; mark?: boolean }) {
+  const w = useWords();
   const supplier = s.supplier ?? s.providerType;
   return (
-    <h4 className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-900">
+    <h4 className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm font-semibold text-slate-900">
       {supplier ? <Provider id={supplier} logoOnly /> : null}
       <a
         className="min-w-0 truncate rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
@@ -79,6 +80,11 @@ export function ShareName({ s, mark = true }: { s: Supply; mark?: boolean }) {
           <VerificationBadge value={s.verification} />
         </span>
       ) : null}
+      {s.rentedClient && (
+        <span className="min-w-0 basis-full text-xs font-normal leading-5 text-slate-600 [overflow-wrap:anywhere]">
+          {s.rentedClient.name} · {rentedClientText(w, s.rentedClient)}
+        </span>
+      )}
     </h4>
   );
 }
@@ -131,7 +137,7 @@ function Models({ list, main }: { list: Supply[]; main: string }) {
   const chips = new Map<string, { model: string; apis: Api[]; note: string; speed: string }>();
   for (const x of list) {
     if (!x.model) continue;
-    const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason).label : "");
+    const why = capacityLabel(w, x) || (x.reason !== main || x.cooldownUntil ? supplyState(w, x.reason, x).label : "");
     const until =
       x.cooldownUntil && list.length > 1 ? " · " + backText(w, x.reason, x.cooldownUntil) : "";
     const note = why ? why + until : "";
@@ -561,7 +567,7 @@ export function ReadyCard({
       note={
         listed
           ? w("这张 Share 已在售其他模型", "This Share already sells other models")
-          : (s.schedule?.ended && supplyState(w, lead(list).reason).fix) || availableText(w, rows)
+          : (s.schedule?.ended && supplyState(w, lead(list).reason, s).fix) || availableText(w, rows)
       }
       action={
         <Button

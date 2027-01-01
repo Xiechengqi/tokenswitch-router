@@ -3004,6 +3004,15 @@ mod tests {
             params![rental.id],
         )
         .unwrap();
+        tx.execute_batch("INSERT INTO shares(share_id,capacity_pool_id,installation_id,share_name,owner_email,subdomain,app_type,
+                token_limit,tokens_used,requests_count,share_status,created_at,expires_at,updated_at)
+            VALUES('alpha-share','pool','physical','alpha','alpha@example.org','alpha-share','codex',-1,0,0,'active','2026-01-01','2099-01-01','2026-01-01');
+            INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+            VALUES('sale','alpha-share','physical','alpha@example.org','alpha','market','pool','[]',1,2),
+                  ('draft','alpha-share','physical','alpha@example.org','alpha','market','pool','[]',3,NULL)").unwrap();
+        assert_eq!(cards("alpha")[0]["tokenShareIds"], json!(["alpha-share"]));
+        assert!(check_nonce(&tx, "physical", "get_installation_market_sales", "owner").is_err());
+        check_nonce(&tx, "physical", "get_installation_market_sales", &nonce).unwrap();
         assert_eq!(cards("alpha")[0]["canOpen"], true);
         assert!(record_onboarding(&tx, "alpha", &rental.id, "bogus").is_err());
         record_onboarding(&tx, "beta", &rental.id, "provider").unwrap();
@@ -3067,6 +3076,7 @@ mod tests {
         );
         assert!(!allow_traffic(&tx, "physical", "alpha-share").unwrap());
         assert_eq!(cards("alpha")[0]["canOpen"], false);
+        assert_eq!(cards("alpha")[0]["tokenShareIds"], json!([]));
         first.sequence = 3;
         first.fenced = true;
         assert_eq!(tx.query_row("SELECT count(*) FROM user_notification_events WHERE event_kind='client_workspace_ready'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
@@ -3079,8 +3089,11 @@ mod tests {
         assert_eq!(current(&tx, "physical").unwrap().unwrap().state, "cleaning");
         assert!(!apply_status(&tx, "physical", 4, &first, now + 2).unwrap());
         assert!(apply_status(&tx, "physical", 4, &status(4, None), now + 3).unwrap());
+        assert_eq!(tx.query_row("SELECT count(*) FROM token_market_listings WHERE share_id='alpha-share' AND retired_ms IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(allow_traffic(&tx, "physical", "owner-share").unwrap());
         let next = commit_quote(&tx, &beta_quote, &b, false).unwrap();
         assert_ne!(next["leaseId"], started["leaseId"]);
+        assert!(!allow_traffic(&tx, "physical", "alpha-share").unwrap());
         assert!(check_share_id(&tx, "physical", "alpha-share").is_err());
         assert!(check_nonce(&tx, "physical", "share_edit_ack", &nonce).is_err());
         assert!(!apply_status(&tx, "physical", 5, &status(4, None), now + 4).unwrap());

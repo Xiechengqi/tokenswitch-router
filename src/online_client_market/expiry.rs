@@ -7,12 +7,21 @@ pub(crate) const TRIAL_END: &str =
     "coalesce(unixepoch(c.last_evaluated_at),r.activated_at)+c.trial_seconds_remaining";
 
 pub(crate) fn ending_at() -> String {
+    deadline(TRIAL_END)
+}
+
+/// The trial clock can pause. Only show a firm date on a Token listing.
+pub(super) fn fixed_ending_at() -> String {
+    deadline("NULL")
+}
+
+fn deadline(trial_end: &str) -> String {
     format!("CASE
     WHEN r.state!='active' OR r.cutoff_at IS NOT NULL OR r.released_at IS NOT NULL THEN NULL
     WHEN r.reclaim_cancelled_at IS NULL AND r.reclaim_effective_at IS NOT NULL THEN r.reclaim_effective_at
     WHEN c.id IS NULL AND q.free_days IS NOT NULL THEN r.grant_until
     WHEN c.status='trialing' AND c.after_trial='end' AND c.paid_started_at IS NULL
-        AND c.trial_seconds_remaining>0 THEN {TRIAL_END}
+        AND c.trial_seconds_remaining>0 THEN {trial_end}
     WHEN c.status='active' AND (c.renewal_policy='manual' OR ({}) IS NULL) AND p.status='open' THEN unixepoch(p.period_end)
     END",price_changes::NEXT_PRICE)
 }

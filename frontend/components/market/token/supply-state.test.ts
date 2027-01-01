@@ -5,7 +5,7 @@ import type { Supply, Words } from "./common";
 import type { Schedule } from "./schedule";
 import {
   availableText, busyHint, byAvailableRequests, byRequests, demandDetail, extraApiOffers, isListed, lead, listingHint,
-  listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, renewalPrompt, supplyGroups, supplyState, targetId,
+  listingChanges, listingMessage, listingParallel, listingSelection, offerNote, offerText, recentOffers, renewalPrompt, rentedClientText, supplyGroups, supplyState, targetId,
 } from "./supply-state";
 
 const zh = (text: string) => text;
@@ -120,6 +120,16 @@ test("no buyers suggests only the busiest available offer left out", () => {
   assert.equal(hint(zh, s, more)?.text, "最近 2 天没有买家用过你挂的模型和接口。GPT-6.3 Astra（Chat Completions）有 227 次请求，可在挂售设置里加上。");
   assert.equal(hint(en, s, more)?.text, "No buyers used your listed models and APIs in the last 2 days. GPT-6.3 Astra (Chat Completions) had 227 requests. You can add it in listing settings.");
   assert.equal(hint(en, s, [offer("quiet", 0)])?.text, "No buyers used your listed models and APIs in the last 2 days.");
+});
+
+test("a tenant sees a business deadline only for a fixed rental and no daily sales link", () => {
+  const rentedClient = { name: "host", endingAt: new Date(2027, 0, 5).getTime() / 1000 };
+  assert.equal(rentedClientText(zh, rentedClient), "租用的 Client 到 01-05");
+  assert.equal(rentedClientText(en, { name: "host", endingAt: null }), "Rented Client");
+  const s = { ...listed({ lower: 100, same: 17, topLower }), rentedClient };
+  assert.equal(hint(zh, s)?.link, undefined);
+  assert.equal(supplyState(zh, "rental", s).label, "租用的 Client 暂不可用");
+  assert.equal(supplyState(zh, "rental").label, "出租中");
 });
 
 test("lower prices use the buyer discount and link to daily sales only when needed", () => {
