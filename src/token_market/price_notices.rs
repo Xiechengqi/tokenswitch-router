@@ -378,7 +378,16 @@ fn items(payload: &Value) -> Result<Vec<Item>> {
     serde_json::from_value(payload["items"].clone()).map_err(|_| invalid("invalid price notice"))
 }
 
+#[cfg(test)]
 pub(crate) fn copy(event: &str, payload: &Value) -> Option<market_notifications::LocalizedCopy> {
+    copy_for(event, payload, false)
+}
+
+pub(crate) fn copy_for(
+    event: &str,
+    payload: &Value,
+    external: bool,
+) -> Option<market_notifications::LocalizedCopy> {
     let kind = market_notifications::kind(event)?;
     if let Some(official) = payload.get("official") {
         let changes: official_prices::Changes = serde_json::from_value(official.clone()).ok()?;
@@ -386,7 +395,7 @@ pub(crate) fn copy(event: &str, payload: &Value) -> Option<market_notifications:
             let mut lines: Vec<_> = changes
                 .iter()
                 .take(5)
-                .filter_map(|(model, v)| v.line(model, zh, false, false))
+                .filter_map(|(model, v)| v.line(model, zh, false, false, external))
                 .collect();
             if let Some(n) = changes.len().checked_sub(5).filter(|&n| n > 0) {
                 lines.push(if zh {

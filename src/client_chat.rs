@@ -76,11 +76,26 @@ pub struct RenderedChatEmail {
 
 pub fn render_chat_email(data: &ChatEmailData) -> RenderedChatEmail {
     let count = data.messages.len();
-    let subject_label = data.client_label.chars().take(80).collect::<String>();
-    let subject = format!(
-        "[Client Chat] {subject_label}: {count} new message{}",
-        if count == 1 { "" } else { "s" }
+    let label = if data.client_label.contains('@')
+        || data.client_label.contains(char::is_control)
+        || data.client_label.trim().is_empty()
+    {
+        "Client"
+    } else {
+        data.client_label.trim()
+    };
+    let suffix = if count == 1 { "" } else { "s" };
+    let subject = crate::notifications::client_subject(label, |name| {
+        format!(
+            "[Client 聊天] {name}：{count} 条新消息 / [Client Chat] {name}: {count} new message{suffix}"
+        )
+    });
+    let intro = format!(
+        "聊天室里有 {count} 条新消息。\n\nThere {} {count} new message{suffix} in the chat.",
+        if count == 1 { "is" } else { "are" }
     );
+    let action = "打开聊天 / Open chat";
+    let footer = "你是这台 Client 的所有者，因此收到这封邮件。 / You received this email because you own this Client.";
     let room_url = chat_room_url(&data.dashboard_url, &data.installation_id);
     let message_html = data
         .messages
@@ -88,7 +103,7 @@ pub fn render_chat_email(data: &ChatEmailData) -> RenderedChatEmail {
         .map(|message| {
             format!(
                 "<div style=\"padding:14px 0;border-bottom:1px solid #e2e8f0\"><div style=\"font:600 13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#475569\">[{}] [{}]</div><div style=\"margin-top:7px;white-space:pre-wrap;word-break:break-word;font:14px/1.65 system-ui,-apple-system,sans-serif;color:#0f172a\">{}</div></div>",
-                escape_html(&message.created_at.to_rfc3339()),
+                escape_html(&message.created_at.format("%Y-%m-%d %H:%M UTC").to_string()),
                 escape_html(&message.author_label),
                 escape_html(&message.body),
             )
@@ -101,7 +116,7 @@ pub fn render_chat_email(data: &ChatEmailData) -> RenderedChatEmail {
         .map(|message| {
             format!(
                 "[{}] [{}]\n{}",
-                message.created_at.to_rfc3339(),
+                message.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
                 message.author_label,
                 message.body
             )
@@ -109,20 +124,14 @@ pub fn render_chat_email(data: &ChatEmailData) -> RenderedChatEmail {
         .collect::<Vec<_>>()
         .join("\n\n");
     let html = format!(
-        "<!doctype html><html><body style=\"margin:0;background:#f8fafc;color:#0f172a\"><div style=\"max-width:680px;margin:0 auto;padding:32px 20px\"><div style=\"background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:28px\"><div style=\"font:600 12px/1.4 system-ui,-apple-system,sans-serif;color:#64748b;text-transform:uppercase\">Client chat</div><h1 style=\"margin:8px 0 4px;font:700 22px/1.3 system-ui,-apple-system,sans-serif\">{}</h1><p style=\"margin:0 0 18px;font:14px/1.6 system-ui,-apple-system,sans-serif;color:#64748b\">{} new message{} in the last minute.</p>{}<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:10px 16px;border-radius:6px;background:#0052ff;color:#fff;text-decoration:none;font:600 14px/1.4 system-ui,-apple-system,sans-serif\">Open chat</a></div></div></body></html>",
-        escape_html(&data.client_label),
-        count,
-        if count == 1 { "" } else { "s" },
+        "<!doctype html><html><body style=\"margin:0;background:#f8fafc;color:#0f172a\"><div style=\"max-width:680px;margin:0 auto;padding:32px 20px\"><div style=\"background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:28px\"><div style=\"font:600 12px/1.4 system-ui,-apple-system,sans-serif;color:#64748b;text-transform:uppercase\">Client 聊天 / Client chat</div><h1 style=\"margin:8px 0 4px;font:700 22px/1.3 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere\">{}</h1><p style=\"margin:0 0 18px;font:14px/1.6 system-ui,-apple-system,sans-serif;color:#64748b\">{}</p>{}<a href=\"{}\" style=\"display:inline-block;margin-top:24px;padding:10px 16px;border-radius:6px;background:#0052ff;color:#fff;text-decoration:none;font:600 14px/1.4 system-ui,-apple-system,sans-serif\">{action}</a><p style=\"color:#64748b;font-size:12px\">{footer}</p></div></div></body></html>",
+        escape_html(label),
+        escape_html(&intro).replace("\n\n", "<br><br>"),
         message_html,
         escape_html(&room_url),
     );
     let text = format!(
-        "Client chat: {}\n{} new message{} in the last minute.\n\n{}\n\nOpen chat: {}",
-        data.client_label,
-        count,
-        if count == 1 { "" } else { "s" },
-        message_text,
-        room_url,
+        "Client 聊天 / Client chat: {label}\n\n{intro}\n\n{message_text}\n\n{action}: {room_url}\n\n{footer}"
     );
     RenderedChatEmail {
         subject,
@@ -304,6 +313,52 @@ pub(crate) async fn run_chat_email_cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_chat_keeps_the_message_and_a_complete_bilingual_subject() {
+        let mut data = ChatEmailData {
+            installation_id: "room".into(),
+            client_label: "中文设备".repeat(60),
+            messages: vec![ChatEmailMessageData {
+                created_at: "2027-01-01T16:30:59.123456789+08:00".parse().unwrap(),
+                author_label: "访客".into(),
+                body: "原话 <script> &\nsecond line".into(),
+            }],
+            dashboard_url: "https://router.example".into(),
+        };
+        let mail = render_chat_email(&data);
+        assert!(mail.subject.len() <= 200 && mail.subject.chars().count() <= 150);
+        assert!(
+            mail.subject.starts_with("[Client 聊天] 中文设备")
+                && mail.subject.ends_with(": 1 new message")
+        );
+        assert!(
+            mail.subject
+                .contains("：1 条新消息 / [Client Chat] 中文设备")
+        );
+        for body in [&mail.html, &mail.text] {
+            for part in [
+                "Client 聊天 / Client chat",
+                "聊天室里有 1 条新消息。",
+                "There is 1 new message in the chat.",
+                "打开聊天 / Open chat",
+                "/?chat=room",
+                "2027-01-01 08:30 UTC",
+                "你是这台 Client 的所有者",
+                "You received this email",
+            ] {
+                assert!(body.contains(part), "{part}");
+            }
+            assert!(!body.contains("123456789"));
+        }
+        assert!(mail.text.contains(&data.messages[0].body));
+        assert!(mail.html.contains("原话 &lt;script&gt; &amp;") && !mail.html.contains("<script>"));
+        data.client_label = "private@example.test".into();
+        let mail = render_chat_email(&data);
+        for body in [&mail.subject, &mail.html, &mail.text] {
+            assert!(!body.contains('@'));
+        }
+    }
 
     #[test]
     fn email_contains_every_message_and_escapes_html() {

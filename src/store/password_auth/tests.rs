@@ -995,7 +995,7 @@ async fn password_notice_records_one_provider_attempt() {
 }
 
 #[tokio::test]
-async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
+async fn security_notices_are_frozen_leased_bounded_bilingual_and_logged_once() {
     let (store, config, key) = fixture();
     let session = seed(&store, &key).await;
     let now = Utc::now();
@@ -1048,7 +1048,7 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
         first
             .envelope
             .text
-            .contains("All previous login sessions were revoked")
+            .contains("The site owner did this on the server. All devices were signed out.")
     );
     assert!(first.envelope.html.contains("<html"));
     // A password sealed before the change is never emailed.
@@ -1062,8 +1062,12 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
             .text
             .contains("cannot confirm immediate wallet payments")
     );
+    assert_eq!(
+        first.envelope.subject.as_deref(),
+        Some("TokenSwitch: 登录密码已修改 / Login password changed")
+    );
     assert!(
-        !first
+        first
             .envelope
             .html
             .chars()
@@ -1092,6 +1096,7 @@ async fn security_notices_are_frozen_leased_bounded_english_and_logged_once() {
     assert_eq!(first.id, second.id);
     assert_eq!(second.envelope.from, "sender@example.test");
     assert_eq!(first.envelope.html, second.envelope.html);
+    assert_eq!(first.envelope.subject, second.envelope.subject);
     // An expired worker cannot overwrite the newer delivery lease.
     finish_notice(
         &conn,

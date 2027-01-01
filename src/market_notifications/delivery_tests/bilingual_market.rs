@@ -150,7 +150,7 @@ fn market_events_share_bilingual_content_including_old_snapshots() {
         (
             "token_source_verified",
             json!({"shareId":"s","share":"夜间","validUntilMs":1800772200000_i64}),
-            "核验已续到 1月24日 06:30（UTC）。正在挂售的模型继续接单",
+            "核验已续到 2027-01-24 06:30 UTC。正在挂售的模型继续接单",
         ),
         (
             "token_source_declined",
@@ -160,7 +160,7 @@ fn market_events_share_bilingual_content_including_old_snapshots() {
         (
             "token_source_declined",
             json!({"notificationObjectId":"s","reason":"请补充说明","validUntilMs":1800772200000_i64}),
-            "1月24日 06:30（UTC）前照常接单",
+            "2027-01-24 06:30 UTC 前照常接单",
         ),
         (
             "token_balance_low",
@@ -603,7 +603,7 @@ fn readable_text_is_trimmed_escaped_and_bounded_without_relaxing_identifiers() {
         ("client_ai_unreachable", "clientLabel"),
         ("client_ai_unreachable", "services"),
         ("client_termination_claim", "clientReference"),
-        ("market_access_requested", "serviceName"),
+        ("contract_suspended", "serviceName"),
     ] {
         let mut p =
             json!({"keyId":"中文编号","buyerEmail":"中文@example.org","limitPeriod":"中文周期"});
@@ -629,6 +629,11 @@ fn readable_text_is_trimmed_escaped_and_bounded_without_relaxing_identifiers() {
         .chain('\u{202a}'..='\u{202e}')
         .chain('\u{2066}'..='\u{2069}')
         {
+            if event == "market_access_rejected" && matches!(bad, '\n' | '\r') {
+                p[key] = json!(format!("请联系{bad}@shop"));
+                assert!(check(event, p.clone()).contains("拒绝理由 / Reason: 请联系 @shop"));
+                continue;
+            }
             p[key] = json!(format!("PRIVATE{}{bad}", "光".repeat(161)));
             check(event, p.clone());
         }

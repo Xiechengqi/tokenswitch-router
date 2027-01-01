@@ -121,7 +121,7 @@ pub(crate) fn current_tx(c: &Connection, user: &str, p: &Value, ts: i64) -> Resu
     Ok(false)
 }
 
-pub(crate) fn copy(p: &Value) -> Option<LocalizedCopy> {
+pub(crate) fn copy(p: &Value, external: bool) -> Option<LocalizedCopy> {
     let (zh, en) = match p["action"].as_str()? {
         "scheduled" => ("已安排维护", "Maintenance scheduled"),
         "changed" => ("维护时间已更改", "Maintenance rescheduled"),
@@ -137,22 +137,52 @@ pub(crate) fn copy(p: &Value) -> Option<LocalizedCopy> {
         _ => ("其他", "Other"),
     };
     let at = |key: &str| {
-        DateTime::from_timestamp_millis(p[key].as_i64()?)
-            .map(|d| d.format("%m-%d %H:%M").to_string())
+        DateTime::from_timestamp_millis(p[key].as_i64()?).map(|d| {
+            d.format(if external {
+                "%Y-%m-%d %H:%M UTC"
+            } else {
+                "%m-%d %H:%M"
+            })
+            .to_string()
+        })
     };
-    let range = format!("{}–{} UTC", at("startMs")?, at("endMs")?);
+    let range = format!(
+        "{}–{}{}",
+        at("startMs")?,
+        at("endMs")?,
+        if external { "" } else { " UTC" }
+    );
     let items = p["items"].as_array()?;
-    let list = |lease, sep| {
-        items
+    let list = |lease, sep, zh| {
+        let shown = if external {
+            items.len().min(10)
+        } else {
+            items.len()
+        };
+        let mut names = items[..shown]
             .iter()
             .map(|v| v["share"].as_str().unwrap_or(lease))
             .collect::<Vec<_>>()
-            .join(sep)
+            .join(sep);
+        if shown < items.len() {
+            names += &if zh {
+                format!(" 等 {} 项", items.len())
+            } else {
+                format!(" and {} more", items.len() - shown)
+            };
+        }
+        names
     };
     Some(LocalizedCopy {
         title_zh: zh.into(),
         title_en: en.into(),
-        zh: format!("{}。{range}。{reason_zh}。", list("租用的 Client", "、")),
-        en: format!("{}. {range}. {reason_en}.", list("Client rental", ", ")),
+        zh: format!(
+            "{}。{range}。{reason_zh}。",
+            list("租用的 Client", "、", true)
+        ),
+        en: format!(
+            "{}. {range}. {reason_en}.",
+            list("Client rental", ", ", false)
+        ),
     })
 }

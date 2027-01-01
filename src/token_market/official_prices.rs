@@ -280,6 +280,17 @@ fn dollars(micros: &Option<String>) -> String {
         .into()
 }
 
+pub(super) fn effective_time(ms: i64, zh: bool, external: bool) -> Option<String> {
+    let at = DateTime::from_timestamp_millis(ms)?;
+    let format = match (zh, external) {
+        (true, true) => "%Y-%m-%d %H:%M UTC 起生效",
+        (true, false) => "%-m月%-d日 %H:%M（UTC）起生效",
+        (false, true) => "%Y-%m-%d %H:%M UTC",
+        (false, false) => "%b %-d at %H:%M UTC",
+    };
+    Some(at.format(format).to_string())
+}
+
 impl Change {
     fn between(before: &Price, after: &Price, at_ms: i64) -> Option<Self> {
         let mut v = Self {
@@ -423,8 +434,9 @@ impl Change {
         zh: bool,
         seller: bool,
         discount_changed: bool,
+        external: bool,
     ) -> Option<String> {
-        let at = DateTime::from_timestamp_millis(self.at_ms)?;
+        let when = effective_time(self.at_ms, zh, external)?;
         let value = |values: &Values| {
             values
                 .iter()
@@ -458,10 +470,7 @@ impl Change {
                 (true, false) => "你的折扣不变，到手按新官方价算。",
                 (false, _) => "折扣不变，同样的用量会更贵。",
             };
-            format!(
-                "{model} 官方价从 {old} {verb} {new}，{}（UTC）起生效。{effect}",
-                at.format("%-m月%-d日 %H:%M")
-            )
+            format!("{model} 官方价从 {old} {verb} {new}，{when}。{effect}")
         } else {
             let verb = if seller { "fell" } else { "rose" };
             let effect = match (seller, discount_changed) {
@@ -471,10 +480,7 @@ impl Change {
                 }
                 (false, _) => "With the same discount, the same usage costs more.",
             };
-            format!(
-                "The list price for {model} {verb} from {old} to {new} on {}. {effect}",
-                at.format("%b %-d at %H:%M UTC")
-            )
+            format!("The list price for {model} {verb} from {old} to {new} on {when}. {effect}")
         })
     }
 }

@@ -1,5 +1,6 @@
 //! Client notices. The bell, email and Telegram use the same facts.
 use super::*;
+use crate::notifications::utc_minute as notice_time;
 use crate::online_client_market::changes;
 
 // Snapshot of Intl.DisplayNames(type: region) for ISO 3166-1, XK and EU.
@@ -78,16 +79,6 @@ fn change_copy(p: &Value, label: &str, back: bool) -> Option<LocalizedCopy> {
         zh,
         en,
     })
-}
-
-fn notice_time(at: &str) -> Option<String> {
-    Some(
-        DateTime::parse_from_rfc3339(at)
-            .ok()?
-            .with_timezone(&Utc)
-            .format("%Y-%m-%d %H:%M UTC")
-            .to_string(),
-    )
 }
 
 fn label(p: &Value) -> &str {
@@ -346,6 +337,10 @@ pub(super) fn claim_copy(p: &Value, deadline: Option<&str>) -> LocalizedCopy {
 }
 
 pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
+    copy_for(event, p, false)
+}
+
+pub(super) fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
     if event == "client_termination_claim" {
         return Some(claim_copy(p, p["responseDeadline"].as_str()));
     }
@@ -450,7 +445,11 @@ pub(super) fn copy(event: &str, p: &Value) -> Option<LocalizedCopy> {
     let (mut zh, mut en) = match event {
         "client_lease_down" => {
             let at = DateTime::from_timestamp(p["startedAt"].as_i64()?, 0)?
-                .format("%m-%d %H:%M UTC")
+                .format(if external {
+                    "%Y-%m-%d %H:%M UTC"
+                } else {
+                    "%m-%d %H:%M UTC"
+                })
                 .to_string();
             let (zh, en) = match p["term"].as_str()? {
                 "trial" => (

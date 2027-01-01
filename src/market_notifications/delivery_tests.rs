@@ -5,6 +5,7 @@ use super::*;
 
 mod bilingual_market;
 mod market_updates;
+mod outgoing;
 mod rejected_email;
 
 fn has_both(text: &str) -> bool {
@@ -117,7 +118,7 @@ fn client_termination_claim_notices_are_actionable_private_and_have_a_delivery_p
         assert_eq!(purpose(&i), Some("client_termination_claim"));
         let (subject, html, text) = render_email(&i, "https://router.example");
         assert!(has_both(&subject) && has_both(&html) && has_both(&text));
-        assert!(text.contains("72 hours") && text.contains("2026-10-28T12:00:00Z"));
+        assert!(text.contains("72 hours") && text.contains("2026-10-28 12:00 UTC"));
         assert!(!html.contains("PRIVATE_CLAIM") && !text.contains("PRIVATE_NOTE"));
         assert!(html.contains(if role == "provider" {
             "/account/provider-settings/?tab=listings&amp;market=client"
@@ -596,7 +597,7 @@ fn waiting_orders_default_on_and_link_both_external_channels_to_the_sellers_shar
             "Share 现在不可用。"
         };
         for body in [text, render(&notice, "https://router.example").1] {
-            assert!(body.contains(&format!("night-pro 有 2 笔已付款的订单没能开始，共 $36.00。{cause}12月31日 00:00（UTC）前恢复就自动开通，否则退给买家。")));
+            assert!(body.contains(&format!("night-pro 有 2 笔已付款的订单没能开始，共 $36.00。{cause}2026-12-31 00:00 UTC 前恢复就自动开通，否则退给买家。")));
             assert!(
                 body.contains("Orders are waiting for your Share")
                     && body.contains("2 paid orders")
@@ -626,7 +627,7 @@ fn waiting_buyers_get_start_copy_in_email_and_telegram_without_renewal_or_top_up
         let until = if platform {
             ""
         } else {
-            "12月31日 00:00（UTC）前没恢复就全额退回。"
+            "2026-12-31 00:00 UTC 前没恢复就全额退回。"
         };
         for header in [subject, title] {
             assert!(
@@ -643,7 +644,7 @@ fn waiting_buyers_get_start_copy_in_email_and_telegram_without_renewal_or_top_up
             assert!(
                 !body.contains("续订") && !body.contains("renewal") && !body.contains("去充值")
             );
-            assert_eq!(body.contains("12月31日"), !platform);
+            assert_eq!(body.contains("2026-12-31"), !platform);
         }
     }
 }
@@ -794,9 +795,9 @@ fn ending_notices_name_the_date_the_buyers_and_the_next_step() {
     let account = send(vec![part("night-pro", "account", 3)]);
     for copy in [
         "账号套餐快到期",
-        "night-pro 的账号套餐 1月17日（UTC）到期，3 位付费买家用到 1月27日。",
+        "night-pro 的账号套餐 2027-01-17 15:00 UTC 到期，3 位付费买家用到 2027-01-27 00:00 UTC。",
         "已开自动续费就不用管",
-        "night-pro's account plan ends on Jan 17 (UTC). 3 paying buyers are covered until Jan 27.",
+        "night-pro's account plan ends on 2027-01-17 15:00 UTC. 3 paying buyers are covered until 2027-01-27 00:00 UTC.",
         "do nothing if it renews automatically",
     ] {
         assert!(account.contains(copy), "{copy}");
@@ -808,10 +809,10 @@ fn ending_notices_name_the_date_the_buyers_and_the_next_step() {
     ]);
     for copy in [
         "Share 快到期",
-        "pass 1月17日（UTC）到期，1 位付费买家用到 1月27日。",
+        "pass 2027-01-17 15:00 UTC 到期，1 位付费买家用到 2027-01-27 00:00 UTC。",
         "要继续卖，请先延长 Share 的到期时间",
         "已开自动续费就不用管",
-        "pass ends on Jan 17 (UTC). 1 paying buyer is covered until Jan 27.",
+        "pass ends on 2027-01-17 15:00 UTC. 1 paying buyer is covered until 2027-01-27 00:00 UTC.",
     ] {
         assert!(both.contains(copy), "{copy}");
     }
@@ -1206,8 +1207,19 @@ fn seller_receipts_share_the_bells_bilingual_examples_on_both_channels() {
         let (_, telegram) = render(&notice, "https://router.example");
         let (subject, html, mail) = render_email(&notice, "https://router.example");
         assert!(has_both(&subject) && has_both(&html) && has_both(&mail));
-        assert!(subject.contains(&copy.title_en) && mail.contains(&copy.en));
-        assert!(telegram.contains(&copy.zh.replace("US$", "$")) && telegram.contains(&copy.en));
+        let zh = copy
+            .zh
+            .replace("US$", "$")
+            .replace("1月27日", "2027-01-27 12:00 UTC")
+            .replace("1月3日", "2027-01-03 00:00 UTC")
+            .replace("12月30日", "2026-12-30 00:00 UTC");
+        let en = copy
+            .en
+            .replace("Jan 27", "2027-01-27 12:00 UTC")
+            .replace("Jan 3", "2027-01-03 00:00 UTC")
+            .replace("Dec 30", "2026-12-30 00:00 UTC");
+        assert!(subject.contains(&copy.title_en) && mail.contains(&en));
+        assert!(telegram.contains(&zh) && telegram.contains(&en));
         for body in [&mail, &telegram] {
             assert!(body.contains(case["href"].as_str().unwrap()));
         }
@@ -1276,9 +1288,7 @@ fn expiry_reminders_only_render_the_sellers_share_and_link_to_selling() {
             if pending {
                 assert!(text.contains("站长还没处理") && text.contains("site admin"));
             } else {
-                assert!(
-                    text.contains("1月24日 06:30（UTC）") && text.contains("Jan 24 at 06:30 UTC")
-                );
+                assert!(text.matches("2027-01-24 06:30 UTC").count() >= 2);
             }
         }
         for text in [mail, telegram, html] {
@@ -1420,7 +1430,7 @@ fn daily_quota_alerts_open_the_subscription_ready_to_adjust() {
         assert!(text.contains(link), "{text}");
         assert!(html.contains(title) && html.contains("demo-share"));
         assert!(text.contains("Daily quota: $30") && text.contains("Used today: $24.00"));
-        assert!(text.contains("Requests resume: 2026-10-26 00:00:00 UTC"));
+        assert!(text.contains("Requests resume: 2026-10-26 00:00 UTC"));
         assert!(html.contains("Review quota"));
         assert!(!html.contains("View wallet"));
     }
@@ -1539,7 +1549,7 @@ fn client_termination_reports_actual_returns_only_and_does_not_assume_offline_cl
 }
 
 #[test]
-fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
+fn financial_receipts_stay_bilingual_without_a_service_snapshot() {
     for event in KINDS
         .iter()
         .map(|entry| entry.kind)
@@ -1552,32 +1562,6 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         })
         .chain(["refund_status"])
     {
-        let english = ([
-            "topup_",
-            "wallet_",
-            "earnings_",
-            "contract_",
-            "share_quota_",
-        ]
-        .iter()
-        .any(|prefix| event.starts_with(prefix))
-            || matches!(
-                event,
-                "commission_policy_changed"
-                    | "refund_status"
-                    | "dispute_resolved"
-                    | "service_status_summary"
-                    | "renewal_upcoming_shortfall"
-            ))
-            && !matches!(
-                event,
-                "topup_review_required"
-                    | "topup_payment_not_found"
-                    | "topup_credited_received"
-                    | "topup_refunded"
-                    | "topup_duplicate_payment"
-                    | "topup_reversed"
-            );
         let mut item = item(
             event,
             json!({"amountMinor":1234,"feeMinor":66,"payMinor":1300,"orderId":"order",
@@ -1591,39 +1575,9 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
             item.payload["fromWalletMinor"] = json!(1234);
             item.payload["remainingCreditMinor"] = json!(0);
         }
-        let market = market_copy::notice(&item, "https://router.example").is_some();
         let (subject, html, text) = render_email(&item, "https://router.example");
         for output in [&subject, &html, &text] {
-            let bilingual = market
-                || updates::action(event, &item.payload).is_some()
-                || matches!(
-                    event,
-                    "token_claim"
-                        | "finance_hold"
-                        | "topup_review_required"
-                        | "topup_payment_not_found"
-                        | "topup_credited_received"
-                        | "topup_refunded"
-                        | "topup_reversed"
-                        | "topup_duplicate_payment"
-                        | "share_daily_claim"
-                        | "usage_high"
-                        | "secret_exposed"
-                        | "token_price_blocked"
-                        | "token_price_up"
-                        | "share_daily_listing_idle"
-                        | "share_daily_ending"
-                        | "share_daily_order_failed"
-                        | "share_daily_order_waiting"
-                        | "share_daily_changed"
-                        | "share_daily_down"
-                        | "share_daily_back"
-                        | "share_daily_renewal"
-                        | "share_daily_renewal_short"
-                        | "share_daily_paused"
-                );
-            assert_eq!(output.is_ascii(), !bilingual, "{event}");
-            assert!(!(english && bilingual), "{event}");
+            assert!(has_both(output), "{event}");
             for secret in [
                 "内部原始状态",
                 "中文私密备注",
@@ -1637,8 +1591,37 @@ fn financial_receipts_stay_english_without_a_bilingual_service_snapshot() {
         assert!(html.contains("<html lang=\"en\">"));
         assert!(html.contains("x-apple-disable-message-reformatting"));
         assert!(html.matches("max-width:560px").count() >= 3);
-        if !market {
-            assert!(text.contains("USD 12.34"));
+        // Keep checking every receipt path that previously carried these facts.
+        if !matches!(
+            event,
+            "market_access_requested"
+                | "market_access_approved"
+                | "market_access_rejected"
+                | "market_alert_matched"
+                | "voucher_order_updated"
+                | "voucher_card_redeemed"
+                | "voucher_seller_changed"
+                | "market_sold"
+                | "seller_income_week"
+                | "token_offer_changed"
+                | "token_source_expiring"
+                | "token_listing_stopped"
+                | "token_listing_resumed"
+                | "token_source_verified"
+                | "token_source_declined"
+                | "token_balance_low"
+                | "token_balance_out"
+                | "token_key_limit_low"
+                | "token_key_limit_used"
+                | "share_daily_quota_low"
+                | "share_daily_quota_used"
+                | "client_ai_unreachable"
+                | "client_termination_settled"
+                | "client_termination_claim"
+                | "share_account_low"
+                | "share_account_used_up"
+        ) {
+            assert!(text.contains("USD 12.34"), "{event}");
             assert!(text.contains("Maintenance fee: USD 0.66"));
             assert!(text.contains("Payment total: USD 13.00"));
         }
@@ -2501,7 +2484,7 @@ fn provider_fee_receipt_has_one_rate_and_no_duplicate_language_or_code_instructi
     let (_, html, text) = render_email(&i, "https://router.example");
     assert_eq!(text.matches("10.25%").count(), 1);
     assert!(html.contains("/account/provider-settings/?tab=income"));
-    assert!(text.contains("2026-11-01 00:00:00 UTC"));
+    assert!(text.contains("2026-11-01 00:00 UTC"));
     assert!(!text.contains("account/wallet"));
     assert_eq!(
         delivery::english_sender("中文 <mail@example.test>").as_deref(),
@@ -2516,8 +2499,12 @@ fn service_warning_includes_an_unambiguous_utc_deadline() {
         json!({"contractId":"service", "terminatesAt":"2026-10-26T08:00:00+08:00"}),
     );
     let (_, html, text) = render_email(&item, "https://router.example");
-    assert!(html.contains("Service deadline"));
-    assert!(text.contains("Service deadline: 2026-10-26 00:00:00 UTC"));
+    for body in [html, text, render(&item, "https://router.example").1] {
+        assert!(body.contains("2026-10-26 00:00 UTC 前不补足余额，服务就会结束。"));
+        assert!(
+            body.contains("Top up enough before 2026-10-26 00:00 UTC or the service will end.")
+        );
+    }
 }
 
 #[test]
