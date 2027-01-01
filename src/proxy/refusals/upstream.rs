@@ -115,6 +115,11 @@ fn alternative(
     // A public free Share isn't one of the caller's Shares. Check a personal
     // grant (or ownership), the enabled binding and the live tunnel together.
     let quotas = usage::routing_quotas(c, &h.buyer, now)?;
+    // Another supplier may not answer the same models at all.
+    let own = crate::share_market::daily::share_tx(c, &h.share)?;
+    let Some(own) = own.filter(|s| !s.custom) else {
+        return Ok(None);
+    };
     let mut stmt = c.prepare(
         "SELECT s.share_id,s.subdomain,s.owner_email,s.share_access_policy_version,
                 s.bindings_json,s.user_grants_json,s.capability_policy_json
@@ -169,6 +174,8 @@ fn alternative(
         }
         if let Some(s) = crate::share_market::daily::share_tx(c, &id)?
             && s.app == h.app
+            && !s.custom
+            && s.reported.family_id == own.reported.family_id
             && !s.quota_blocked
             && !s.authentication_failed
             && !s.tokens_exhausted

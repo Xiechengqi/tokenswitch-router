@@ -61,6 +61,20 @@ async fn paid_share_unknown_reset_links_to_the_only_usable_personal_alternative(
 }
 
 #[tokio::test]
+async fn another_supplier_is_never_offered_as_the_alternative() {
+    let f = fixture(RAW, HeaderMap::new()).await;
+    f.state.store.conn.lock().await.execute_batch(r#"
+        UPDATE shares SET bindings_json='{"codex":"fixture-provider"}';
+        UPDATE shares SET app_providers_json='{"codex":[{"id":"fixture-provider","app":"codex","name":"Grok","enabled":true,"providerType":"grok_oauth",
+            "providerIdentity":{"schemaVersion":1,"familyId":"family.grok_oauth","category":"xai",
+            "displayName":"Grok","catalogVersion":"1","revision":1}}]}' WHERE share_id!='queue-0';
+    "#).unwrap();
+    let r = call_with_key(&f, ID, PATH, Some(&f.token)).await;
+    assert!(promo(&r).contains("focusId=queue-0"));
+    assert!(!payload(r).await.to_string().contains("queue-1"));
+}
+
+#[tokio::test]
 async fn upstream_reset_wins_and_the_official_ad_is_replaced() {
     let mut headers = HeaderMap::new();
     headers.insert(header::RETRY_AFTER, HeaderValue::from_static("14400"));
@@ -115,6 +129,16 @@ async fn finish(f: &QueueFixture, path: &str, buyer: &str, r: Response) -> Respo
 #[tokio::test]
 async fn messages_chat_and_gemini_keep_upstream_envelopes() {
     let f = fixture(RAW, HeaderMap::new()).await;
+    // No other Share of the caller's, so the link stays on this one.
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET owner_email='seller@example.org' WHERE share_id!='queue-0';",
+        )
+        .unwrap();
     for (path, body) in [
         (
             "/v1/messages",

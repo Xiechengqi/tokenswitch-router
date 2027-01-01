@@ -233,9 +233,9 @@ fn answered_queries_are_indexed_and_check_the_accepted_revision() {
     // A resume sells a new period while the paused one is still on the books.
     c.execute(
         "INSERT INTO share_daily_lots(id,subscription_id,buyer_user_id,provider_user_id,period_seq,kind,daily_usd,
-           rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,status,applied_ms,created_ms,updated_ms)
+           rate_milli,first_day,days,amount_units,commission_bps,commission_version,request_key,debit_journal_id,status,applied_ms,created_ms,updated_ms)
          SELECT 'resumed',subscription_id,buyer_user_id,provider_user_id,period_seq+1,kind,daily_usd,
-           rate_milli,first_day,days,amount_units,commission_bps,commission_version,'resumed',status,applied_ms,created_ms,updated_ms
+           rate_milli,first_day,days,amount_units,commission_bps,commission_version,'resumed',debit_journal_id,status,applied_ms,created_ms,updated_ms
          FROM share_daily_lots WHERE kind='base'",
         [],
     )

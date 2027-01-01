@@ -89,8 +89,11 @@ pub(super) fn short(at: Option<i64>, now: i64) -> bool {
     at.is_some_and(|t| t <= now + refusals::RETRY_SOON.as_millis() as i64)
 }
 
+/// Short waits and timeouts: neither is a used-up limit, so they stay as sent.
 pub(super) fn busy(code: &str) -> bool {
     code.ends_with("concurrency_limit_exceeded")
+        || code.ends_with("_timeout")
+        || code == "timeout_error"
         || code.ends_with("_busy")
         || matches!(
             code,
