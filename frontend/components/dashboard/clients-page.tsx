@@ -6,7 +6,7 @@ import { PublicIntro } from "@/components/layout/public-intro";
 import { MarketGuide } from "@/components/market/guide/market-guide";
 import { useMarketGuide } from "@/components/market/guide/use-market-guide";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert } from "@heroui/react";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
@@ -17,12 +17,38 @@ import { HomeMap } from "@/components/dashboard/home-map";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { shareLimitsId, shareMarketHref } from "@/lib/dashboard-nav";
+import { useLoginContextKey } from "@/lib/use-login-context";
+import type { MineInfo } from "./home-mine";
+import { HomeMine } from "./lazy-board";
+import { readMine } from "./home-mine-preview";
+
+function HomeStart({ actor, userId, signedIn, intro, guide }: {
+  actor: string; userId?: string; signedIn: boolean; intro: boolean; guide: ReturnType<typeof useMarketGuide>;
+}) {
+  // Known before the session is confirmed, so a reload does not move the page.
+  const [last] = useState(() => readMine(actor));
+  const [info, setInfo] = useState<MineInfo>();
+  const waiting = signedIn && !!last && !info?.ready;
+  const visible = signedIn && (info?.visible || waiting);
+  return (
+    <>
+      <div className={visible ? "grid min-w-0" : "contents"} style={waiting ? { minHeight: last.height } : undefined}>
+        {waiting && !info?.visible && <div aria-hidden="true" className="rounded-xl border border-slate-200 bg-white shadow-sm" />}
+        {userId && <HomeMine publish={setInfo} />}
+      </div>
+      {intro && <PublicIntro path="/" />}
+      <MarketGuide {...guide} hasMine={visible} spare={info?.spare} />
+    </>
+  );
+}
 
 export function ClientsPage() {
   const { data, error, loading, refreshing, refresh } = useDashboardData();
   const guide = useMarketGuide();
   const { t, locale } = useLocaleText();
   const { session, pendingEmail, loading: authLoading } = useAuth();
+  const actor = useLoginContextKey();
+  const userId = session?.authenticated ? session.user?.id : undefined;
   const { target } = useDashboardFocus();
   const params = useSearchParams();
   const mine = params.get("tab") === "mine";
@@ -42,8 +68,7 @@ export function ClientsPage() {
   return (
     <ClientShareMarketProvider onChanged={refresh}>
       <main className="mx-auto grid min-w-0 w-[calc(100%-2rem)] max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 pb-6" aria-busy={refreshing || initialLoading}>
-        {pendingEmail === null && <PublicIntro path="/" />}
-        <MarketGuide {...guide} />
+        <HomeStart key={actor} actor={actor} userId={userId} signedIn={authLoading || !!userId} intro={pendingEmail === null} guide={guide} />
         {initialLoading ? (
           <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
