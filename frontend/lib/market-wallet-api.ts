@@ -305,6 +305,8 @@ export type MarketWalletChannel = TopupHealth & Pick<MarketPaymentChannel, "id" 
   canary?: boolean;
 };
 
+export type MarketProviderArrival = { date: string; amountUnits: string };
+
 export type MarketProviderFinance = {
   isProvider: boolean;
   canPublishPaidOffers: boolean;
@@ -316,6 +318,7 @@ export type MarketProviderFinance = {
     pendingUnits: string; readyUnits: string; restrictedUnits: string; creditedUnits: string;
   };
   next: { amountUnits: string; at: string } | null;
+  upcoming?: MarketProviderArrival[];
 };
 
 export type MarketProviderIncomeDayItem = {
@@ -330,6 +333,8 @@ export type MarketProviderIncomeDayItem = {
   netUnits: string;
   restrictedUnits: string;
   pendingUnits: string;
+  creditedUnits?: string;
+  arrivals?: MarketProviderArrival[];
   unlockAt: string | null;
   state: "pending" | "restricted" | "refunded" | "credited";
 };
@@ -343,6 +348,7 @@ export type MarketProviderIncomeDay = {
   creditedUnits: string;
   pendingUnits: string;
   restrictedUnits: string;
+  arrivals?: MarketProviderArrival[];
   unlockAt: string | null;
   items: MarketProviderIncomeDayItem[];
 };

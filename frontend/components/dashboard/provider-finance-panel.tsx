@@ -20,9 +20,8 @@ import { incomeText, mergeIncomeDays } from "@/lib/earning-settlement";
 
 function money2(raw: string) { return roundWalletUnits(raw, 2); }
 
-function IncomeHolds({ finance }: { finance: MarketProviderFinance }) {
+function IncomeHolds({ finance, now }: { finance: MarketProviderFinance; now: number }) {
   const { locale, t } = useLocaleText();
-  const now = useNow();
   // null = failed. `of` is the summary this list was read for.
   const [loaded, setLoaded] = React.useState<{ of: MarketProviderFinance; holds: MarketProviderHold[] | null }>();
   const [retry, setRetry] = React.useState(0);
@@ -42,7 +41,7 @@ function IncomeHolds({ finance }: { finance: MarketProviderFinance }) {
   if (!holds?.length && total === 0n) return null;
   // A settlement can land between the two reads. Never show a mismatched list.
   const matched = holds?.reduce((sum, h) => sum + BigInt(h.heldUnits), 0n) === total;
-  const rows = matched && holds ? incomeText(locale, t).holds(holds, now) : [];
+  const rows = matched && holds ? incomeText(locale, t, now).holds(holds, now) : [];
   const action = rows.some(row => row.href);
   return <aside id="income-holds" tabIndex={-1} aria-labelledby="income-holds-title"
     className={`grid min-w-0 scroll-mt-24 gap-2 rounded-lg border p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:p-4 ${action ? "border-amber-300 bg-amber-50 text-amber-950" : "border-slate-300 bg-slate-50 text-slate-800"}`}>
@@ -72,6 +71,7 @@ function IncomeHolds({ finance }: { finance: MarketProviderFinance }) {
 export function ProviderFinancePanel() {
   const { session, loading: authLoading } = useAuth();
   const { locale, t } = useLocaleText();
+  const now = useNow();
   const [finance, setFinance] = React.useState<MarketProviderFinance | null>(null);
   const [days, setDays] = React.useState<MarketProviderIncomeDay[]>([]);
   const [exhausted, setExhausted] = React.useState(false);
@@ -130,7 +130,8 @@ export function ProviderFinancePanel() {
     finally { if (seq === generation.current) { setBusy(false); inFlight.current = false; } }
   };
 
-  const income = incomeText(locale, t);
+  const income = incomeText(locale, t, now);
+  const schedule = income.schedule(finance?.next ?? null, finance?.upcoming);
   const exact = (value: string) => formatWalletUnits(value, "$", locale);
   const money = (value: string) => <span className="tabular-nums" title={exact(value)}>{money2(value)}</span>;
   const linkClass = "inline-flex h-9 items-center rounded-lg px-2 text-sm font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
@@ -161,21 +162,34 @@ export function ProviderFinancePanel() {
           </div>;
         })}
       </dl>
-      <p className="text-sm leading-6 text-slate-600" title={finance.next ? exact(finance.next.amountUnits) : undefined}>
-        {income.next(finance.next)}
+      {schedule.rows.length > 0 && (
+        <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="provider-upcoming-title">
+          <h4 id="provider-upcoming-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("earningSettlement.upcoming")}</h4>
+          <dl className="grid min-w-0 grid-cols-1 gap-x-10 gap-y-1 text-sm sm:grid-cols-2 xl:grid-cols-3">
+            {schedule.rows.map(({ date, amountUnits }) => (
+              <div key={date ?? "processing"} className="flex min-w-0 items-baseline justify-between gap-2">
+                <dt>{income.creditDate(date)}</dt>
+                <dd className="min-w-0 text-right tabular-nums [overflow-wrap:anywhere]">{money(amountUnits)}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
+      <p className="text-sm leading-6 text-slate-600" title={schedule.amountUnits ? exact(schedule.amountUnits) : undefined}>
+        {schedule.text}
       </p>
-      <IncomeHolds key={actor} finance={finance} />
+      <IncomeHolds key={actor} finance={finance} now={now} />
       <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="provider-income-days-title">
         <h4 id="provider-income-days-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("marketProviderFinance.daysTitle")}</h4>
         <div className="grid min-w-0 gap-2">
           {days.map(day => {
             const row = income.day(day);
             return <details key={day.day} className="group min-w-0 rounded-lg border border-slate-300">
-              <summary className="grid min-w-0 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1 rounded-lg px-2 py-2.5 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring md:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] md:gap-x-3 md:px-3 [&::-webkit-details-marker]:hidden">
+              <summary className="grid min-w-0 cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1 rounded-lg px-2 py-2.5 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring md:grid-cols-[auto_minmax(0,1fr)_auto_fit-content(45%)_auto] md:gap-x-3 md:px-3 [&::-webkit-details-marker]:hidden">
                 <time dateTime={day.day} className="truncate text-xs font-medium sm:text-sm">{row.date}</time>
-                <span className="col-span-full row-start-2 truncate text-xs text-slate-600 tabular-nums md:col-span-1 md:col-start-2 md:row-start-1" title={row.parts}>{row.parts}</span>
+                <span className="col-span-full row-start-2 min-w-0 text-xs text-slate-600 tabular-nums [overflow-wrap:anywhere] md:col-span-1 md:col-start-2 md:row-start-1" title={row.parts}>{row.parts}</span>
                 <span className="col-start-2 row-start-1 text-right text-sm font-semibold md:col-start-3">{money(day.netUnits)}</span>
-                <WalletBadge className="col-span-full row-start-3 justify-self-start whitespace-normal px-1.5 [overflow-wrap:anywhere] md:col-span-1 md:col-start-4 md:row-start-1" tone={row.tone}>{row.text}</WalletBadge>
+                <WalletBadge className="col-span-full row-start-3 max-w-full min-w-0 justify-self-start whitespace-normal px-1.5 [overflow-wrap:anywhere] md:col-span-1 md:col-start-4 md:row-start-1" tone={row.tone}>{row.text}</WalletBadge>
                 <ChevronDown aria-hidden="true" className="size-4 text-slate-500 group-open:rotate-180" />
               </summary>
               <ul className="grid min-w-0 gap-3 border-t border-border bg-slate-50 p-3">
@@ -186,7 +200,7 @@ export function ProviderFinancePanel() {
                     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{title}</span>
                       <span className="min-w-0 text-xs text-slate-600 [overflow-wrap:anywhere]">{detail}{item.count > 1 && ` × ${item.count}`}</span>
-                      <WalletBadge className="ml-auto min-w-0 whitespace-normal [overflow-wrap:anywhere]" tone={status.tone}>{status.text}</WalletBadge>
+                      <WalletBadge className="ml-auto max-w-full min-w-0 whitespace-normal [overflow-wrap:anywhere]" tone={status.tone}>{status.text}</WalletBadge>
                       {BigInt(item.restrictedUnits) > 0n && <a href="#income-holds" className={linkClass}>{t("marketProviderFinance.viewReason")}</a>}
                     </div>
                     <p className="text-xs leading-5 text-slate-600 tabular-nums [overflow-wrap:anywhere]" title={income.formula(item, exact)}>
