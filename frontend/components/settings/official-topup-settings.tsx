@@ -56,10 +56,15 @@ export function OfficialTopupSettings({ source, canEdit, marketOrders = false, o
     setMarketFinancePause(marketOrders ? { newOrdersPaused: !paused } : { newTopupsPaused: !paused }, readiness.version))}>
     {t(paused ? "settings.marketFinance.resume" : "settings.marketFinance.pause")}
   </Button>;
-  if (marketOrders) return <section className="grid gap-2 rounded-lg border border-border p-4">
+  if (marketOrders) return <section className="grid min-w-0 gap-2 rounded-lg border border-slate-300 p-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-semibold">{t("settings.wallet.marketRentals")}</h3>
       <div className="flex items-center gap-2 text-sm">{t(paused ? "settings.marketFinance.statusPaused" : "settings.marketFinance.statusOpen")}{pauseButton}</div></div>
-    <p className="text-sm text-muted-foreground">{t("settings.marketFinance.pauseNote")}</p>
+    <p className="text-sm text-muted-foreground">
+      {t("settings.marketFinance.pauseNote")}{" "}
+      <a className="text-sky-800 underline underline-offset-2 hover:text-sky-950" href="/token-market/?view=manage&tab=settings">
+        {t("settings.marketFinance.tokenSettings")}
+      </a>
+    </p>
     {error && <Alert status="danger"><MoneyError>{error}</MoneyError></Alert>}
   </section>;
 

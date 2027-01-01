@@ -135,7 +135,7 @@ export type Item = Offered & {
 };
 export type Hourly = { model: string; usdPerHour: number };
 export type Usual = { usedPicos: string[]; dailyUsd: number | null };
-export type Catalog = { policy: Policy; items: Item[]; hourly?: Hourly[] };
+export type Catalog = { rentalsPaused?: boolean; policy: Policy; items: Item[]; hourly?: Hourly[] };
 export type Funding = { availableUnits: string; requiredUnits: string; shortfallUnits: string };
 export type Quote = {
   officialLimits?: OfficialLimits | null;

@@ -61,6 +61,7 @@ export function ShopCatalog({
   loaded,
   authenticated,
   busy,
+  rentalsPaused,
   onRent,
   terminations,
   onTerminationOpen,
@@ -78,6 +79,7 @@ export function ShopCatalog({
   loaded: boolean;
   authenticated: boolean;
   busy: boolean;
+  rentalsPaused: boolean;
   onRent: (listing: OnlineListing) => void;
   terminations: ReadonlyMap<string, ClientTerminationHostSummary>;
   onTerminationOpen: (id: string) => void;
@@ -169,6 +171,7 @@ export function ShopCatalog({
     else toast.warning(t("clientRentals.rentUnavailable"));
   }, [reopen, loaded, listings, updateSearch, onRent, t]);
 
+  const rentDisabled = (listing: OnlineListing) => busy || (rentalsPaused && listing.buyerAction !== "request_access");
   const selectCountry = (code: string) => {
     const next = parseCountry(code);
     setBrowse((value) => ({ ...value, country: next, continent: next ? continentOf(next) : continent }));
@@ -307,7 +310,7 @@ export function ShopCatalog({
                 key={listing.installationId}
                 listing={listing}
                 authenticated={authenticated}
-                busy={busy}
+                busy={rentDisabled(listing)}
                 onRent={() => onRent(listing)}
                 onOpen={() => setSelectedId(listing.installationId)}
                 extra={<ClientTerminationHostAction summary={terminations.get(listing.installationId)} onOpen={onTerminationOpen} />}
@@ -322,7 +325,7 @@ export function ShopCatalog({
         listing={selected}
         shareOpen={markets.share}
         onClose={closeDetails}
-        action={<ClientOfferAction listing={selected} authenticated={authenticated} busy={busy} onRent={() => {
+        action={<ClientOfferAction listing={selected} authenticated={authenticated} busy={rentDisabled(selected)} onRent={() => {
           closeDetails();
           onRent(selected);
         }} />}

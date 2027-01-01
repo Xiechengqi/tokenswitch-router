@@ -14,8 +14,8 @@ import { useLoginContextKey } from "@/lib/use-login-context";
 import { openingSearch, replaceCurrentSearch } from "@/lib/url-search";
 import { Models } from "./catalog";
 import { useData, useWords, type Catalog, type Model, type Spend, type Words } from "./common";
-import { FirstCallGuide, useFirstCall } from "./first-call-guide";
-import { firstKeyOffer } from "./first-call";
+import { firstKeyOffer, pauseText } from "./first-call";
+import { FirstCallGuide, PreviewRefusal, useFirstCall } from "./first-call-guide";
 import { hasTrial, spendBlocksRequests, spendShowsBalanceWarning } from "./spend-copy";
 import { idOf, offerFrom, pickUse, readUse, saveUse, type OwnMix, type Use } from "./usage-view";
 import type { KeyAccess, KeyDialog as KeyDialogComponent, Keys as KeysComponent, ModelConnection as ModelConnectionComponent } from "./keys";
@@ -181,7 +181,10 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
     known: !!details || unavailable || balance !== undefined,
     version,
   });
-  const guided = !!progress && !!catalog.data?.open && catalog.data.models.length > 0;
+  const [refusal, reportRefusal] = React.useState<string>();
+  React.useEffect(() => reportRefusal(undefined), [catalog.data]);
+  const pause = pauseText(w, refusal) ?? (catalog.data?.open === false ? t("market.token.closedNotice") : undefined);
+  const guided = !!progress && !!catalog.data && (!!pause || (catalog.data.open && catalog.data.models.length > 0));
   const first = progress?.current === "key" && catalog.data?.open ? firstKeyOffer(catalog.data.models, user, spend) : undefined;
   const intro: Record<View, string> = {
     catalog: t("market.token.catalogIntro"),
@@ -220,24 +223,27 @@ function Workspace({ authed, owner }: { authed: boolean; owner: boolean }) {
         </p>
       )}
       {view === "catalog" && guided ? (
-        <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess}
-          create={first && (() => select(idOf(first)))} />
+        pause ? <Alert status="warning">{pause}</Alert> :
+          <FirstCallGuide trial={trial} progress={progress} guest={!user} close={finish} connect={showAccess}
+            create={first && (() => select(idOf(first)))} />
       ) : null}
       {view === "catalog" ? (
-        <Models
-          data={catalog.data}
-          selection={{ id: offer, select }}
-          busy={catalog.loading}
-          refresh={bump}
-          low={low}
-          spend={spend}
-          // The guide says the same, with the way to fix it.
-          warnLow={warn && !guided}
-          user={user}
-          usage={{ use: pickUse(linkedUse, savedUse, !!mine), mine }}
-          chooseUse={chooseUse}
-          openKeys={connect}
-        />
+        <PreviewRefusal.Provider value={reportRefusal}>
+          <Models
+            data={catalog.data}
+            selection={{ id: offer, select }}
+            busy={catalog.loading}
+            refresh={bump}
+            low={low}
+            spend={spend}
+            // The guide says the same, with the way to fix it.
+            warnLow={warn && !guided}
+            user={user}
+            usage={{ use: pickUse(linkedUse, savedUse, !!mine), mine }}
+            chooseUse={chooseUse}
+            openKeys={connect}
+          />
+        </PreviewRefusal.Provider>
       ) : view === "keys" && data ? (
         <LazyKeys
           catalog={data}

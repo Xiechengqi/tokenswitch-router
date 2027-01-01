@@ -87,6 +87,9 @@ pub(crate) fn share_available_tx(
     // The catalog's own provider parameter knows raw provider types only; the
     // condition is a family, so filtering happens here by the shop's rule.
     let catalog = crate::share_daily::views::catalog(c, Some(buyer), wanted, None, ts)?;
+    if catalog["rentalsPaused"] == true {
+        return Ok((false, None, false));
+    }
     let Some(items) = catalog["items"].as_array() else {
         return Ok((false, None, false));
     };
@@ -125,6 +128,9 @@ pub(crate) fn client_matches(value: &Value, criteria: &Criteria) -> Match {
     let Criteria::Client { continent, country } = criteria else {
         return (false, None, false);
     };
+    if value["rentalsPaused"] == true {
+        return (false, None, false);
+    }
     let Some(listings) = value["listings"].as_array() else {
         return (false, None, false);
     };
@@ -380,7 +386,11 @@ pub(crate) fn writeback_tx(c: &Connection, alert: &Alert, found: Match, ts: i64)
     if status != "active" {
         return Ok(());
     }
-    if !matched {
+    // The site owner can pause rentals after the catalog was read.
+    if !matched
+        || (matches!(alert.market.as_str(), "share" | "client")
+            && crate::market_payments::rentals_paused_tx(c)?)
+    {
         if matched_ms.is_some() {
             c.execute(
                 "UPDATE market_alerts SET matched_ms=NULL WHERE id=?1",

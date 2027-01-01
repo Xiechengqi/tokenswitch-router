@@ -564,9 +564,9 @@ impl Snapshot {
         }
     }
     pub fn open(&self, c: &Connection, store: &AppStore) -> Result<bool> {
-        Ok(!self.conflict && c.cached_row("SELECT (s.enabled OR ?2) AND NOT f.new_orders_paused AND NOT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)
+        Ok(!self.conflict && c.cached_row("SELECT (s.enabled OR ?2) AND NOT EXISTS(SELECT 1 FROM users WHERE email_normalized=?1)
             AND NOT EXISTS(SELECT 1 FROM public_hosts WHERE label='token' AND lifecycle IN ('active','disabled'))
-            FROM token_market_settings s,market_finance_control f WHERE s.id=1 AND f.id=1",params![store.market_email.as_str(),self.preview],|r|r.get::<_,bool>(0))?)
+            FROM token_market_settings s WHERE s.id=1",params![store.market_email.as_str(),self.preview],|r|r.get::<_,bool>(0))?)
     }
 }
 

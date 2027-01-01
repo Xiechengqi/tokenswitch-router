@@ -604,6 +604,44 @@ async fn capacity_wait(buyer: &str, ms: i64, bytes: usize) -> i64 {
     start.elapsed().as_millis() as i64
 }
 
+// Only diagnose a refused dispatch. A closed market can leave no offers
+// before billing ever checks the buyer. Neither check reads the owner's note.
+fn explain_pause(
+    c: &Connection,
+    store: &crate::store::AppStore,
+    snapshot: &supply::Snapshot,
+    buyer: &str,
+    error: &mut AppError,
+    zh: bool,
+) -> Result<()> {
+    match error {
+        AppError::Coded {
+            code: "model_temporarily_unavailable",
+            details,
+            ..
+        } if details["reason"] == "no_supply" => {}
+        AppError::Coded {
+            code: "token_market_search_unavailable",
+            ..
+        } => {}
+        _ => return Ok(()),
+    }
+    if !snapshot.open(c, store)? {
+        *error = availability_error("", json!({"reason":"market_closed"}), zh);
+    } else if !billing::buyer_open_tx(c, buyer)? {
+        *error = AppError::coded_forbidden(
+            "token_market_buyer_paused",
+            if zh {
+                "站长暂停了你的 Token 市场付费调用，请联系站长。这次没有收费。"
+            } else {
+                "The site owner has paused your paid Token Market requests. Contact them. You weren't charged."
+            },
+            json!({}),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn refusal_reason(error: &AppError) -> &'static str {
     match error {
         AppError::Coded {
@@ -612,6 +650,7 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
             ..
         } => match details["reason"].as_str() {
             Some("busy") => "market_busy",
+            Some("market_closed") => "market_closed",
             Some("supplier_scope") => "token_market_supplier_scope",
             _ => "model_temporarily_unavailable",
         },
@@ -1174,8 +1213,15 @@ async fn execute(
             }
             // The failed admission (including any provisional hold) has rolled
             // back. Only diagnose a final refusal, never a restart or queue wait.
-            if trial_paid_ready.is_none()
-                && returning.is_empty()
+            let final_refusal = trial_paid_ready.is_none() && returning.is_empty();
+            if final_refusal
+                && known.get()
+                && let Err(error) = &mut result
+                && let Err(e) = explain_pause(&c, &state.store, &snapshot, &b.uid, error, zh)
+            {
+                tracing::warn!(error=%e, "market pause check failed");
+            }
+            if final_refusal
                 && let Err(AppError::Coded {
                     code: "model_temporarily_unavailable",
                     details,
@@ -1733,6 +1779,19 @@ async fn forward(
                             }
                         }
                         billing::settle_tx(c, &a.order, Outcome::Failed(reason), ts)?;
+                        if let Some(error) = &mut retry_error
+                            && let Err(e) = explain_pause(
+                                c,
+                                &state.store,
+                                &network,
+                                &b.uid,
+                                error,
+                                matches!(language, crate::proxy::Language::Chinese),
+                            )
+                        {
+                            // Diagnosis must never roll back the release of a paid hold.
+                            tracing::warn!(error=%e, "market pause check failed");
+                        }
                         let err = retry_error.unwrap_or_else(inactive);
                         Ok((None, Some(with_recovery_tx(c, &a, err, ts)?)))
                     })?
@@ -1855,7 +1914,10 @@ pub(super) fn with_recovery_tx(
     else {
         return Ok(err);
     };
-    if matches!(details["reason"].as_str(), Some("busy" | "supplier_scope")) {
+    if matches!(
+        details["reason"].as_str(),
+        Some("busy" | "supplier_scope" | "market_closed")
+    ) {
         return Ok(err);
     }
     // Only the final attempt of a settled, unpaid order can promise no charge.
@@ -3496,6 +3558,153 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_market_or_paused_buyer_is_not_a_shortage() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        let other = {
+            let c = state.store.conn.lock().await;
+            c.execute_batch(r#"UPDATE token_market_settings SET enabled=0;
+                INSERT INTO token_market_products VALUES('m','gpt-6.3-astra',1,'{"codex":100000}',1);"#).unwrap();
+            crate::market_wallet::credit_verified_topup_tx(
+                &c,
+                "buyer",
+                "topup",
+                100,
+                "proof",
+                &time(now()).unwrap(),
+            )
+            .unwrap();
+            auth::test_session(&c, "other");
+            let rules =
+                serde_json::from_value(json!({"label":"other","limitPeriod":"day"})).unwrap();
+            keys::create_tx(&c, &state.store.token_market_keys, "other", rules, now())
+                .unwrap()
+                .1
+        };
+        let call = |key: &str, lang: &str| {
+            let req = Request::builder()
+                .uri("/v1/responses")
+                .method("POST")
+                .header("x-api-key", key)
+                .header(header::ACCEPT_LANGUAGE, lang)
+                .body(Body::from(r#"{"model":"m","input":"hi"}"#))
+                .unwrap();
+            handle(state.clone(), req)
+        };
+        for conflict in [false, true] {
+            if conflict {
+                let c = state.store.conn.lock().await;
+                c.execute("UPDATE token_market_settings SET enabled=1", [])
+                    .unwrap();
+                c.execute("INSERT INTO users(id,email_normalized,created_at,last_login_at) VALUES('conflict',?1,?2,?2)",
+                    params![state.store.market_email.as_str(), time(now()).unwrap()]).unwrap();
+            }
+            for (lang, message) in [
+                (
+                    "zh-CN",
+                    "Token 市场暂停接单，请联系站长。这次没有收费，恢复后 Key 照常可用。",
+                ),
+                (
+                    "en",
+                    "The Token Market isn't taking requests right now. Contact the site owner. You weren't charged, and your key works again once it reopens.",
+                ),
+            ] {
+                let response = call(&key, lang).await;
+                assert_eq!(response.status(), 503);
+                assert!(!response.headers().contains_key(header::RETRY_AFTER));
+                let body = payload(response).await;
+                assert_eq!(body["code"], "model_temporarily_unavailable");
+                assert_eq!(body["details"], json!({"reason":"market_closed"}));
+                assert_eq!(body["message"], message);
+            }
+        }
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "DELETE FROM users WHERE id='conflict';
+             INSERT INTO token_market_blocks VALUES('buyer','buyer','private owner note')",
+            )
+            .unwrap();
+        for (lang, message) in [
+            (
+                "zh-CN",
+                "站长暂停了你的 Token 市场付费调用，请联系站长。这次没有收费。",
+            ),
+            (
+                "en",
+                "The site owner has paused your paid Token Market requests. Contact them. You weren't charged.",
+            ),
+        ] {
+            let response = call(&key, lang).await;
+            assert_eq!(response.status(), 403);
+            let body = payload(response).await;
+            assert_eq!(body["code"], "token_market_buyer_paused");
+            assert_eq!(body["message"], message);
+            assert_eq!(body["error"]["message"], message);
+            assert!(!body.to_string().contains("private owner note"));
+        }
+        assert_eq!(
+            payload(call(&other, "en").await).await["details"],
+            json!({"reason":"no_supply"})
+        );
+        let c = state.store.conn.lock().await;
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM token_market_orders", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::market_wallet::wallet_snapshot_tx(&c, "buyer")
+                .unwrap()
+                .held_units,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_pause_lookup_preserves_the_admission_refusal() {
+        let state = market_state();
+        let (_, key) = issue(&state).await;
+        {
+            let c = state.store.conn.lock().await;
+            // Skip the trial's buyer check so the first lookup during admission is in explain_pause.
+            crate::market_wallet::credit_verified_topup_tx(
+                &c,
+                "buyer",
+                "topup",
+                100,
+                "proof",
+                &time(now()).unwrap(),
+            )
+            .unwrap();
+            c.execute_batch(
+                r#"UPDATE token_market_settings SET enabled=1;
+                   INSERT INTO token_market_products VALUES('m','gpt-6.3-astra',1,'{"codex":100000}',1);
+                   CREATE TEMP VIEW token_market_blocks AS SELECT 1 AS missing;"#,
+            )
+            .unwrap();
+            assert!(billing::buyer_open_tx(&c, "buyer").is_err());
+        }
+        let req = Request::builder()
+            .uri("/v1/responses")
+            .method("POST")
+            .header("x-api-key", &key)
+            .header(header::ACCEPT_LANGUAGE, "zh-CN")
+            .body(Body::from(r#"{"model":"m","input":"hi"}"#))
+            .unwrap();
+        let response = handle(state, req).await;
+        assert_eq!(response.status(), 503);
+        let body = payload(response).await;
+        assert_eq!(body["code"], "model_temporarily_unavailable");
+        assert_eq!(body["details"], json!({"reason":"no_supply"}));
+        assert_eq!(body["message"], "目前没有卖家能提供 m。");
+    }
+
+    #[tokio::test]
     async fn a_real_shortage_keeps_the_same_message_and_count_with_or_without_a_scope() {
         let state = market_state();
         let (id, key) = issue(&state).await;
@@ -3632,6 +3841,11 @@ pub(crate) mod tests {
     async fn availability_messages_cover_all_protocols_and_keep_retry_headers() {
         let config = crate::proxy::tests::proxy_test_config("availability");
         for (details, zh, en) in [
+            (
+                json!({"reason":"market_closed"}),
+                "Token 市场暂停接单，请联系站长。这次没有收费，恢复后 Key 照常可用。",
+                "The Token Market isn't taking requests right now. Contact the site owner. You weren't charged, and your key works again once it reopens.",
+            ),
             (
                 json!({"reason":"seller_failed"}),
                 "卖家的上游服务出错了，这次没有收费。请重试。",

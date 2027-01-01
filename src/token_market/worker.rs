@@ -333,6 +333,15 @@ async fn failed_sampling_preserves_the_last_set_and_a_pause_clears_it() {
         .await
         .execute("UPDATE market_finance_control SET new_orders_paused=1", [])
         .unwrap();
+    assert!(maintain(&state, &mut ends).await.is_err());
+    assert!(readiness.snapshot(now()).unwrap().contains("previous"));
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute("UPDATE token_market_settings SET enabled=0", [])
+        .unwrap();
     maintain(&state, &mut ends).await.unwrap();
     assert!(readiness.snapshot(now()).unwrap().is_empty());
 }

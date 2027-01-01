@@ -1075,6 +1075,7 @@ fn buyable(
     a: &AuthSession,
     revision: i64,
 ) -> Result<Terms, AppError> {
+    crate::market_payments::require_new_wallet_orders_open_tx(tx)?;
     let changed = || conflict("Client availability or offer changed");
     let (seller, listing_price, days, trial, owner_capable, idle_release, available, previous): (String, i64, Option<u32>, i64, bool, bool, bool, Option<String>) =
         tx.query_row(
@@ -1917,7 +1918,7 @@ fn listings_tx(
         });
         listings.push(item);
     }
-    Ok(json!({"listings":listings}))
+    Ok(json!({"listings":listings,"rentalsPaused":crate::market_payments::rentals_paused_tx(c)?}))
 }
 /// Online and observed minutes over the last 30 UTC days, and how many of
 /// those days have any observation, from the retained daily rollup.
@@ -2995,6 +2996,78 @@ mod inventory_tests {
     }
 
     #[test]
+    fn rental_pause_fences_client_quotes_and_commit_but_not_replays() {
+        for paid in [false, true] {
+            let c = crate::test_support::database().unwrap();
+            if paid {
+                paid_client_fixture(&c, "physical", "seller");
+            } else {
+                crate::test_support::online_listing(
+                    &c,
+                    "physical",
+                    "seller",
+                    "seller@example.test",
+                );
+            }
+            let buyer = crate::market_finance_auth::test_session(&c, "buyer");
+            crate::market_wallet::credit_verified_topup_tx(
+                &c,
+                "buyer",
+                "topup",
+                1000,
+                "proof",
+                &Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+            let tx = c.transaction().unwrap();
+            let quote = || {
+                create_quote(
+                    &tx,
+                    "physical",
+                    &buyer,
+                    &Quote {
+                        revision: 1,
+                        auto_renew: false,
+                    },
+                )
+            };
+            let q = quote().unwrap();
+            let commit = || commit_quote(&tx, q["id"].as_str().unwrap(), &buyer, false);
+            let pause = |on: bool| {
+                tx.execute(
+                    "UPDATE market_finance_control SET new_orders_paused=?1",
+                    params![on],
+                )
+                .unwrap()
+            };
+            let balance = || {
+                crate::market_wallet::wallet_snapshot_tx(&tx, "buyer")
+                    .unwrap()
+                    .available_units
+            };
+            let before = balance();
+            pause(true);
+            for error in [quote().unwrap_err(), commit().unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    AppError::Coded {
+                        status: StatusCode::CONFLICT,
+                        code: "MARKET_RENTALS_PAUSED",
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(balance(), before);
+            pause(false);
+            let receipt = commit().unwrap();
+            let after = balance();
+            pause(true);
+            assert_eq!(commit().unwrap(), receipt);
+            assert_eq!(balance(), after);
+        }
+    }
+
+    #[test]
     fn a_quote_taken_before_a_share_sale_cannot_commit_afterwards() {
         let conn = crate::test_support::database().unwrap();
         crate::test_support::online_listing(&conn, "physical", "seller", "seller@example.test");
@@ -3448,6 +3521,17 @@ mod inventory_tests {
         assert_eq!(public["listings"][0]["installationId"], "machine");
         assert!(public["listings"][0].get("sellerContacts").is_none());
         assert!(!public.to_string().contains("private_fixture"));
+        assert_eq!(public["rentalsPaused"], false);
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE market_finance_control SET new_orders_paused=1", [])
+            .unwrap();
+        let paused = public_listings_value(&state).await.unwrap();
+        assert_eq!(paused["rentalsPaused"], true);
+        assert_eq!(paused["listings"][0]["installationId"], "machine");
     }
 
     #[test]

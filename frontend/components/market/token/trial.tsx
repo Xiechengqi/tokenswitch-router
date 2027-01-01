@@ -3,6 +3,7 @@
 import * as React from "react";
 import { Alert, Button } from "@heroui/react";
 import { InfoHint } from "@/components/common/info-hint";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { CirclePlay, RotateCcw, Square } from "lucide-react";
 import { authFetch, readAuthState } from "@/lib/auth";
 import {
@@ -22,6 +23,7 @@ import {
 } from "./common";
 import { sampleRequest } from "./endpoints";
 import { offerStatus } from "./model-groups";
+import { PreviewRefusal } from "./first-call-guide";
 import { readPreview, unavailableText } from "./preview";
 import { hasTrial, spendShowsBalanceWarning } from "./spend-copy";
 
@@ -175,6 +177,8 @@ export function TrialPane({
   onSettled: () => void;
 }) {
   const w = useWords();
+  const { t } = useLocaleText();
+  const reportRefusal = React.useContext(PreviewRefusal);
   const [output, show] = React.useState("");
   const [order, setOrder] = React.useState("");
   const [stopping, setStopping] = React.useState(false);
@@ -222,12 +226,18 @@ export function TrialPane({
       );
       const id = r.headers.get("x-tokenswitch-order-id") || "";
       setOrder(id);
+      reportRefusal();
       if (!id && r.status >= 400 && r.status < 500) remember("", nonce);
       if (r.status === 409 && !id)
         throw Error(w("报价或请求状态已变化，请核对价格后重试。", "The quote changed. Check the price and try again."));
       if (!r.ok || !r.body) {
         const error = await r.json().catch(() => ({}));
         if (!id && error.code === "model_temporarily_unavailable") remember("", nonce);
+        if (error.code === "token_market_buyer_paused" || error.details?.reason === "market_closed") {
+          const reason = error.code === "token_market_buyer_paused" ? error.code : "market_closed";
+          reportRefusal(reason);
+          throw new Error(unavailableText(w, m.model, reason));
+        }
         throw new Error(
           r.status === 402
             ? error.details?.trial && error.message ? error.message : w("余额不足，至少需要 $0.10", "At least $0.10 is required")
@@ -266,7 +276,7 @@ export function TrialPane({
       </div>
     );
   const reason = {
-    paused: w("市场已暂停，恢复后可体验。", "The market is paused. Try again when it reopens."),
+    paused: t("market.token.closedNotice"),
     unpriced: w("当前供应商暂无报价，请稍后再试。", "No quote from this supplier. Try again later."),
     busy: w("当前供应商繁忙，可换一家或稍后重试。", "This supplier is busy. Pick another or try again later."),
     offline: w("当前供应商暂无在线供给，可换一家。", "This supplier has no online capacity. Pick another."),

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Alert } from "@heroui/react";
+import { useLocaleText } from "@/components/i18n/locale-provider";
 import { useAuth } from "@/components/auth/auth-provider";
 import { AccountNotice } from "../account-notice";
 import { linkedItem, signInTarget, useMissing } from "../personal-link";
@@ -79,11 +80,19 @@ function useTool(address: string) {
   return { ...tool, pick };
 }
 
+export function RentalPauseNotice({ view }: { view: View }) {
+  const { t } = useLocaleText();
+  const { rentalsPaused, items } = React.useContext(DailyBuyer);
+  if (!rentalsPaused || view === "manage" || (view === "mine" && !items?.length)) return null;
+  return <Alert status="warning">{t(view === "selling" ? "market.rentalsPausedSeller" : "market.rentalsPaused")}</Alert>;
+}
+
 export function DailyMarket({ catalog, params }: { catalog: CatalogState; params: URLSearchParams }) {
   const w = useWords();
   const { session, loading: authLoading } = useAuth();
   const authed = !!session?.authenticated;
   const owner = authed && !!session?.isAdmin;
+  const rentalsPaused = !!catalog.data?.rentalsPaused;
   const selling = !!catalog.data?.policy.salesEnabled;
   const [version, bump] = React.useReducer((n: number) => n + 1, 0);
   const mine = useDaily<{ items: Subscription[]; renewalSummary: RenewalSummary | null }>(authed ? "me/subscriptions" : null, version, 15_000);
@@ -164,9 +173,10 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     if (!authed || authLoading || buying || trying || groupDialog) return;
     const next = new URLSearchParams(window.location.search);
     const intent = takeIntent(next);
-    if (!intent || !(intent.action === "join" ? pools.data : catalog.data)) return;
+    if (!intent || !catalog.data || (intent.action === "join" && !pools.data)) return;
     replaceQuery(next);
     setQuery(next);
+    if (catalog.data.rentalsPaused) return;
     if (intent.action === "join") {
       const pool = pools.data?.items.find((entry) => entry.id === intent.pool);
       if (pool && runningPool(pool) && poolDeadline(pool) > Date.now() && !pool.own && !joined(pool) && !pool.blockedReason && !poolFull(pool))
@@ -226,7 +236,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
     </p>
   );
   return (
-    <DailyBuyer.Provider value={{ items: mine.data?.items, policy: catalog.data?.policy, usual: authLoading ? { loading: true } : usual, hourly: catalog.data?.hourly }}>
+    <DailyBuyer.Provider value={{ rentalsPaused, items: mine.data?.items, policy: catalog.data?.policy, usual: authLoading ? { loading: true } : usual, hourly: catalog.data?.hourly }}>
     <main className={marketPage}>
       <MarketHeader<View>
         title={w(publicPages["/share-market/"].zhName, publicPages["/share-market/"].name)}
@@ -237,6 +247,7 @@ export function DailyMarket({ catalog, params }: { catalog: CatalogState; params
         signIn={authed || signInFor || view === "selling" ? undefined : w("登录后购买或挂售", "Sign in to buy or sell")}
       />
       {!authLoading && signInFor && <AccountNotice signIn={signInFor} />}
+      <RentalPauseNotice view={view} />
       {catalog.data && !selling ? (
         <Alert status="warning">
           {w("销售还没有开启，这些页面目前只有管理员能看到。其他人看到的还是原来的 Share 市场。", "Sales are off: only administrators see these pages. Everyone else sees the seat market.")}

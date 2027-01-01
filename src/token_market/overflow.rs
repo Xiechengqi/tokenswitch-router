@@ -6,7 +6,11 @@ pub(crate) use keys::revoke_tx;
 const USD: i64 = 100 * crate::market_common::MONEY_UNITS_PER_MINOR;
 
 fn enabled(c: &Connection) -> Result<bool> {
-    Ok(c.cached_row("SELECT s.enabled AND NOT f.new_orders_paused FROM token_market_settings s, market_finance_control f WHERE s.id=1 AND f.id=1", [], |r| r.get(0))?)
+    Ok(c.cached_row(
+        "SELECT s.enabled FROM token_market_settings s WHERE s.id=1",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn subscription(c: &Connection, key: &str) -> Result<Option<String>> {

@@ -1,6 +1,12 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { messages } from "@/lib/i18n-all";
 import { readPreview, unavailableText } from "./preview";
+import { TrialPane } from "./trial";
 
 test("a trial names its selected supplier even when a cooldown is known", () => {
   const zh = (text: string) => text;
@@ -105,4 +111,26 @@ test("native preview waits for each protocol's terminal frame", async () => {
     candidates: [{ content: { parts: [{ thought: true, text: "hidden" }, { text: "result" }] }, finishReason: "STOP" }],
   });
   assert.deepEqual(await read(gem, "gemini"), { done: "completed", output: ["result"] });
+});
+
+test("a closed market gives a notice before the preview sends a request", () => {
+  const noop = () => {};
+  const pane = createElement(TrialPane, {
+    m: { model: "m", supplier: "codex", coefficientPpm: 100000, price: null, available: 0, busy: 0,
+      requests: 0, successes: 0, sampleMinutes: 0, availableMinutes: 0, busyMinutes: 0 },
+    open: false, user: "buyer", low: false, prompt: "hi", setPrompt: noop, intent: "",
+    remember: noop, recovery: null, onBusy: noop, onSettled: noop,
+  });
+  const html = renderToStaticMarkup(createElement(LocaleProvider, { children: pane })).replaceAll("&#x27;", "'");
+  assert.ok(html.includes(messages.en["market.token.closedNotice"]));
+  assert.doesNotMatch(html, /weren't charged/);
+});
+
+test("a pause is never described as missing sellers or a cooldown", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(unavailableText(zh, "m", "market_closed", 7), "Token 市场暂停接单，请联系站长。这次没有收费，恢复后 Key 照常可用。");
+  assert.equal(unavailableText(en, "m", "market_closed"), messages.en["market.token.closed"]);
+  assert.equal(unavailableText(zh, "m", "token_market_buyer_paused"), messages["zh-CN"]["market.token.buyerPaused"]);
+  assert.equal(unavailableText(en, "m", "token_market_buyer_paused"), "The site owner has paused your paid Token Market requests. Contact them. You weren't charged.");
 });

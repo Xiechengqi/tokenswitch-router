@@ -205,13 +205,14 @@ function CardHeader({ s, changed, tag, expanded = true, children }: {
 function TrialCard({ s, policy, buy, changed }: { s: Subscription; policy?: Policy; buy: () => void; changed: () => void }) {
   const w = useWords();
   const now = useNow();
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const total = trialLimit(policy);
   const spent = used(s.usedTodayPicos);
   return (
     <article className={card}>
       <CardHeader s={s} changed={changed}
         tag={<Tag tone={s.status === "pending" ? "idle" : "ok"}>{s.status === "pending" ? w("正在开通", "Starting") : w("试用中", "Trial")}</Tag>}>
-        <Button size="sm" variant="primary" className="h-9" onPress={buy}>{w("正式购买", "Buy it")}</Button>
+        <Button size="sm" variant="primary" className="h-9" isDisabled={rentalsPaused} onPress={buy}>{w("正式购买", "Buy it")}</Button>
         <ProviderContactButton seller={s.seller} />
       </CardHeader>
       <div className="mt-4 grid max-w-xl gap-2">
@@ -322,6 +323,7 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
     select({ day: today, open: true, scroll: true });
   }, [today]);
   const selected = selection ?? (quota === "normal" ? { open: false } : { day: today, open: true });
+  const { rentalsPaused } = React.useContext(DailyBuyer);
   const expandable = canExpand(s) && !s.pending;
   const key = fitKey(s);
   const [visibleKey, showFit] = React.useState<string | null>(key);
@@ -338,9 +340,9 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
     if (autoAdjust === "usage") showUsage();
     if (autoAdjust === "overflow" && overflow) setSettings(true);
     const prefill = adjustPrefill(s, quota, autoAdjust);
-    if (prefill !== undefined) openAdjust(prefill);
+    if (prefill !== undefined && (!rentalsPaused || prefill <= s.currentDailyUsd)) openAdjust(prefill);
     adjustHandled?.();
-  }, [adjustHandled, autoAdjust, overflow, quota, s, showUsage]);
+  }, [adjustHandled, autoAdjust, overflow, quota, rentalsPaused, s, showUsage]);
   const next = s.nextDailyUsd;
   const renewal = s.renewal;
   const pause = renewalPause(s, w, clock.at);
@@ -427,7 +429,7 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
               )}
               {halt === "balance" && <a className="button button--outline h-9 text-sm" href={DASHBOARD_ACCOUNT_WALLET_PATH}>{t("shareMarket.overflow.topUp")}</a>}
               {s.pending ? null : expandable ? (
-                <Button size="sm" variant="primary" className="h-9" onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
+                <Button size="sm" variant="primary" className="h-9" isDisabled={rentalsPaused} onPress={() => openAdjust(suggestedDailyUsd(s))}>{w("加额度，马上生效", "Add quota, starts now")}</Button>
               ) : limit ? null : (
                 <a className="button button--outline h-9 text-sm" href="/token-market/">{w("去 Token 市场按量用", "Use the Token Market pay-as-you-go")}</a>
               )}
@@ -458,7 +460,7 @@ function Card({ s, single, focused, changed, offers, policy, open, alternative, 
           action={
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" className="h-9" onPress={() => leave(true)}>{w("退出并退款", "Leave and get a refund")}</Button>
-              {policy?.salesEnabled ? <Button size="sm" variant="primary" className="h-9" onPress={() => swap(true)}>{w("换一个", "Switch")}</Button> : null}
+              {policy?.salesEnabled ? <Button size="sm" variant="primary" className="h-9" isDisabled={rentalsPaused} onPress={() => swap(true)}>{w("换一个", "Switch")}</Button> : null}
             </div>
           }
         >

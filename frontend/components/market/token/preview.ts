@@ -1,6 +1,9 @@
+import { pauseText } from "./first-call";
 import type { Words } from "./common";
 
 export function unavailableText(w: Words, model: string, reason: unknown, seconds?: unknown, limited?: unknown, supplier?: string) {
+  const pause = pauseText(w, reason);
+  if (pause) return pause;
   if (reason === "supplier_scope" && supplier)
     return w(
       `供应商（${supplier}）现在没有 ${model} 的卖家，请换一家。`,

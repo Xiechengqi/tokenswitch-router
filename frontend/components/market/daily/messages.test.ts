@@ -692,6 +692,14 @@ test("a buyer sees the account outage remedy once", () => {
   assert.deepEqual(notice, { title: "Ocean：卖家的账号暂时不可用", detail });
 });
 
+test("the 409 uses the catalog pause notice in either language", () => {
+  const error = new ApiError(409, "changed", "MARKET_RENTALS_PAUSED");
+  assert.equal(explain(error, zh), "站长暂停了新租用，恢复后可以购买。已有租约照常。");
+  assert.equal(explain(error, en), "The site owner has paused new rentals. You can buy once they resume. Running rentals continue.");
+  assert.equal(explain(error, zh), messages["zh-CN"]["market.rentalsPaused"]);
+  assert.equal(explain(error, en), messages.en["market.rentalsPaused"]);
+});
+
 test("reported answers give each party the count, the source and the two models", () => {
   const change = { kind: "answered", before: "gpt-6.3-astra", after: "gpt-5.4-mini", count: 5 } as const;
   for (const locale of ["zh-CN", "en"] as const) {
