@@ -23,6 +23,7 @@ export type UserNotification = {
   objectId: string;
   payload: Record<string, unknown>;
   readAt: string | null;
+  ended?: boolean;
   createdAt: string;
 };
 export type NotificationFeed = {
@@ -44,7 +45,8 @@ export function notificationFeed(value: unknown): NotificationFeed {
     && typeof item.eventKind === "string" && typeof item.objectKind === "string" && typeof item.objectId === "string"
     && typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
     && (item.readAt === null || typeof item.readAt === "string")
-    && !!item.payload && typeof item.payload === "object" && !Array.isArray(item.payload));
+    && !!item.payload && typeof item.payload === "object" && !Array.isArray(item.payload))
+    .map(item => ({ ...item, ended: item.ended === true }));
   return { items, unread: page.unread as number,
     nextCursor: typeof page.nextCursor === "string" ? page.nextCursor : null,
     readThrough: typeof page.readThrough === "string" ? page.readThrough : null };
@@ -56,8 +58,16 @@ export async function getNotifications(cursor?: string) {
   )));
 }
 
+export function isNotificationUnread(item: UserNotification) {
+  return item.readAt === null && item.ended !== true;
+}
+
+export function shouldLoadMoreForUnread(items: readonly UserNotification[], nextCursor: string | null, unread: number) {
+  return !!nextCursor && unread > 0 && !items.some(isNotificationUnread);
+}
+
 export function canMarkNotificationRead(item: UserNotification, pending: ReadonlySet<string>) {
-  return !item.readAt && !pending.has(item.id);
+  return isNotificationUnread(item) && !pending.has(item.id);
 }
 
 export function notificationAmount(item: UserNotification) {
@@ -68,20 +78,37 @@ export function notificationAmount(item: UserNotification) {
   return null;
 }
 
+/** A cursor can overlap a refreshed row. Keep its place and take the new state. */
+export function appendNotificationPage(current: NotificationFeed, page: NotificationFeed): NotificationFeed {
+  const rows = new Map(current.items.map(item => [item.id, item]));
+  for (const item of page.items) rows.set(item.id, item);
+  return { ...current, items: Array.from(rows.values()), nextCursor: page.nextCursor, unread: page.unread };
+}
+
+/** Between snapshots a loaded row can end, or another event can arrive. */
+export function notificationCountMismatch(items: UserNotification[], nextCursor: string | null, unread: number) {
+  const loaded = items.filter(isNotificationUnread).length;
+  return nextCursor ? loaded > unread : loaded !== unread;
+}
+
 /** After concurrent reads, keep the loaded tail if the fresh first page still joins it. */
 export function reconcileNotificationPage(current: NotificationFeed, page: NotificationFeed): NotificationFeed {
   const last = page.items.at(-1)?.id;
   const end = page.nextCursor ? current.items.findIndex(item => item.id === last) : -1;
   if (end < 0) return page;
-  const older = current.items.slice(end + 1).filter(item => !page.items.some(row => row.id === item.id));
-  return { ...page, items: page.items.concat(older), nextCursor: current.nextCursor };
+  // readAt and ended both come from the fresh snapshot for every overlapping ID.
+  const refreshed = new Set(page.items.map(row => row.id));
+  const older = current.items.slice(end + 1).filter(item => !refreshed.has(item.id));
+  const items = page.items.concat(older);
+  if (notificationCountMismatch(items, current.nextCursor, page.unread)) return page;
+  return { ...page, items, nextCursor: current.nextCursor };
 }
 
 /** Optimistic change, confirmation or rollback of one row, preserving other in-flight reads. */
 export function updateNotificationRead(feed: NotificationFeed, id: string, readAt: string | null, unread?: number): NotificationFeed {
   const item = feed.items.find(row => row.id === id);
   if (!item) return feed;
-  const delta = Number(!readAt) - Number(!item.readAt);
+  const delta = Number(isNotificationUnread({ ...item, readAt })) - Number(isNotificationUnread(item));
   return {
     ...feed,
     items: feed.items.map(row => row.id === id ? { ...row, readAt } : row),
@@ -370,6 +397,7 @@ function clientDrawerHref(id: string) {
 }
 
 export function clientNotificationActions(item: UserNotification): { label: MessageKey; href: string }[] | null {
+  if (item.ended) return null;
   if (item.eventKind === "chat_reply") {
     const id = item.payload.installationId;
     const href = typeof id === "string" && id.trim() && !/[@\p{Cc}]/u.test(id)
@@ -385,8 +413,8 @@ export function clientNotificationActions(item: UserNotification): { label: Mess
   return clientLeaseActions(item);
 }
 
-export function clientLeaseActions({ eventKind, payload }: UserNotification): { label: MessageKey; href: string }[] | null {
-  if (typeof payload.leaseId !== "string" || !payload.leaseId) return null;
+export function clientLeaseActions({ eventKind, payload, ended }: UserNotification): { label: MessageKey; href: string }[] | null {
+  if (ended || typeof payload.leaseId !== "string" || !payload.leaseId) return null;
   const href = clientMarketTenantHref(`lease:${payload.leaseId}`);
   const shop = { label: "workspace.move.shop", href: "/client-market/?view=catalog&scope=all" } as const;
   if (eventKind === "client_lease_expiring" || eventKind === "client_price_increase") {
@@ -421,9 +449,9 @@ export function clientLeaseActions({ eventKind, payload }: UserNotification): { 
   return null;
 }
 
-export function hasQuotaFit({ eventKind, objectKind, payload }: UserNotification) {
+export function hasQuotaFit({ eventKind, objectKind, payload, ended }: UserNotification) {
   const fit = payload.fit;
-  return objectKind === "share_daily" && eventKind === "share_daily_renewal" && payload.role === "buyer" &&
+  return !ended && objectKind === "share_daily" && eventKind === "share_daily_renewal" && payload.role === "buyer" &&
     !!fit && typeof fit === "object" && "dailyUsd" in fit && typeof fit.dailyUsd === "number" && fit.dailyUsd > 0;
 }
 
@@ -449,6 +477,13 @@ export function shareAccessActionKey(item: UserNotification): MessageKey {
 
 /** Only open market alerts can supply a dashboard path. Never follow a payload URL. */
 export function notificationHref(item: UserNotification): string {
+  if (item.ended && (item.objectKind === "client_lease" || typeof item.payload.leaseId === "string")) {
+    if (item.eventKind === "client_lease_changed" && item.payload.role === "provider") {
+      return clientMarketMineHref(typeof item.payload.listingId === "string" ? item.payload.listingId : undefined);
+    }
+    const lease = typeof item.payload.leaseId === "string" && item.payload.leaseId || item.objectId;
+    return clientMarketTenantHref(`lease:${lease}`);
+  }
   if (item.objectKind === "share_access") {
     const { shares } = item.payload;
     if (item.eventKind === "share_free_ended") return shareMarketHref();
@@ -513,6 +548,11 @@ export function notificationHref(item: UserNotification): string {
     return shareTerminationHref(typeof item.payload.terminationId === "string" ? item.payload.terminationId : item.objectId);
   }
   if (["token_claim", "share_daily_claim"].includes(item.eventKind) && item.payload.role === "provider") {
+    if (item.ended) {
+      if (item.eventKind === "token_claim") return `/token-market/?view=selling&order=${encodeURIComponent(item.objectId)}`;
+      const shareId = typeof item.payload.shareId === "string" ? item.payload.shareId : undefined;
+      return shareMarketHref({ workspace: "selling", shareId }) + `&buyer=${encodeURIComponent(item.objectId)}`;
+    }
     if (item.payload.stage === "manual") return PROVIDER_INCOME_HREF;
     if (["opened", "reminder"].includes(String(item.payload.stage)) && typeof item.payload.claimId === "string") {
       const market = item.eventKind === "token_claim" ? "token" : "share";
@@ -537,6 +577,7 @@ export function notificationHref(item: UserNotification): string {
       return shareMarketHref({ workspace: "selling", shareId }) + `&buyer=${encodeURIComponent(item.objectId)}`;
     }
     const href = shareDailyHref(item.payload.role === "provider" ? "selling" : "mine", item.objectId);
+    if (item.ended) return href;
     if (hasQuotaFit(item)) return `${href}&adjust=fit`;
     if (item.eventKind === "share_daily_down" && typeof item.payload.overflowLimitUsd === "number") return `${href}&adjust=overflow`;
     if (Number(item.payload.overflowLimitUsd) > 0) return href;
@@ -560,6 +601,7 @@ export function notificationHref(item: UserNotification): string {
     return `/share-market/?focus=${encodeURIComponent(targetLabel)}`;
   }
   if (item.objectKind === "token_balance") {
+    if (item.ended) return "/account/wallet/";
     const available = typeof item.payload.availableUnits === "string" ? item.payload.availableUnits : "0";
     const perDay = typeof item.payload.perDayUnits === "string" ? item.payload.perDayUnits : "0";
     return walletTopupHref(suggestedTokenTopupUnits(available, perDay), "/token-market/?view=keys");
@@ -581,6 +623,7 @@ export function notificationHref(item: UserNotification): string {
     const price = item.objectKind === "token_price";
     if (price && item.payload.official) return "/token-market/";
     const sub = item.payload.subscriptionId;
+    if (item.ended) return typeof sub === "string" && sub ? shareDailyHref("mine", sub) : "/token-market/?view=keys";
     return typeof sub === "string" && sub
       ? `${shareDailyHref("mine", sub)}&adjust=overflow`
       : `/token-market/?view=keys&edit=${encodeURIComponent(item.objectId)}${price ? "&focus=price" : ""}`;
@@ -613,4 +656,27 @@ export function notificationHref(item: UserNotification): string {
   if (item.eventKind === "voucher_seller_changed") return voucherMarketHref({ view: "selling" });
   if (item.eventKind === "voucher_card_redeemed") return voucherMarketHref({ view: "mine" });
   return "/account/wallet/";
+}
+
+type NotificationGroup = { id: string; items: UserNotification[]; expanded: boolean };
+
+/** The newest row of a run stays the same when older pages extend it. */
+export function groupNotifications(items: UserNotification[], expanded: ReadonlySet<string>) {
+  const groups: NotificationGroup[] = [];
+  for (const item of items) {
+    const last = groups.at(-1);
+    if (item.ended && last?.items[0].ended) {
+      last.items.push(item);
+      last.expanded = expanded.has(last.id);
+    } else {
+      groups.push({ id: item.id, items: [item], expanded: false });
+    }
+  }
+  return groups;
+}
+
+export function pastNotificationSummary(titles: string[], locale: string) {
+  const counts = new Map<string, number>();
+  for (const title of titles) counts.set(title, (counts.get(title) ?? 0) + 1);
+  return Array.from(counts, ([title, count]) => `${title} ×${count}`).join(locale === "zh-CN" ? "、" : ", ");
 }

@@ -118,15 +118,16 @@ pub(super) fn refusal(
 
 /// Whether this buyer can start a subscription of this size right now.
 pub(super) fn buyable(c: &Connection, buyer: &str, id: &str, daily: i64, ts: i64) -> Result<bool> {
-    let subscribed = exists(
-        c,
+    let subscribed = c.batch_scalar::<bool>(
+        By::Offer,
         "SELECT EXISTS(SELECT 1 FROM share_daily_subscriptions s JOIN share_daily_offers o USING(share_id)
          WHERE o.id=?1 AND s.buyer_user_id=?2 AND s.kind='paid' AND s.status!='ended')",
         params![id, buyer],
     )?;
     let (o, policy) = (offer(c, id)?, policy(c)?);
-    let left = o.total - sold(c, &o.share)?;
-    let full = buyers(c, &o.share)? >= policy.max_buyers;
+    let parts = sold_parts(c, &o.share)?;
+    let left = o.total - parts.iter().sum::<i64>();
+    let full = parts.len() as i64 >= policy.max_buyers;
     Ok(!subscribed
         && policy.sales_enabled
         && o.status == "active"

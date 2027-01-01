@@ -10173,6 +10173,36 @@ struct ClientChatStreamQuery {
     after_seq: Option<i64>,
 }
 
+// Bell polling authenticates in the same read snapshot as the feed. It must
+// not touch last_used_at, repair user records or acquire the writer mutex.
+pub(crate) fn notification_session_tx(
+    state: &ServerState,
+    c: &crate::db::Connection,
+    headers: &HeaderMap,
+) -> Result<Option<AuthSession>, AppError> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        let Some(bearer) = extract_bearer_token(headers)
+            .filter(|_| headers.get_all(header::AUTHORIZATION).iter().count() == 1)
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        return Ok(
+            crate::store::get_session_by_access_hash(c, &crate::store::hash_token(bearer))?.filter(
+                |s| {
+                    s.email != *state.store.market_email
+                        && s.access_expires_at > now
+                        && s.refresh_expires_at > now
+                },
+            ),
+        );
+    }
+    if let Some(cookie) = extract_router_access_cookie(headers, state.config.use_localhost) {
+        return crate::store::resolve_browser_session_tx(c, cookie);
+    }
+    Ok(dev_auth_bypass_enabled().then(dev_auth_session))
+}
+
 pub(crate) async fn resolve_router_session(
     state: &ServerState,
     headers: &HeaderMap,

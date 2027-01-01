@@ -930,3 +930,22 @@ fn invalid_old_json_does_not_block_current_console_notices() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn looking_at_the_bell_after_recovery_does_not_count_as_reading_a_queued_failure() {
+    let c = fixture(1);
+    let _item = queued(&c);
+    checks(&c, ID, START + 750, 10, GOOD);
+    crate::user_notifications::assert_owner_bell(&c, "owner@example.test", 1, 1);
+    tick(&c, START + 1040);
+    assert!(notices(&c, BACK).is_empty());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE read_at IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

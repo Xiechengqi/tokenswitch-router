@@ -1029,3 +1029,22 @@ fn corrupt_old_payloads_cannot_stop_a_fresh_notice() {
     tick(&c, START + 2400);
     assert_eq!(notices(&c, FAILED).len(), 2);
 }
+
+#[test]
+fn looking_at_the_bell_after_recovery_does_not_count_as_reading_a_queued_failure() {
+    let c = fixture();
+    let _item = queued(&c);
+    slot(&c, "alpha", START + 3600, "probe_succeeded");
+    crate::user_notifications::assert_owner_bell(&c, "owner@example.test", 1, 1);
+    tick(&c, START + 3600);
+    assert!(notices(&c, OK).is_empty());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM market_notification_outbox WHERE read_at IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
