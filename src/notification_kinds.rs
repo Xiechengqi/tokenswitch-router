@@ -284,6 +284,7 @@ const fn base(
 }
 
 const NO_FLAP: i64 = 0;
+pub(crate) const CLIENT_STABLE_SECS: i64 = 60 * 60;
 /// Resource metrics flap around thresholds; fold re-fires inside 15 minutes.
 const METRIC_FLAP_SECS: i64 = 15 * 60;
 
@@ -838,7 +839,7 @@ pub const KINDS: &[NoticeKind] = &[
     // ---- Client presence (fired from store.rs presence watcher).
     attention(
         "client_offline",
-        5 * 60,
+        CLIENT_STABLE_SECS,
         NO_LINK,
         "Client offline",
         "Client 已离线",
@@ -1377,6 +1378,16 @@ pub fn alert_level(kind: &str, severity: &str) -> NoticeLevel {
         NoticeLevel::Action
     } else {
         level_for(kind)
+    }
+}
+
+/// A sustained outage during repeated disconnects needs attention even on
+/// channels that only page for action. Subsequent observations stay quiet.
+pub(crate) fn delivery_level(kind: &str, severity: &str, facts: &serde_json::Value) -> NoticeLevel {
+    if kind == "client_offline" && facts["presenceEvent"] == "long" {
+        NoticeLevel::Action
+    } else {
+        alert_level(kind, severity)
     }
 }
 

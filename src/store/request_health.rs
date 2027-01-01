@@ -186,7 +186,7 @@ pub(crate) fn evidence_scope_key(
         return Ok(Some(epoch.epoch_id));
     }
     conn.query_row(
-        "SELECT config_revision FROM shares WHERE share_id = ?1",
+        "SELECT config_revision FROM shares INDEXED BY shares_request_meta WHERE share_id = ?1",
         params![share_id],
         |row| row.get::<_, i64>(0),
     )
@@ -383,7 +383,7 @@ pub(crate) fn record_request_health_tx(
     let at = evidence.at.min(now);
     let share = conn
         .query_row(
-            "SELECT installation_id, share_status FROM shares WHERE share_id = ?1",
+            "SELECT installation_id, share_status FROM shares INDEXED BY shares_request_meta WHERE share_id = ?1",
             params![evidence.share_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )

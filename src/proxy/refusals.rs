@@ -363,6 +363,10 @@ pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&Header
     .into()
 }
 
+// Public headers can also arrive verbatim from a Share.
+#[derive(Clone, Copy)]
+pub(super) struct RouterRefusal;
+
 pub(super) fn response(
     mut r: Response,
     app: &str,
@@ -376,6 +380,7 @@ pub(super) fn response(
         json!({"code":code,"message":message,"details":details}),
     );
     *r.body_mut() = Body::from(body.to_string());
+    r.extensions_mut().insert(RouterRefusal);
     let headers = r.headers_mut();
     for key in [
         header::CONTENT_LENGTH,

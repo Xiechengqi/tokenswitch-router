@@ -158,7 +158,7 @@ pub(super) fn read(
         v.applied_ms IS NOT NULL, v.revision=h.revision AND v.rule_version=1 AND v.superseded_ms IS NULL,
         EXISTS(SELECT 1 FROM share_edit_requests WHERE id=v.operation AND status='pending' AND retired_at IS NULL),k.value
       FROM json_each(?1) k LEFT JOIN token_market_schedule_versions v ON v.share_id=k.value->>0
-        AND v.revision=(SELECT revision FROM token_market_schedule_versions WHERE share_id=k.value->>0
+        AND v.revision=(SELECT revision FROM token_market_schedule_versions INDEXED BY token_market_live_schedule WHERE share_id=k.value->>0
           AND retired_ms IS NULL ORDER BY revision DESC LIMIT 1)
       LEFT JOIN token_market_schedules h ON h.share_id=k.value->>0
       WHERE v.revision IS NOT NULL OR h.revision IS NOT NULL",

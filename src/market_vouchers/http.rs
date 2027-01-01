@@ -138,24 +138,26 @@ async fn commit<T: Serialize>(
         })
         .ok_or_else(|| invalid("A valid Idempotency-Key is required"))?;
     let c = s.store.conn.lock().await;
-    let tx = c
-        .transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
-        .storage()?;
-    let time = crate::market_wallet::now();
-    auth::require_live_session_tx(&tx, a, &time)?;
-    verified(&tx, &a.user_id)?;
-    let value = match apply_once(&tx, a, key, scope, command, &time, apply) {
-        Ok(value) => value,
-        Err(error) => {
-            // Rolled back; `failed` writes on the same lock, so concurrent
-            // requests queued behind this one already see what it records.
-            drop(tx);
-            failed(&c, &error, &time);
-            return Err(error);
-        }
-    };
-    tx.commit().storage()?;
-    reply(value)
+    crate::db::blocking(|| {
+        let tx = c
+            .transaction_with_behavior(crate::db::TransactionBehavior::Immediate)
+            .storage()?;
+        let time = crate::market_wallet::now();
+        auth::require_live_session_tx(&tx, a, &time)?;
+        verified(&tx, &a.user_id)?;
+        let value = match apply_once(&tx, a, key, scope, command, &time, apply) {
+            Ok(value) => value,
+            Err(error) => {
+                // Rolled back; `failed` writes on the same lock, so concurrent
+                // requests queued behind this one already see what it records.
+                drop(tx);
+                failed(&c, &error, &time);
+                return Err(error);
+            }
+        };
+        tx.commit().storage()?;
+        reply(value)
+    })
 }
 pub(super) fn apply_once<T: Serialize>(
     tx: &Connection,

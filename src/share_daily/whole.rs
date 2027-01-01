@@ -37,9 +37,9 @@ const ACCOUNT: &str = "SELECT share_id AS requested,share_id FROM shares WHERE s
 fn rented(c: &Connection, share: &str, offer: &str) -> Result<bool> {
     let occupied = c.batch_rows(By::Share, &format!(
         "WITH account AS ({ACCOUNT})
-         SELECT o.id,a.requested FROM account a JOIN share_daily_offers o USING(share_id)
+         SELECT o.id,a.requested FROM account a CROSS JOIN share_daily_offers o INDEXED BY uq_share_daily_offer_share USING(share_id)
            WHERE o.whole=1 AND o.status!='closed'
-         UNION ALL SELECT s.offer_id,a.requested FROM account a JOIN share_daily_subscriptions s USING(share_id)
+         UNION ALL SELECT s.offer_id,a.requested FROM account a CROSS JOIN share_daily_subscriptions s INDEXED BY share_daily_live_whole USING(share_id)
            WHERE s.whole=1 AND s.status!='ended'"),
         params![share], |r| r.get::<_,String>(0))?;
     Ok(occupied.iter().any(|id| id != offer))

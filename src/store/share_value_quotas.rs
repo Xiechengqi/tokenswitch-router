@@ -216,7 +216,7 @@ fn read_settings_meta(conn: &Connection) -> Result<SettingsMeta, AppError> {
     let row: Option<(i64, String, i64)> = conn
         .cached_row(
             "SELECT c.version,s.revision,s.effective_from_ms FROM share_value_pricing_config c
-             JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1",
+             JOIN share_value_pricing_snapshots s INDEXED BY share_value_snapshot_meta ON s.revision=c.revision WHERE c.singleton=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

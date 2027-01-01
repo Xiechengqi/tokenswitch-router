@@ -274,7 +274,7 @@ fn held_tx(c: &Connection, buyer: &str, id: &str, replacing: Option<&str>) -> Re
     }
     Ok(c.batch_scalar(
         crate::db::By::Key,
-        "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders
+        "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders INDEXED BY token_market_orders_active
         WHERE buyer=?2 AND key_id=?1 AND settlement_seq IS NULL AND id IS NOT ?3",
         params![id, buyer, replacing],
     )?)
@@ -353,7 +353,7 @@ pub(super) async fn list(State(state): State<ServerState>, h: HeaderMap) -> Resu
                 Default::default()
             };
             Ok(Json(
-                json!({"nowMs":ts, "items":rows(c, &u.user_id, ts, &prices)?}),
+                json!({"nowMs":ts, "items":rows(c, &u.user_id, ts, &prices)?, "limits":state.store.token_market_limits.as_ref()}),
             ))
         })
         .await

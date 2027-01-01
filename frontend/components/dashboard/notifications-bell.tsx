@@ -257,6 +257,7 @@ export function NotificationsBell() {
             const amount = order || clientActions || dailyGroup || quotaSummary || waiting ? null : notificationAmount(item);
             const outage = outageMessage(item.eventKind, item.payload, alertWords, clock.at, alertCopy);
             const summary = outage?.detail || alertCopy?.summary;
+            const namesClient = summary && (item.eventKind === "client_offline" || item.eventKind === "client_recovered");
             const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || (item.eventKind === "share_daily_paused" && !waiting);
             const trial = shareTrialAction(item);
             const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting";
@@ -285,7 +286,7 @@ export function NotificationsBell() {
                   })}
                   {!item.readAt ? <span className="sr-only"> · {t("marketNotifications.unread")}</span> : null}
                 </p>
-                {!clientActions && item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
+                {!clientActions && !namesClient && item.category === "client" && typeof item.payload.clientLabel === "string" ? <p className="mt-1 break-words text-xs text-muted-foreground">{item.payload.clientLabel}</p> : null}
                 {item.eventKind === "earnings_converted" && (
                   <p className="mt-1 text-xs leading-5 text-slate-600">{t("walletPage.topupNote", { sell: t("walletPage.sellLink") })}</p>
                 )}

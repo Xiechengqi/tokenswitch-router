@@ -2609,6 +2609,13 @@ fn materialize_client_system_event_tx(
     let payload = sanitize_system_event_payload(payload)?;
     let payload = if is_public_market_source_kind(&source_kind) {
         market_event_for_chat(&payload)
+    } else if source_kind == "client_presence" && payload["summary"].is_object() {
+        // Keep the public summary and message body compatible with older readers.
+        let mut payload = payload;
+        let summary = payload["summary"].take();
+        payload["summaryZh"] = summary["zh"].clone();
+        payload["summary"] = summary["en"].clone();
+        payload
     } else {
         payload
     };

@@ -127,7 +127,9 @@ impl Review {
         let v = c
             .batch_row(crate::db::By::Share,
                 "SELECT id,identity,models,explanation,expires_ms,reason,apis,private_note,created_ms,share_id
-            FROM token_market_verifications v WHERE share_id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC",
+            FROM token_market_verifications v WHERE id IN (
+              SELECT (SELECT id FROM token_market_verifications WHERE share_id=k.value ORDER BY id DESC LIMIT 1)
+              FROM json_each(?1) k)",
                 params![id],
                 |r| {
                     Ok((

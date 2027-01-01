@@ -264,7 +264,12 @@ async fn share_account_identity_browser_views_follow_authorization_and_never_rew
         }
     }
     let mine = store
-        .list_user_shares(&config, "shared@example.com", &HashSet::new(), &HashMap::new())
+        .list_user_shares(
+            &config,
+            "shared@example.com",
+            &HashSet::new(),
+            &HashMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(mine.shares[0].share_name, SHARE_NAME);

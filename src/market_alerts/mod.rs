@@ -7,8 +7,9 @@
 //! reserved, charged or queued for the buyer: the notice says first come,
 //! first served. Sellers see demand as anonymous headcounts per condition.
 use crate::{
-    db::{Connection, OptionalExtension, Row, TransactionBehavior, params},
+    db::{Connection, OptionalExtension, Row, params},
     error::AppError,
+    market_common::atomic,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -34,13 +35,6 @@ pub(crate) fn time(ms: i64) -> Result<String> {
     DateTime::from_timestamp_millis(ms)
         .map(|at| at.to_rfc3339())
         .ok_or_else(|| AppError::Internal("invalid market alert timestamp".into()))
-}
-
-fn atomic<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let value = f(&tx)?;
-    tx.commit()?;
-    Ok(value)
 }
 
 fn invalid(message: &str) -> AppError {

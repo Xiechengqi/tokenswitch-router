@@ -510,13 +510,13 @@ fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Resu
     let sale = c.query_row(
         "SELECT o.seller,o.share_id,
             coalesce((SELECT coalesce(nullif(subdomain,''),CASE WHEN instr(share_name,'@')=0
-                THEN nullif(share_name,'') END) FROM shares WHERE share_id=o.share_id),o.share_id),
+                THEN nullif(share_name,'') END) FROM shares INDEXED BY shares_request_meta WHERE share_id=o.share_id),o.share_id),
             o.model
          FROM token_market_orders o WHERE o.id=?1 AND o.share_id IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
                AND subject=o.seller AND share_id=o.share_id AND model=o.model
                AND start_day=o.started_ms/86400000 AND settlement_day=?2/86400000 AND first_sale_ms IS NOT NULL)
-           AND NOT EXISTS(SELECT 1 FROM token_market_daily WHERE audience='seller'
+           AND NOT EXISTS(SELECT 1 FROM token_market_daily INDEXED BY token_market_first_sale WHERE audience='seller'
                AND subject=o.seller AND share_id=o.share_id AND first_sale_ms IS NOT NULL)",
         params![id, now],
         |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?)),
@@ -539,12 +539,12 @@ fn first_sale_tx(c: &Connection, id: &str, net: i64, now: i64, at: &str) -> Resu
 
 pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64) -> Result<()> {
     let row=c.query_row("SELECT o.buyer,o.hold_id,o.terms_json,o.seller,
-        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result,o.key_id,o.trial_value_units IS NOT NULL FROM token_market_orders o
+        a.dispatched_ms,o.attempt_id,o.settlement_seq,o.status,o.deadline_ms,o.share_id,a.result,o.key_id,o.trial_value_units IS NOT NULL,a.output_ms IS NOT NULL FROM token_market_orders o
         LEFT JOIN token_market_attempts a ON a.id=o.attempt_id AND a.order_id=o.id WHERE o.id=?1",
         params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<String>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<String>>(5)?,
             r.get::<_,Option<i64>>(6)?,r.get::<_,String>(7)?,r.get::<_,i64>(8)?,
-            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,String>(11)?,r.get::<_,bool>(12)?)))?;
+            r.get::<_,Option<String>>(9)?,r.get::<_,Option<String>>(10)?,r.get::<_,String>(11)?,r.get::<_,bool>(12)?,r.get::<_,bool>(13)?)))?;
     let (
         buyer,
         hold,
@@ -559,6 +559,7 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         result,
         key,
         trial,
+        has_output,
     ) = row;
     if seq.is_some() {
         return Ok(());
@@ -715,6 +716,12 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         return Err(AppError::Conflict("order changed during settlement".into()));
     }
     conversations::settle(c, id);
+    if has_output
+        && status == "interrupted"
+        && matches!(reason, "downstream_closed" | "downstream_stalled")
+    {
+        limits::invalidate(&buyer);
+    }
     queue::QUEUE.buyer_released(&buyer);
     if recovered {
         // The settlement trigger has cleared the verification blocker.
@@ -730,16 +737,6 @@ pub(super) fn settle_tx(c: &Connection, id: &str, outcome: Outcome<'_>, now: i64
         }
     }
     Ok(())
-}
-
-pub(super) fn free_drops_tx(c: &Connection, buyer: &str, now: i64) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT count(*) FROM token_market_orders o JOIN token_market_attempts a ON a.id=o.attempt_id
-        WHERE o.buyer=?1 AND o.started_ms>?2 AND o.status='interrupted'
-        AND o.reason IN ('downstream_closed','downstream_stalled') AND a.output_ms IS NOT NULL",
-        params![buyer, now - 86_400_000],
-        |r| r.get(0),
-    )?)
 }
 
 /// The seller reports usage. An impossible number costs the buyer nothing

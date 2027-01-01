@@ -3,10 +3,13 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
 pub use libsql::TransactionBehavior;
@@ -67,11 +70,11 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 struct DatabaseRuntime {
-    handle: tokio::runtime::Handle,
+    replica: OnceLock<tokio::runtime::Handle>,
 }
 
 impl DatabaseRuntime {
-    fn start() -> Self {
+    fn start() -> tokio::runtime::Handle {
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("tokenswitch-router-db".into())
@@ -88,9 +91,7 @@ impl DatabaseRuntime {
                 runtime.block_on(std::future::pending::<()>());
             })
             .expect("spawn database runtime thread");
-        Self {
-            handle: receiver.recv().expect("receive database runtime handle"),
-        }
+        receiver.recv().expect("receive database runtime handle")
     }
 
     fn run<F, T>(&self, mode: ConnectionMode, future: F) -> Result<T>
@@ -98,29 +99,51 @@ impl DatabaseRuntime {
         F: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let publish = async move {
-            let _ = sender.send(future.await);
-        };
         match mode {
             ConnectionMode::Local => {
-                // libsql's local futures call SQLite synchronously. Busy waits
-                // must leave a worker available to commit the holder's transaction.
-                let handle = self.handle.clone();
-                self.handle.spawn_blocking(move || handle.block_on(publish));
+                // Preserve the disconnected-channel error callers saw on a task panic.
+                blocking(|| catch_unwind(AssertUnwindSafe(|| block_on_local(future))))
+                    .map_err(|_| mpsc::RecvError)
             }
             ConnectionMode::TursoReplica => {
-                self.handle.spawn(publish);
+                let (sender, receiver) = mpsc::sync_channel(1);
+                self.replica.get_or_init(Self::start).spawn(async move {
+                    let _ = sender.send(future.await);
+                });
+                blocking(|| receiver.recv())
             }
         }
-        receive_without_blocking_tokio(receiver)
-            .map_err(|error| Error::Runtime(format!("database task stopped: {error}")))?
+        .map_err(|error| Error::Runtime(format!("database task stopped: {error}")))?
     }
 }
 
-fn receive_without_blocking_tokio<T>(
-    receiver: Receiver<T>,
-) -> std::result::Result<T, mpsc::RecvError> {
+// Local libsql calls SQLite synchronously. Reuse the calling thread's waker
+// across statements and tolerate Pending without re-entering a Tokio runtime.
+fn block_on_local<F: Future>(future: F) -> F::Output {
+    struct ThreadWake(thread::Thread);
+    impl Wake for ThreadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    thread_local! {
+        static WAKER: Waker = Arc::new(ThreadWake(thread::current())).into();
+    }
+    WAKER.with(|waker| {
+        let mut context = Context::from_waker(waker);
+        let mut future = pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => thread::park(),
+            }
+        }
+    })
+}
+
+/// Hand off the worker once per synchronous operation so a busy SQLite
+/// writer can't prevent the task holding the lock from committing.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle)
             if matches!(
@@ -128,15 +151,17 @@ fn receive_without_blocking_tokio<T>(
                 tokio::runtime::RuntimeFlavor::MultiThread
             ) =>
         {
-            tokio::task::block_in_place(|| receiver.recv())
+            tokio::task::block_in_place(work)
         }
-        _ => receiver.recv(),
+        _ => work(),
     }
 }
 
 fn database_runtime() -> &'static DatabaseRuntime {
-    static RUNTIME: OnceLock<DatabaseRuntime> = OnceLock::new();
-    RUNTIME.get_or_init(DatabaseRuntime::start)
+    static RUNTIME: DatabaseRuntime = DatabaseRuntime {
+        replica: OnceLock::new(),
+    };
+    &RUNTIME
 }
 
 /// Selects SQLite's serialized threading mode before any direct
@@ -352,6 +377,9 @@ pub struct Connection {
     test_directory: Option<Arc<crate::test_support::TestDirectory>>,
     #[cfg(test)]
     pub(crate) query_log: Option<Arc<Mutex<Vec<String>>>>,
+    // Existing read-count tests deliberately ignore writes.
+    #[cfg(test)]
+    log_writes: bool,
 }
 
 impl fmt::Debug for Connection {
@@ -363,6 +391,12 @@ impl fmt::Debug for Connection {
             .finish_non_exhaustive()
     }
 }
+
+// Negative cache_size is KiB, allocated on demand. Keep hot local pages in
+// SQLite instead of repeatedly copying them from the OS cache. Readers have
+// independent caches and several can be open at once on a 4 GiB host.
+const LOCAL_CACHE_KIB: i64 = -32 * 1024;
+const READER_CACHE_KIB: i64 = -8 * 1024;
 
 impl Connection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -424,7 +458,12 @@ impl Connection {
             test_directory: None,
             #[cfg(test)]
             query_log: None,
+            #[cfg(test)]
+            log_writes: false,
         };
+        if mode == ConnectionMode::Local {
+            connection.pragma_update(None, "cache_size", LOCAL_CACHE_KIB)?;
+        }
         connection.health.record_sync_success(frames_synced);
         Ok(connection)
     }
@@ -455,6 +494,7 @@ impl Connection {
             ..self.clone()
         };
         if self.mode == ConnectionMode::Local {
+            reader.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
             reader.pragma_update(None, "query_only", true)?;
             reader.pragma_update(None, "busy_timeout", 5_000_i64)?;
         }
@@ -474,6 +514,12 @@ impl Connection {
         P: Params,
     {
         let params = into_libsql_params(params)?;
+        #[cfg(test)]
+        if self.log_writes
+            && let Some(log) = &self.query_log
+        {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let sql = sql.to_string();
         let connection = self.inner.clone();
         let result = database_runtime().run(self.mode, async move {
@@ -485,6 +531,12 @@ impl Connection {
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.log_writes
+            && let Some(log) = &self.query_log
+        {
+            log.lock().unwrap().push(sql.to_owned());
+        }
         let sql = sql.to_string();
         let connection = self.inner.clone();
         let result = database_runtime().run(self.mode, async move {
@@ -601,6 +653,8 @@ impl Connection {
             test_directory: self.test_directory.clone(),
             #[cfg(test)]
             query_log: self.query_log.clone(),
+            #[cfg(test)]
+            log_writes: self.log_writes,
         };
         Ok(Transaction {
             inner: Some(transaction),
@@ -1066,6 +1120,11 @@ macro_rules! db_params {
 }
 
 pub use crate::db_params as params;
+
+#[cfg(test)]
+mod hot_queries;
+#[cfg(test)]
+mod local_tests;
 
 #[cfg(test)]
 mod tests {

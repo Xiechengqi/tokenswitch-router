@@ -352,7 +352,7 @@ pub(super) fn installation_tariff_meta(
         .batch_row(crate::db::By::Client,
             "SELECT t.version,t.revision,max(t.effective_from_ms,s.effective_from_ms),t.installation_id
              FROM share_value_pricing_installation_tariffs t
-             JOIN share_value_pricing_snapshots s ON s.revision=t.revision
+             JOIN share_value_pricing_snapshots s INDEXED BY share_value_snapshot_meta ON s.revision=t.revision
              WHERE t.installation_id IN (SELECT value FROM json_each(?1)) AND t.tariff_kind=?2",
             params![installation, if resources { RESOURCE } else { TEXT }],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -386,7 +386,7 @@ pub(super) fn revision_issued_to(
 ) -> Result<bool, AppError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM share_value_pricing_installation_revisions WHERE installation_id=?1 AND revision=?2)
-         OR EXISTS(SELECT 1 FROM share_value_pricing_snapshots WHERE revision=?2 AND published_by<>'owner-prices')
+         OR EXISTS(SELECT 1 FROM share_value_pricing_snapshots INDEXED BY share_value_snapshot_meta WHERE revision=?2 AND published_by<>'owner-prices')
          OR EXISTS(SELECT 1 FROM share_value_pricing_config WHERE revision=?2)
          OR EXISTS(SELECT 1 FROM share_value_resource_pricing_config WHERE revision=?2)",
         params![installation, revision],
@@ -470,17 +470,17 @@ pub(crate) fn active_resources(
 }
 
 /// The published global tariff of one kind.
-fn global_meta(conn: &Connection, kind: &str) -> Result<Option<(String, i64)>, AppError> {
+fn global_revision(conn: &Connection, kind: &str) -> Result<Option<String>, AppError> {
     conn.cached_row(
         if kind == RESOURCE {
-            "SELECT s.revision,s.effective_from_ms FROM share_value_resource_pricing_config c
+            "SELECT s.revision FROM share_value_resource_pricing_config c
              JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1"
         } else {
-            "SELECT s.revision,s.effective_from_ms FROM share_value_pricing_config c
+            "SELECT s.revision FROM share_value_pricing_config c
              JOIN share_value_pricing_snapshots s ON s.revision=c.revision WHERE c.singleton=1"
         },
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )
     .optional()
     .map_err(db_error)
@@ -499,7 +499,7 @@ struct GlobalBase {
 }
 impl GlobalBase {
     fn read(conn: &Connection, kind: &'static str) -> Result<Option<Self>, AppError> {
-        let Some((revision, _)) = global_meta(conn, kind)? else {
+        let Some(revision) = global_revision(conn, kind)? else {
             return Ok(None);
         };
         let source = match cached_tariff(&revision) {
@@ -739,7 +739,13 @@ fn write_kind(
         )
         .map_err(db_error)
     };
-    let Some((global_revision, global_effective)) = global_meta(conn, kind)? else {
+    let meta = if kind == RESOURCE {
+        resource_tariff::read_resource_settings_meta(conn)?
+    } else {
+        read_settings_meta(conn)?
+    };
+    let Some((global_revision, global_effective)) = meta.revision.zip(meta.effective_from_ms)
+    else {
         delete_row()?;
         return Ok(None);
     };
@@ -1082,18 +1088,26 @@ pub(crate) fn owner_price_generations(
     conn: &Connection,
     installation: &str,
 ) -> Result<HashMap<String, Vec<OwnerPriceGeneration>>, AppError> {
+    generations(conn, "installation_id=?1", params![installation])
+}
+
+fn generations(
+    conn: &Connection,
+    filter: &str,
+    args: impl crate::db::Params,
+) -> Result<HashMap<String, Vec<OwnerPriceGeneration>>, AppError> {
     let mut statement = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT model_key,action,display_name,input_micros_per_1m,output_micros_per_1m,
                     cache_read_micros_per_1m,cache_write_5m_micros_per_1m,cache_write_1h_micros_per_1m,
                     effective_from_ms
-             FROM share_value_owner_model_price_history WHERE installation_id=?1
+             FROM share_value_owner_model_price_history WHERE {filter}
              ORDER BY model_key,effective_from_ms,id",
-        )
+        ))
         .map_err(db_error)?;
     let mut out: HashMap<String, Vec<OwnerPriceGeneration>> = HashMap::new();
     for row in statement
-        .query_map(params![installation], |r| {
+        .query_map(args, |r| {
             let key: String = r.get(0)?;
             let action: String = r.get(1)?;
             let price = if action == "upsert" {
@@ -1315,6 +1329,46 @@ impl PriceBook {
 }
 
 impl AppStore {
+    /// Only for this batch. Match USAGE_COLUMNS and save_log's whole-second
+    /// pricing time. Keep both possible owner keys from for_supplier, including
+    /// deleted generations and the original ID tie-break at equal timestamps.
+    pub(in crate::store) async fn receipt_price_book(
+        &self,
+        installation: &str,
+        logs: &[ShareRequestLogEntry],
+    ) -> Result<PriceBook, AppError> {
+        let effective = self.installation_effective_prices(installation).await?;
+        let mut keys = HashSet::new();
+        for l in logs {
+            let actual = l.actual_model.trim_matches(' ');
+            let model = if actual.is_empty() {
+                l.model.trim_matches(' ')
+            } else {
+                actual
+            }
+            .to_ascii_lowercase();
+            let at = l
+                .started_at_ms
+                .unwrap_or_else(|| l.created_at.saturating_mul(1000))
+                / 1000
+                * 1000;
+            if let Some((key, true)) = effective.resolve(&model) {
+                keys.insert((key, at));
+            }
+            keys.insert((model.trim().to_owned(), at));
+        }
+        let owner = generations(&*self.conn.lock().await,
+            "id IN (SELECT (SELECT id FROM share_value_owner_model_price_history
+                WHERE installation_id=?1 AND model_key=k.value->>0 AND effective_from_ms<=k.value->>1
+                ORDER BY effective_from_ms DESC,id DESC LIMIT 1) FROM json_each(?2) k)",
+            params![installation,serde_json::to_string(&keys).map_err(db_error)?])?;
+        Ok(PriceBook {
+            effective,
+            owner,
+            catalog: self.pricing_catalog(),
+        })
+    }
+
     pub(crate) async fn price_book(&self, installation: &str) -> Result<PriceBook, AppError> {
         let effective = self.installation_effective_prices(installation).await?;
         let owner = owner_price_generations(&*self.conn.lock().await, installation)?;

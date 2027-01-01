@@ -1,6 +1,6 @@
 use super::*;
 
-fn fresh() -> Connection {
+pub(super) fn fresh() -> Connection {
     let c = crate::test_support::database().unwrap();
     c.execute("UPDATE token_market_settings SET enabled=1", [])
         .unwrap();
@@ -17,13 +17,19 @@ fn fresh() -> Connection {
     c
 }
 
-fn willing(pool: &str) -> Offer {
+pub(super) fn willing(pool: &str) -> Offer {
     let mut o = offer(pool, pool);
     o.allow_trial = true;
     o
 }
 
-fn buy(c: &Connection, api: Api, key: &str, offers: &[Offer], ts: i64) -> Result<Attempt> {
+pub(super) fn buy(
+    c: &Connection,
+    api: Api,
+    key: &str,
+    offers: &[Offer],
+    ts: i64,
+) -> Result<Attempt> {
     buy_as(c, "b", api, key, offers, ts)
 }
 fn buy_as(
@@ -425,7 +431,7 @@ fn missing_or_smaller_observations_keep_the_reservation_and_paid_orders_never_ra
 
 // The first two calls use MODEL. The queued key calls a different model so
 // only a buyer-slot notification can wake it before the ordinary slow check.
-async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
+pub(super) async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
     use crate::proxy::tests::{proxy_test_config, proxy_test_state};
     let state = proxy_test_state(&proxy_test_config("trial-queue"), Default::default());
     let c = fresh();
@@ -493,7 +499,7 @@ async fn queued_trial(buyer: &str) -> (crate::ServerState, String) {
     (state, key)
 }
 
-fn trial_request(key: &str) -> axum::extract::Request {
+pub(super) fn trial_request(key: &str) -> axum::extract::Request {
     axum::extract::Request::builder()
         .uri("/v1/responses")
         .method("POST")
@@ -599,7 +605,7 @@ async fn an_exhausted_admission_budget_distinguishes_buyer_and_seller_capacity()
         }
         let start = Instant::now();
         let response = inference::handle(state.clone(), trial_request(&key)).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
         assert_eq!(response.status(), status);
         assert!(response.headers().contains_key(RETRY_AFTER));
         let bytes = axum::body::to_bytes(response.into_body(), 8192)
@@ -1324,4 +1330,116 @@ async fn paid_wait_times_out_without_creating_an_order_or_taking_a_seller_slot()
             MINIMUM
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sixty_fifth_request_enters_as_soon_as_another_key_settles() {
+    use tokio::time::{Duration, timeout};
+    let buyer = "parallel-64";
+    let (state, key) = queued_trial(buyer).await;
+    let first = {
+        let c = state.store.conn.lock().await;
+        let ts = now();
+        wallet::credit_verified_topup_tx(&c, buyer, "paid", 100_000, "proof", &time(ts).unwrap())
+            .unwrap();
+        let terms = terms(&c);
+        atomic(&c, |c| {
+            let begin = |i: i64| {
+                begin_tx(
+                    c,
+                    &Purchase {
+                        api: Api::Responses,
+                        buyer,
+                        key: "web",
+                        idem: &i.to_string(),
+                        hash: "hash",
+                        model: MODEL,
+                        terms: &terms,
+                        deadline: ts + 600_000,
+                        bounds: Bounds {
+                            output_cap: 1,
+                            ..BOUNDS
+                        },
+                    },
+                    ts,
+                )
+            };
+            let first = begin(0)?;
+            for i in 1..64 {
+                begin(i)?;
+            }
+            Ok(first)
+        })
+        .unwrap()
+    };
+    let mut pending = inference::handle(state.clone(), trial_request(&key));
+    assert!(
+        timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    {
+        let c = state.store.conn.lock().await;
+        assert_eq!(running_tx(&c, buyer).unwrap().count, 64);
+        atomic(&c, |c| {
+            settle_tx(c, &first, Outcome::Failed("failed"), now())
+        })
+        .unwrap();
+    }
+    let response = pending.await;
+    let id = response.headers()["x-tokenswitch-order-id"]
+        .to_str()
+        .unwrap();
+    let c = state.store.conn.lock().await;
+    let waited: i64 = c.query_row(
+        "SELECT decision_json->>'waitedMs' FROM token_market_attempts WHERE order_id=?1 AND position=1",
+        params![id], |r| r.get(0)
+    ).unwrap();
+    assert!((100..2000).contains(&waited));
+}
+
+#[test]
+fn only_a_new_unpaid_disconnect_with_output_invalidates_the_account_check() {
+    let c = fresh();
+    let buyer = "drop-invalidation";
+    wallet::credit_verified_topup_tx(&c, buyer, "paid", 500, "proof", &time(T).unwrap()).unwrap();
+    let start = || buy_as(&c, buyer, Api::Responses, "web", &[offer("p", "s")], T).unwrap();
+    let output = || {
+        let a = start();
+        c.execute(
+            "UPDATE token_market_attempts SET output_ms=?2 WHERE id=?1",
+            params![a.id, T + 1],
+        )
+        .unwrap();
+        a
+    };
+    for _ in 0..9 {
+        settle_tx(
+            &c,
+            &output().order,
+            Outcome::Interrupted("downstream_closed"),
+            T + 2,
+        )
+        .unwrap();
+    }
+    settle_tx(
+        &c,
+        &start().order,
+        Outcome::Interrupted("downstream_closed"),
+        T + 2,
+    )
+    .unwrap();
+    let explicit = output();
+    evidence::create(&c, &explicit.order).unwrap();
+    assert!(cancel_tx(&c, buyer, None, &explicit.order, T + 2).unwrap());
+    assert!(billed(&c, &explicit.order).1 > 0);
+    assert_eq!(limits::restriction_tx(&c, buyer, T + 3).unwrap(), None);
+    settle_tx(
+        &c,
+        &output().order,
+        Outcome::Interrupted("downstream_stalled"),
+        T + 4,
+    )
+    .unwrap();
+    assert_eq!(limits::restriction_tx(&c, buyer, T + 4).unwrap(), Some(10));
 }

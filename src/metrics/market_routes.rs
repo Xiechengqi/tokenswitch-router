@@ -674,6 +674,9 @@ pub(crate) mod tests {
             "token_market_key_limit",
             "token_market_price_limit",
             "rate_limited",
+            "token_market_rate_limit",
+            "token_market_parallel_limit",
+            "token_market_drop_limit",
         ]
         .into_iter()
         .enumerate()
@@ -683,7 +686,11 @@ pub(crate) mod tests {
             d.reason = Some(code.into());
             items.push(d);
         }
-        assert!(at(&routes(&items), 600_000).is_none());
+        let conn = routes(&items);
+        assert!(at(&conn, 600_000).is_none());
+        let row = &model_refusals(&conn, 0, 600_000, Some(10)).unwrap()[0];
+        assert_eq!(row.reason, "rate_limited");
+        assert_eq!((row.limited, row.unavailable, row.busy), (700, 0, 0));
         items.extend([decision(0, None), decision(1, None), decision(60_000, None)]);
         let details = at(&routes(&items), 600_000).unwrap();
         assert_eq!(details["refused"], 3);

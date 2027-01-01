@@ -130,6 +130,34 @@ async fn share_value_owner_prices_crud_uses_cas_and_versions_never_restart() {
         .unwrap();
     // upsert v1, upsert v2, delete v3: a re-created price continues at v4.
     assert_eq!(recreated.version, 4);
+
+    // Give the four edits distinct, deterministic billing times. Late receipts
+    // must see the same old rates and deletion as the complete history.
+    store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE share_value_owner_model_price_history SET effective_from_ms=version*1000
+         WHERE installation_id='inst-a' AND model_key='kimi-k3-1'",
+            [],
+        )
+        .unwrap();
+    let logs: Vec<_> = (0..=4)
+        .map(|at| {
+            let mut log = test_share_request_log_entry("receipt", "share-a", 10);
+            log.started_at_ms = Some(at * 1000 + 999);
+            log.actual_model = " Kimi-K3-1 ".into();
+            log
+        })
+        .collect();
+    let all = store.price_book("inst-a").await.unwrap();
+    let batch = store.receipt_price_book("inst-a", &logs).await.unwrap();
+    for at in 0..=4 {
+        let price = batch.at("kimi-k3-1", at);
+        assert_eq!(price, all.at("kimi-k3-1", at));
+        assert_eq!(price.is_some(), matches!(at, 1 | 2 | 4));
+    }
     assert!(matches!(
         store.owner_model_prices("missing-share").await,
         Err(AppError::Coded {

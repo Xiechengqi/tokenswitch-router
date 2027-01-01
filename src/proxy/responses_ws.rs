@@ -252,17 +252,17 @@ impl Session {
         let response = if self.unified {
             user_model_proxy_handler_inner(self.state.clone(), self.peer, req).await
         } else {
-            let response = proxy_handler_inner(self.state.clone(), self.peer, req).await;
-            Box::pin(refusals::finish(&self.state, self.peer, response)).await
+            long_answer::direct_reply(&self.state, self.peer, req).await
         };
         context.finish(response)
     }
 
-    fn turn(
-        &self,
+    fn turn<'a>(
+        &'a self,
         body: Vec<u8>,
         turn: Turn,
-    ) -> impl Stream<Item = (String, bool, Option<String>)> + '_ {
+        control_sent: &'a AtomicBool,
+    ) -> impl Stream<Item = (String, bool, Option<String>)> + 'a {
         async_stream::stream! {
             let mut req = Request::new(Body::from(body));
             *req.method_mut() = axum::http::Method::POST;
@@ -274,7 +274,8 @@ impl Session {
             turn.timing.lock().unwrap().headers_ms = Some(start.elapsed().as_millis() as u64);
             let status = response.status();
             if !status.is_success() {
-                let detail = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                let (parts, body) = response.into_parts();
+                let detail = axum::body::to_bytes(body, tool_refusal::BODY_LIMIT)
                     .await
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -293,6 +294,11 @@ impl Session {
                     }
                     // Preserve the Client's precise error code if available.
                     event["error"]["retryable"] = json!(false);
+                }
+                // Only the first event can be a refusal. A control error may
+                // already have gone out while dispatch was waiting.
+                if !control_sent.load(Ordering::Relaxed) && let Some(detail) = detail {
+                    tool_refusal::socket(&parts, &detail, &mut event);
                 }
                 yield (event.to_string(), true, None);
                 return;
@@ -584,7 +590,8 @@ impl Session {
             let mut interrupt_sent = false;
             let mut interrupts = FuturesUnordered::new();
             let mut terminal = false;
-            let mut stream = Box::pin(self.turn(bytes, turn.clone()));
+            let control_sent = AtomicBool::new(false);
+            let mut stream = Box::pin(self.turn(bytes, turn.clone(), &control_sent));
             loop {
                 tokio::select! {
                     _ = stop.cancelled(), if terminal => break,
@@ -629,8 +636,14 @@ impl Session {
                                     interrupts.push(turn.interrupt(&self.state, id));
                                 }
                             }
-                            Err(code) => send(&mut writer, error(400, code).to_string()).await?,
-                            _ => send(&mut writer, error(409, "response_in_progress").to_string()).await?,
+                            other => {
+                                let event = match other {
+                                    Err(code) => error(400, code),
+                                    _ => error(409, "response_in_progress"),
+                                };
+                                send(&mut writer, event.to_string()).await?;
+                                control_sent.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -876,7 +889,7 @@ pub(super) async fn upgrade(
         .dispatch(Request::from_parts(parts, Body::empty()))
         .await;
     if auth.status() != StatusCode::NO_CONTENT {
-        return auth;
+        return tool_refusal::http(auth).await;
     }
     if !unified {
         let Some(binding) = auth.extensions().get::<DirectBinding>() else {
@@ -934,6 +947,54 @@ pub(super) async fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_a_first_codex_turn_refusal_changes_status() {
+        use crate::proxy::tests::model_routing::quota;
+        let f = quota::fixture(StatusCode::OK, false).await;
+        let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let mut headers = tool_refusal::tests::codex();
+        headers.insert(
+            header::HOST,
+            format!("queue-0.{}", f.state.config.tunnel_domain)
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", f.token).parse().unwrap(),
+        );
+        let session = Session {
+            state: f.state.clone(),
+            peer,
+            client_ip: peer.ip(),
+            unified: false,
+            direct: None,
+            headers,
+            uri: "/v1/responses".parse().unwrap(),
+            limit: MAX_FRAME,
+        };
+        for sent in [false, true] {
+            let control = AtomicBool::new(sent);
+            let mut stream = Box::pin(session.turn(
+                br#"{"model":"fixture-model","input":"fixture","stream":true}"#.to_vec(),
+                Turn::first(),
+                &control,
+            ));
+            let (raw, terminal, id) = stream.next().await.unwrap();
+            assert!(terminal && id.is_none() && stream.next().await.is_none());
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["status"], if sent { 403 } else { 400 });
+            assert_eq!(event["error"]["code"], overflow::CODE);
+            assert!(
+                event["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("view=mine")
+            );
+        }
+    }
+
     #[test]
     fn create_preserves_warmups_and_rejects_mixed_envelopes() {
         let nested = json!({"type":"response.create","response":{"model":"test","generate":false}});

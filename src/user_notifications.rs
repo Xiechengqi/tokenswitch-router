@@ -613,6 +613,24 @@ pub(crate) fn client_event_tx(
     episode: i64,
     time: DateTime<Utc>,
 ) -> Result<(), AppError> {
+    client_notice_tx(
+        conn,
+        installation_id,
+        event_kind,
+        &episode.to_string(),
+        None,
+        time,
+    )
+}
+
+pub(crate) fn client_notice_tx(
+    conn: &Connection,
+    installation_id: &str,
+    event_kind: &str,
+    episode: &str,
+    copy: Option<&crate::notification_compose::AlertCopy>,
+    time: DateTime<Utc>,
+) -> Result<(), AppError> {
     // Explicit removal can also target a reserved hostname after runtime GC.
     // Resolve its last verified identity before the reservation is released.
     let recipient = if event_kind == "client_delisted_by_router_owner" {
@@ -636,11 +654,18 @@ pub(crate) fn client_event_tx(
         .optional()
         .map_err(db_error("read Client notification recipient"))?;
     if let Some((email, subdomain)) = target {
+        let mut payload = json!({ "clientLabel": subdomain.as_deref().unwrap_or(installation_id) });
+        if let Some(copy) = copy {
+            payload["title"] = json!(copy.title_en);
+            payload["titleZh"] = json!(copy.title_zh);
+            payload["summaryZh"] = json!(copy.summary_zh);
+            payload["summaryEn"] = json!(copy.summary_en);
+        }
         conn.execute("INSERT OR IGNORE INTO user_notification_events
             (id, scope, recipient_email, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
             VALUES (?1, 'user', ?2, 'client', ?3, 'client', ?4, ?5, ?6)",
             params![format!("client:{event_kind}:{installation_id}:{episode}"), email, event_kind,
-                installation_id, json!({ "clientLabel": subdomain.as_deref().unwrap_or(installation_id) }).to_string(), time.timestamp_millis()])
+                installation_id, payload.to_string(), time.timestamp_millis()])
             .map_err(db_error("enqueue Client in-app notification"))?;
     }
     Ok(())
@@ -657,7 +682,8 @@ pub(crate) async fn store_owner_alerts(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin Owner notification batch"))?;
     for alert in alerts {
-        let level = if alert.details["ruleVersion"] == 2
+        let level = if alert.kind == "client_offline"
+            || alert.details["ruleVersion"] == 2
             || matches!(
                 alert.kind.as_str(),
                 "fd_pressure"
@@ -665,7 +691,7 @@ pub(crate) async fn store_owner_alerts(
                     | "host_memory_pressure"
                     | "router_unexpected_exit"
             ) {
-            crate::notification_kinds::alert_level(&alert.kind, &alert.severity)
+            crate::notification_kinds::delivery_level(&alert.kind, &alert.severity, &alert.details)
         } else {
             crate::notification_kinds::level_for(&alert.kind)
         };
@@ -719,6 +745,14 @@ pub(crate) async fn store_owner_alerts(
         } else {
             "operator_alert_firing"
         };
+        if alert.kind == "client_offline" && alert.details["presenceEvent"] == "ended" {
+            // Preserve the time, read state and personal deduplication link.
+            tx.execute("UPDATE user_notification_events SET event_kind=?2,
+                payload_json=json_set(?3,'$.clientEventId',json_extract(payload_json,'$.clientEventId'))
+                WHERE id=?1 AND json_extract(payload_json,'$.sequence')<?4",
+                params![row_id,event_kind,payload,alert.sequence])?;
+            continue;
+        }
         let changed = tx.execute(
             "INSERT INTO user_notification_events
             (id, scope, category, event_kind, object_kind, object_id, payload_json, created_at_ms)
@@ -739,7 +773,14 @@ pub(crate) async fn store_owner_alerts(
             ],
         )
         .map_err(db_error("enqueue Owner in-app notification"))?;
-        if changed > 0 && matches!(alert.transition.as_str(), "escalated" | "reopened") {
+        if changed > 0
+            && (matches!(alert.transition.as_str(), "escalated" | "reopened")
+                || (alert.kind == "client_offline"
+                    && matches!(
+                        alert.details["presenceEvent"].as_str(),
+                        Some("long" | "stable")
+                    )))
+        {
             tx.execute(
                 "DELETE FROM user_notification_reads WHERE notification_id = ?1",
                 params![row_id],

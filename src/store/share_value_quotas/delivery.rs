@@ -39,7 +39,7 @@ pub(super) fn apply_activation(
             "SELECT max(s.effective_from_ms,coalesce((SELECT r.effective_from_ms
                 FROM share_value_pricing_installation_revisions r
                 WHERE r.installation_id=?2 AND r.revision=s.revision),0))
-             FROM share_value_pricing_snapshots s WHERE s.revision=?1",
+             FROM share_value_pricing_snapshots s INDEXED BY share_value_snapshot_meta WHERE s.revision=?1",
             params![revision, installation],
             |r| r.get(0),
         )

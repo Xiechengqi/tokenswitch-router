@@ -11,6 +11,7 @@
 use crate::{
     db::{By, Connection, OptionalExtension, Row, TransactionBehavior, params},
     error::AppError,
+    market_common::atomic,
     models::{ShareTokenPeriod, ShareUserPolicy},
 };
 use axum::http::StatusCode;
@@ -110,13 +111,6 @@ fn time(ms: i64) -> Result<String> {
     DateTime::from_timestamp_millis(ms)
         .map(|at| at.to_rfc3339())
         .ok_or_else(|| AppError::Internal("invalid daily quota timestamp".into()))
-}
-
-fn atomic<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let value = f(&tx)?;
-    tx.commit()?;
-    Ok(value)
 }
 
 fn conflict(code: &'static str, message: &str, details: Value) -> AppError {

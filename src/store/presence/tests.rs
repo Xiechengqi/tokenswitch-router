@@ -498,3 +498,32 @@ async fn a_platform_pause_after_confirmation_blocks_batching_and_the_last_pre_se
         assert_eq!(batch(at(25, 15)).await, 0);
     }
 }
+
+#[tokio::test]
+async fn removing_a_reconnected_client_ends_observation_without_a_personal_notice() {
+    let fixture = Fixture::new().await;
+    let store = &fixture.store;
+    fixture.heartbeat("one", at(0, 0)).await;
+    for minute in [3, 10] {
+        fixture.scan(at(minute, 0)).await;
+        fixture.heartbeat("one", at(minute + 2, 0)).await;
+        fixture.heartbeat("one", at(minute + 4, 0)).await;
+        store
+            .reconcile_client_notification_events(&fixture.policy, at(minute + 4, 0))
+            .await
+            .unwrap();
+    }
+    let c = store.conn.lock().await;
+    crate::store::enqueue_removed_client_operator_signal_tx(&c, "one", at(16, 0)).unwrap();
+    let result: (i64, i64) = c
+        .query_row(
+            "SELECT
+        (SELECT count(*) FROM user_notification_events WHERE category='client'),
+        (SELECT count(*) FROM operator_alert_signal_outbox WHERE transition='resolved' AND
+          json_extract(details_json,'$.presenceEvent')='ended')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(result, (3, 1));
+}

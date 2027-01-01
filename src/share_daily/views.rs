@@ -979,6 +979,8 @@ pub(super) struct Candidate {
     pub view: Value,
 }
 
+pub(crate) const ACTIVE_OFFER: &str = "status='active'";
+
 /// Counts for the owner's Client picker. A trial converting to paid use and
 /// several Shares bought by the same person still count as one buyer.
 pub(crate) fn client_counts(
@@ -990,15 +992,17 @@ pub(crate) fn client_counts(
     };
     Ok(rows(
         c,
-        "WITH uses AS (
+        &format!(
+            "WITH uses AS (
             SELECT installation_id,buyer_id,NULL AS on_sale FROM online_client_share_buyers
             UNION ALL
-            SELECT installation_id,NULL,share_id FROM share_daily_offers WHERE status='active'
+            SELECT installation_id,NULL,share_id FROM share_daily_offers WHERE {ACTIVE_OFFER}
          )
          SELECT i.id,count(DISTINCT buyer_id),count(DISTINCT on_sale)
          FROM installations i LEFT JOIN uses ON uses.installation_id=i.id
          WHERE i.owner_verified_at IS NOT NULL AND lower(trim(i.owner_email))=lower(?1)
-         GROUP BY i.id",
+         GROUP BY i.id"
+        ),
         params![owner.trim()],
         |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
     )?

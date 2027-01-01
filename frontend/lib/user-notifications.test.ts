@@ -1317,3 +1317,14 @@ test("chat bells name the owner and room once and link only to the installation"
   }
   assert.equal(notificationHref({ ...reply, payload: { installationId: "bad@example.test" } }), "/");
 });
+
+test("Client presence notices show the supplied impact or stability summary in both languages", () => {
+  const payload = { titleZh: "Client 又掉线了", title: "Client offline again",
+    summaryZh: "上面没有 Share，不影响买家。", summaryEn: "No buyers are affected." };
+  for (const eventKind of ["client_offline", "client_recovered"]) {
+    const notice = { ...item, category: "client" as const, eventKind, payload };
+    assert.deepEqual(localizedNotice(notice, "zh-CN"), { title: payload.titleZh, summary: payload.summaryZh });
+    assert.deepEqual(localizedNotice(notice, "en"), { title: payload.title, summary: payload.summaryEn });
+    assert.equal(localizedNotice({ ...notice, payload: { clientLabel: "legacy" } }, "en"), null);
+  }
+});

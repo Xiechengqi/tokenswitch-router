@@ -16,3 +16,16 @@ test("the route list and empty decision explain supplier limits in both language
   assert.equal(emptyRouteReason(en, "model_temporarily_unavailable"), "No seller available");
   assert.equal(emptyRouteReason(en, "token_market_price_limit"), undefined);
 });
+
+test("unadmitted requests show which account limit was reached", () => {
+  const zh = names((text) => text);
+  const en = names((_, text) => text);
+  for (const [code, chinese, english] of [
+    ["token_market_rate_limit", "每分钟", "rate"],
+    ["token_market_parallel_limit", "并发", "simultaneous"],
+    ["token_market_drop_limit", "免费断开", "unpaid"],
+  ]) {
+    assert.ok(emptyRouteReason(zh, code)?.includes(chinese));
+    assert.ok(emptyRouteReason(en, code)?.includes(english));
+  }
+});

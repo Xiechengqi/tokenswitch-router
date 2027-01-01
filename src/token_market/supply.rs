@@ -742,7 +742,7 @@ impl Pause {
 
 pub(super) fn pause(c: &Connection, seller: &str, share: &str) -> Result<Option<Pause>> {
     Ok(c.batch_row(crate::db::By::Block,
-        "SELECT b.kind,b.reason,k.value FROM json_each(?1) k JOIN token_market_blocks b
+        "SELECT b.kind,b.reason,k.value FROM json_each(?1) k CROSS JOIN token_market_blocks b
          ON (b.kind='seller' AND b.subject=k.value->>0) OR (b.kind='share' AND b.subject=k.value->>1)
          ORDER BY b.kind",
         params![json!([seller,share]).to_string()],

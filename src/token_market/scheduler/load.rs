@@ -110,6 +110,9 @@ pub(in crate::token_market) fn batch(
             )
         })
         .collect();
+    // started_ms can go backwards (clock adjustments or queued work). Moving the
+    // 15-minute filter ahead of LIMIT would let older seqs displace recent ones.
+    // Seek by API instead, so at most 32 matching attempts are read either way.
     let mut stmt=c.prepare("WITH candidates AS (
         SELECT key AS n,value->>0 AS pool,value->>1 AS share_id,value->>2 AS installation,value->>3 AS revision,value->>4 AS api FROM json_each(?1)
     ), capacity AS (
@@ -120,17 +123,17 @@ pub(in crate::token_market) fn batch(
         GROUP BY q.pool,q.installation
     )
     SELECT q.n,
-      (SELECT count(*) FROM token_market_attempts a WHERE a.pool=q.pool AND a.model=?2 AND a.finished_ms IS NULL),
-      (SELECT count(*) FROM token_market_attempts a WHERE a.pool=q.pool AND a.finished_ms IS NULL),
-      (SELECT count(*) FROM token_market_attempts a WHERE a.share_id=q.share_id AND a.finished_ms IS NULL),
+      (SELECT count(*) FROM token_market_attempts a INDEXED BY token_market_attempts_pool WHERE a.pool=q.pool AND a.model=?2 AND a.finished_ms IS NULL),
+      (SELECT count(*) FROM token_market_attempts a INDEXED BY token_market_attempts_pool WHERE a.pool=q.pool AND a.finished_ms IS NULL),
+      (SELECT count(*) FROM token_market_attempts a INDEXED BY token_market_attempts_share WHERE a.share_id=q.share_id AND a.finished_ms IS NULL),
       coalesce((SELECT last_turn FROM token_market_turns t WHERE t.model=?2 AND t.pool=q.pool),0),
-      coalesce((SELECT max(seq) FROM token_market_attempts a WHERE a.share_id=q.share_id AND a.model=?2),0),
+      coalesce((SELECT max(seq) FROM token_market_attempts a INDEXED BY token_market_attempts_last_turn WHERE a.share_id=q.share_id AND a.model=?2),0),
       ?3 IS NOT NULL AND EXISTS(SELECT 1 FROM share_user_blocks b WHERE b.share_id=q.share_id AND b.user_id=?3 AND released_ms IS NULL),
       cap.slots,coalesce(cap.occupied,0),
       CASE WHEN ?5 IS NOT NULL THEN (SELECT count(*)>=12 AND (sum(effect='model')*4>=count(*) OR
         (count(output_ms)>=12 AND sum(output_ms-started_ms>15000)*2>count(output_ms)))
-        FROM (SELECT effect,output_ms,started_ms,decision_json FROM token_market_attempts a
-          WHERE a.pool=q.pool AND a.model=?2 AND coalesce(a.binding->>'api','responses')=q.api
+        FROM (SELECT effect,output_ms,started_ms,decision_json FROM token_market_attempts a INDEXED BY token_market_quality_api
+          WHERE json_valid(a.binding) AND a.pool=q.pool AND a.model=?2 AND coalesce(a.binding->>'api','responses')=q.api
           ORDER BY seq DESC LIMIT 32)
         WHERE started_ms>?4-900000 AND effect IN ('success','model') AND decision_json->>'class'=?5) ELSE 0 END,coalesce(cap.mismatch,0)
     FROM candidates q LEFT JOIN capacity cap ON cap.pool=q.pool AND cap.installation=q.installation

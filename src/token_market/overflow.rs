@@ -12,7 +12,7 @@ fn enabled(c: &Connection) -> Result<bool> {
 pub(super) fn subscription(c: &Connection, key: &str) -> Result<Option<String>> {
     Ok(c.batch_row(
         crate::db::By::Key,
-        "SELECT json_extract(details_json,'$.subscriptionId'),subject FROM token_market_audit
+        "SELECT json_extract(details_json,'$.subscriptionId'),subject FROM token_market_audit INDEXED BY token_market_overflow_key
         WHERE subject IN (SELECT value FROM json_each(?1)) AND action='share_daily_overflow'",
         params![key],
         |r| r.get(0),
@@ -51,7 +51,7 @@ pub(super) fn held_tx(
     Ok(c.batch_scalar(
         crate::db::By::Subscription,
         &format!(
-            "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders
+            "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders INDEXED BY token_market_orders_active
         WHERE key_id IN ({HISTORY}) AND buyer=?2 AND settlement_seq IS NULL AND id IS NOT ?3"
         ),
         params![sub, buyer, replacing],

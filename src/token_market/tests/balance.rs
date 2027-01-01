@@ -174,7 +174,7 @@ fn credit_offsets_totals_larger_than_sqlite_integers() {
 }
 
 #[test]
-fn balance_queries_search_the_active_index_and_daily_primary_key() {
+fn balance_queries_search_the_active_index_and_settlement_window() {
     let c = memory(100);
     let plan = |sql: &str, args: crate::db::ParamsList| {
         c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -194,7 +194,7 @@ fn balance_queries_search_the_active_index_and_daily_primary_key() {
     );
     let daily = plan(CREDIT_SQL, params!["b", 0, 29]);
     assert!(
-        daily.contains("SEARCH token_market_daily USING PRIMARY KEY (audience=? AND subject=?"),
+        daily.contains("token_market_daily_window (audience=? AND subject=? AND settlement_day>? AND settlement_day<?)"),
         "{daily}"
     );
     assert!(!daily.contains("token_market_orders"));
