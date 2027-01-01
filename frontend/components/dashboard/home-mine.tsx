@@ -176,11 +176,13 @@ export function HomeMine({ userId, guide, publish }: {
   const state = homeMineState({
     owned, subscriptions: subscriptions.data?.items, offers: offers.data, rentals: rentals.data, triggerId: connection?.s.id,
   }, now, w);
-  const { visible, buyer } = state;
+  const { buyer } = state;
+  const linksPending = (!data && loading) || [offers, rentals, spare].some(r => r.loading && r.data === undefined);
+  const visible = buyer.count > 0 || (!linksPending && state.visible);
   const policy = useDaily<Catalog>(buyer.cards.some(s => s.kind === "trial") ? "catalog" : null, 0, poll).data?.policy;
   const [dismissed, dismiss] = React.useState(() => firstCallDismissed(userId));
   const total = subscriptions.data?.items?.length;
-  const hasMine = visible || owned.length > 0;
+  const hasMine = state.visible || owned.length > 0;
   const failed = !!(error || stale || guide.failed || subscriptions.error || offers.error || rentals.error || spare.error);
   const empty = !hasMine && total === 0 && rentals.data === 0 && !!data && !failed;
   const candidate = empty && !!(guide.data?.token?.trial || guide.data?.share?.trial);
@@ -188,8 +190,8 @@ export function HomeMine({ userId, guide, publish }: {
   const [requested, request] = React.useState(false);
   React.useEffect(() => { if (candidate) request(true); }, [candidate]);
   const history = useDaily(requested ? firstCallHistory : null);
-  const checking = candidate && (!requested || history.loading || (spare.loading && !spare.data));
-  const pending = (!data && loading) || [subscriptions, offers, rentals].some(r => r.loading && r.data === undefined)
+  const checking = candidate && (!requested || history.loading);
+  const pending = linksPending || (subscriptions.loading && !subscriptions.data)
     || (empty && !guide.settled) || checking;
   const unavailable = failed || !data || pending || !!history.error;
   const first = React.useMemo(() => homeFirstCall({
@@ -237,7 +239,7 @@ export function HomeMine({ userId, guide, publish }: {
         </div>
       )}
       {buyer.more && <a className={link + " w-fit max-w-full text-xs text-accent"} href={mine}>{buyer.more}</a>}
-      <MineLinks state={state} idle={idleAccounts(spare.data, w)} />
+      {!linksPending && <MineLinks state={state} idle={idleAccounts(spare.data, w)} />}
       {connection && !connection.closed && (
         <DailyBuyer.Provider value={{ items: subscriptions.data?.items, policy }}>
           <ConnectDialog s={connection.s} changed={refresh} close={() => {

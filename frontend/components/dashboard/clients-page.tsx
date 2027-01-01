@@ -15,7 +15,7 @@ import Link from "next/link";
 import { ClientShareMarketProvider } from "./client-share-market";
 import { ClientBoard } from "@/components/dashboard/client-board";
 import { personalClients } from "./board-share-view";
-import { HomeMap } from "@/components/dashboard/home-map";
+import { HomeMap, HomeMapPlaceholder } from "@/components/dashboard/home-map";
 import { SetupCheck } from "./setup-check";
 import { useDashboardData } from "@/components/dashboard/dashboard-data";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -23,7 +23,7 @@ import { shareLimitsId } from "@/lib/dashboard-nav";
 import { useLoginContextKey } from "@/lib/use-login-context";
 import type { MineInfo } from "./home-mine";
 import { HomeMine } from "./lazy-board";
-import { readMine } from "./home-mine-preview";
+import { readMine, rememberHomeFrame } from "./home-mine-preview";
 
 function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trials, showPlan }: {
   actor: string; userId?: string; signedIn: boolean; intro: boolean; guide: ReturnType<typeof useMarketGuide>;
@@ -55,7 +55,7 @@ function HomeStart({ actor, userId, signedIn, intro, guide, info, publish, trial
 }
 
 export function ClientsPage() {
-  const { data, error, loading, refreshing, refresh } = useDashboardData();
+  const { data, error, loading, refreshing, refresh, stale } = useDashboardData();
   const guide = useMarketGuide();
   const { t, locale } = useLocaleText();
   const { session, pendingEmail, loading: authLoading } = useAuth();
@@ -74,6 +74,13 @@ export function ClientsPage() {
   const initialLoading = loading && !data && !error;
   const pendingClients = session?.authenticated ? data?.pendingClients : undefined;
 
+  useEffect(() => {
+    if (authLoading || !userId || !info?.ready || !data || error || stale || !guide.settled) return;
+    // The balance and the bell arrive a little after the page.
+    const timer = window.setTimeout(rememberHomeFrame, 1_000);
+    return () => window.clearTimeout(timer);
+  }, [authLoading, userId, info, data, error, stale, guide.settled, guide.data, params]);
+
   const promptedLimitsId = useRef<string | null>(null);
   useEffect(() => {
     if (authLoading || session?.authenticated) return;
@@ -91,10 +98,13 @@ export function ClientsPage() {
         <HomeStart key={actor} actor={actor} userId={userId} signedIn={signedIn} intro={pendingEmail === null}
           guide={guide} info={info} publish={publish} trials={trials} showPlan={showPlan} />
         {initialLoading ? (
-          <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            {t("common.loading")}
-          </div>
+          <>
+            <HomeMapPlaceholder />
+            <div className="flex min-h-dvh items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              {t("common.loading")}
+            </div>
+          </>
         ) : (
           <>
             {error ? <Alert status="warning">{error}</Alert> : null}

@@ -538,7 +538,8 @@ export function AppShell({
             key={login}
             id="main-content"
             tabIndex={-1}
-            className="flex min-w-0 flex-1 flex-col pt-4 outline-none sm:pt-5 [--console-dock-inset:env(safe-area-inset-bottom,0px)] lg:[--console-dock-inset:80px]"
+            // A full screen on phones, so the footer never shows first and is then pushed away.
+            className="flex min-w-0 flex-1 flex-col pt-4 max-lg:min-h-svh outline-none sm:pt-5 [--console-dock-inset:env(safe-area-inset-bottom,0px)] lg:[--console-dock-inset:80px]"
           >
             <LazyShareRentalReminders />
             {children}
