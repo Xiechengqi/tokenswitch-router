@@ -63,7 +63,7 @@ fn edit(c: &Connection, id: &str, enabled: bool) -> Result<()> {
     })
 }
 
-fn latest(c: &Connection, id: &str) -> ShareUserPolicy {
+pub(super) fn latest(c: &Connection, id: &str) -> ShareUserPolicy {
     let raw:String=c.query_row("SELECT policy_json FROM share_control_operations WHERE subscription_id=?1 ORDER BY share_sequence DESC LIMIT 1",params![id],|r|r.get(0)).unwrap();
     serde_json::from_str(&raw).unwrap()
 }

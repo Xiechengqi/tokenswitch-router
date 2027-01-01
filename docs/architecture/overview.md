@@ -105,7 +105,7 @@ Direct Share:
 
 ### 站内 Token Market 按量调用
 
-`/token-market/` 为本站市场。主站 `GET /v1/token-market/models` 公开模型、API 与报价。`token.<本站规范域名>` 使用专用 Key，提供 `/v1/models`、Responses、Chat Completions、Messages 和 Gemini 生成接口。网页体验按选定报价收费。每笔订单要求至少 $0.10 可用余额，最终按可核实用量结算。
+`/token-market/` 为本站市场。主站 `GET /v1/token-market/models` 公开模型、API 与报价。`token.<本站规范域名>` 使用专用 Key，提供[余额、用量和模型查询](token-market.md#余额用量和模型查询)，支持 Responses、Chat Completions、Messages 和 Gemini 生成接口。网页体验按选定报价收费。每笔订单要求至少 $0.10 可用余额，最终按可核实用量结算。
 
 Router Owner 在管理设置中发布供应商、模型、API 和价格。自定义来源由 Owner 逐张核验，最长 90 天。只有 Share Owner 能在挂售页选择具体组合并确认额度、并发、时段和期限，市场邮箱在普通授权表中只读。派单时检查已生效的挂售、Client 授权、实际绑定和可用状态。不同 API 共用真实账号池，协议适配保留在 Client。迁移 0189 至 0191 和升级检查见[站内 Token 市场](token-market.md)。
 

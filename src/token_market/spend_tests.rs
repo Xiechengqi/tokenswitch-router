@@ -45,7 +45,7 @@ fn scan_tx(c: &Connection, cursor: i64, rejected: Vec<(String, String)>, now: i6
     })
 }
 
-fn daily(c: &Connection, audience: &str, subject: &str, day: i64, gross: i64) {
+pub(super) fn daily(c: &Connection, audience: &str, subject: &str, day: i64, gross: i64) {
     c.execute(
         "INSERT INTO token_market_daily(audience,subject,share_id,model,start_day,settlement_day,requests,successes,shortfalls,cancelled,dropped,cache_reads,inputs,shortfall_units,gross,fee,pending,disputed,credited)
          VALUES(?1,?2,'sh','m',?3,?3,1,1,0,0,0,0,0,0,?4,0,0,0,0)

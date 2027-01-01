@@ -1,7 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
+import { require as loadTS } from "tsx/cjs/api";
 
 const outDir = "out";
+const { routeMessageRegions, SUPPORTED_LOCALES } = loadTS("../lib/i18n.ts", import.meta.url);
+const chunkDir = path.join(outDir, "_next/static/chunks");
+const chunks = fs.readdirSync(chunkDir).filter(name => name.endsWith(".js"))
+  .map(name => [name, fs.readFileSync(path.join(chunkDir, name), "utf8")]);
+const catalogs = new Map();
+
+function catalogUrl(locale, region) {
+  const id = `${locale}/${region}`;
+  if (catalogs.has(id)) return catalogs.get(id);
+  const messages = loadTS(`../lib/i18n-catalogs/${id}.ts`, import.meta.url).default;
+  const pairs = Object.entries(messages).slice(0, 2).map(([key, text]) => JSON.stringify(key) + ":" + JSON.stringify(text));
+  const matches = chunks.filter(([, source]) => pairs.every(pair => source.includes(pair)));
+  if (matches.length !== 1)
+    throw new Error(`Expected one chunk for ${id}, found ${matches.length}: ${matches.map(([name]) => name).join(", ")}`);
+  const url = "/_next/static/chunks/" + encodeURIComponent(matches[0][0]);
+  catalogs.set(id, url);
+  return url;
+}
+
+function preloadScript(route) {
+  const regions = routeMessageRegions(route);
+  const urls = Object.fromEntries(SUPPORTED_LOCALES.map(locale => [locale, regions.map(region => catalogUrl(locale, region))]));
+  return `<script>for(const href of ${JSON.stringify(urls)}[document.documentElement.lang]||[]){
+    const link=document.createElement("link");link.rel="preload";link.as="script";link.href=href;document.head.appendChild(link)
+  }</script>`;
+}
+
 const payload = fs.readFileSync(path.join(outDir, "__next._full.txt"), "utf8");
 const match = payload.match(/"b":"([^"\\]+)"/);
 const id = match?.[1] || "";
@@ -33,7 +61,8 @@ walk(outDir);
 const pages = JSON.parse(fs.readFileSync("lib/public-pages.json", "utf8"));
 const titles = new Set();
 for (const [route, { title, description }] of Object.entries(pages)) {
-  const html = fs.readFileSync(path.join(outDir, route, "index.html"), "utf8");
+  const file = path.join(outDir, route, "index.html");
+  const html = fs.readFileSync(file, "utf8");
   const head = html.slice(0, html.indexOf("</head>"));
   const escape = (value) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
     .replaceAll("'", "&#x27;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -46,5 +75,9 @@ for (const [route, { title, description }] of Object.entries(pages)) {
   titles.add(title);
   if (route === "/login/" ? !html.includes("<h1") : !html.includes('<div id="router-preview"></div>')) {
     throw new Error(`Missing public content or Router preview slot for ${route}`);
+  }
+  if (route !== "/login/") {
+    const script = preloadScript(route);
+    if (!head.includes(script)) fs.writeFileSync(file, html.replace("</head>", script + "</head>"));
   }
 }
