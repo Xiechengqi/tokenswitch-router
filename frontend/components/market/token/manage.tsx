@@ -51,6 +51,14 @@ export function Manage({
     return /^tm_[0-9a-f]{32}$/.test(id) ? id : "";
   });
   const [section, setSection] = React.useState<Section>(() => firstSection(routed.toString()));
+  const [suggest, setSuggest] = React.useState(() =>
+    openingSearch("/token-market/", routed.toString(), window.location).get("suggest") === "1",
+  );
+  React.useEffect(() => {
+    if (!suggest || section !== "settings") return;
+    replaceCurrentSearch((query) => query.delete("suggest"));
+    setSuggest(false);
+  }, [section, suggest]);
   const [pages, setPages] = React.useState<string[]>([]);
   const [category, setCategory] = React.useState(() => window.location.hash === "#tm-claims" ? "claim" : "all");
   const risk = useData<Ledger>(
@@ -139,7 +147,7 @@ export function Manage({
           refresh={refresh}
         />
       ) : (
-        <TokenMarketSettings draft={draft} setDraft={setDraft} onChanged={refresh} />
+        <TokenMarketSettings initialSuggest={suggest} draft={draft} setDraft={setDraft} onChanged={refresh} />
       )}
     </div>
   );

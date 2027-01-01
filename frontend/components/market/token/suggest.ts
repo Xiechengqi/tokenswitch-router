@@ -1,9 +1,10 @@
-import type { Api, Price } from "./common";
+import type { Api, Price, Words } from "./common";
+import { unlistedModelName } from "./model-groups";
 import type { DiscountDraft } from "./pricing";
 import type { Editable } from "./settings-draft";
 import { CUSTOM, DEFAULT_PPM, withOffer } from "./settings-edit";
 
-type SuggestedModel = { model: string; shares: number; apis: Api[]; price: Price | null };
+type SuggestedModel = { model: string; shares: number; apis: Api[]; price: Price | null; requests7d: number | null };
 export type SuggestedSupplier = {
   supplier: string;
   shares: number;
@@ -19,6 +20,39 @@ export type Suggestions = {
   pendingCatalogs: number;
   skipped: Record<string, number>;
 };
+
+/** Count model IDs, not offers. A second supplier can answer the same unlisted model. */
+export function unlistedSummary(w: Words, config: Editable, suppliers: SuggestedSupplier[]) {
+  const listed = new Set(config.products.map((p) => p.model));
+  const counts = new Map<string, number>();
+  let known = true;
+  let total = 0;
+  for (const group of suppliers) {
+    if (group.supplier === CUSTOM) continue;
+    for (const { model, requests7d } of group.models) {
+      if (listed.has(model)) continue;
+      if (requests7d == null) known = false;
+      total += requests7d ?? 0;
+      counts.set(model, (counts.get(model) ?? 0) + (requests7d ?? 0));
+    }
+  }
+  if (!counts.size) return;
+  const n = counts.size;
+  const limited = suppliers.some((g) => g.supplier !== CUSTOM && g.truncated);
+  const intro = w(
+    `${limited ? "在本次建议中，" : ""}在线 Share 还能答 ${n} 个没上架的模型`,
+    `${limited ? "In these suggestions, online" : "Online"} Shares support ${n} unlisted ${n === 1 ? "model" : "models"}`,
+  );
+  if (!known || !total) return intro + w("。", ".");
+  const [id, most] = [...counts].reduce((a, b) => b[1] > a[1] ? b : a);
+  const name = unlistedModelName(id);
+  const replies = total.toLocaleString("en-US");
+  const top = most.toLocaleString("en-US");
+  return intro + w(
+    `，近 7 天共 ${replies} 次，最多的是 ${name}（${top} 次）。`,
+    `. They handled ${replies} ${total === 1 ? "request" : "requests"} in the last 7 days. ${name} led with ${top}.`,
+  );
+}
 
 export function suggestionGroups(config: Editable, suppliers: SuggestedSupplier[]) {
   const existing = new Map(config.products.map((p) => [p.model, p.sources]));
