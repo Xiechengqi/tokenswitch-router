@@ -2073,6 +2073,10 @@ pub fn mask_notification_target(
 }
 
 pub fn mask_email_like_tokens(value: &str) -> String {
+    replace_email_like_tokens(value, mask_email_address)
+}
+
+pub(crate) fn replace_email_like_tokens(value: &str, replace: impl Fn(&str) -> String) -> String {
     let mut output = String::with_capacity(value.len());
     let mut copied_until = 0;
     let mut search_from = 0;
@@ -2099,7 +2103,7 @@ pub fn mask_email_like_tokens(value: &str) -> String {
         let candidate = &value[local_start..domain_end];
         if local_start >= copied_until && is_basic_email(candidate) {
             output.push_str(&value[copied_until..local_start]);
-            output.push_str(&mask_email_address(candidate));
+            output.push_str(&replace(candidate));
             copied_until = domain_end;
             search_from = domain_end;
         } else {
@@ -2111,11 +2115,13 @@ pub fn mask_email_like_tokens(value: &str) -> String {
 }
 
 fn is_email_local_character(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '.' | '_' | '%' | '+' | '-' | '\'')
+    // is_basic_email accepts ASCII only. Adjacent Chinese text is a boundary.
+    character.is_ascii_alphanumeric()
+        || matches!(character, '.' | '_' | '%' | '+' | '-' | '\'' | '*')
 }
 
 fn is_email_domain_character(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '.' | '-')
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '-')
 }
 
 fn is_valid_sender(value: &str) -> bool {

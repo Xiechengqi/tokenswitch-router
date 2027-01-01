@@ -12419,6 +12419,7 @@ pub(crate) mod tests {
 
     mod client_clock;
     mod client_web_login;
+    mod dashboard_visibility;
     mod lifecycle_ops;
     pub(crate) mod model_routing;
     mod request_moderation;
