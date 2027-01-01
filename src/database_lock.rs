@@ -1,4 +1,4 @@
-//! Observation only. Tokio owns the queue, wakeups and cancellation.
+//! Tokio owns the writer queue, reader permits, wakeups and cancellation.
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::ops::{Deref, DerefMut};
@@ -18,21 +18,82 @@ use crate::error::AppError;
 type Site = (&'static str, u32);
 const MINUTES: u64 = 60;
 const HOUR: Duration = Duration::from_secs(3600);
+const MAX_READERS: usize = 4;
+const READER_IDLE: Duration = Duration::from_secs(60);
 
 fn site(here: &Location<'static>) -> Site {
     (here.file(), here.line())
 }
 
 pub(crate) struct DatabaseLock {
+    // Drop idle handles before the writer's final close and WAL checkpoint.
+    idle_readers: Mutex<Vec<IdleReader>>,
     inner: AsyncMutex<Connection>,
     // Only used to open independent handles. Never query this clone of the writer.
-    reader_source: Option<Connection>,
+    reader_source: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    reader_opens: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) reader_wait: tokio::sync::Notify,
     pub(crate) readers: Arc<tokio::sync::Semaphore>,
     origin: Instant,
     started_at: i64,
     stats: Mutex<Stats>,
+}
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = std::time::SystemTime;
+
+fn file_id(path: &std::path::Path) -> Option<FileId> {
+    let meta = path.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    meta.created().ok()
+}
+
+struct IdleReader {
+    conn: Connection,
+    file: Option<FileId>,
+    since: Instant,
+}
+
+pub(crate) struct ReaderGuard<'a> {
+    db: &'a DatabaseLock,
+    reader: Option<IdleReader>,
+}
+
+impl Deref for ReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.reader.as_ref().unwrap().conn
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut reader = self.reader.take().unwrap();
+        if std::thread::panicking() || reader.file.is_none() || !reader.conn.reusable_reader() {
+            return;
+        }
+        #[cfg(test)]
+        reader.conn.set_reader_log(None);
+        let mut idle = self
+            .db
+            .idle_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if idle.len() < MAX_READERS {
+            reader.since = Instant::now();
+            idle.push(reader);
+        }
+    }
 }
 
 impl std::fmt::Debug for DatabaseLock {
@@ -45,6 +106,8 @@ pub(crate) struct DatabaseGuard<'a> {
     inner: Option<AsyncGuard<'a, Connection>>,
     db: &'a DatabaseLock,
     id: u64,
+    #[cfg(test)]
+    modified: bool,
 }
 
 impl DatabaseGuard<'_> {
@@ -136,6 +199,10 @@ impl Deref for DatabaseGuard<'_> {
 
 impl DerefMut for DatabaseGuard<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
+        #[cfg(test)]
+        {
+            self.modified = true;
+        }
         self.inner.as_deref_mut().unwrap()
     }
 }
@@ -143,6 +210,13 @@ impl DerefMut for DatabaseGuard<'_> {
 impl Drop for DatabaseGuard<'_> {
     fn drop(&mut self) {
         let end = self.db.origin.elapsed();
+        // Tests can replace the writer or its query log. Publish the change
+        // before unlocking so readers can still run while the next writer holds it.
+        #[cfg(test)]
+        let _previous = self.modified.then(|| {
+            let source = self.local_path.is_some().then(|| (**self).clone());
+            std::mem::replace(&mut *self.db.reader_source.lock().unwrap(), source)
+        });
         drop(self.inner.take());
         let warning = self.db.stats().finish(self.id, end);
         if let Some(((file, line), sample, suppressed)) = warning {
@@ -178,10 +252,13 @@ impl Drop for Waiter<'_> {
 impl DatabaseLock {
     pub(crate) fn new(conn: Connection) -> Self {
         Self {
-            reader_source: conn.local_path.is_some().then(|| conn.clone()),
+            reader_source: Mutex::new(conn.local_path.is_some().then(|| conn.clone())),
+            idle_readers: Mutex::default(),
+            #[cfg(test)]
+            reader_opens: Default::default(),
             #[cfg(test)]
             reader_wait: Default::default(),
-            readers: Arc::new(tokio::sync::Semaphore::new(4)),
+            readers: Arc::new(tokio::sync::Semaphore::new(MAX_READERS)),
             inner: AsyncMutex::new(conn),
             origin: Instant::now(),
             started_at: chrono::Utc::now().timestamp(),
@@ -189,13 +266,16 @@ impl DatabaseLock {
         }
     }
 
+    fn reader_source(&self) -> Option<Connection> {
+        self.reader_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Unlike open_reader, an open error must never become a writer fallback.
     pub(crate) fn open_read_only(&self) -> crate::db::Result<Option<Connection>> {
-        match self
-            .reader_source
-            .as_ref()
-            .and_then(|c| c.local_path.clone())
-        {
+        match self.reader_source().and_then(|c| c.local_path) {
             Some(path) => Connection::open_read_only(path).map(Some),
             #[cfg(test)]
             None => Ok(None),
@@ -206,19 +286,44 @@ impl DatabaseLock {
         }
     }
 
-    pub(crate) fn open_reader(&self) -> Option<Connection> {
-        let source = self.reader_source.as_ref()?;
+    pub(crate) fn open_reader(&self) -> Option<ReaderGuard<'_>> {
+        let source = self.reader_source()?;
+        let file = file_id(source.local_path.as_deref()?);
+        let now = Instant::now();
+        let mut idle = self.idle_readers.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<_> = idle
+            .extract_if(.., |r| {
+                now.duration_since(r.since) >= READER_IDLE
+                    || r.file != file
+                    || !r.conn.same_database(&source)
+            })
+            .collect();
         #[cfg(test)]
-        if let Ok(current) = self.inner.try_lock() {
-            let source = current.clone();
-            drop(current);
-            return source
-                .local_path
-                .is_some()
-                .then(|| source.open_reader().ok())
-                .flatten();
+        if let Some(reader) = idle.last_mut() {
+            reader.conn.set_reader_log(Some(&source));
         }
-        source.open_reader().ok()
+        let reader = idle.pop();
+        drop(idle);
+        drop(stale); // SQLite close can do I/O.
+
+        let reader = match reader {
+            Some(reader) => reader,
+            None => {
+                let conn = source.open_reader().ok()?;
+                #[cfg(test)]
+                self.reader_opens
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                IdleReader {
+                    conn,
+                    file,
+                    since: now,
+                }
+            }
+        };
+        Some(ReaderGuard {
+            db: self,
+            reader: Some(reader),
+        })
     }
 
     #[cfg(test)]
@@ -306,6 +411,8 @@ impl DatabaseLock {
             inner: Some(guard),
             db: self,
             id,
+            #[cfg(test)]
+            modified: false,
         }
     }
 
@@ -553,5 +660,7 @@ impl DatabaseLock {
     }
 }
 
+#[cfg(test)]
+mod reader_tests;
 #[cfg(test)]
 mod tests;
