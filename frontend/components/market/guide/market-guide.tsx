@@ -10,6 +10,7 @@ import { choice, chosen, other, Tag } from "@/components/market/daily/common";
 import { moneyCents } from "@/components/market/daily/model";
 import { useWords, type Words } from "@/components/market/token/common";
 import { tokenStat, useMarketGuide } from "./use-market-guide";
+import type { GuideTrials } from "./trials";
 import { idleAccounts, type SpareSum } from "@/components/market/daily/spare";
 import { cn } from "@/lib/utils";
 import { availableGuideDailies, compareMarkets, GUIDE_DAILY_AMOUNTS, nearestGuideDaily, type GuideDailyAmount, type MarketGuideFamily, type MarketGuideResponse } from "./compare";
@@ -132,7 +133,9 @@ function SellLinks({ cards, spare }: { cards: { key: string; href: string; sell:
   );
 }
 
-export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType<typeof useMarketGuide> & { hasMine: boolean; spare?: SpareSum }) {
+export function MarketGuide({ data: guide, settled, hasMine, spare, trials }: ReturnType<typeof useMarketGuide> & {
+  hasMine: boolean; spare?: SpareSum; trials?: GuideTrials;
+}) {
   const { t } = useLocaleText();
   const w = useWords();
   const [saved, setSaved] = React.useState<string | null>();
@@ -190,6 +193,8 @@ export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType
       href: "/token-market/",
       // Opens with the prices that apply to a program's calls.
       buy: "?use=calls",
+      trialHref: trials?.token,
+      trial: trials?.token && w("新用户免费试 $0.10", "$0.10 free for new users"),
       sell: w("按量卖 Token", "Sell tokens by usage"),
       usage: w("偶尔用，或给程序调用", "Occasional use, or calls from a program"),
       description: w("按用量付费，用多少付多少。", "Pay per use, only for what you use."),
@@ -199,11 +204,12 @@ export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType
     {
       key: "share",
       href: "/share-market/",
+      trial: trials?.share && w(`可免费试 ${trials.share.amount}`, `${trials.share.amount} free trial`),
       sell: w("按天卖额度", "Sell daily quota"),
       usage: w("每天都用 AI 写代码", "You code with AI every day"),
       description: t("shareMarket.term.guide"),
       market: w("Share 市场", "Share Market"),
-      stat: shareStat(guide, w),
+      stat: trials?.share && !guide?.share?.offers ? "" : shareStat(guide, w),
     },
     {
       key: "client",
@@ -266,7 +272,7 @@ export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType
           {cards.map((card) => (
             <Link
               key={card.key}
-              href={card.href + (card.buy ?? "")}
+              href={card.trialHref ?? card.href + (card.buy ?? "")}
               className={cn(
                 "group flex min-h-36 min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card p-4 shadow-sm transition-colors hover:border-slate-400 hover:bg-slate-50",
                 cardFocus,
@@ -274,7 +280,8 @@ export function MarketGuide({ data: guide, settled, hasMine, spare }: ReturnType
             >
               <span className="text-sm font-semibold leading-5 text-slate-900">{card.usage}</span>
               <span className="text-xs leading-5 text-slate-600">{card.description}</span>
-              <span className="mt-1 block min-h-10 text-xs font-medium leading-5 text-slate-700 sm:min-h-5">
+              <span className={cn("mt-1 block min-h-10 text-xs font-medium leading-5 text-slate-700 sm:min-h-5", !hasMine && "md:max-xl:min-h-10")}>
+                {card.trial && <span className="mr-1.5 [&>span]:align-top"><Tag tone="ok">{card.trial}</Tag></span>}
                 {card.stat}
               </span>
               <span className="mt-auto flex items-center justify-between gap-2 pt-1 text-xs font-semibold text-slate-500">

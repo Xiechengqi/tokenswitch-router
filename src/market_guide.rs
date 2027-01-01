@@ -63,12 +63,13 @@ struct TokenGuide {
     open: bool,
     models: usize,
     lowest_ppm: Option<i64>,
+    trial: Option<Value>,
     families: BTreeMap<&'static str, i64>,
 }
 
 impl TokenGuide {
     fn json(&self) -> Value {
-        json!({"open": self.open, "models": self.models, "lowestPpm": self.lowest_ppm})
+        json!({"open": self.open, "models": self.models, "lowestPpm": self.lowest_ppm, "trial": self.trial})
     }
 }
 
@@ -78,6 +79,7 @@ struct ShareGuide {
     offers: usize,
     from30: Option<i64>,
     steady30: Option<bool>,
+    trial: Option<Value>,
     items: Vec<Value>,
     families: BTreeMap<String, BTreeMap<i64, Option<SharePrice>>>,
 }
@@ -86,7 +88,7 @@ impl ShareGuide {
     fn json(&self) -> Value {
         json!({
             "open": self.open, "offers": self.offers, "from30": self.from30,
-            "steady30": self.steady30, "items": self.items,
+            "steady30": self.steady30, "items": self.items, "trial": self.trial,
         })
     }
 }
@@ -162,14 +164,12 @@ pub(crate) fn model_family(model: &str) -> Option<&'static str> {
 
 /// The list price of the cheapest offer. As in the Share shop, offers with a
 /// usage finding compare by their actual price and only among themselves.
-fn token_lowest(rows: &[&Value]) -> Option<i64> {
-    rows.iter()
-        .filter_map(|row| {
-            let ppm = row["coefficientPpm"].as_i64()?;
-            Some((actual(row, ppm), ppm))
-        })
-        .min()
-        .map(|(_, ppm)| ppm)
+fn token_lowest<'a>(rows: impl Iterator<Item = &'a Value>) -> Option<(&'a Value, i64)> {
+    rows.filter_map(|row| {
+        let ppm = row["coefficientPpm"].as_i64()?;
+        Some((row, ppm))
+    })
+    .min_by_key(|&(row, ppm)| (actual(row, ppm), ppm))
 }
 
 /// Sorts what has a usage finding after everything else, then by actual price.
@@ -203,10 +203,14 @@ fn token_guide(catalog: &Value) -> TokenGuide {
             by_family.entry(family).or_default().push(row);
         }
     }
-    let lowest_ppm = token_lowest(&rows);
+    let lowest_ppm = token_lowest(rows.iter().copied()).map(|(_, ppm)| ppm);
+    let trial = token_lowest(rows.into_iter().filter(|row| {
+        row["trialAvailable"] == true && row["model"].is_string() && row["supplier"].is_string()
+    }))
+    .map(|(row, _)| json!({"model": row["model"], "supplier": row["supplier"]}));
     let families = by_family
         .into_iter()
-        .filter_map(|(family, rows)| Some((family, token_lowest(&rows)?)))
+        .filter_map(|(family, rows)| Some((family, token_lowest(rows.into_iter())?.1)))
         .collect();
     if !open {
         return TokenGuide {
@@ -218,6 +222,7 @@ fn token_guide(catalog: &Value) -> TokenGuide {
         open,
         models: names.len(),
         lowest_ppm,
+        trial,
         families,
     }
 }
@@ -288,16 +293,37 @@ fn share_cards(catalog: &Value, shares: &BTreeMap<String, String>) -> Vec<Value>
     items.filter_map(|item| share_card(item, shares)).collect()
 }
 
+fn smallest_order(item: &Value) -> Option<(i64, bool)> {
+    let amounts = crate::share_daily::views::catalog_choices(item)?;
+    Some((*amounts.last()?, amounts.len() > 1))
+}
+
 fn share_card(item: &Value, shares: &BTreeMap<String, String>) -> Option<Value> {
     let id = item["id"].as_str()?;
-    let amounts = crate::share_daily::views::catalog_choices(item)?;
-    let daily = *amounts.last()?;
+    let (daily, more) = smallest_order(item)?;
     let cents = crate::share_daily::monthly_price_cents(daily, item["rateMilli"].as_i64()?);
     Some(json!({
         "shareId": shares.get(id)?, "offerId": id,
-        "dailyUsd": daily, "monthlyCents": cents, "more": amounts.len() > 1,
+        "dailyUsd": daily, "monthlyCents": cents, "more": more,
         "whole": item["whole"], "trial": item["trial"],
     }))
+}
+
+fn share_trial(catalog: &Value) -> Option<Value> {
+    let micros = catalog["policy"]["trialUsdMicros"].as_i64()?;
+    let mut count = 0;
+    let (_, id, daily) = catalog["items"]
+        .as_array()?
+        .iter()
+        .filter(|item| item["trial"] == true && item["whole"] != true)
+        .filter_map(|item| {
+            let (daily, _) = smallest_order(item)?;
+            let price = actual(item, item["rateMilli"].as_i64()?);
+            Some((price, item["id"].as_str()?, daily))
+        })
+        .inspect(|_| count += 1)
+        .min_by_key(|row| row.0)?;
+    Some(json!({"offerId": id, "dailyUsd": daily, "usdMicros": micros, "count": count}))
 }
 
 fn share_guide_from_catalogs(catalogs: &BTreeMap<i64, Value>) -> ShareGuide {
@@ -309,6 +335,9 @@ fn share_guide_from_catalogs(catalogs: &BTreeMap<i64, Value>) -> ShareGuide {
         let tier = share_tier(catalog);
         if daily == 30 {
             guide.open = catalog["policy"]["salesEnabled"].as_bool() == Some(true);
+            if guide.open {
+                guide.trial = share_trial(catalog);
+            }
             guide.offers = tier.offers;
             guide.from30 = tier.lowest.map(|price| price.cents);
             guide.steady30 = tier.lowest.map(|price| price.steady);
@@ -427,6 +456,35 @@ mod tests {
     }
 
     #[test]
+    fn token_trial_requires_an_open_market_and_an_available_trial_supplier() {
+        let mut catalog = json!({"enabled": true, "open": true, "models": [
+            {"model":"a", "supplier":"paid", "available":1, "coefficientPpm":10, "trialAvailable":false},
+            {"model":"a", "supplier":"full", "available":0, "coefficientPpm":20, "trialAvailable":true}
+        ]});
+        let trial = |c: &Value| token_guide(c).json()["trial"].clone();
+        assert_eq!(trial(&catalog), Value::Null);
+        let row = |supplier: &str, ppm: i64, burn: Option<i64>| {
+            json!({
+                "model":"a", "supplier":supplier, "available":1, "coefficientPpm":ppm,
+                "trialAvailable":true, "burnMilli":burn
+            })
+        };
+        let rows = catalog["models"].as_array_mut().unwrap();
+        rows.extend([row("high", 30, Some(4000)), row("low", 50, Some(1200))]);
+        assert_eq!(trial(&catalog)["supplier"], "low");
+        catalog["models"]
+            .as_array_mut()
+            .unwrap()
+            .extend([row("other", 100, None), row("best", 90, None)]);
+        assert_eq!(trial(&catalog), json!({"model":"a", "supplier":"best"}));
+        for field in ["open", "enabled"] {
+            catalog[field] = json!(false);
+            assert_eq!(trial(&catalog), Value::Null);
+            catalog[field] = json!(true);
+        }
+    }
+
+    #[test]
     fn a_closed_token_market_has_no_models_floor_or_comparison_families() {
         let guide = token_guide(&json!({
             "enabled": false,
@@ -536,6 +594,45 @@ mod tests {
             share_guide_from_catalogs(&BTreeMap::from([(30, page)])),
             share_guide_from_catalogs(&BTreeMap::from([(30, named)]))
         );
+    }
+
+    #[test]
+    fn share_trial_counts_only_available_daily_offers_and_uses_policy_and_actual_rate() {
+        let trial = |open, items| {
+            let mut catalog = share_catalog(open, items);
+            catalog["policy"]["trialUsdMicros"] = json!(1_250_000);
+            share_guide_from_catalogs(&[(30, catalog)].into()).json()["trial"].clone()
+        };
+        let mut whole = daily_item(15, 90, None);
+        whole["whole"] = json!(true);
+        whole["totalDailyUsd"] = json!(90);
+        let mut paid = daily_item(15, 90, None);
+        paid["trial"] = json!(false);
+        let mut items = vec![
+            whole,
+            paid,
+            daily_item(15, 90, Some("sold_out")),
+            daily_item(15, 90, Some("not_for_you")),
+            daily_item(15, 0, Some("not_enough")),
+        ];
+        assert_eq!(trial(true, items.clone()), Value::Null);
+        let row = |id: &str, rate: i64, burn: Option<i64>| {
+            let mut item = daily_item(20, 90, None);
+            item["id"] = json!(id);
+            item["rateMilli"] = json!(rate);
+            item["burnMilli"] = json!(burn);
+            item
+        };
+        items.extend([row("high", 10, Some(5000)), row("low", 20, Some(1500))]);
+        assert_eq!(trial(true, items.clone())["offerId"], "low");
+        items.extend([row("other", 60, None), row("best", 40, None)]);
+        assert_eq!(
+            trial(true, items.clone()),
+            json!({
+                "offerId":"best", "dailyUsd":20, "usdMicros":1_250_000, "count":4
+            })
+        );
+        assert_eq!(trial(false, items), Value::Null);
     }
 
     #[test]

@@ -706,6 +706,9 @@ function Limits({
       (t) => !offers.some((r) => r.selected && t.api === r.api && t.model === r.model && t.supplier === r.supplier),
     ) ?? [];
   const combined = !s.authorized || !!s.needsConsent || renew || different || changed;
+  // A first listing starts from defaults the seller has not touched.
+  const edits = JSON.stringify([draft, chosen, follow, trial, search, confirmed]);
+  const [opened] = React.useState(edits);
   const disabled =
     (combined && ((!choices.length && !preserve) || !policy)) ||
     !schedule.valid ||
@@ -725,7 +728,7 @@ function Limits({
               : w("挂售设置", "Listing settings")
       }
       subtitle={s.subdomain}
-      dirty={!remove && (different || changed || trialChanged || confirmed || schedule.changed)}
+      dirty={!remove && (edits !== opened || schedule.changed)}
       close={() => {
         if (!busy) close();
       }}
