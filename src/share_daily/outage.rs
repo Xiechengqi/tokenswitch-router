@@ -7,7 +7,7 @@ use super::*;
 use crate::share_market::daily;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, Once, RwLock},
 };
 
 /// The worker runs every 20 seconds. A longer silence means buyers could not
@@ -516,38 +516,120 @@ pub(super) fn seller_spans(c: &Connection, share: &str, since: i64) -> Result<Ve
     )?)
 }
 
-/// Thousandths of the last seven days the Share was usable, None while it has
-/// been watched for less than an hour.
-pub(super) fn uptime(
-    c: &Connection,
-    share: &str,
-    watched_since: i64,
-    ts: i64,
-) -> Result<Option<i64>> {
-    let from = watched_since.max(ts - WEEK_MS);
-    if ts - from < HOUR_MS {
-        return Ok(None);
+// Closing is terminal. Pausing still leaves the Share under observation.
+pub(super) const WATCHED_OFFERS: &str =
+    "SELECT share_id,created_ms,CASE WHEN status='closed' THEN updated_ms END,provider_user_id
+     FROM share_daily_offers INDEXED BY idx_share_daily_offer_seller
+     WHERE provider_user_id IN (SELECT value FROM json_each(?1))
+       AND created_ms<?3 AND (status!='closed' OR updated_ms>?2)";
+pub(super) const WATCHED_SUBS: &str = "SELECT provider_user_id,created_ms,ended_ms,share_id
+     FROM share_daily_subscriptions INDEXED BY idx_share_daily_sub_share
+     WHERE share_id IN (SELECT value FROM json_each(?1))
+       AND created_ms<?3 AND (ended_ms IS NULL OR ended_ms>?2)";
+
+/// Trials and paid subscriptions can outlive the listing. Count each instant
+/// only once, including when a new listing overlaps the previous buyers.
+fn watched(c: &Connection, o: &Offer, ts: i64) -> crate::db::Result<Vec<(i64, i64)>> {
+    let since = ts - WEEK_MS;
+    let mut periods = Vec::new();
+    for (by, sql, key, other) in [
+        (By::Seller, WATCHED_OFFERS, &o.seller, &o.share),
+        (By::Share, WATCHED_SUBS, &o.share, &o.seller),
+    ] {
+        for (id, from, to) in c.batch_rows(by, sql, params![key, since, ts], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })? {
+            let from = from.max(since);
+            let to = to.unwrap_or(ts).min(ts);
+            if id == *other && from < to {
+                periods.push((from, to));
+            }
+        }
     }
-    let down = down_ms(&seller_spans(c, share, ts - WEEK_MS)?, from, ts);
-    Ok(Some(1000 - (down * 1000 + (ts - from) / 2) / (ts - from)))
+    periods.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in periods {
+        if let Some((_, end)) = merged.last_mut()
+            && from <= *end
+        {
+            *end = (*end).max(to);
+        } else {
+            merged.push((from, to));
+        }
+    }
+    Ok(merged)
 }
 
-/// The same week in seven parts of 24 hours, oldest first.
+pub(super) struct Uptime {
+    pub milli: Option<i64>,
+    pub watched_ms: i64,
+    pub days: [Option<i64>; 7],
+}
+
+pub(super) fn offer_uptime(c: &Connection, o: &Offer, ts: i64) -> Result<Uptime> {
+    // batch_rows caches successful reads only. Don't retry or log a failed
+    // batch for every listing on the same page.
+    let failed = c.page_value("daily_uptime", || -> Result<_> {
+        Ok(Arc::new(Once::new()))
+    })?;
+    if !failed.is_completed() {
+        match watched(c, o, ts) {
+            Ok(periods) => return measure(c, &o.share, &periods, ts),
+            Err(error) => failed.call_once(|| {
+                tracing::warn!(%error, "daily observation history unavailable, using this listing");
+            }),
+        }
+    }
+    measure(c, &o.share, &[(o.created, ts)], ts)
+}
+
+/// Sum unrounded milliseconds even for days too short to show on their own.
+fn measure(c: &Connection, share: &str, periods: &[(i64, i64)], ts: i64) -> Result<Uptime> {
+    let spans = seller_spans(c, share, ts - WEEK_MS)?;
+    let rate = |all: i64, down: i64| (all >= HOUR_MS).then(|| 1000 - (down * 1000 + all / 2) / all);
+    let mut watched_ms = 0;
+    let mut down = 0;
+    let days = std::array::from_fn(|day| {
+        let start = ts - WEEK_MS + day as i64 * DAY_MS;
+        let mut all = 0;
+        let mut lost = 0;
+        for &(from, to) in periods {
+            let from = from.max(start);
+            let to = to.min(start + DAY_MS);
+            if from < to {
+                all += to - from;
+                lost += down_ms(&spans, from, to);
+            }
+        }
+        watched_ms += all;
+        down += lost;
+        rate(all, lost)
+    });
+    Ok(Uptime {
+        milli: rate(watched_ms, down),
+        watched_ms,
+        days,
+    })
+}
+
+// Settlement and restart fixtures supply an explicit observation window.
+#[cfg(test)]
+pub(super) fn uptime(c: &Connection, share: &str, from: i64, ts: i64) -> Result<Option<i64>> {
+    Ok(measure(c, share, &[(from, ts)], ts)?.milli)
+}
+
+#[cfg(test)]
 pub(super) fn uptime_days(
     c: &Connection,
     share: &str,
-    watched_since: i64,
+    from: i64,
     ts: i64,
-) -> Result<Vec<Option<i64>>> {
-    let spans = seller_spans(c, share, ts - WEEK_MS)?;
-    Ok((0..7)
-        .map(|part| {
-            let to = ts - (6 - part) * DAY_MS;
-            let from = watched_since.max(to - DAY_MS);
-            let all = to - from;
-            (all >= HOUR_MS).then(|| 1000 - (down_ms(&spans, from, to) * 1000 + all / 2) / all)
-        })
-        .collect())
+) -> Result<[Option<i64>; 7]> {
+    Ok(measure(c, share, &[(from, ts)], ts)?.days)
 }
 
 /// Tells the buyer once that leaving is possible, and again after a recovery

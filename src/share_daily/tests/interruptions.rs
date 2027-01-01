@@ -453,6 +453,54 @@ fn account_consent_is_separate_preserved_on_edit_and_rechecked_at_purchase() {
 }
 
 #[test]
+fn token_pauses_keep_configured_limits_but_hide_them_from_both_notices() {
+    use crate::token_market::{KeyVault, overflow};
+    for pause in [
+        "UPDATE token_market_settings SET enabled=0",
+        "INSERT INTO token_market_blocks VALUES('buyer','ann','private owner note')",
+    ] {
+        let (c, offer) = market();
+        let id = subscribed(&c, &buyer("ann"), &offer, 30, T);
+        c.execute("UPDATE token_market_settings SET enabled=1", [])
+            .unwrap();
+        let input = serde_json::from_value(json!({
+            "limitUsd":5, "revision":0, "acceptPaidThirdParty":true, "outage":true
+        }))
+        .unwrap();
+        overflow::configure_tx(&c, &KeyVault::for_test(), "ann", &id, None, input, T).unwrap();
+        let key = sub(&c, &id).unwrap().overflow_key.unwrap();
+        c.execute(
+            "INSERT INTO token_market_daily VALUES('key',?1,'','model',?2,?2,1,1,0,0,0,NULL,0,1,0,123,0,123,0,0)",
+            params![key, day_of(T)],
+        ).unwrap();
+        c.execute(pause, []).unwrap();
+        let view = overflow::view(&c, "ann", &id, Some(&key), T).unwrap();
+        assert_eq!(view["limitUsd"], 5);
+        assert_eq!(view["revision"], 1);
+        assert_eq!(view["spentUnits"], "123");
+        assert!(!view.to_string().contains("private owner note"));
+        assert!(overflow::view(&c, "ann", &id, None, T).unwrap().is_null());
+
+        snapshot(&c, &id, quota_picos(24), T, 1);
+        snapshot(&c, &id, quota_picos(30), T, 2);
+        stop(&c, T, "share_offline");
+        sweep(&c, T + WAIT);
+        for kind in ["share_daily_quota_low", "share_daily_quota_used", DOWN] {
+            let notice = payload(&c, "ann", kind);
+            assert!(notice.get("overflowLimitUsd").is_none(), "{notice}");
+            assert!(!notice.to_string().contains("private owner note"));
+        }
+        let off = serde_json::from_value(json!({"limitUsd":null, "revision":1})).unwrap();
+        overflow::configure_tx(&c, &KeyVault::for_test(), "ann", &id, Some(&key), off, T).unwrap();
+        assert!(
+            views::overflow(&c, &sub(&c, &id).unwrap(), T)
+                .unwrap()
+                .is_null()
+        );
+    }
+}
+
+#[test]
 fn notices_only_report_the_limit_authorized_for_the_current_cause() {
     use crate::token_market::{KeyVault, overflow};
     for account in [false, true] {

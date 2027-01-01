@@ -4,8 +4,9 @@ import { ApiError } from "@/lib/api";
 import { interpolate, messages } from "@/lib/i18n-all";
 import sellerOutages from "@/lib/share-daily-outage.test.json";
 import { localizedNotice } from "@/lib/user-notifications";
-import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, weekUptime } from "./messages";
+import { accessMessage, buyerCause, changeText, closeListingDescription, customSourceNotice, continuationMessage, departedReason, endingHint, endingNotice, endReason, explain, limitWarning, listingAdvice, nextPeriod, orderFailureNotice, orderWaitingNotice, startWaitNotice, outageMessage, outageReason, ownLimitText, renewalPause, renewalSummary, routerPerformance, sellingOutage, serviceFailure, shareReason, subscriptionOutage, uptimeText, weekUptime } from "./messages";
 import { currentQuota, DAY, downFirst, HOUR, type ListingReason, type Offer, type OfficialLimits, type Subscription, type Words } from "./model";
+import { subscriptionState } from "./subscription-state";
 
 const zh: Words = (a) => a;
 const en: Words = (_, b) => b;
@@ -431,6 +432,31 @@ test("site entry failures reassure sellers and keep buyer messages about the pla
   }
 });
 
+test("short observations use whole hours for the label and the actual duration for downtime", () => {
+  for (const w of [zh, en]) {
+    assert.equal(uptimeText(800, 6 * HOUR - 1, w), w("80.0% · 观察 5 小时", "80.0% over 5 h"));
+    assert.equal(uptimeText(800, DAY, w), "80.0%");
+    assert.equal(uptimeText(800, undefined, w), "80.0%");
+    assert.equal(uptimeText(null, HOUR - 1, w), w("刚上架", "New"));
+    const show = (ms?: number) => weekUptime(800, false, () => "", w, ms);
+    assert.ok(show(5 * HOUR).startsWith(w("只观察了 5 小时。累计约 1 小时用不了。", "Only watched for 5 h. Down for about 1 h in all.")));
+    assert.ok(show(2.5 * HOUR).startsWith(w("只观察了 2 小时。累计约 30 分钟用不了。", "Only watched for 2 h. Down for about 30 min in all.")));
+    assert.ok(show(DAY).startsWith(w("累计约 5 小时用不了。", "Down for about 5 h in all.")));
+    assert.ok(show().startsWith(w("累计约 34 小时用不了。", "Down for about 34 h in all.")));
+    assert.equal(weekUptime(null, true, () => "", w, HOUR - 1), w("刚上架，还没有记录。", "Just listed. No records yet."));
+  }
+});
+
+test("switch choices name the uptime before the short observation in both languages", () => {
+  for (const w of [zh, en]) {
+    const rate = w("近 7 天可用 82.5%", "82.5% uptime");
+    assert.equal(uptimeText(825, 9 * HOUR, w, "switch"), w("近 7 天可用 82.5% · 观察 9 小时", "82.5% uptime over 9 h"));
+    assert.equal(uptimeText(825, DAY, w, "switch"), rate);
+    assert.equal(uptimeText(825, undefined, w, "switch"), rate);
+    assert.equal(uptimeText(null, HOUR - 1, w, "switch"), w("刚上架", "New"));
+  }
+});
+
 test("seven-day uptime excludes platform downtime only when there is a record", () => {
   for (const locale of ["zh-CN", "en"] as const) {
     const w = locale === "zh-CN" ? zh : en;
@@ -490,6 +516,34 @@ test("seller disconnect notices distinguish quota-only and outage consent", () =
   assert.match(outageMessage("share_daily_down", p, zh)!.detail, /打开按量继续，断线时程序不停/);
   assert.match(outageMessage("share_daily_down", p, en)!.detail, /Turn on pay-as-you-go/);
   assert.doesNotMatch(outageMessage("share_daily_back", p, zh)!.detail, /按量继续/);
+});
+
+test("a paused fallback stops for both an outage and an exhausted quota and keeps the refund detail", () => {
+  const overflow = { revision: 1, limitUsd: 5, spentUnits: "8640000", outage: true, account: true };
+  const s = { ...active, models: ["m"], overflow };
+  const at = () => "15:00";
+  for (const locale of ["zh-CN", "en"] as const) {
+    const w = locale === "zh-CN" ? zh : en;
+    const t: Parameters<typeof continuationMessage>[2] = (key, values) => interpolate(messages[locale][key], values);
+    for (const paused of ["market_closed", "buyer_paused"] as const) {
+      const down = subscriptionState(s, HOUR, "normal", w, t, at, ["m"], paused);
+      assert.equal(down.fallback, paused);
+      assert.equal(down.continuing, false);
+      assert.equal(down.state.tone, "danger");
+      const notice = continuationMessage(s, paused, t, w, at);
+      assert.ok(notice.title.includes(t(`shareMarket.overflow.halt.${paused}`)));
+      assert.match(notice.title, /请求会失败|Requests will fail/);
+      const why = t(`shareMarket.overflow.why.${paused}`);
+      assert.equal(notice.detail, why);
+      const account = { ...s, outageResetMs: 1, overflow: { ...overflow, accountLimited: true } };
+      const before = continuationMessage(account, "running", t, w, at).detail;
+      assert.equal(continuationMessage(account, paused, t, w, at).detail, before + w("", " ") + why);
+      const used = subscriptionState({ ...s, outage: false }, HOUR, "exhausted", w, t, at, [], paused);
+      assert.equal(used.continuing, false);
+      assert.deepEqual(used.state, { tone: "danger", text: t(`shareMarket.overflow.halt.${paused}`) });
+    }
+    assert.equal(subscriptionState(s, HOUR, "normal", w, t, at).continuing, true);
+  }
 });
 
 test("account limit cards and notices show the recovery, refund and actual consent in both languages", () => {

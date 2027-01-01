@@ -36,6 +36,21 @@ function renderShop(items: Item[], props: Partial<ComponentProps<typeof Shop>> =
   return renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: shop }) }));
 }
 
+test("the desktop uptime stays on one line and matches its accessible label", () => {
+  const item = { ...offer, uptimeMilli: 825 };
+  for (const [listing, text] of [
+    [{ ...item, watchedMs: 10 * HOUR - 1 }, "82.5% over 9 h"],
+    [{ ...item, watchedMs: 24 * HOUR }, "82.5%"],
+    [item, "82.5%"],
+    [{ ...item, watchedMs: HOUR - 1, uptimeMilli: null }, "New"],
+  ] as const) {
+    const html = renderShop([listing]);
+    assert.ok(html.includes(`aria-label="Uptime over 7 days: ${text}"`));
+    assert.ok(html.includes(`>${text}</span>`));
+    assert.match(html, /<span class="[^"]*whitespace-nowrap[^"]*">(?:82\.5%[^<]*|New)<\/span>/);
+  }
+});
+
 test("only a successfully loaded, completely empty catalog replaces the shop", () => {
   const empty = { data: { policy, items: [] } };
   assert.ok(isEmptyShop(empty));

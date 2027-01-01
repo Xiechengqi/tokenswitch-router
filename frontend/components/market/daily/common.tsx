@@ -5,7 +5,7 @@ import { Check, Minus, Plus } from "lucide-react";
 import { VerificationBadge } from "@/components/common/market-verification";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
-import { useWords } from "@/components/market/token/common";
+import { useWords, type TokenPause } from "@/components/market/token/common";
 import { priceParts, type Burn } from "../actual-price";
 import { PriceParts } from "../usage-comparison";
 import { discountText } from "./share";
@@ -14,14 +14,14 @@ import { ApiError, parseJson } from "@/lib/api";
 import { authFetch, readAuthState } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { modelName } from "@/components/market/token/model-groups";
-import { explain } from "./messages";
+import { explain, uptimeText } from "./messages";
 import { hoursFor, type UsualState } from "./guidance";
 import { percent, planName, STEP, type Hourly, type Item, type Offered, type Policy, type Subscription, type Words } from "./model";
 
 export { discountText, useWords };
 export { InterruptionTag, Tag };
 /** The checkout receipt and subscription list share the buyer's live quota snapshot. */
-export const DailyBuyer = React.createContext<{ rentalsPaused?: boolean; items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
+export const DailyBuyer = React.createContext<{ rentalsPaused?: boolean; tokenPaused?: TokenPause | null; items?: Subscription[]; policy?: Policy; usual?: UsualState; hourly?: Hourly[] }>({});
 export const loginRequested = () => window.dispatchEvent(new Event("router-open-login"));
 
 export async function daily<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal) {
@@ -254,9 +254,9 @@ export function Block({ total, sold, mine = 0, big, target, peak = 0 }: { total:
   );
 }
 
-export function Uptime({ days, average, inline, children }: { days: (number | null)[]; average: number | null; inline?: boolean; children?: React.ReactNode }) {
+export function Uptime({ days, average, watchedMs, inline, children }: { days: (number | null)[]; average: number | null; watchedMs?: number; inline?: boolean; children?: React.ReactNode }) {
   const w = useWords();
-  const text = average === null ? w("刚上架", "New") : percent(average);
+  const text = uptimeText(average, watchedMs, w);
   return (
     <div className={inline ? "flex min-w-0 items-center gap-1.5" : "grid gap-1"}>
       <div role="img" aria-label={w(`近 7 天可用率 ${text}`, `Uptime over 7 days: ${text}`)} className="flex gap-0.5">
@@ -275,7 +275,7 @@ export function Uptime({ days, average, inline, children }: { days: (number | nu
           />
         ))}
       </div>
-      <span className={cn(sub, "flex flex-wrap items-baseline gap-x-2 tabular-nums")}>{text}{children}</span>
+      <span className={cn(sub, "flex flex-wrap items-baseline gap-x-2 whitespace-nowrap tabular-nums")}>{text}{children}</span>
     </div>
   );
 }

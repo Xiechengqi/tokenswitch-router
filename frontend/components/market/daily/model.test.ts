@@ -148,6 +148,16 @@ test("official limits require a separate opt-in and only the server flag selects
   assert.equal(outageContinuation(s, null), undefined);
 });
 
+test("a Token pause takes precedence over every spending halt only with a configured limit", () => {
+  const setting = { revision: 1, limitUsd: 5, exhausted: true, outOfBalance: true };
+  for (const pause of ["market_closed", "buyer_paused"] as const) {
+    assert.equal(overflowHalt(null, ["m"], ["m"], pause), null);
+    assert.equal(overflowHalt({ revision: 0 }, ["m"], ["m"], pause), null);
+    assert.equal(overflowHalt(setting, ["m"], ["m"], pause), pause);
+  }
+  assert.equal(overflowHalt(setting, ["m"], ["m"], null), "limit");
+});
+
 test("the card never says it is paying when the next request would be refused", () => {
   const offer = (model: string, over = {}) => ({ model, price: {}, available: 1, busy: 0, ...over });
   const on = { revision: 1, limitUsd: 5 };
@@ -242,12 +252,27 @@ test("offers that break down come last and never set the lowest price", () => {
   const dear = item({ id: "dear", rateMilli: 50, uptimeMilli: null });
   const ids = (by: Parameters<typeof sorted>[1]) => sorted([cheap, dear, good], by).map((o) => o.id);
   assert.deepEqual(ids("price"), ["good", "dear", "cheap"]);
-  assert.deepEqual(ids("uptime"), ["good", "dear", "cheap"]);
+  assert.deepEqual(ids("uptime"), ["good", "cheap", "dear"]);
   assert.deepEqual(ids("left"), ["cheap", "good", "dear"]);
   const lowest = (items: Item[]) => cheapest(items).map((o) => o.id);
   assert.deepEqual(lowest([cheap, dear, good]), ["good"]);
   assert.deepEqual(lowest([cheap]), ["cheap"]);
   assert.deepEqual(lowest([]), []);
+});
+
+test("uptime puts a full day before shorter observations and missing data last", () => {
+  const offers = [
+    item({ id: "new", uptimeMilli: null, watchedMs: 0, rateMilli: 10 }),
+    item({ id: "short", uptimeMilli: 999, watchedMs: DAY - 1, rateMilli: 20 }),
+    item({ id: "day", uptimeMilli: 683, watchedMs: DAY, steady: false }),
+    item({ id: "perfect", uptimeMilli: 1000, watchedMs: HOUR, rateMilli: 50 }),
+    item({ id: "week", uptimeMilli: 980, watchedMs: 7 * DAY, rateMilli: 50 }),
+    item({ id: "legacy", uptimeMilli: 980, rateMilli: 30 }),
+  ];
+  assert.deepEqual(sorted(offers, "uptime").map(o => o.id), ["legacy", "week", "day", "perfect", "short", "new"]);
+  assert.deepEqual(sorted(offers, "price").map(o => o.id), ["new", "short", "legacy", "perfect", "week", "day"]);
+  const tied = [item({ id: "new", uptimeMilli: null }), item({ id: "known", uptimeMilli: 950, watchedMs: HOUR })];
+  assert.deepEqual(sorted(tied, "price").map(o => o.id), ["known", "new"]);
 });
 
 test("a usage finding compares by actual price and never sets the lowest one", () => {

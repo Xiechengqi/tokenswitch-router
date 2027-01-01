@@ -1,7 +1,7 @@
 import type { ReplaceUserModelRoutingRequest, UserModelRouteInput, UserModelRoutingResponse } from "@/lib/types";
 import type { AgentKey } from "@/lib/types";
 import {
-  canonicalModelRoutes, hasNewUnavailableRouteTarget,
+  canonicalModelRoutes, hasNewUnavailableRouteTarget, routeStrategyFields,
   applyModelRouteCommand, type ModelRouteCommand, type ModelRouteCommandError, type ModelRouteCommandResult,
   type DraftModelRoute, type ModelRouteValidationError,
   DEFAULT_MODEL_ROUTING_LAYER, MAX_TOTAL_MODEL_ROUTES, agentLayerFor, canonicalAgentLayers, draftAgentLayers,
@@ -45,7 +45,7 @@ export function routingDrafts(profile: { routes: (UserModelRouteInput & { id: st
   return profile.routes.map(route => ({
     clientId: route.id, appType: route.appType, requestedModel: route.requestedModel,
     targetShareId: route.targetShareId, candidates: route.candidates || [],
-    ...(route.strategy === "balanced" ? { strategy: "balanced" as const } : {}),
+    ...routeStrategyFields(route),
   }));
 }
 

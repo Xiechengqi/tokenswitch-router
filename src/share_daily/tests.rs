@@ -16,6 +16,7 @@ mod entry;
 mod interruptions;
 mod listings;
 mod market_reads;
+mod market_uptime;
 mod order_failures;
 mod performance;
 mod periods;

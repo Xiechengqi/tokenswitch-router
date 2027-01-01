@@ -358,9 +358,8 @@ fn quota_notice_tx(
         "usedPicos": used.to_string(),
         "resetsAtMs": (day + 1) * DAY_MS,
     });
-    let overflow = views::overflow(c, &s, ts)?;
-    if !overflow.is_null() {
-        detail["overflowLimitUsd"] = json!(overflow["limitUsd"].as_i64().unwrap_or(0));
+    if let Some(limit) = views::overflow_notice_limit(c, &s, ts)? {
+        detail["overflowLimitUsd"] = json!(limit);
     }
     notify(
         c,

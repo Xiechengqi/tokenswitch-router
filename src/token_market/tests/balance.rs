@@ -3,6 +3,26 @@ use crate::market_common::MONEY_UNITS_PER_MINOR as CENT;
 
 const USD: i64 = 100 * CENT;
 
+#[test]
+fn buyer_pause_follows_the_dispatch_switches_market_first() {
+    let c = memory(100);
+    c.execute_batch(
+        "INSERT INTO token_market_blocks VALUES('seller','b','seller note'),
+         ('buyer','other','private note')",
+    )
+    .unwrap();
+    assert_eq!(buyer_pause_tx(&c, "b").unwrap(), None);
+    assert!(buyer_open_tx(&c, "b").unwrap());
+    assert_eq!(buyer_pause_tx(&c, "other").unwrap(), Some("buyer_paused"));
+    assert!(!buyer_open_tx(&c, "other").unwrap());
+    c.execute("UPDATE token_market_settings SET enabled=0", [])
+        .unwrap();
+    for buyer in ["b", "other"] {
+        assert_eq!(buyer_pause_tx(&c, buyer).unwrap(), Some("market_closed"));
+        assert!(!buyer_open_tx(&c, buyer).unwrap());
+    }
+}
+
 /// A $2 maximum with the ordinary $0.10 wallet hold, ended without a charge.
 pub(crate) fn running_paid_request<'a>(c: &'a Connection, buyer: &str) -> impl FnOnce() + 'a {
     c.execute("UPDATE token_market_settings SET enabled=1", [])

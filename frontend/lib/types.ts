@@ -807,11 +807,20 @@ export type UserModelRouteInput = {
   candidates?: string[];
   /** How new client sessions pick a target. Omitted means `priority`: the
    * saved order. `balanced` spreads new sessions over the healthy targets.
-   * Either way a session stays on the target that served it. */
+   * `expiring` orders new sessions and failover by quota expiry. A session stays pinned. */
   strategy?: ModelRouteStrategy;
 };
 
-export type ModelRouteStrategy = "priority" | "balanced";
+export type ModelRouteStrategy = "priority" | "balanced" | "expiring";
+
+export type ModelRouteExpiry = {
+  rank: number;
+  known: boolean;
+  nearFull?: boolean;
+  atMs?: number;
+  credits?: number;
+  percent?: number;
+};
 
 /** A target held back by a breaker or a rule's recent answers. */
 export type ModelRouteCooldown = {
@@ -837,6 +846,7 @@ export type UserModelRoute = UserModelRouteInput & {
 };
 
 export type UserModelRoutingShareCapability = {
+  expiries?: Record<string, ModelRouteExpiry>;
   app: ModelRoutingApp | string;
   healthFingerprint?: string;
   modelHealthStatus?: ShareModelHealthStatus;
@@ -855,6 +865,7 @@ export type UserModelRoutingShareCapability = {
 };
 
 export type UserModelRoutingShare = {
+  maintenance?: boolean;
   myQuota?: { limitUsd: number; usedPicos: string; resetsAtMs: number; exhausted: boolean; subscriptionId: string };
   allowWebSearch?: boolean;
   providerIdentity?: PublicProviderIdentity;
@@ -2900,6 +2911,40 @@ export type RouterPeer = Omit<RouterEntry, "id" | "reason"> & {
   since: number | null;
   unknown: boolean;
   skipped: boolean;
+};
+
+export type MetricsUsersPeriod = "7d" | "30d";
+
+export type MetricsUser = {
+  email: string;
+  registeredAt: number;
+  lastLoginAt: number | null;
+  lastTriedAt: number | null;
+  lastSuccessAt: number | null;
+  successCount: number;
+  spent: boolean;
+  failedCount: number;
+  lastFailure: ProviderFailureReason | "noRecord" | "cancelled" | "interrupted" | "pending" | null;
+};
+
+export type MetricsUsersResponse = {
+  period: MetricsUsersPeriod;
+  sampledAt: number;
+  logsSince: number;
+  totalUsers: number;
+  activeUsers: number;
+  unknownCallers: number;
+  daily: { date: string; newUsers: number; activeUsers: number }[];
+  steps: {
+    registered: number;
+    tried: number;
+    succeeded: number;
+    cameBack: number;
+    spent: number;
+    tooEarly: number;
+    tooOld: number;
+  };
+  lists: Record<"notTried" | "notWorking" | "gone", { total: number; items: MetricsUser[] }>;
 };
 
 export type MetricsSnapshot = {

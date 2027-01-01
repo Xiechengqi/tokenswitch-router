@@ -62,6 +62,8 @@ import type {
   RouterUpgradeSettings,
   RouterUpgradeTask,
   MetricsSnapshot,
+  MetricsUsersPeriod,
+  MetricsUsersResponse,
   HostMetricsInfo,
   MetricsSeriesResponse,
   LlmTopResponse,
@@ -1366,6 +1368,10 @@ export async function downloadRouterLog(scope: RouterLogScope) {
 export async function getMetricsSnapshot(systemOnly = false) {
   const query = systemOnly ? "?domain=system" : "";
   return parseJson<MetricsSnapshot>(await authFetch("/v1/admin/metrics/snapshot" + query, { cache: "no-store" }));
+}
+
+export async function getMetricsUsers(period: MetricsUsersPeriod) {
+  return parseJson<MetricsUsersResponse>(await authFetch(`/v1/admin/metrics/users?period=${period}`, { cache: "no-store" }));
 }
 
 export async function getMetricsHostInfo() {

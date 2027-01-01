@@ -1,5 +1,15 @@
 import { sellingAttention } from "./messages";
-import { planName, type Offer, type Words } from "./model";
+import { percent, planName, type Offer, type Words } from "./model";
+
+export function relistHint(offers: Offer[], shareId: string, w: Words) {
+  // me/offers returns closed listings newest first, including those with no buyers.
+  const last = offers.find(offer => offer.status === "closed" && offer.shareId === shareId);
+  if (last?.uptimeMilli == null || last.watchedMs == null) return;
+  const up = percent(last.uptimeMilli);
+  const hint = w(`这个 Share 近 7 天可用 ${up}，重新上架后照样显示。`,
+    `This Share was up ${up} over the last 7 days. That stays after you relist it.`);
+  return last.steady === false ? hint + w("低于 95%，会标「常中断」。", " Below 95% it is marked as often down.") : hint;
+}
 
 export function sellingRows(offers: Offer[], now: number, w: Words) {
   const group = { active: 0, paused: 1, closed: 2 };

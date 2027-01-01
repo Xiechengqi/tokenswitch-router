@@ -47,6 +47,7 @@ export function GatewayQueue({ routing, app, selected, close }: {
   const plan = appendToGateway(profile, app, ids);
   const rows = queueRows(profile, plan, [...items, ...selected], now, policy?.trialUsdMicros ?? 1_000_000);
   const connected = !plan.input && !plan.error;
+  const expiring = plan.route?.strategy === "expiring";
   const batch = !!close;
   const first = selected[0];
   const exact = profile.routes.filter(r => r.appType === app && !isWildcardModel(r.requestedModel)).length;
@@ -71,16 +72,16 @@ export function GatewayQueue({ routing, app, selected, close }: {
     {!batch && <p>{t(mixed ? "shareMarket.gateway.otherKind" : "shareMarket.gateway.hint")}</p>}
     {connected ? (
       <p role="status" className="font-medium text-emerald-800">
-        {batch ? t("shareMarket.gateway.saved") : t("shareMarket.gateway.connected", { position: plan.saved.indexOf(first.shareId) + 1 })}
+        {batch ? t("shareMarket.gateway.saved") : t("shareMarket.gateway.connected", { position: rows.findIndex(row => row.id === first.shareId) + 1 })}
       </p>
-    ) : batch && <p className={sub}>{t("shareMarket.gateway.preview")}</p>}
+    ) : batch && !expiring && <p className={sub}>{t("shareMarket.gateway.preview")}</p>}
     {(batch || connected) && rows.length > 0 && (
       <ol className="min-w-0 divide-y divide-slate-200 rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs">
         {rows.map((row, index) => (
           <li key={row.id} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
             <span className="font-semibold tabular-nums">{index + 1}</span>
             <span className="min-w-0 flex-1 basis-24 [overflow-wrap:anywhere]">{row.name}</span>
-            {index >= plan.saved.length && <span className="text-sky-800">{t("shareMarket.gateway.new")}</span>}
+            {!plan.saved.includes(row.id) && <span className="text-sky-800">{t("shareMarket.gateway.new")}</span>}
             <span className={row.state === "ready" ? "text-emerald-800" : "text-amber-800"}>
               {t(row.state === "offline" ? "shareMarket.offline" : `shareMarket.gateway.${row.state}`)}
             </span>
@@ -88,6 +89,7 @@ export function GatewayQueue({ routing, app, selected, close }: {
         ))}
       </ol>
     )}
+    {expiring && <p className={sub}>{t("shareMarket.gateway.expiring")}</p>}
     {plan.route?.strategy === "balanced" && <p className={sub}>{t("shareMarket.gateway.balanced")}</p>}
     {exact > 0 && <p className={sub}>{t("shareMarket.gateway.exact", { count: exact })}</p>}
     {!!agents?.length && <p className={sub}>{t("shareMarket.gateway.agents", { agents: agents.join(", ") })}</p>}
@@ -95,7 +97,7 @@ export function GatewayQueue({ routing, app, selected, close }: {
     <div className="flex flex-wrap items-center gap-3">
       {!batch && action}
       <a href={DASHBOARD_GATEWAY_PATH} className="inline-flex min-h-9 items-center rounded text-xs font-medium text-accent hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-        {t(!connected && (mixed || error || task.error) ? "shareMarket.gateway.adjust" : "shareMarket.gateway.reorder")}
+        {t(expiring || (!connected && (mixed || error || task.error)) ? "shareMarket.gateway.adjust" : "shareMarket.gateway.reorder")}
       </a>
     </div>
     {connected && <ShareConnectCredentials shareId={first.shareId} baseUrl={profile.apiBaseUrl} apps={[app]} models={first.models} sampleModel={first.sampleModel} allowWebSearch={selected.every(s => !!s.webSearchPricePicos)} />}

@@ -50,6 +50,7 @@ impl<T: Clone> ViewCache<T> {
 pub(crate) struct Cache {
     pub(super) card: ViewCache<PublicUsageResponse>,
     pub(super) global: ViewCache<GlobalUsageResponse>,
+    pub(super) site_users: ViewCache<site_users::SiteUsers>,
     pub(super) provider: ViewCache<ProviderUsageResponse>,
     pub(super) detail: ViewCache<detail::Detail>,
     pub(super) consumer: ViewCache<Arc<ConsumerView>>,

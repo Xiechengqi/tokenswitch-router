@@ -3,6 +3,7 @@
 import { resourceRateInput } from "../../../lib/resource-prices";
 import { actual, honest, type Burn } from "../actual-price";
 import { modelName } from "../token/model-groups";
+import type { TokenPause } from "../token/common";
 import type { Feedback } from "../claims";
 import type { Spare } from "./spare";
 import type { MessageKey, MessageValues } from "@/lib/i18n";
@@ -122,8 +123,9 @@ export type Item = Offered & {
   shareParallel?: number | null;
   maxParallel: number | null;
   maxBuyers: number;
-  /** Thousandths of the last seven days; null while it is too new to say. */
+  /** Thousandths of watched time in the last seven days, null below one hour. */
   uptimeMilli: number | null;
+  watchedMs?: number;
   uptimeDays: (number | null)[];
   steady: boolean;
   answered?: boolean;
@@ -361,6 +363,7 @@ export type Offer = Offered &
     buyers: number;
     capacity: Capacity | null;
     uptimeMilli: number | null;
+    watchedMs?: number;
     steady?: boolean;
     rentedUntilMs?: number | null;
     subscriptionIds?: string[];
@@ -615,8 +618,9 @@ export function overflowPrices(models: string[], sold: (Sold & { coefficientPpm:
 }
 
 /** Why pay-as-you-go would refuse the next request, or null when it would pay. */
-export function overflowHalt(overflow: Overflow | null | undefined, models: string[], unsold: string[]) {
+export function overflowHalt(overflow: Overflow | null | undefined, models: string[], unsold: string[], tokenPaused?: TokenPause | null) {
   if (!overflow?.limitUsd) return null;
+  if (tokenPaused) return tokenPaused;
   if (overflow.exhausted) return "limit" as const;
   if (overflow.outOfBalance) return "balance" as const;
   return models.length && unsold.length === models.length ? ("unsold" as const) : null;
@@ -732,7 +736,9 @@ export type Sort = "price" | "uptime" | "left" | "first";
 /** Cheapest first, but what breaks down often comes last whatever it costs. */
 export function sorted(items: Item[], by: Sort) {
   const rate = actualRate;
-  const up = (item: Item) => item.uptimeMilli ?? 1000;
+  const up = (item: Item) => item.uptimeMilli ?? -1;
+  // Older Routers have no observation length. Keep their measured rates together.
+  const tier = (item: Item) => item.uptimeMilli === null ? 2 : (item.watchedMs ?? DAY) < DAY ? 1 : 0;
   if (by === "first") {
     const first = (item: Item) => item.speed?.firstMsP50 ?? Infinity;
     return [...items].sort((a, b) => first(a) - first(b) || rate(a) - rate(b));
@@ -741,7 +747,7 @@ export function sorted(items: Item[], by: Sort) {
     by === "price"
       ? Number(b.steady) - Number(a.steady) || rate(a) - rate(b) || up(b) - up(a)
       : by === "uptime"
-        ? up(b) - up(a) || rate(a) - rate(b)
+        ? tier(a) - tier(b) || up(b) - up(a) || rate(a) - rate(b)
         : b.availableDailyUsd - a.availableDailyUsd || rate(a) - rate(b),
   );
 }

@@ -1227,6 +1227,8 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 | `revision` / `updatedAt` | 用户 profile 的乐观并发版本与最后修改时间 |
 | `routes[]` | 当前映射（精确或 `*` 全量）及稳定 route ID / 时间戳 |
 | `eligibleShares[]` | 当前用户可选的 Owner、有效 ShareTo 或 Free Share，以及其已开启 App、直连 URL 和在线状态 |
+| `eligibleShares[].appCapabilities[].expiries` | 当前协议的到期预览。`*` 为账号额度，有差异时按已保存的请求模型名提供覆盖值。每项有 `known` 和相对排位 `rank`，数值越小越靠前，相同保留手排顺序，缺省按 0。可查看账号的用户另见 `nearFull`、可选的 `atMs` 及 `credits` 或 `percent`。时间为 Unix 毫秒，页面按浏览器本地日期显示。 |
+| `eligibleShares[].maintenance` | 维护期间为 `true`，预览时排在最后。 |
 | `eligibleShares[].myQuota` | 只对当前用户本人在有效期内、状态为 `active`、非整租的付费每日订阅返回。`subscriptionId` 是本人的订阅编号，`limitUsd` 是每日美元额度，`usedPicos` 是当天已用金额的十进制整数字符串（每美元 10¹²，未上报时为 `"0"`），`resetsAtMs` 是下一个 UTC 零点的 Unix 毫秒时间戳。用量达到额度或仍有有效的额度拒绝记录时，`exhausted` 为 `true`。该字段与账号官方限额窗口分开，不进入 `routeCooldowns`。 |
 | `agentLayers[]` | 固定 6 项、按 `claude-code`、`codex`、`grok`、`agy`、`opencode`、`pi` 排序的 Agent 层：`{agentKey, routes[]}`。顶层 `routes[]` 始终只是默认层；旧客户端忽略此字段即保持原语义 |
 | `agentDetection` | `{mode, ruleset}`：Owner 全局识别模式（`off` / `observe` / `route`）与当前指纹规则集版本 |
@@ -1239,11 +1241,13 @@ Buddy 账号预览的版本变化随下一次签名运行时同步传递。仅�
 
 右侧编辑所选层。每条规则最多 20 个 Share（1 个首选和 19 个备选）。从可搜索的清单添加 Share，移出首项由下一项递补。「按顺序」和「均衡分配」都能调整队列。桌面可拖动行内非控件区域，触屏用把手，键盘聚焦把手后按上下方向键。点名次可移到最前。均衡时新会话优先分给会话最少的可用 Share，失败后按保存顺序尝试其余 Share。
 
+「先用快到期的」按新会话的顺序显示队列，仍可增删 Share，关闭拖动和点名次置顶。切回「按顺序」时恢复手排顺序。通配规则先展示账号额度，转发时结合实际请求模型选择额度池。预览使用当前账号可见性判断。Owner、已生效的 ShareTo 或租客、已登录的免费 Share 用户可见明细。账号不可见时仅返回相对排位和有无到期信息，同时省略原始 `quota`。购买者自己的 `myQuota` 独立展示。
+
 保存过规则后，可在「测试」旁打开「改动记录」，只恢复当前工具或默认规则，也可选择全部工具，核对草稿差异并点击保存后生效。
 
 Agent 层按协议选择「沿用默认规则」或「单独设置」，切到单独设置时复制当前默认规则作为起点（不带入已失去权限的 Share），切回即删除本层该协议的规则；沿用时只读显示默认规则。页面显示的「现在走哪个 Share」由已配置队列、在线状态、`routeCooldowns[]` 和 `myQuota` 在浏览器内推算，不发起请求。离线和熔断原因优先显示。队列里没有可用目标时，页面会说明仍会试哪份 Share。它必须在线、额度未用完，且只因规则失败或账号登录失败而冷却。额度用完的 Share 不标为当前使用，扩容链接打开本人订阅。推荐队列按个人额度和官方窗口中最低的剩余比例比较，用完的排最后。规则变更留在草稿中，显式保存后生效，保存前可逐条撤销；可配置有权限但离线的 Share，不按健康颜色自动重排。后台只在页面可见时每 15 秒刷新授权元数据，焦点恢复和路由测试完成也触发刷新；它不重新取 API Key、不覆盖未保存草稿。远端 revision 变动时阻止旧草稿保存并要求显式重新加载；切换账号或权限失效立即清空该会话缓存。页面只展示 Router 的识别结果（见 9.6），不提供任何手动声明 Agent 的入口，接入说明一律使用标准入口。
 
-`PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。每条 route 可选 `strategy: "priority" | "balanced"`，缺省为 `priority`（迁移 0175，回包同样省略缺省值）。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
+`PUT` body 是 `{ expectedRevision, routes }`，整组 routes 在一个 Immediate 事务中原子替换；revision 不匹配返回 `409 model_routing_revision_conflict`，不会部分保存。最多 100 条。每条 route 可选 `strategy: "priority" | "balanced" | "expiring"`，缺省为 `priority`（回包同样省略缺省值）。迁移 0241 保留 0175 的 `strategy` 约束，`expiring` 写为 `priority` 加 `expiring_first=1`。旧规则默认值为 0，回退到旧版时到期策略按手排顺序执行。映射键固定为 `(appType, requestedModel)`，其中 `appType` 只允许 `claude | codex | gemini`，模型名 trim 后长度为 1–200、禁止控制字符并按 Unicode 字符串精确区分大小写。同一键只能指向一个 Share。
 
 **Agent 层**——`PUT` body 可选携带 `agentLayers: [{agentKey, routes}]`。携带时整体替换全部 Agent 层（每个 `agentKey` 至多出现一次，未出现的 Agent 视为无规则；层对象带其他字段（如旧版的 `enabled`、`strict`）返回 400），与默认层在同一事务内保存；不携带时只替换默认层，Agent 层的规则、route ID 与熔断状态原样保留。每层规则沿用默认层的键、校验和 `*` 语义，每层最多 100 条，所有层合计最多 500 条。未知或重复的 `agentKey` 返回 `400 model_routing_agent_invalid` `{agentKey}`，超过上限返回 `400 model_routing_layer_limit` `{agentKey, limit}`（合计超限时 `agentKey` 为 null）。审计快照在存在 Agent 层时记录 `{routes, agentLayers}`，否则仍是旧的 routes 数组。
 
@@ -1368,7 +1372,14 @@ Router 先查请求头 `x-claude-code-session-id`、`claude-code-session-id`、`
 
 `strategy: balanced` 时，新会话优先去活跃会话最少且未熔断的可用目标，并列时轮转。无法取得会话键的请求在可用目标间轮转。只把本次选中的目标提到队首。若需切换，其余目标仍按保存的相对顺序尝试。`priority` 时新会话从首选开始。
 
-先按粘性或均衡策略排序，并将 WebSocket 续接限定在原目标。随后按正常、最近没答完、最近没有回应、额度用完的顺序分组。每组保留原有顺序，只有第一名变化才取消本次的粘性优先。只有一个目标或所有目标都被排后时保留原顺序。维护排后最后执行，优先级最高。
+`strategy: expiring` 时，已固定的会话仍优先使用原目标。新会话和无会话请求按下列规则排列整个接续队列，无会话请求不轮转。
+
+- 只用状态为 `ok`、最近 24 小时查询的账号额度（含空 scope）和匹配请求模型族的额度。已过期的额度忽略。百分比窗口相互嵌套，取长窗口中最晚的重置时间和该窗口剩余百分比。单独的 5 小时窗口无法确定作废时间。任一适用百分比窗口已用至少 95% 时标为快满，含 5 小时窗口。
+- 每个 credits 包单独计算。剩余量须大于 0.5 credits 且大于整包的 0.5%。以 `resetsAt` 和 `expiresAt` 中较早的有效日期为准，忽略没有日期的包。选最早到期的一包及其剩余量。有长窗口重置时间时优先用长窗口。
+- 可用目标中快满的排后。同组内有日期的排前，作废时间按小时向下取整，早的优先，同一小时按手排顺序。不可用目标按手排顺序附在后面。
+- 仅在此策略、未固定且至少两个目标时，从只读连接批量读取额度。规则与修订号共同标识缓存，保存 30 秒，最多 1024 项。读取失败或等待超过 200 毫秒就沿用手排顺序。
+
+先按会话粘性和规则策略排序，并将 WebSocket 续接限定在原目标。随后按正常、最近没答完、最近没有回应、额度用完的顺序分组。每组保留原有顺序，只有第一名变化才取消本次的粘性优先。只有一个目标或所有目标都被排后时保留原顺序。维护排后最后执行，优先级最高。
 
 **最近没答完的 Share**——按规则 ID 和 Share 记录没答完和没有回应。两种情况只影响后续请求的顺序，其他目标离线、冷却或失败时仍可尝试它。
 

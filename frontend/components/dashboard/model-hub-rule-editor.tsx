@@ -68,12 +68,14 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
   const model = route.requestedModel.trim();
   const mix = open && mixedAnswerModels(targets, route.appType, model);
   const name = fallback ? t("gateway.rule.others") : model || t("gateway.rule.newExact");
-  const balanced = modelRouteStrategy(route) === "balanced";
+  const strategy = modelRouteStrategy(route);
+  const balanced = strategy === "balanced";
+  const expiring = strategy === "expiring";
   const editable = !readOnly && !disabled;
   const modelProblem = problem && problem !== "target" ? t(`gateway.save.problem.${problem}`, { model }) : "";
   const shortened = targets.length > 4;
   const summary = shortened ? targets.slice(0, 3) : targets;
-  const hint = targets.length < 2 ? targets.length ? t("gateway.queue.hintSingle") : ""
+  const hint = expiring ? t("gateway.queue.hintExpiring") : targets.length < 2 ? targets.length ? t("gateway.queue.hintSingle") : ""
     : t(balanced ? "gateway.queue.hintBalanced" : "gateway.queue.hintPriority");
   return (
     <section ref={section} id={modelRouteEditorId(route.clientId)} tabIndex={-1} aria-label={`${appLabel} · ${name}`}
@@ -139,18 +141,18 @@ export function ModelHubRuleEditor({ route, fallback, appLabel, targets, open, o
           })}
         </p> : null}
         {targets.length ? <ModelHubShareQueue routeKey={route.clientId} label={t("gateway.queue.label", { rule: name })} targets={targets} app={route.appType}
-          model={model} balanced={balanced} readOnly={readOnly} disabled={disabled} keepLast={fallback} traffic={traffic} answering={answering}
+          model={model} strategy={strategy} readOnly={readOnly} disabled={disabled} keepLast={fallback} traffic={traffic} answering={answering}
           onAction={onAction} onEmptied={() => section.current?.querySelector<HTMLElement>("[data-model-route-add]")?.focus()} locale={locale} t={t} />
           : <p className="rounded-lg border border-dashed border-slate-300 px-4 py-5 text-center text-xs text-slate-500">{t("gateway.rule.noTargetsHint")}</p>}
-        {readOnly ? null : <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2.5">
+        {readOnly ? expiring && <p className="text-xs leading-5 text-slate-600">{hint}</p> : <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2.5">
           {addShare}
-          {targets.length > 1 && onStrategy ? <div role="group" aria-label={t("modelHub.strategy.label")} className="inline-flex shrink-0 rounded-lg bg-slate-100 p-[3px]">
-            {(["priority", "balanced"] as const).map(value => {
-              const on = balanced === (value === "balanced");
-              return <button key={value} type="button" aria-pressed={on} disabled={disabled} onClick={() => { if (!on) onStrategy(value); }}
-                className={cn("h-9 rounded-md px-3 text-xs transition-colors duration-200 disabled:cursor-not-allowed pointer-coarse:h-11", focusRing,
+          {(targets.length > 1 || expiring) && onStrategy ? <div role="group" aria-label={t("modelHub.strategy.label")} className="inline-flex min-w-0 max-w-full flex-wrap gap-0.5 rounded-lg bg-slate-100 p-[3px]">
+            {(["priority", "balanced", "expiring"] as const).map(value => {
+              const on = strategy === value;
+              return <button key={value} type="button" aria-pressed={on} disabled={disabled || (targets.length < 2 && value === "balanced")} onClick={() => { if (!on) onStrategy(value); }}
+                className={cn("h-9 rounded-lg px-2.5 text-xs transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-11", focusRing,
                   on ? "bg-sky-100 font-semibold text-sky-800" : "font-medium text-slate-600 hover:text-slate-900")}>
-                {t(value === "balanced" ? "modelHub.strategy.balanced" : "modelHub.strategy.priority")}
+                {t(`modelHub.strategy.${value}`)}
               </button>;
             })}
           </div> : null}

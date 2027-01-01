@@ -99,3 +99,12 @@ test("different entities and transitions in one second remain visible", () => {
   const c = { ...base, details: { incidentId: "a", transitionId: "t3" } };
   assert.deepEqual(mergeMetricEvents([{ ...base, details: { incidentId: "a" } }], [a, a, b, c]), [a, b, c]);
 });
+
+test("users never inherit the five-second live refresh or a different period's reading", () => {
+  for (const range of ["15m", "1h", "7d", "30d"]) {
+    assert.equal(metricsRefreshMs("users", range), 60_000);
+  }
+  const last = refreshReading(null, "7d", { at: 100, data: { totalUsers: 9 } });
+  assert.deepEqual(refreshReading(last, "7d", null), { ...last, failed: true });
+  assert.equal(refreshReading(last, "30d", null).data, null);
+});
