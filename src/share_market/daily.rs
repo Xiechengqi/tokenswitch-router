@@ -201,9 +201,12 @@ pub(crate) fn withdraw_tx(
 /// A busy Share or Router answers route checks without a verdict.
 const ROUTE_VERDICT_SECS: i64 = 5 * 60;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Route {
-    Online,
+    /// Only a successful public probe proves a missing tunnel has returned.
+    Online {
+        confirmed_ms: Option<i64>,
+    },
     Entry,
     Offline,
 }
@@ -211,18 +214,20 @@ pub(crate) enum Route {
 pub(crate) fn route_tx(conn: &Connection, share: &str, now: i64) -> Result<Route, AppError> {
     use crate::share_route_probe::public_path_failure;
     let mut checks = conn.batch_rows(crate::db::By::Share,
-        "SELECT status,coalesce(reason,''),share_id FROM (
-            SELECT status,reason,share_id,row_number() OVER (PARTITION BY share_id ORDER BY checked_at DESC,id DESC) AS n
+        "SELECT status,coalesce(reason,''),checked_at,share_id FROM (
+            SELECT status,reason,checked_at,share_id,row_number() OVER (PARTITION BY share_id ORDER BY checked_at DESC,id DESC) AS n
             FROM share_health_checks WHERE share_id IN (SELECT value FROM json_each(?1))
               AND status!='unknown' AND checked_at BETWEEN ?2 AND ?3
         ) WHERE n<=2 ORDER BY n",
         params![share, now - ROUTE_VERDICT_SECS, now],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.into_iter();
-    let Some((status, reason)) = checks.next() else {
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.into_iter();
+    let Some((status, reason, checked)) = checks.next() else {
         return Ok(Route::Offline);
     };
     if status == "healthy" {
-        return Ok(Route::Online);
+        return Ok(Route::Online {
+            confirmed_ms: (reason == "probe_succeeded").then_some(checked * 1000),
+        });
     }
     // A single failed recheck can be noise. A missing tunnel is conclusive.
     let blip = matches!(
@@ -233,7 +238,7 @@ pub(crate) fn route_tx(conn: &Connection, share: &str, now: i64) -> Result<Route
             | "probe_client_rejected"
     ) && checks
         .next()
-        .is_some_and(|(status, reason)| status == "unhealthy" && public_path_failure(&reason));
+        .is_some_and(|(status, reason, _)| status == "unhealthy" && public_path_failure(&reason));
     Ok(
         if status == "unhealthy" && (public_path_failure(&reason) || blip) {
             Route::Entry
@@ -252,6 +257,16 @@ pub(crate) fn blocking_reason_tx(
     now: DateTime<Utc>,
 ) -> Result<Option<String>, AppError> {
     let route = route_tx(conn, share_id, now.timestamp())?;
+    blocking_reason_for_route_tx(conn, share_id, app, now, route)
+}
+
+pub(crate) fn blocking_reason_for_route_tx(
+    conn: &Connection,
+    share_id: &str,
+    app: &str,
+    now: DateTime<Utc>,
+    route: Route,
+) -> Result<Option<String>, AppError> {
     let availability = evaluate_share_market_service_availability_tx(
         conn,
         share_id,

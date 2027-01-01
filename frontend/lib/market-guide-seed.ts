@@ -27,5 +27,6 @@ export function seededMarketGuide(
   elapsed = performance.now(),
 ) {
   if (live.data || elapsed >= GUIDE_SEED_MS || !validGuide(seed)) return live;
-  return { ...live, data: seed };
+  // Already complete: no placeholder for a comparison that may not exist.
+  return { ...live, data: seed, settled: true };
 }

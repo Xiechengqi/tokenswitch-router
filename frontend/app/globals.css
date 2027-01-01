@@ -1109,6 +1109,10 @@ textarea:-webkit-autofill:focus {
   overflow-wrap: anywhere;
 }
 #router-preview:not(:empty) + div { display: none; }
+#router-preview .home-frame { @apply absolute inset-x-0 top-0 overflow-hidden; }
+#router-preview .home-frame > * { position: absolute; }
+#router-preview .home-frame > span { @apply rounded-2xl border-8 border-transparent bg-slate-100 bg-clip-padding; }
+#router-preview .home-frame > div { @apply rounded-xl border border-slate-200 bg-white; }
 #router-preview .preview-header {
   @apply grid grid-cols-[1fr_auto] items-center justify-items-start gap-y-4 pt-3 pb-2 xl:grid-cols-[1fr_auto_1fr] xl:py-3.5;
 }

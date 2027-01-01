@@ -252,11 +252,27 @@ Key 列表只提供末六位。仅所属买家的有效 Router 登录会话可�
 | 最高价格（Price cap） | 留空不限价。高于这个价格的供应商不会被使用，等于限价时仍可用。`rules.maxCoefficientPpm` 为 1 到 100000000 的整数，100000 表示 1 折。创建时省略或设为 `null` 表示不限。编辑时省略保留旧值，显式 `null` 清除。列表、模型发现与派单使用相同的报价规则。所选范围的最低报价超限，或仅剩更贵的来源可用时返回 403 `token_market_price_limit` |
 | 允许联网搜索 | `rules.allowWebSearch`。新建 Key 默认打开，已有 Key 默认关闭，编辑时省略则保留原值。关闭时 Codex 配置在文件开头写入 `web_search = "disabled"`。网页体验不开放搜索 |
 | 额度 | 按实付计算，周期为每天、每月（UTC）或累计。额度是花费上限，不从钱包预留。退款返还额度。界面默认每月 $10 |
-| 有效期与暂停 | 返回 403 `token_market_key_expired` 或 `token_market_key_paused`。仍可查询和停止已发出的请求 |
+| 有效期与暂停 | 推理返回 403 `token_market_key_expired` 或 `token_market_key_paused`。余额、用量和模型查询返回 401。仍可查询和停止已发出的请求 |
 | 换新 | 旧明文立即失效，配置、已用额度和订单不变。修改登录密码后 Key 显示为已失效，换新后恢复 |
 | 撤销 | 立即失效，不能恢复，订单保留 |
 
 设置额度后，Key 列表显示用量条。日额度和月额度按 Router 返回的 UTC 账期写明多久后重置，悬停可看本地时刻。累计额度不会重置。有到期日的 Key 在名称下方显示有效期。不限额度时只显示本月用量。创建和管理弹窗把最高价格与有效期收在「更多限制」里，折叠时显示当前值。
+
+### 余额、用量和模型查询
+
+在 CC Switch 的「用量查询」中选择「通用模板」或「Sub2API」，填入接入引导中的 API 地址和 Key。下表的 GET 接口都在 `token.<Router 域名>`，使用与推理相同的请求头凭据。以 `/v1/` 开头的路径也可省略 `/v1`。
+
+| GET 路径 | 返回内容 |
+| --- | --- |
+| `/v1/user/balance` | CC Switch 通用模板的 `balance` 和 DeepSeek 格式的 `balance_infos` |
+| `/v1/usage` | Sub2API 格式的 `remaining`，设了上限的 Key 另有 `quota`，包含设置的上限、已用和剩余 |
+| `/v1/dashboard/billing/subscription` | OpenAI 旧版订阅格式，三个限额字段都是总额。`access_until` 为到期时间戳（秒），永不过期时为 0 |
+| `/v1/dashboard/billing/usage` | `total_usage` 为已用美分，忽略 `start_date` 和 `end_date` |
+| `/v1/credits` | OpenRouter 格式的 `data.total_credits` 和 `data.total_usage`，分别为总额和已用金额 |
+| `/v1/models`、`/v1/models/{id}` | 本 Key 授权范围和限价内的模型列表或其中一项。模型 ID 可含斜杠或百分号编码，找不到时返回 404 `model_not_found` |
+| `/v1beta/models`、`/v1beta/models/{id}` | Gemini 格式，只列支持 Gemini 的可见模型。可用 `x-goog-api-key` 请求头，不能用 `?key=` 认证 |
+
+除标明美分的字段外，金额均为美元，最多 6 位小数。可用余额已扣冻结，不含免费试用。设了上限时，已用按本 Key 的 UTC 日、月或累计周期计算，剩余取账户可用余额和本期未用额度中的较小值。无上限时，已用按本 Key 的 UTC 当月统计，剩余为账户可用余额。剩余最低为 0，总额等于已用加剩余。余额耗尽时查询仍返回 200，`is_available` 和 `isValid` 为 `false`。无效、已暂停、过期或已撤销的 Key 返回 401。
 
 ### 价格变化与限价提醒
 

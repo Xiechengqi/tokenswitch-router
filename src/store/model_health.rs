@@ -209,6 +209,44 @@ pub(super) fn record_server_manual(
 }
 
 impl AppStore {
+    /// A recovery success can end a daily outage. Writing a failure here
+    /// would advance the three-check rule ahead of the half-hour calendar.
+    pub(crate) async fn finish_share_model_recheck(
+        &self,
+        share: &str,
+        epoch: &str,
+        result: ShareModelHealthSlotResult,
+    ) -> Result<bool, AppError> {
+        if result.outcome != "success" {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().await;
+        crate::market_common::atomic(&conn, |tx| {
+            if !read_open_share_model_probe_epoch(tx, share)?.is_some_and(|e| e.epoch_id == epoch) {
+                return Ok(false);
+            }
+            record_share_model_health_check_conn(
+                tx,
+                &ShareModelHealthCheckEntry {
+                    request_id: format!("{}:{share}", result.source),
+                    share_id: share.into(),
+                    subdomain: result.subdomain,
+                    app_type: result.app_type,
+                    requested_model: result.requested_model,
+                    actual_model: result.actual_model,
+                    status: result.status,
+                    status_code: result.status_code,
+                    latency_ms: result.latency_ms,
+                    first_token_ms: None,
+                    error_message: result.error_message,
+                    checked_at: result.checked_at.min(Utc::now().timestamp()),
+                    source: result.source,
+                },
+            )?;
+            Ok(true)
+        })
+    }
+
     pub(crate) async fn prepare_connection_test_health(
         &self,
         share_id: &str,
@@ -611,6 +649,14 @@ pub(super) fn has_canonical_check(
     conn: &Connection,
     check: &ShareModelHealthCheckEntry,
 ) -> Result<bool, AppError> {
+    // The Client can echo a batch in its runtime snapshot. Only the validated
+    // response may supply recovery evidence, never a second failure here.
+    if check
+        .source
+        .starts_with(crate::share_model_health::RECHECK_SOURCE)
+    {
+        return Ok(true);
+    }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM share_model_health_slots s
          JOIN share_model_probe_observations o ON o.observation_id = s.observation_id
