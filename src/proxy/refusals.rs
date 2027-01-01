@@ -162,6 +162,19 @@ pub(super) fn direct_share_unsupported_path(
     )
 }
 
+fn status_link(id: &str, facts: &Facts, multiple: bool) -> String {
+    if facts.subscription.is_none()
+        && matches!(facts.quota_user, QuotaUser::Owner | QuotaUser::Invited)
+        && crate::market_notifications::safe_share_id(id)
+    {
+        if multiple {
+            return "/".into();
+        }
+        return format!("/?focusKind=share&focusId={}", encoded(id));
+    }
+    MINE.into()
+}
+
 impl Refusal {
     fn code(&self) -> &'static str {
         match self {
@@ -187,15 +200,15 @@ impl Refusal {
             Self::Ended(_) | Self::TrialEnded | Self::NotPurchased if facts.listed => {
                 format!("{MARKET}?focus={}", encoded(id))
             }
+            Self::Unknown => MINE.into(),
             Self::Mismatch(_)
-            | Self::Unknown
             | Self::Tools
             | Self::Timeout(_)
             | Self::Limited(_)
-            | Self::Unavailable => MINE.into(),
+            | Self::Unavailable => status_link(id, facts, false),
             Self::Account(_) => match (&facts.subscription, facts.daily) {
                 (Some(id), Some(_)) => format!("{MINE}&daily={}&adjust=overflow", encoded(id)),
-                _ => MINE.into(),
+                _ => status_link(id, facts, false),
             },
             Self::Quota(_)
                 if facts.daily.is_none()
@@ -204,10 +217,10 @@ impl Refusal {
             {
                 format!("{LIMITS}{}", encoded(id))
             }
-            Self::Offline(true) | Self::Quota(_) => facts
-                .subscription
-                .as_deref()
-                .map_or_else(|| MINE.into(), |id| format!("{MINE}&daily={}", encoded(id))),
+            Self::Offline(true) | Self::Quota(_) => facts.subscription.as_deref().map_or_else(
+                || status_link(id, facts, false),
+                |id| format!("{MINE}&daily={}", encoded(id)),
+            ),
             Self::NoRoute(count) if *count > 0 => "/gateway/".into(),
             _ => MARKET.into(),
         }
@@ -1043,7 +1056,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     let code = override_code.unwrap_or_else(|| refusal.code());
     let (en, zh, link) = if hint.total > 1 {
         let (en, zh) = summary(&hint, &c, &facts, now);
-        (en, zh, MINE.into())
+        (en, zh, status_link(&hint.share, &facts, true))
     } else {
         if let Some(name) = &facts.name {
             details["shareName"] = json!(name);
@@ -1226,6 +1239,46 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    #[test]
+    fn status_links_require_a_safe_id_and_a_personal_grant_without_a_subscription() {
+        for quota_user in [QuotaUser::Owner, QuotaUser::Invited] {
+            let mut facts = Facts {
+                quota_user,
+                ..Default::default()
+            };
+            for refusal in [
+                Refusal::Timeout(Duration::from_secs(1)),
+                Refusal::Limited(None),
+                Refusal::Unavailable,
+                Refusal::Tools,
+                Refusal::Mismatch("app".into()),
+                Refusal::Offline(true),
+            ] {
+                assert_eq!(
+                    refusal.link("s/a+b", &facts),
+                    "/?focusKind=share&focusId=s%2Fa%2Bb"
+                );
+                assert_eq!(refusal.link("private@example.org", &facts), MINE);
+            }
+            assert_eq!(status_link("demo", &facts, true), "/");
+            assert_eq!(status_link("a@example.org", &facts, true), MINE);
+            assert_eq!(Refusal::Quota(None).link("demo", &facts), "/?limits=demo");
+            assert_eq!(Refusal::Unknown.link("demo", &facts), MINE);
+            facts.subscription = Some("sub".into());
+            assert_eq!(Refusal::Tools.link("demo", &facts), MINE);
+            assert_eq!(status_link("demo", &facts, true), MINE);
+        }
+        for quota_user in [QuotaUser::Subscriber, QuotaUser::Other] {
+            let facts = Facts {
+                quota_user,
+                ..Default::default()
+            };
+            assert_eq!(Refusal::Unavailable.link("demo", &facts), MINE);
+            assert_eq!(status_link("demo", &facts, true), MINE);
+            assert_eq!(Refusal::NotPurchased.link("demo", &facts), MARKET);
         }
     }
 

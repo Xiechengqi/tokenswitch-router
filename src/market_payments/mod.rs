@@ -44,6 +44,7 @@ use crate::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::AppError;
 use crate::market_wallet::{credit_verified_topup_tx, now, wallet_snapshot_tx};
 use crate::models::AuthSession;
+use crate::store::AppStore;
 
 use self::crypto::{PaymentCipher, aad};
 use self::dujiaopay::{
@@ -8335,8 +8336,11 @@ pub async fn run_service(
     );
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut audit_interval = tokio::time::interval(std::time::Duration::from_secs(3_600));
-    audit_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Neither a slow snapshot nor a failed audit can delay the top-up loop.
+    let audit_task = health.spawn_loop(
+        "Market finance audit",
+        finance_audits(state.store.clone(), shutdown.clone()),
+    );
     // Sweeps page through the gateway with deliberate pauses. They run on
     // their own task so that a long sweep never delays top-up reconciliation
     // or a webhook wakeup.
@@ -8385,10 +8389,6 @@ pub async fn run_service(
     let wakeup = state.market_payments.reconcile_wakeup.clone();
     loop {
         let reconcile_now = tokio::select! {
-            _ = audit_interval.tick() => {
-                run_finance_audit(&state).await;
-                false
-            }
             _ = interval.tick() => {
                 if let Err(error)=channel_health::run(&state).await {
                     tracing::warn!(%error,"payment channel health check failed");
@@ -8441,6 +8441,7 @@ pub async fn run_service(
     }
     // A sweep page in flight finishes its own transaction; anything left is
     // resumed from its saved offset on the next start.
+    let _ = audit_task.await;
     sweep_task.abort();
     let _ = sweep_task.await;
     voucher_task.abort();
@@ -8454,8 +8455,30 @@ pub async fn run_service(
     Ok(())
 }
 
-fn report_finance_audit_tx(conn: &Connection, findings: usize, time: &str) -> Result<(), AppError> {
-    let recovered = crate::market_reconcile::recovered_case_count_tx(conn, time)?;
+pub(crate) async fn finance_audits(store: AppStore, shutdown: watch::Receiver<bool>) {
+    let first = tokio::time::Instant::now() + StdDuration::from_secs(300);
+    let mut interval = tokio::time::interval_at(first, StdDuration::from_secs(3_600));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // All writes are synchronous inside a single poll. Cancellation can
+    // discard a snapshot or a queued lock, never part of a transaction.
+    tokio::select! {
+        biased;
+        _ = crate::wait_for_shutdown(shutdown) => {}
+        _ = async {
+            loop {
+                interval.tick().await;
+                run_finance_audit(&store).await;
+            }
+        } => {}
+    }
+}
+
+pub(crate) fn report_finance_audit_tx(
+    conn: &Connection,
+    findings: usize,
+    recovered: usize,
+    time: &str,
+) -> Result<(), AppError> {
     if findings == 0 {
         return Ok(());
     }
@@ -8475,30 +8498,39 @@ fn report_finance_audit_tx(conn: &Connection, findings: usize, time: &str) -> Re
     )
 }
 
-async fn run_finance_audit(state: &ServerState) {
-    let result = {
-        let conn = state.store.conn.lock().await;
-        conn.transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error("begin market finance audit"))
-            .and_then(|tx| {
-                crate::market_wallet_transfers::prune_unused_tx(&tx, Utc::now())?;
-                let time = now();
-                let findings = crate::market_reconcile::audit_finance_tx(&tx, &time)?;
-                report_finance_audit_tx(&tx, findings, &time)?;
-                tx.commit()
-                    .map_err(db_error("commit market finance audit"))?;
-                Ok(findings)
-            })
-    };
-    match result {
-        Ok(findings) if findings > 0 => {
-            tracing::error!(findings, "market finance audit found mismatches")
-        }
-        Err(_) => tracing::error!("market finance audit unavailable"),
-        _ => {}
+pub(crate) async fn run_finance_audit(store: &AppStore) -> crate::market_reconcile::audit::Audit {
+    use crate::market_reconcile::audit::{run, write};
+    let time = now();
+    let mut audit = run(store, &time).await;
+    let prune = write(store, |c| {
+        crate::market_wallet_transfers::prune_unused_tx(c, Utc::now())
+    })
+    .await;
+    audit.observe("prune_unused", "write", prune);
+    let recovered = audit
+        .recovered_count(store, &time)
+        .await
+        .unwrap_or_default();
+    let notices = write(store, |c| {
+        crate::market_reconcile::sync_hold_notices_tx(c, &time)
+    })
+    .await;
+    audit.observe("sync_hold_notices", "write", notices);
+    // Each batch already signalled its new cases. Refresh the same incident
+    // with the audit total and the completed recovery count.
+    if audit.findings > 0 {
+        let report = write(store, |c| {
+            report_finance_audit_tx(c, audit.findings, recovered, &time)
+        })
+        .await;
+        audit.observe("report_finance_audit", "write", report);
+        tracing::error!(
+            findings = audit.findings,
+            "market finance audit found mismatches"
+        );
     }
     let stale_reviews = {
-        let conn = state.store.conn.lock().await;
+        let conn = store.conn.lock().await;
         stale_topup_review_count_tx(&conn).and_then(|count| {
             if count > 0 {
                 enqueue_owner_signal_tx(
@@ -8514,12 +8546,14 @@ async fn run_finance_audit(state: &ServerState) {
         })
     };
     match stale_reviews {
-        Ok(count) if count > 0 => {
-            tracing::warn!(count, "market top-up reviews overdue")
-        }
+        Ok(count) if count > 0 => tracing::warn!(count, "market top-up reviews overdue"),
         Err(_) => tracing::warn!("market top-up review age check unavailable"),
         _ => {}
     }
+    if audit.unavailable {
+        tracing::error!("market finance audit unavailable");
+    }
+    audit
 }
 
 /// Mature Provider earnings. Each lot settles in its own savepoint so one bad
@@ -12337,7 +12371,9 @@ mod tests {
             .unwrap()["sinceAt"],
             "2026-12-01"
         );
-        report_finance_audit_tx(&conn, 1, &now()).unwrap();
+        let recovered =
+            crate::market_reconcile::audit::recovered_case_count_tx(&conn, &now()).unwrap();
+        report_finance_audit_tx(&conn, 1, recovered, &now()).unwrap();
         let raw: String = conn.query_row("SELECT details_json FROM operator_alert_signal_outbox WHERE kind='market_finance_audit_mismatch'",[],|r|r.get(0)).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&raw).unwrap(),

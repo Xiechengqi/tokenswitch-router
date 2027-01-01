@@ -297,7 +297,7 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
             let error = stream_answers::failure(&frame, path);
             assert_eq!(error["code"], "share_response_timeout");
             let msg = error["message"].as_str().unwrap();
-            assert!(msg.contains(text) && msg.contains("/share-market/?view=mine"));
+            assert!(msg.contains(text) && msg.contains("/?focusKind=share&focusId=queue-0"));
             assert_eq!(msg.contains("may still use quota"), lang != "zh-CN");
             assert_eq!(msg.contains("可能已经产生用量"), lang != "en-US");
             continue;
@@ -316,7 +316,7 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
         assert!(!r.headers().contains_key("x-should-retry"));
         let v: Value = serde_json::from_slice(&bytes(r).await).unwrap();
         let msg = v["error"]["message"].as_str().unwrap();
-        assert!(msg.contains(text) && msg.contains("/share-market/?view=mine"));
+        assert!(msg.contains(text) && msg.contains("/?focusKind=share&focusId=queue-0"));
         assert_eq!(msg.contains("may still use quota"), lang != "zh-CN");
         assert_eq!(msg.contains("可能已经产生用量"), lang != "en-US");
         assert_eq!(v["code"], "share_response_timeout");
@@ -339,6 +339,12 @@ async fn streaming_timeouts_keep_504_and_explain_the_actual_limit_or_summarize()
     let v = stream_answers::failure(&frame, "/v1/responses");
     assert_eq!(v["code"], "share_response_timeout");
     assert_eq!(f.quota_attempts().await[1].status_code, Some(504));
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("{}/", f.config.web_origin()))
+    );
     for name in ["queue-0", "queue-1"] {
         let msg = v["message"].as_str().unwrap();
         assert!(msg.contains("30s") && msg.contains("299s"));

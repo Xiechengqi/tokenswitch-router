@@ -986,9 +986,11 @@ async fn run() -> Result<()> {
                         algorithm = crate::market_provider_rank::ALGORITHM_VERSION,
                         "published Market Provider rank"
                     ),
-                    Err(error) => tracing::warn!(
+                    Err((category, error)) => tracing::warn!(
+                        check = "market_provider_rank",
+                        category,
                         error = %error,
-                        "Market Provider rank refresh failed; retaining last published generation"
+                        "Market Provider rank refresh failed, retaining last published generation"
                     ),
                 }
                 interval.tick().await;

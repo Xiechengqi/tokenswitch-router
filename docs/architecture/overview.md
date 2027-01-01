@@ -397,7 +397,8 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 
 ### 已知限制
 
-- **单连接全局锁**仍是扩展瓶颈。业务 store 读写主库都要经过 `self.conn.lock().await`。local 模式的 WAL 无法消除进程内 Tokio Mutex 的排队，Turso 委派写也经过该锁。周期 replica sync 和数据库健康快照不经过该锁。
+- **单连接全局锁**仍是扩展瓶颈。业务 store 使用主连接时要经过 `self.conn.lock().await`。local 模式的 WAL 无法消除进程内 Tokio Mutex 的排队，Turso 委派写也经过该锁。周期 replica sync 和数据库健康快照不经过该锁。
+  - 账目核对和卖家排名通过 `AppStore::read` 读取本地文件库快照。内存库和 Turso 退回主连接。核对每项读完释放连接，排名算完才重新拿锁发布，发布时跳过已合并或删除的卖家资料。
   - `GET /v1/dashboard` 先核验会话，再按访客身份复用响应。匿名访客共用一份，构建完成后保留 4 秒，短于页面的 5 秒刷新间隔。登录用户按认证来源、用户 ID 和邮箱区分，保留 2 秒。进程内最多保留 16 份。同一身份的并发请求只构建一次。用户写操作成功后清空响应缓存，写入前开始构建的结果不能回填。
   - 每份首页快照在释放数据库锁后，通过 `spawn_blocking` 做一次 5 级 gzip 压缩。原文、压缩正文和 ETag 一起缓存、一起失效。客户端接受 gzip 时返回压缩正文和带 `-gzip` 后缀的 ETag，压缩失败或客户端不接受 gzip 时返回原文。响应使用 `Cache-Control: private, no-cache` 和 `Vary: Authorization, Cookie, Accept-Encoding`。两种 ETag 及其 `W/` 弱标签都可命中无正文的 304。
   - 主域无查询参数的首页 `GET /` 在 HTML 到达时尝试先取一次 `/v1/dashboard`。浏览器本地没有 `accessToken`、`refreshToken` 和 `email` 时，按访客先取公开数据，使用 `credentials: "omit"`，不带 Cookie 或 Authorization。有剩余有效期超过 10 秒的 `accessToken` 时，通过 Authorization 请求头发送。其余情况（包括无法读取本地存储）跳过先取。页面等会话核验完成后才取用结果，仅靠 Cookie 登录时丢弃访客结果，按登录会话正常取数。先取仍在途中就等它完成，等待前后都要核对身份，访客须仍无上述三项登录信息。只接收同一登录、同一 Token、正文读完不超过 15 秒的 200 响应。请求超过 10 秒、失败或结果失效时走正常请求和续期流程。取用、丢弃、退出或换号时清除先取记录。换号和中止后丢弃旧请求的结果，页面可见时仍每 5 秒刷新。
@@ -463,7 +464,7 @@ Router 拿到进程锁后先续做中断的数据库恢复，成功后才允许�
 | `Share model health retention` | 启动后 15s，随后每小时 | 与路由检查错峰，清理过期槽位、探测记录和不再被引用的观测，保留 400 天历史和 7 天实时观测 |
 | `Share listing usage rollup` | 1h | 重建 Share 挂牌用量汇总 |
 | `Subscription usage` | 1min | 重算日志有变化的小时，更新各订阅近 7 天和近 30 天的用量。见[订阅用量与额度](../share/subscription-usage.md) |
-| `Market Provider rank` | 启动后立即，随后 15min | 跨 Share/Client/资金关系归并 Provider 身份，原子发布排名代次；失败保留 last-good |
+| `Market Provider rank` | 启动后至少等 3 分钟，此后每 15 分钟。没有兼容代次时启动即加跑一次 | 单独整理卖家身份，在同一快照计算有效选择和排名，原子发布，失败保留上一代 |
 | `Share request log recovery` | 15s | 从在线 Client 补拉缺失的 Share 请求日志 |
 | `Resend usage refresh` | 10min | Resend 配额轮询 |
 | `metrics collector` | — | 后台主机与客户端采样、LLM 用量批写和历史回填 |
@@ -476,7 +477,8 @@ Router 拿到进程锁后先续做中断的数据库恢复，成功后才允许�
 | `online Client Market` | 3s 唤醒 | 调度到期的五分钟探测，核对签名状态、租约期限、释放与清理回执 |
 | `Share Market` | 5s | managed grant、免费期限与 Share 租约状态对账 |
 | `Market wallet delivery` | 5s | 处理钱包合同的试用、服务计费、月租续期与余额不足状态。在线 Client 租约由市场任务按合同状态续期或回收 |
-| `market payments` | 30s（Webhook 可即时唤醒）；Binance Pay 轮询 3s；网关扫描每 10min 检查一次；审计 1h | 充值订单对账与补偿查单、Binance Pay 到账匹配、Provider 收入成熟解锁及自动计入钱包、每日／每周孤儿已付单扫描、财务不变量审计 |
+| `market payments` | 30s（Webhook 可即时唤醒）；Binance Pay 轮询 3s；网关扫描每 10min 检查一次 | 充值订单对账与补偿查单、Binance Pay 到账匹配、Provider 收入成熟解锁及自动计入钱包、每日／每周孤儿已付单扫描 |
+| `Market finance audit` | 启动 5 分钟后首次运行，此后每小时 | 独立于充值对账。每项从快照找出可疑编号，写事务每批最多复查 20 个，确认差异才开单。整页处理成功且原游标未变才推进游标。单项失败会报告核对不可用，其余项继续运行 |
 | `market notifications` | 10s；提醒 1h | 投递钱包、Provider 和登录密码变更通知（邮件 / Telegram），处理续费与余额不足提醒 |
 | `Market notification tracking` | — | 采集市场通知邮件的 Resend 投递回执（只观测，不触发重发） |
 | `USD/CNY market FX` | 15min | 获取并验证 USD/CNY 展示汇率 |

@@ -170,3 +170,203 @@ impl Rule<'_> {
             .unwrap_or(false))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market_payments::{finance_audits, run_finance_audit};
+    use crate::market_reconcile::{case_tx, critical_case_count_tx, finance_hold_tx};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default, Clone)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn assert_held(c: &Connection) {
+        assert!(
+            !rule(
+                "client",
+                "market_finance_audit_mismatch",
+                "finance_control",
+                &Value::Null
+            )
+            .check(c, "1", 0)
+            .unwrap()
+        );
+        assert!(finance_hold_tx(c, "old").unwrap().is_some());
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM operator_alert_signal_outbox
+            WHERE kind='market_finance_audit_mismatch' AND transition='resolved'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_is_silent_for_five_minutes_and_shutdown_discards_a_waiting_read() {
+        use futures_util::poll;
+        let store = crate::store::AppStore::new_in_memory_for_tests().unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        {
+            let c = store.conn.lock().await;
+            c.execute_batch("INSERT INTO market_wallet_accounts(user_id,posted_units,created_at,updated_at)
+                VALUES('old',0,'t','t'),('new',1,'t','t');
+                UPDATE market_finance_control SET share_termination_audit_cursor='share',earning_conversion_audit_cursor='conversion';
+                UPDATE market_commission_audit_cursor SET last_lot_id='lot';
+                INSERT INTO market_financial_audit_cursors VALUES('finance_recheck','old','t')").unwrap();
+            case_tx(&c, "wallet_projection_mismatch", "wallet", "old", "t").unwrap();
+        }
+        let mut worker = Box::pin(finance_audits(store.clone(), shutdown));
+        assert!(poll!(&mut worker).is_pending());
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(poll!(&mut worker).is_pending());
+        assert!(poll!(Box::pin(store.conn.reader_wait.notified())).is_pending());
+        let c = store.conn.lock().await;
+        assert_held(&c);
+        assert_eq!(critical_case_count_tx(&c).unwrap(), 1);
+        assert!(c.query_row("SELECT share_termination_audit_cursor='share' AND earning_conversion_audit_cursor='conversion'
+            AND (SELECT last_lot_id FROM market_commission_audit_cursor)='lot'
+            AND (SELECT COUNT(*) FROM market_financial_audit_cursors)=1
+            AND (SELECT last_id FROM market_financial_audit_cursors WHERE name='finance_recheck')='old'
+            AND NOT EXISTS(SELECT 1 FROM operator_alert_signal_outbox)
+            FROM market_finance_control",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(log.0.lock().unwrap().is_empty());
+        drop(c);
+        // Keep the first snapshot queued without holding the writer.
+        let _readers = store
+            .conn
+            .readers
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = &mut worker => panic!("early audit exit"),
+            _ = store.conn.reader_wait.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("missing first audit"),
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap();
+        let c = store.conn.lock().await;
+        assert_held(&c);
+        assert_eq!(critical_case_count_tx(&c).unwrap(), 1);
+        assert!(log.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_does_not_close_an_incident_or_hide_a_later_finding() {
+        let store = crate::test_support::in_memory_store();
+        {
+            let c = store.conn.lock().await;
+            case_tx(&c, "wallet_projection_mismatch", "wallet", "old", "t").unwrap();
+            c.execute_batch("CREATE TEMP VIEW market_verified_wallet_transfer_evidence AS SELECT 'broken' AS missing;
+                CREATE TEMP TRIGGER fail_cursor BEFORE INSERT ON market_financial_audit_cursors
+                    WHEN NEW.name='voucher_order_mismatch' BEGIN SELECT RAISE(ABORT,'private@example.org'); END;").unwrap();
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        // One new batch and the final summary share the incident.
+        for (expected, signals) in [(0, 0), (1, 2)] {
+            let audit = run_finance_audit(&store).await;
+            assert!(audit.unavailable);
+            assert_eq!(audit.findings, expected);
+            let c = store.conn.lock().await;
+            assert_held(&c);
+            assert_eq!(
+                c.query_row(
+                    "SELECT COUNT(*) FROM operator_alert_signal_outbox
+                WHERE kind='market_finance_audit_mismatch'",
+                    [],
+                    |r| r.get::<_, usize>(0)
+                )
+                .unwrap(),
+                signals
+            );
+            assert_eq!(
+                c.query_row(
+                    "SELECT COUNT(*) FROM market_financial_audit_cursors
+                WHERE name IN ('wallet_transfer_missing_evidence','voucher_order_mismatch')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            if expected == 0 {
+                c.execute(
+                    "INSERT INTO market_wallet_accounts(user_id,posted_units,created_at,updated_at)
+                    VALUES('new',1,'t','t')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("market finance audit unavailable").count(), 2);
+        assert!(
+            text.contains("wallet_transfer_missing_evidence")
+                && text.contains("voucher_order_mismatch")
+        );
+        assert!(!text.contains("private@example.org"));
+    }
+
+    #[tokio::test]
+    async fn stale_topup_review_failure_warns_without_marking_the_audit_unavailable() {
+        let store = crate::test_support::in_memory_store();
+        // Only the top-up age check needs review.detail_code.
+        store.conn.lock().await.execute_batch(
+            "CREATE TEMP VIEW market_finance_reconciliation_cases AS
+             SELECT id,code,object_kind,object_id,status,created_at FROM main.market_finance_reconciliation_cases",
+        ).unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let audit = run_finance_audit(&store).await;
+        assert!(!audit.unavailable);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            text.matches("market top-up review age check unavailable")
+                .count(),
+            1
+        );
+        assert!(!text.contains("market finance audit unavailable"));
+    }
+}

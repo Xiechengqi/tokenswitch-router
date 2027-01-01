@@ -56,40 +56,7 @@ pub(crate) fn evidence_broken_tx(c: &Connection, code: &str, id: &str) -> Result
         _=>Err(invalid("Unknown voucher finding"))
     }
 }
-pub(crate) fn audit_tx(c: &Connection, time: &str) -> Result<usize, AppError> {
-    let mut opened = 0;
-    for (code, kind, sql) in [
-        (
-            "voucher_card_mismatch",
-            "voucher_card",
-            "SELECT id FROM market_voucher_cards",
-        ),
-        (
-            "voucher_order_mismatch",
-            "voucher_order",
-            "SELECT id FROM market_voucher_orders",
-        ),
-        (
-            "voucher_batch_mismatch",
-            "voucher_batch",
-            "SELECT id FROM market_voucher_batches",
-        ),
-        (
-            "voucher_export_mismatch",
-            "voucher_export",
-            "SELECT id FROM market_voucher_exports",
-        ),
-        (
-            "voucher_orphan_journal",
-            "journal",
-            "SELECT id FROM market_journal_transactions WHERE source_kind='voucher' UNION SELECT journal_id FROM market_journal_postings WHERE account_kind='voucher_outstanding'",
-        ),
-    ] {
-        for id in crate::market_reconcile::fair_ids_tx(c, code, sql, vec![], time)? {
-            if evidence_broken_tx(c, code, &id)? {
-                opened += crate::market_reconcile::case_tx(c, code, kind, &id, time)?;
-            }
-        }
-    }
-    Ok(opened)
+#[cfg(test)]
+pub(super) fn audit_tx(c: &Connection, time: &str) -> Result<usize, AppError> {
+    crate::market_reconcile::audit::voucher_audit_tx(c, time)
 }

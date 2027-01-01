@@ -326,6 +326,7 @@ pub(crate) fn task_names(name: &str) -> (&str, &str) {
         crate::run_health::METRICS => ("指标采集", "Metrics collection"),
         crate::run_health::ALERTING => ("告警服务", "Alert service"),
         "Market payments" => ("充值对账", "Top-up reconciliation"),
+        "Market finance audit" => ("账目核对", "Finance audit"),
         "Market notifications" => ("市场通知", "Market notifications"),
         "Market notification tracking" => ("市场通知跟踪", "Market notification tracking"),
         "PerPay reconciliation" => ("PerPay 对账", name),
@@ -2311,6 +2312,10 @@ mod tests {
         assert_eq!(
             manual.summary_en,
             "Top-up reconciliation stopped. Restart Router to resume it."
+        );
+        assert_eq!(
+            task_names("Market finance audit"),
+            ("账目核对", "Finance audit")
         );
         assert!(manual.facts.is_empty());
         assert!(!format!("{manual:?}").contains("private"));
