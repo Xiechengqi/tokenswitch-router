@@ -2213,7 +2213,9 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
     // Logins, bans and payment are checked before anything runs, so the next
     // seller can answer. A lost login would otherwise fail a buyer each time
     // its rest is over.
-    let turned_away = refused || matches!(status, 401 | 402);
+    // A policy refusal goes to nobody else, whatever its status says.
+    let turned_away =
+        (refused || matches!(status, 401 | 402)) && !failure::policy(&coded, &document);
     let verdict = |effect, reason, retry, after| Verdict {
         refusal: refusal.clone(),
         retry: retry && (proven || turned_away),
@@ -2287,7 +2289,7 @@ async fn classify(r: Response, client: bool, sent: bool, deadline: i64) -> Verdi
                 "model_throttled" | "model_capacity" | "account_unavailable"
             );
         return Verdict {
-            retry: retry && (proven || throttled),
+            retry: retry && (proven || throttled || turned_away),
             ..verdict(effect, reason, retry, after)
         };
     }
