@@ -437,6 +437,7 @@ pub(crate) fn record_share_presence_observation_tx(
                     serde_json::json!({
                         "episode": episode,
                         "recoveredAt": now_text,
+                        "firstHealthyAt": started_at.to_rfc3339(),
                     }),
                     &format!("share-presence:{share_id}:{episode}:recovered"),
                     now,
@@ -1518,7 +1519,7 @@ impl AppStore {
             let item = tx
                 .query_row(
                     "SELECT id, attempts FROM client_chat_system_outbox
-                     WHERE status = 'pending'
+                     WHERE status = 'pending' AND source_kind != 'share_presence_state'
                        AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
                      ORDER BY created_at, id
                      LIMIT 1",
@@ -2623,7 +2624,8 @@ fn materialize_client_system_event_tx(
         .query_row(
             "SELECT installation_id, source_kind, source_event_id, event_type,
                     payload_json, follower_user_ids_json, created_at
-             FROM client_chat_system_outbox WHERE id = ?1 AND status = 'processing'",
+             FROM client_chat_system_outbox WHERE id = ?1 AND status = 'processing'
+               AND source_kind != 'share_presence_state'",
             params![outbox_id],
             |row| {
                 Ok((
@@ -2649,6 +2651,25 @@ fn materialize_client_system_event_tx(
         follower_user_ids_json,
         created_at,
     ) = event;
+    // A queued recovery can be overtaken by another outage or by archival.
+    // Check before resolving the room, which can reactivate an archived room.
+    if (source_kind == "share_presence"
+        || (source_kind == "share_market" && event_type == "service_recovered"))
+        && !conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM chat_rooms r JOIN installations i ON i.id=r.installation_id
+                WHERE r.installation_id=?1 AND r.status='active' AND i.lifecycle='active'
+                  AND (?2!='service_recovered' OR NOT EXISTS(
+                    SELECT 1 FROM shares s JOIN share_presence_state p ON p.share_id=s.share_id
+                    WHERE s.installation_id=?1 AND s.share_status='active'
+                      AND julianday(s.expires_at)>julianday(?3) AND trim(s.subdomain) NOT IN ('','-')
+                      AND p.state='offline')))",
+            params![installation_id, event_type, now.to_rfc3339()],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return complete_system_event_tx(conn, outbox_id, now);
+    }
     let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
         .map_err(|error| AppError::Internal(format!("parse client chat event failed: {error}")))?;
     let payload = sanitize_system_event_payload(payload)?;
@@ -2736,6 +2757,14 @@ fn materialize_client_system_event_tx(
         params![room_id, created_at],
     )
     .map_err(|error| AppError::Internal(format!("update client chat activity failed: {error}")))?;
+    complete_system_event_tx(conn, outbox_id, now)
+}
+
+fn complete_system_event_tx(
+    conn: &Connection,
+    outbox_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
     conn.execute(
         "UPDATE client_chat_system_outbox
          SET status = 'completed', next_attempt_at = NULL,
