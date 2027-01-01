@@ -35,11 +35,9 @@ fn skips_corrupt_rows_and_pages_by_bytes_even_if_one_snapshot_exceeds_the_budget
     insert(&c, "me", 5, &format!("{large}bad"));
     // Two individually valid half-page snapshots no longer fit together
     // once the (UTF-8) model name is included.
-    let half = format!(
-        "{:<width$}",
-        LEGACY.replace('*', "模型"),
-        width = PAGE_BYTES as usize / 2
-    );
+    let rules = LEGACY.replace('*', "模型");
+    let pad = PAGE_BYTES as usize / 2 - rules.chars().count();
+    let half = rules + &" ".repeat(pad);
     insert(&c, "me", 6, &half);
     insert(&c, "me", 7, &half);
     let page = read_page(&c, "me", None).unwrap();
