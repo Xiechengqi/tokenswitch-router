@@ -109,7 +109,10 @@ export function whyNot(item: Item, wanted: number, w: Words, at: (ms: number) =>
     case "buyers_full":
       return item.whole ? w("已租出", "Rented") : w(`已满 ${item.maxBuyers} 个买家`, `It has its ${item.maxBuyers} buyers`);
     case "sold_out":
-      return item.whole ? w("已租出", "Rented") : w("已售完", "Sold out");
+      if (item.whole) return w("已租出", "Rented");
+      return left > 0
+        ? w(`只剩 $${left}/天，不够最低 $${item.minDailyUsd}/天`, `Only $${left} a day left, below the $${item.minDailyUsd} minimum`)
+        : w("已售完", "Sold out");
     case "below_minimum":
       return w(`最低 $${item.minDailyUsd}/天 起`, `From $${item.minDailyUsd} a day`);
     case "not_enough":

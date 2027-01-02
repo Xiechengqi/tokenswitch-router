@@ -2,7 +2,7 @@ import { isSeatIdle } from "@/components/dashboard/share-market/seat-availabilit
 import { isTerminalSubscription } from "@/components/dashboard/share-market/subscription-utils";
 import type { ShareMarketListing } from "@/lib/types";
 import { sellingAttention } from "./messages";
-import { percent, planName, type Offer, type Words } from "./model";
+import { newBuyerQuota, percent, planName, type Offer, type Policy, type Words } from "./model";
 
 export function oldSeatRows(listings: Pick<ShareMarketListing, "id" | "shareId" | "shareName" | "subdomain" | "status" | "seats">[]) {
   return listings.flatMap((listing) => {
@@ -33,10 +33,10 @@ export function relistHint(offers: Offer[], shareId: string, w: Words) {
   return last.steady === false ? hint + w("低于 95%，会标「常中断」。", " Below 95% it is marked as often down.") : hint;
 }
 
-export function sellingRows(offers: Offer[], now: number, w: Words) {
+export function sellingRows(offers: Offer[], now: number, w: Words, policy?: Policy) {
   const group = { active: 0, paused: 1, closed: 2 };
   const priority = (attention: ReturnType<typeof sellingAttention>) => attention?.rank ?? Number.MAX_SAFE_INTEGER;
-  return offers.map(offer => ({ offer, attention: sellingAttention(offer, now, w) }))
+  return offers.map(offer => ({ offer, attention: sellingAttention(offer, now, w, policy) }))
     .sort((a, b) => group[a.offer.status] - group[b.offer.status]
       || (a.offer.status === "closed" ? 0 : priority(a.attention) - priority(b.attention)));
 }
@@ -48,7 +48,7 @@ export type SellingSummary = {
   refunded30dUnits: string;
 };
 
-export function sellingOverview(offers: Offer[], summary?: SellingSummary) {
+export function sellingOverview(offers: Offer[], summary?: SellingSummary, policy?: Policy) {
   if (!summary || !offers.length) return;
   let sold = 0, available = 0, whole = 0;
   // soldParts belongs to the Share. Its new and closed listings can coexist.
@@ -61,7 +61,9 @@ export function sellingOverview(offers: Offer[], summary?: SellingSummary) {
       continue;
     }
     sold += offer.soldDailyUsd;
-    if (offer.status === "active" && !offer.outage) available += offer.availableDailyUsd;
+    if (offer.status === "active" && !offer.outage && !newBuyerQuota(offer, policy).blockedReason) {
+      available += offer.availableDailyUsd;
+    }
   }
   return { ...summary, sold, available, whole };
 }

@@ -8,7 +8,7 @@ import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { interpolate, messages } from "@/lib/i18n-all";
 import { tokenStat } from "../guide/use-market-guide";
 import { HOUR, planName, WHOLE, type Item, type Policy, type Words } from "./model";
-import { Shop } from "./shop";
+import { Shop, whyNot } from "./shop";
 import { compactSpeed, isEmptyShop, mobileStats } from "./shop-summary";
 import { toolsFor } from "./tools";
 
@@ -35,6 +35,18 @@ function renderShop(items: Item[], props: Partial<ComponentProps<typeof Shop>> =
   });
   return renderToStaticMarkup(createElement(LocaleProvider, { children: createElement(AuthProvider, { children: shop }) }));
 }
+
+test("sold-out explanations distinguish a small remainder, no quota and whole rentals", () => {
+  for (const [left, whole, zh, en] of [
+    [10, false, "只剩 $10/天，不够最低 $15/天", "Only $10 a day left, below the $15 minimum"],
+    [0, false, "已售完", "Sold out"],
+    [0, true, "已租出", "Rented"],
+  ] as const) {
+    const item = { ...offer, whole, availableDailyUsd: left, blockedReason: "sold_out" };
+    assert.equal(whyNot(item, 30, cn => cn, String), zh);
+    assert.equal(whyNot(item, 30, (_, english) => english, String), en);
+  }
+});
 
 test("the desktop uptime stays on one line and matches its accessible label", () => {
   const item = { ...offer, uptimeMilli: 825 };

@@ -29,13 +29,13 @@ import { getCommissionPolicy } from "@/lib/wallet-policy-api";
 import { cn } from "@/lib/utils";
 import { SellerNamed, SellerSource, type SourceReviews } from "./custom-source";
 import { Block, card, choice, chosen, daily, DailyBuyer, Discount, discountText, label, Notice, other, Stepper, sub, Tag, useClock, useDaily, useNow, useTask, useWords, Who } from "./common";
-import { changeText, closeListingDescription, endingHint, endingNotice, listingAdvice, listingRetention, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
+import { changeText, closeListingDescription, endingHint, endingNotice, leftoverNotice, listingAdvice, listingRetention, orderFailureNotice, orderWaitingNotice, renewalLossText, sellingOutage, shareReason } from "./messages";
 import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, oldSeatRows, relistHint, sellingOverview, sellingRows, sellingTarget, type SellingSummary } from "./selling-model";
 import { offerShare } from "./share";
 import { ShareButton } from "./share-button";
 import { SellerPreview } from "./seller-record";
 import { SpeedLine } from "./speed";
-import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerProfile, type SellerRecord, type SellerSubscription, type Terms, WHOLE } from "./model";
+import { buyerUsage, choices, closedWithBuyers, cost, currentQuota, DAY, dayFee, family, familyKeyName, HOUR, listedOffers, money, newBuyerQuota, nextQuota, offerStatus, paidBuyers, parallel, percent, planName, refusal, renewalLoss, searchHint, sellerLoad, usageText, used, type Candidate, type Capacity, type Item, type ListingEdit, type Offer, type Policy, type SellerProfile, type SellerRecord, type SellerSubscription, type Terms, WHOLE } from "./model";
 import { idleFirst, idleText, listingSummary, moreIdle, sharedTerms, spareText, startTerms, type SharedTerms, type SpareSum } from "./spare";
 import { Estimate, PriceField, priceOf, selfUse, usePrice, violationText } from "./whole";
 import type { ListManyProps } from "./list-many";
@@ -64,6 +64,7 @@ export function TermsFields<T extends SharedTerms & { totalDailyUsd?: number }>(
   rate,
   policy,
   peers,
+  editing,
   reference,
   children,
 }: {
@@ -73,6 +74,7 @@ export function TermsFields<T extends SharedTerms & { totalDailyUsd?: number }>(
   rate: ReturnType<typeof useRate>;
   policy: Policy;
   peers: number[] | null;
+  editing?: Offer;
   /** What the account can serve, under the amounts. */
   reference?: React.ReactNode;
   children?: React.ReactNode;
@@ -80,6 +82,9 @@ export function TermsFields<T extends SharedTerms & { totalDailyUsd?: number }>(
   const w = useWords();
   const { t } = useLocaleText();
   const { totalDailyUsd: total, minDailyUsd: min } = terms;
+  const preview = editing && editing.soldDailyUsd > 0 && total !== undefined
+    ? newBuyerQuota({ ...editing, minDailyUsd: min, availableDailyUsd: total - editing.soldDailyUsd }, policy)
+    : undefined;
   return (
     <>
       <div className="flex flex-wrap gap-x-6 gap-y-4">
@@ -94,6 +99,12 @@ export function TermsFields<T extends SharedTerms & { totalDailyUsd?: number }>(
           <Stepper size="sm" id={prefix + "-min"} name={w("最低购买额度，美元", "Smallest purchase in dollars")} value={min} min={policy.minDailyUsd} max={total} onChange={(value) => change({ ...terms, minDailyUsd: value })} />
         </div>
       </div>
+      {preview?.leftoverReason === "sold_out" && (
+        <p role="status" className="text-xs leading-5 text-amber-800 tabular-nums">
+          {w(`这样会剩 $${preview.availableDailyUsd}/天，不到最低，新买家买不了。`,
+            `This would leave $${preview.availableDailyUsd} a day, below the minimum for new buyers.`)}
+        </p>
+      )}
       {reference}
       <div className="grid gap-2">
         <label htmlFor={prefix + "-rate"} className={label}>{w("按官方价几折卖", "Share of the official price")}</label>
@@ -241,7 +252,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, seats
   };
   const all = offers.data?.items ?? [];
   const departed = linkedDeparture(all, focus, buyer);
-  const mine = sellingRows(listedOffers(all, departed), useNow(), w);
+  const mine = sellingRows(listedOffers(all, departed), useNow(), w, shares.data?.policy);
   const legacy = oldSeatRows(seats.listings ?? []);
   const loadingSeats = seats.loading && !seats.listings;
   const { guide, hasSales } = useSellerStart("share", {
@@ -275,7 +286,7 @@ export function Selling({ authed, shop, focus, buyer, changed, startGroup, seats
   const target = sellingTarget(visible, focus, buyer);
   const gone = !!(offers.data && buyer && !target);
   const missingListing = useMissing(JSON.stringify([focus, buyer]), loaded(offers, shares) ? gone : undefined);
-  const overview = sellingOverview(visible, offers.data?.summary);
+  const overview = sellingOverview(visible, offers.data?.summary, shares.data?.policy);
   const [expanded, expand] = React.useState<Record<string, boolean>>({});
   React.useEffect(() => {
     setBatch(undefined);
@@ -752,7 +763,7 @@ function ListingRow({ row: { offer, attention }, day, expanded, toggle, children
   );
 }
 
-function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed }: { reviews: SourceReviews; offer: Offer; focused: boolean; buyer?: string; spare?: Candidate["spare"]; policy?: Policy; shop: Item[]; changed: () => void }) {
+export function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed }: { reviews: SourceReviews; offer: Offer; focused: boolean; buyer?: string; spare?: Candidate["spare"]; policy?: Policy; shop: Item[]; changed: () => void }) {
   const w = useWords();
   const clock = useClock();
   const now = useNow();
@@ -763,11 +774,15 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
   const orderWaiting = orderWaitingNotice(offer, w, clock.at);
   const orderFailure = orderFailureNotice(offer, now, w, clock.day);
   const load = sellerLoad(offer);
+  const quota = newBuyerQuota(offer, policy);
+  const leftover = leftoverNotice(offer, quota, w);
+  const replacesRoom = leftover && load?.advice?.kind === "room";
   const advice = !load?.advice && !offer.outage && offer.status === "active" && offer.advice ? listingAdvice(offer.advice, offer.whole, t, w) : null;
   const listed = offer.status === "active" && !offer.outage ? shop.find((item) => item.id === offer.id) : undefined;
   const amount = listed && choices(listed)[0];
-  const shareAmount = advice && !advice.rows.length
-    ? choices({ ...offer, minDailyUsd: offer.whole ? WHOLE : Math.max(offer.minDailyUsd, policy?.minDailyUsd ?? 0) })[0]
+  const minimum = amount ?? quota.minDailyUsd;
+  const shareAmount = leftover ? undefined : advice && !advice.rows.length
+    ? choices(quota)[0]
     : listed && amount && !refusal(listed, amount) ? amount : undefined;
   const share = shareAmount ? <ShareButton {...offerShare(offer, shareAmount, w)} /> : null;
   const place = React.useRef<HTMLElement>(null);
@@ -852,7 +867,7 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
           tag={<Tag tone={status.tone}>{status.label}</Tag>}
         >
           {!offer.whole && !offer.allowSevenDays && <Tag tone="idle">{t("shareMarket.term.onlyMonth")}</Tag>}
-          {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${amount ?? offer.minDailyUsd}/天`, `from $${amount ?? offer.minDailyUsd} a day`)}</>}
+          {offer.shareName} · {offer.whole ? priceOf(cost(WHOLE, offer.rateMilli), w) : <>{discountText(offer.rateMilli, w)} · {w(`最低 $${minimum}/天`, `from $${minimum} a day`)}</>}
           {offer.uptimeMilli === null ? null : ` · ${w("近 7 天可用", "7-day uptime")} ${percent(offer.uptimeMilli)}`}
           {offer.allowWebSearch
             ? ` · ${offer.webSearch?.pricePicos ? w("可联网搜索", "Web search") : w("联网搜索暂不可用", "Web search unavailable")}`
@@ -883,7 +898,7 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
           <Block big total={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} sold={offer.soldParts} peak={load?.peakUsd} />
           <p className={cn(sub, "flex flex-wrap justify-between gap-x-4 tabular-nums")}>
             <span>{w("已售 ", "Sold ")}<b className="font-semibold text-slate-900">${offer.soldDailyUsd}</b>{w(`/天，${offer.buyers} 个买家`, ` a day to ${offer.buyers} buyers`)}{trials ? w(`，${trials} 人试用中`, `, ${trials} trying`) : ""}</span>
-            <span>{w(`还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
+            <span>{w(leftover ? `剩 $${offer.availableDailyUsd}/天` : `还能卖 $${offer.availableDailyUsd}/天`, `$${offer.availableDailyUsd} a day left`)}</span>
           </p>
           {load && (load.days > 0 || renter) && (
             <p className={sub}>
@@ -910,7 +925,16 @@ function Listing({ reviews, offer, focused, buyer, spare, policy, shop, changed 
           )}
         </div>
       )}
-      {load?.advice && offer.capacity && (
+      {leftover && (
+        <Notice compact tone="neutral" title={leftover.title} action={leftover.prefill ? (
+          <Button size="sm" variant="outline" className="h-9 max-w-full whitespace-normal bg-white" onPress={() => edit(leftover.prefill)}>{leftover.action}</Button>
+        ) : null}>
+          {replacesRoom && offer.capacity && (
+            <p>{t("shareMarket.load.capacity", { capacity: offer.capacity.dailyUsd })} · {w(`账号已挂 $${load.account.listedDailyUsd}/天`, `$${load.account.listedDailyUsd} a day listed on this account`)}</p>
+          )}
+        </Notice>
+      )}
+      {load?.advice && offer.capacity && !replacesRoom && (
         <Notice compact tone={load.advice.kind === "full" ? "warn" : "neutral"}
           title={t(`shareMarket.load.${load.advice.kind}`, {
             peak: usageText(load.account.peakPicos), sold: load.account.soldDailyUsd, listed: load.account.listedDailyUsd,
@@ -1017,7 +1041,7 @@ function SelfUse({ s }: { s: SellerSubscription }) {
   );
 }
 
-function Edit({ offer, initial, detail, spare, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; spare?: Candidate["spare"]; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
+export function Edit({ offer, initial, detail, spare, policy, peers, close, done }: { offer: Offer; initial: ListingEdit; detail?: Offer; spare?: Candidate["spare"]; policy: Policy; peers: number[]; close: () => void; done: () => void }) {
   const w = useWords();
   const task = useTask();
   const [terms, setTerms] = React.useState<Parts>({ allowWebSearch: offer.allowWebSearch, allowSevenDays: offer.allowSevenDays, totalDailyUsd: initial.totalDailyUsd ?? offer.totalDailyUsd, minDailyUsd: initial.minDailyUsd ?? offer.minDailyUsd, trialEnabled: initial.trialEnabled ?? offer.trialEnabled });
@@ -1050,7 +1074,7 @@ function Edit({ offer, initial, detail, spare, policy, peers, close, done }: { o
       {offer.whole ? (
         <PriceField prefix="daily-edit" price={price} capacity={offer.capacity} />
       ) : (
-        <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers}
+        <TermsFields prefix="daily-edit" terms={terms} change={setTerms} rate={rate} policy={policy} peers={peers} editing={offer}
           reference={spare
             ? <SpareLine spare={spare} capacity={offer.capacity} total={terms.totalDailyUsd} least={policy.minDailyUsd} own={Math.max(offer.totalDailyUsd, offer.soldDailyUsd)} />
             : <CapacityLine capacity={offer.capacity} />}>
