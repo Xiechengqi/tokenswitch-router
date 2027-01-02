@@ -5,7 +5,7 @@ WITH routes AS NOT MATERIALIZED (
            order_id IS NULL AND reason IN ('model_temporarily_unavailable', 'market_busy') AS supply,
            order_id IS NULL AND reason IN ('token_market_balance_low', 'token_market_key_busy', 'token_market_key_limit',
                                           'token_market_price_limit', 'token_market_search_unavailable',
-                                          'token_market_supplier_scope', 'rate_limited',
+                                          'token_market_supplier_scope', 'token_market_excluded_sellers', 'rate_limited',
                                           'token_market_rate_limit','token_market_parallel_limit',
                                           'token_market_drop_limit') AS limited
     FROM token_route_decisions

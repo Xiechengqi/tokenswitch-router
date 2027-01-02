@@ -18,6 +18,8 @@ test("the route list and empty decision explain supplier limits in both language
   const en = names((_, text) => text);
   assert.equal(emptyRouteReason(zh, "token_market_supplier_scope"), "Key 限定的供应商没有卖家");
   assert.equal(emptyRouteReason(en, "token_market_supplier_scope"), "Key's suppliers have no seller");
+  assert.equal(emptyRouteReason(zh, "token_market_excluded_sellers"), "只剩买家不再用的卖家");
+  assert.equal(emptyRouteReason(en, "token_market_excluded_sellers"), "Only sellers the buyer stopped using");
   assert.equal(emptyRouteReason(en, "market_busy"), "All sellers busy");
   assert.equal(emptyRouteReason(en, "model_temporarily_unavailable"), "No seller available");
   assert.equal(emptyRouteReason(en, "token_market_price_limit"), undefined);

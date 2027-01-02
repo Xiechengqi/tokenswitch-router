@@ -9,6 +9,11 @@ export function unavailableText(w: Words, model: string, reason: unknown, second
       `供应商（${supplier}）现在没有 ${model} 的卖家，请换一家。`,
       `${supplier} has no seller of ${model} right now. Choose another supplier.`,
     );
+  if (reason === "excluded_sellers")
+    return w(
+      `除了你不再用的卖家，现在没有别人能提供 ${model}。可在「我的用量」里恢复。`,
+      `Only sellers you've stopped using can offer ${model} right now. Restore them under My usage.`,
+    );
   if (reason === "seller_failed")
     return w(
       "卖家的上游服务出错了，这次没有收费。请重试。",

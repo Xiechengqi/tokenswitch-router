@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub(crate) mod admission;
 pub(crate) mod authority;
+mod avoid;
 mod billing;
 mod conversations;
 pub(crate) use billing::{MATURITY_MS, buyer_open_tx, buyer_pause_tx};
@@ -170,6 +171,18 @@ fn supplier_scope_error(
         (None, false) => {
             format!("{allowed} has no seller of {model} right now. Choose another supplier.")
         }
+    };
+    availability(message, details)
+}
+
+fn excluded_sellers_error(model: &str, mut details: Value, link: &str, zh: bool) -> AppError {
+    details["reason"] = json!("excluded_sellers");
+    let message = if zh {
+        format!("除了你不再用的卖家，现在没有别人能提供 {model}。可到 {link} 恢复。这次没有收费。")
+    } else {
+        format!(
+            "Only sellers you've stopped using can offer {model} right now. Restore them at {link}. You weren't charged."
+        )
     };
     availability(message, details)
 }

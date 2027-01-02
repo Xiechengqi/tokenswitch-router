@@ -339,7 +339,7 @@ pub(crate) fn public_provider_display_name(profile_id: &str, stored: &str) -> St
     crate::market_provider_identity::default_display_name(profile_id)
 }
 
-fn provider_name(
+pub(crate) fn provider_name(
     id: &str,
     stored: &str,
     email: &str,

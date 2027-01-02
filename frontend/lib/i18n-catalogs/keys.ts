@@ -5074,6 +5074,7 @@ export type MessageKey =
   | "metrics.refusals.reason.token_market_price_limit"
   | "metrics.refusals.reason.token_market_search_unavailable"
   | "metrics.refusals.reason.token_market_supplier_scope"
+  | "metrics.refusals.reason.token_market_excluded_sellers"
   | "metrics.refusals.reason.upstream_error"
   | "metrics.refusals.reason.upstream_timeout"
   | "metrics.refusals.reason.window_exhausted"

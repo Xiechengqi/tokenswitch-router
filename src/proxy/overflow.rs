@@ -18,6 +18,7 @@ const NO_MODEL: &str = "This model is not sold on the Token Market for this API.
 const CANNOT_ACCEPT: &str = "The Token Market cannot accept this request.";
 const NO_SUPPLIER: &str = "No Token Market supplier is available.";
 const SUPPLIER_SCOPE: &str = "The suppliers this key allows have no seller right now.";
+const EXCLUDED_SELLERS: &str = "Only sellers you've stopped using are available right now.";
 const INACTIVE: &str = "Automatic pay-as-you-go is no longer active.";
 const RESERVED: &str = "Token Market capacity or funds are reserved for running requests.";
 const INCOMPLETE: &str = "The Token Market could not complete this request.";
@@ -535,6 +536,7 @@ pub(super) fn chinese_reason(why: &str) -> &'static str {
         NO_MODEL => "按量续用没有接上：Token 市场没有人用这个接口卖这个模型",
         NO_SUPPLIER => "按量续用没有接上：Token 市场暂时没有可用的供应",
         SUPPLIER_SCOPE => "按量续用没有接上：所用 Key 允许的供应商现在没有卖家",
+        EXCLUDED_SELLERS => "按量续用没有接上：只剩你不再用的卖家有货",
         INACTIVE => "按量续用已关闭",
         RESERVED => "按量续用没有接上：正在进行的请求占用了余额或供应",
         INCOMPLETE => "按量续用没有接上：Token 市场没能完成这次请求",
@@ -609,6 +611,9 @@ fn reason(error: &AppError) -> &'static str {
         Some("model_temporarily_unavailable") => match error {
             AppError::Coded { details, .. } if details["reason"] == "supplier_scope" => {
                 SUPPLIER_SCOPE
+            }
+            AppError::Coded { details, .. } if details["reason"] == "excluded_sellers" => {
+                EXCLUDED_SELLERS
             }
             AppError::Coded { details, .. } if details["reason"] == "market_closed" => {
                 CANNOT_ACCEPT
@@ -772,6 +777,15 @@ mod tests {
         assert_eq!(
             chinese_reason(why),
             "按量续用没有接上：所用 Key 允许的供应商现在没有卖家"
+        );
+        let excluded = reason(&refusal("excluded_sellers"));
+        assert_eq!(
+            excluded,
+            "Only sellers you've stopped using are available right now."
+        );
+        assert_eq!(
+            chinese_reason(excluded),
+            "按量续用没有接上：只剩你不再用的卖家有货"
         );
         let closed = reason(&refusal("market_closed"));
         assert_eq!(closed, "The Token Market cannot accept this request.");

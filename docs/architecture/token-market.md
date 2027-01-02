@@ -377,7 +377,7 @@ curl -iN "$MARKET_BASE/responses" \
 | 402 `token_market_key_limit` | 本周期已结算金额加本次预留超过 Key 上限，立即拒绝。按 `details.resetsAtMs` 等待重置或调整额度 |
 | 429 `token_market_key_busy` | 其他进行中的请求占用了 Key 额度。`details.runningOrders` 是占用该额度的请求数。按 `Retry-After: 1` 重试，计入买家限制 |
 | 429 `token_market_balance_busy` | 在途付费单可能用完余额。按 `Retry-After: 5` 重试。`details` 给出 `availableUnits`、在途单数 `runningOrders` 和 `topupUrl`。拒绝统计记为 `rate_limited` |
-| 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家。未建单且只有范围外的供应商能按请求条件提供同型号、同接口时，返回 `supplier_scope`，`details.allowed` 和 `details.available` 各列出最多 3 个供应商 ID。提示买家修改 Key 或更换试用供应商，不自动切换。后两种情况有明确冷却时间时均返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
+| 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家。未建单且只有范围外的供应商能按请求条件提供同型号、同接口时，返回 `supplier_scope`，`details.allowed` 和 `details.available` 各列出最多 3 个供应商 ID。提示买家修改 Key 或更换试用供应商，不自动切换。只有买家不再用的卖家能接单时返回 `excluded_sellers`，提示到「我的用量」恢复。后三种情况有明确冷却时间时均返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
 
 推理入口产生的错误保留顶层 `message` 和原有的 `code`、`details`、`errorId` 字段，另按请求协议提供 `error.message`。OpenAI 和 Messages 使用 `error.type`，Messages 还带顶层 `type: "error"`。Gemini 使用数字 `error.code` 和 `error.status`。密钥错误头和稳定代码见[协议第 9.3 节](protocol.md#93-错误host-隔离与-cors)。
@@ -413,6 +413,17 @@ curl -iN "$MARKET_BASE/responses" \
 选择顺序为：会话的原 Share、价格、组内账号，再是组外。组内并发已满时短等一次，仍满才按固定次序借用组外账号。账号冷却或下线时直接借用。达到每日上限后不再派往新账号，按无可用供给返回，候选状态记为 `reach`。每次派单在同一事务中写入 `token_market_sessions`，键为 `reach/{买家}/{账号}`，自最后一次使用起保留 24 小时，因此无需新增表。
 
 高度可疑的买家（见「运行参数与观测」）失去账号后不再补充：只要 24 小时内用过该供应商的任一账号，就只能继续用这些账号。其他买家照常补充。
+
+### 不再用的卖家
+
+买家可在已结束的订单详情里点「不再用这个卖家」，并在「我的用量」底部恢复。记录存于 `token_market_avoided_sellers`，每个买家最多 20 个。按买家用户和卖家用户计，不分 Key、模型或 Share，对所有 Key、网页体验、试用、Share 按量续用和备用模型都生效。
+
+- 首次派单和换池重派都先去掉这些卖家的全部 Share，再判断可用性、价格、账号分组和会话原 Share。因此下一次请求立即生效，进行中的对话会换到别的卖家。已经发出的请求不中断，也不改金额。
+- 每天最多 5 个账号和可疑买家不补充这两条限制不变。被排除卖家的账号 24 小时内用过的仍计入。
+- 只有被排除的卖家现在能接单时，返回 503，`details.reason=excluded_sellers`，不建单，不收费。这项检查先于 `supplier_scope`，两者都不会建议买家去用被排除的卖家。换池重派失败时保持原有错误。
+- 市场目录、报价和「可用」数量仍按全站显示。卖家不会收到通知，排名、争议和结算都不受影响。
+
+`GET /v1/token-market/me/avoided-sellers?order=` 返回名单和该订单的卖家，`POST` 以 `{"orderId":"tm_…"}` 添加，`DELETE …/:id` 以供应商资料 ID 恢复，可带 `?order=`。三者返回相同结构，只含资料 ID、公开名称、是否官方和加入时间，不含邮箱、用户 ID 或 Share ID。别人的订单返回 404，没有卖家的订单返回 409 `token_order_no_seller`，超出上限返回 409 `token_avoided_seller_limit`。
 
 ### 手动顺序
 
