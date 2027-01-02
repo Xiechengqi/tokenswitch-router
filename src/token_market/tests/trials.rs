@@ -1619,6 +1619,20 @@ async fn half_dollar_key_waits_only_for_reservations_including_daily_continuatio
             for order in &orders[1..] {
                 atomic(&c, |c| settle_tx(c, order, complete(100_000), now())).unwrap();
             }
+            // The four settled requests alone now use up the whole limit.
+            let spent: i64 = c
+                .query_row(
+                    "SELECT sum(gross) FROM token_market_daily WHERE audience='key'",
+                    params![],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(spent > 0);
+            c.execute(
+                "UPDATE token_market_keys SET limit_units=?1 WHERE buyer=?2",
+                params![spent, buyer],
+            )
+            .unwrap();
         }
         let exhausted = timeout(Duration::from_secs(1), call()).await.unwrap();
         assert_eq!(exhausted.status(), 402);
