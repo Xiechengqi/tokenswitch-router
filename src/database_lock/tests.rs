@@ -203,15 +203,15 @@ fn slow_warnings_are_per_site_and_report_suppressed_holds() {
                 changed: since,
                 queued: 2,
                 waited: Duration::ZERO,
+                queue: Duration::from_millis(7),
             },
         );
-        stats
-            .finish(id, Duration::from_millis(end))
-            .map(|(site, sample, suppressed)| {
-                assert_eq!(site, (file!(), line));
-                assert_eq!(sample.waited, sample.held * 2);
-                (sample.held.as_millis(), suppressed)
-            })
+        stats.finish(id, Duration::from_millis(end)).map(|slow| {
+            assert_eq!(slow.site, (file!(), line));
+            assert_eq!(slow.sample.waited, slow.sample.held * 2);
+            assert_eq!(slow.queue, Duration::from_millis(7));
+            (slow.sample.held.as_millis(), slow.suppressed)
+        })
     };
     assert_eq!(hold(1, 0, 999), None);
     assert_eq!(hold(1, 1000, 2000), Some((1000, 0)));
@@ -358,4 +358,131 @@ fn unsafe_connection_termination_is_replaceable_in_tests() {
     drop(replace_termination_hook_for_test(previous));
     assert!(panic.is_err());
     assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// Runs `step` while another connection keeps the file busy for a moment.
+fn against(
+    journal: &str,
+    other: &'static str,
+    step: impl FnOnce(&DatabaseGuard<'_>),
+) -> crate::db::Phases {
+    let dir = crate::test_support::TestDirectory::new().unwrap();
+    let path = dir.path().join("phases.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", journal).unwrap();
+    conn.pragma_update(None, "busy_timeout", 30_000_i64)
+        .unwrap();
+    conn.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let db = DatabaseLock::new(conn);
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let busy = Connection::open(&path).unwrap();
+            busy.execute_batch(other).unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(BUSY);
+            busy.execute_batch("COMMIT").unwrap();
+        });
+        let guard = db.blocking_lock();
+        started.recv().unwrap();
+        step(&guard);
+        guard.phases().unwrap()
+    })
+}
+
+const BUSY: Duration = Duration::from_millis(400);
+// The other thread may be scheduled a little earlier than this one.
+const SEEN: Duration = Duration::from_millis(200);
+const WRITER: &str = "BEGIN IMMEDIATE";
+
+#[test]
+fn waiting_for_another_writer_is_begin_or_part_of_a_lone_write() {
+    use crate::db::TransactionBehavior::Immediate;
+    let phases = against("WAL", WRITER, |c| {
+        let tx = c.transaction_with_behavior(Immediate).unwrap();
+        tx.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        drop(tx);
+    });
+    assert!(phases.begin >= SEEN, "{phases:?}");
+    assert_eq!(phases.total(), phases.begin);
+    for sql in ["UPDATE t SET n=n+1", "UPDATE t SET n=n+1 RETURNING n"] {
+        let phases = against("WAL", WRITER, |c| {
+            if sql.ends_with('n') {
+                c.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            } else {
+                c.execute(sql, []).unwrap();
+            }
+        });
+        assert!(phases.autocommit >= SEEN, "{sql} {phases:?}");
+        assert_eq!(phases.total(), phases.autocommit);
+    }
+}
+
+#[test]
+fn a_slow_commit_is_not_mistaken_for_work() {
+    // Without WAL a commit waits for readers, like one waiting for the disk.
+    const READER: &str = "BEGIN; SELECT * FROM t";
+    let commit = against("DELETE", READER, |c| {
+        let tx = c.transaction().unwrap();
+        tx.execute("UPDATE t SET n=2", []).unwrap();
+        tx.commit().unwrap();
+    });
+    assert!(commit.commit >= SEEN, "{commit:?}");
+    assert_eq!(commit.autocommit, Duration::ZERO);
+    let release = against("DELETE", READER, |c| {
+        c.execute_batch("SAVEPOINT outermost").unwrap();
+        c.execute("UPDATE t SET n=2", []).unwrap();
+        c.execute_batch("RELEASE outermost").unwrap();
+    });
+    assert!(release.commit >= SEEN, "{release:?}");
+    assert_eq!(release.begin, Duration::ZERO);
+}
+
+#[test]
+fn work_inside_a_transaction_is_left_over_and_every_hold_starts_at_zero() {
+    let db = database();
+    let guard = db.blocking_lock();
+    guard.execute_batch("CREATE TABLE t (n)").unwrap();
+    assert!(guard.phases().unwrap().autocommit > Duration::ZERO);
+    drop(guard);
+
+    let guard = db.blocking_lock();
+    assert_eq!(guard.phases().unwrap(), Default::default());
+    let tx = guard.transaction().unwrap();
+    let before = guard.phases().unwrap();
+    for n in 0..100 {
+        tx.execute("INSERT INTO t VALUES (?1)", [n].as_slice())
+            .unwrap();
+        tx.execute_batch("SAVEPOINT inner").unwrap();
+        tx.query_row("UPDATE t SET n=n+1 RETURNING n", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+        tx.execute_batch("RELEASE inner").unwrap();
+    }
+    assert_eq!(guard.phases().unwrap(), before);
+    tx.commit().unwrap();
+    // Plain reads are work, in or out of a transaction.
+    let before = guard.phases().unwrap();
+    guard
+        .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(guard.phases().unwrap(), before);
+    assert!(guard.open_reader().unwrap().phases().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_remembers_how_long_its_caller_queued() {
+    let db = database();
+    let busy = db.lock().await;
+    let mut next = pin!(db.lock());
+    assert!(poll!(&mut next).is_pending());
+    advance(Duration::from_secs(3)).await;
+    drop(busy);
+    let guard = next.await;
+    assert_eq!(db.stats().holds[&guard.id].queue, Duration::from_secs(3));
+    drop(guard);
+    let guard = db.try_lock().unwrap();
+    assert_eq!(db.stats().holds[&guard.id].queue, Duration::ZERO);
 }

@@ -18,7 +18,10 @@ use thiserror::Error;
 
 mod cache;
 mod page;
+mod phases;
 pub(crate) use page::By;
+#[cfg(test)]
+pub(crate) use phases::Phases;
 
 pub mod types {
     pub use libsql::Value;
@@ -373,6 +376,8 @@ pub struct Connection {
     reader_failed: Option<Arc<AtomicBool>>,
     // Drop cached statements before the last connection to their SQLite handle.
     statements: Option<Arc<cache::Cache>>,
+    // Where the holder of the main lock spends its time. Local writers only.
+    clock: Option<Arc<phases::Clock>>,
     inner: libsql::Connection,
     database: Arc<libsql::Database>,
     mode: ConnectionMode,
@@ -468,6 +473,7 @@ impl Connection {
             page: None,
             reader_failed: None,
             statements: cache::Cache::new(mode, statement_capacity),
+            clock: (mode == ConnectionMode::Local).then(Arc::default),
             inner,
             database,
             mode,
@@ -529,6 +535,7 @@ impl Connection {
             page: None,
             reader_failed: Some(Arc::default()),
             statements: cache::Cache::new(self.mode, READER_STATEMENTS),
+            clock: None,
             ..self.clone()
         };
         if self.mode == ConnectionMode::Local {
@@ -578,9 +585,10 @@ impl Connection {
             log.lock().unwrap().push(sql.to_owned());
         }
         let cache = self.cache_for(sql, &params);
+        let phase = self.phase_of(sql);
         let sql = sql.to_string();
         let connection = self.inner.clone();
-        let result = database_runtime().run(self.mode, async move {
+        let work = async move {
             if let Some(cache) = cache {
                 let stmt = cache.take(&connection, &sql).await?;
                 let changed = stmt.execute(cache::complete(params, &stmt)).await?;
@@ -590,6 +598,9 @@ impl Connection {
             let changed = connection.execute(&sql, params).await?;
             usize::try_from(changed)
                 .map_err(|_| Error::Runtime("affected row count overflow".into()))
+        };
+        let result = phases::timed(self.clock.as_ref(), phase, || {
+            database_runtime().run(self.mode, work)
         });
         self.track_remote_operation(result)
     }
@@ -609,11 +620,14 @@ impl Connection {
         {
             log.lock().unwrap().push(sql.to_owned());
         }
+        let phase = self.phase_of(sql);
         let sql = sql.to_string();
         let connection = self.inner.clone();
-        let result = database_runtime().run(self.mode, async move {
-            connection.execute_batch(&sql).await?;
-            Ok(())
+        let result = phases::timed(self.clock.as_ref(), phase, || {
+            database_runtime().run(self.mode, async move {
+                connection.execute_batch(&sql).await?;
+                Ok(())
+            })
         });
         self.track_remote_operation(result)
     }
@@ -692,9 +706,10 @@ impl Connection {
         }
         let params = into_libsql_params(params)?;
         let cache = self.cache_for(sql, &params);
+        let phase = self.phase_of_query(sql);
         let sql = sql.to_string();
         let connection = self.inner.clone();
-        let result = database_runtime().run(self.mode, async move {
+        let work = async move {
             if let Some(cache) = cache {
                 let stmt = cache.take(&connection, &sql).await?;
                 // Local query steps once (including prepare_v2 schema retries)
@@ -704,6 +719,9 @@ impl Connection {
                 return Ok(output);
             }
             read(connection.query(&sql, params).await?).await
+        };
+        let result = phases::timed(self.clock.as_ref(), phase, || {
+            database_runtime().run(self.mode, work)
         });
         self.track_remote_query(result)
     }
@@ -721,16 +739,21 @@ impl Connection {
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
         let connection = self.inner.clone();
-        let transaction = database_runtime().run(self.mode, async move {
-            Ok(connection.transaction_with_behavior(behavior).await?)
+        let begin = Some(phases::Phase::Begin);
+        let transaction = phases::timed(self.clock.as_ref(), begin, || {
+            database_runtime().run(self.mode, async move {
+                Ok(connection.transaction_with_behavior(behavior).await?)
+            })
         });
         let transaction = self.track_remote_operation(transaction)?;
         let transaction_connection = Connection {
             page: None,
+            clock: None,
             inner: transaction.deref().clone(),
             ..self.clone()
         };
         Ok(Transaction {
+            clock: self.clock.clone(),
             inner: Some(transaction),
             connection: transaction_connection,
             marker: PhantomData,
@@ -817,6 +840,7 @@ impl Connection {
 }
 
 pub struct Transaction<'connection> {
+    clock: Option<Arc<phases::Clock>>,
     inner: Option<libsql::Transaction>,
     connection: Connection,
     marker: PhantomData<&'connection Connection>,
@@ -828,9 +852,12 @@ impl Transaction<'_> {
             .inner
             .take()
             .ok_or_else(|| Error::Runtime("transaction already completed".into()))?;
-        let result = database_runtime().run(self.connection.mode, async move {
-            transaction.commit().await?;
-            Ok(())
+        let commit = Some(phases::Phase::Commit);
+        let result = phases::timed(self.clock.as_ref(), commit, || {
+            database_runtime().run(self.connection.mode, async move {
+                transaction.commit().await?;
+                Ok(())
+            })
         });
         self.connection.track_remote_operation(result)
     }
