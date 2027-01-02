@@ -326,20 +326,20 @@ test("both locales explain the two bell behaviors and show every preference unde
     const outage = html.split('id="market-notification-group-outage"')[1].split("<ul")[0];
     assert.ok(outage.includes(zh ? "关掉停服，就收不到对应的恢复；计划维护里也不再列出它。"
       : "Turning off an outage notice also stops its recovery notice, and planned maintenance no longer lists it."));
-    assert.ok(html.replace(/<[^>]+>/g, "").includes(zh ? "始终会收到50" : "Always on50"));
+    assert.ok(html.replace(/<[^>]+>/g, "").includes(zh ? "始终会收到51" : "Always on51"));
     const locked = html.split('id="market-notification-group-always"')[1];
     assert.ok(locked.split("<ul")[0].includes(messages[locale]["marketNotifications.mandatoryNote"]));
     assert.doesNotMatch(locked, /role="switch"/);
     const rows = locked.match(/<li\b.*?<\/li>/g) ?? [];
-    assert.equal(rows.length, 50);
+    assert.equal(rows.length, 51);
     mandatory.forEach(({ eventKind }, index) => {
       assert.ok(rows[index].includes(`id="market-notification-pref-${eventKind}"`));
       assert.match(rows[index], /disabled/);
     });
     assert.ok(locked.includes(zh ? "付款已退回" : "Payment returned"));
-    assert.ok(rows[48].includes(zh ? "Share 额度已开通" : "Share quota is ready"));
-    assert.ok(rows[49].includes(zh ? "卖出一份 Share 额度" : "Share quota sold"));
-    for (const row of rows.slice(48)) assert.ok(row.includes(zh ? "只在站内" : "In the bell only"));
+    assert.ok(rows[49].includes(zh ? "Share 额度已开通" : "Share quota is ready"));
+    assert.ok(rows[50].includes(zh ? "卖出一份 Share 额度" : "Share quota sold"));
+    for (const row of rows.slice(49)) assert.ok(row.includes(zh ? "只在站内" : "In the bell only"));
   }
 });
 

@@ -18,16 +18,23 @@ export function AccountDevices({ passwordLabel, openPassword }: { passwordLabel?
   const [confirming, setConfirming] = React.useState(false);
   const [revision, reload] = React.useReducer((n: number) => n + 1, 0);
   const section = React.useRef<HTMLElement>(null);
+  const request = React.useRef<AbortController>(null);
   const loaded = !!devices;
 
   React.useEffect(() => {
-    const controller = new AbortController();
+    const controller = request.current = new AbortController();
     setLoadFailed(false);
     getLoginDevices(controller.signal).then(setDevices).catch(() => {
       if (!controller.signal.aborted) setLoadFailed(true);
     });
     return () => controller.abort();
   }, [revision]);
+  // A notice opened on this page only changes the hash.
+  React.useEffect(() => {
+    const events = ["focus", "hashchange"];
+    for (const event of events) window.addEventListener(event, reload);
+    return () => { for (const event of events) window.removeEventListener(event, reload); };
+  }, []);
   // A notice links here. The page had no room to scroll before the lists loaded.
   React.useEffect(() => {
     if (loaded && window.location.hash === "#devices") section.current?.scrollIntoView({ block: "start" });
@@ -35,6 +42,8 @@ export function AccountDevices({ passwordLabel, openPassword }: { passwordLabel?
 
   const run = async (id: string, task: () => Promise<LoginDevice[]>, done: string) => {
     if (busy) return;
+    // A list requested earlier must not bring the device back.
+    request.current?.abort();
     setBusy(id);
     setError("");
     try {
