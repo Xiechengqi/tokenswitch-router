@@ -276,12 +276,60 @@ async fn invited_quota_keeps_the_owner_contact_and_limits_link() {
 }
 
 #[tokio::test]
+async fn upstream_limit_and_offline_match_official_identities_on_custom_http_profiles() {
+    for (status, reason) in [(429, "已达到上游限额"), (503, "卖家的设备断线了")] {
+        let f = fixture(RAW, HeaderMap::new()).await;
+        f.save_rules(1, vec![quota::rule("*", false)]).await;
+        f.state.store.conn.lock().await.execute_batch(r#"
+            UPDATE shares SET market_source_json='{"profile":"codex.custom_http","driver":"http.openai_responses",
+                "protocol":"open_ai_responses","provider":"fixture-provider","binding":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
+                app_providers_json='{"codex":[{"id":"fixture-provider","app":"codex","name":"OpenAI","enabled":true,"providerType":"codex_oauth",
+                "providerIdentity":{"schemaVersion":1,"familyId":"family.openai_oauth","category":"openai",
+                "displayName":"OpenAI","catalogVersion":"1","revision":1}}]}' WHERE share_id IN ('queue-0','queue-1');
+        "#).unwrap();
+        let profile = f.quota_profile().await;
+        for id in [ID, "queue-1"] {
+            let share = profile
+                .eligible_shares
+                .iter()
+                .find(|s| s.share_id == id)
+                .unwrap();
+            assert_eq!(
+                share.provider_identity.family_id.as_deref(),
+                Some("family.openai_oauth")
+            );
+        }
+        if status == 503 {
+            f.state.proxy.remove_route(ID).await;
+        }
+        let r = f.request().await;
+        assert_eq!(r.status(), status);
+        let v = payload(r).await;
+        let url = format!(
+            "{}/gateway/?protocol=codex&add=queue-1",
+            f.config.web_origin()
+        );
+        assert_eq!(v["details"]["alternative"], "queue-1");
+        assert_eq!(v["details"]["url"], url);
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(reason), "{msg}");
+        assert!(
+            msg.ends_with(&format!("你的 queue-1 现在可用，打开链接加到规则里：{url}")),
+            "{msg}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_failures_match_the_failed_backups_supplier_and_cache_across_retries() {
     let f = fixture(RAW, HeaderMap::new()).await;
     let mut route = rule(&f, 3).await;
     let spare = route.candidates.pop().unwrap();
     f.state.store.conn.lock().await.execute_batch(r#"
-        UPDATE shares SET subdomain='newbie-plus',market_source_json='{"profile":"codex.custom_http"}' WHERE share_id='queue-0';
+        UPDATE shares SET subdomain='newbie-plus',
+            app_providers_json='{"codex":[{"id":"fixture-provider","app":"codex","name":"Custom","enabled":true,"providerType":"custom_http",
+            "providerIdentity":{"schemaVersion":1,"familyId":"family.custom_http","category":"custom",
+            "displayName":"Custom","catalogVersion":"1","revision":1}}]}' WHERE share_id='queue-0';
         UPDATE shares SET app_providers_json='{"codex":[{"id":"fixture-provider","app":"codex","name":"Grok","enabled":true,"providerType":"grok_oauth",
             "providerIdentity":{"schemaVersion":1,"familyId":"family.grok_oauth","category":"xai",
             "displayName":"Grok","catalogVersion":"1","revision":1}}]}' WHERE share_id IN ('queue-1','queue-2');

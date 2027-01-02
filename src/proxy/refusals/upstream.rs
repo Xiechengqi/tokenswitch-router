@@ -2,6 +2,7 @@
 //! an overflow grant or anything taken from the upstream response.
 use super::*;
 use crate::db::{Connection, params};
+use crate::provider_presentation::CUSTOM_SOURCE;
 use crate::share_account_identity::{AccountAliases, viewer_has_share_access};
 use crate::share_daily::usage;
 use hashlink::LinkedHashMap;
@@ -125,11 +126,12 @@ fn alternative(
     shares: &BTreeMap<String, bool>,
     now: i64,
 ) -> Result<Option<String>, AppError> {
+    // Match the reported identity shown on the rules page, even on a custom HTTP profile.
     let mut families = HashSet::new();
     for (id, failed) in shares {
         if *failed
             && let Some(s) = crate::share_market::daily::share_tx(c, id)?
-            && !s.custom
+            && s.reported.category != CUSTOM_SOURCE
         {
             families.insert(s.reported.family_id);
         }
@@ -197,7 +199,7 @@ fn alternative(
         }
         if let Some(s) = crate::share_market::daily::share_tx(c, &id)?
             && s.app == h.app
-            && !s.custom
+            && s.reported.category != CUSTOM_SOURCE
             && families.contains(&s.reported.family_id)
             && !s.quota_blocked
             && !s.authentication_failed
