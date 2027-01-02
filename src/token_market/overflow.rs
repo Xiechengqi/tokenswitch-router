@@ -51,11 +51,12 @@ pub(super) fn held_tx(
     sub: &str,
     buyer: &str,
     replacing: Option<&str>,
-) -> Result<i64> {
-    Ok(c.batch_scalar(
+) -> Result<(i64, i64)> {
+    decode(&c.batch_scalar::<String>(
         crate::db::By::Subscription,
         &format!(
-            "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders INDEXED BY token_market_orders_active
+            "SELECT json_array(coalesce(sum(reserve_units),0),count(*) FILTER (WHERE reserve_units>0))
+        FROM token_market_orders INDEXED BY token_market_orders_active
         WHERE key_id IN ({HISTORY}) AND buyer=?2 AND settlement_seq IS NULL AND id IS NOT ?3"
         ),
         params![sub, buyer, replacing],

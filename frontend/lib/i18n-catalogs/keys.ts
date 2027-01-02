@@ -5053,6 +5053,7 @@ export type MessageKey =
   | "metrics.refusals.reason.suspended_seller"
   | "metrics.refusals.reason.token_market_balance_busy"
   | "metrics.refusals.reason.token_market_balance_low"
+  | "metrics.refusals.reason.token_market_key_busy"
   | "metrics.refusals.reason.token_market_key_limit"
   | "metrics.refusals.reason.token_market_price_limit"
   | "metrics.refusals.reason.token_market_search_unavailable"

@@ -8,6 +8,11 @@ test("a running order can limit the remaining balance", () => {
   assert.equal(names((_, en) => en).token_market_balance_busy, "Running requests may use up the balance");
 });
 
+test("a key reservation has its own reason in both languages", () => {
+  assert.equal(names((zh) => zh).token_market_key_busy, "进行中的请求占用了 Key 额度");
+  assert.equal(names((_, en) => en).token_market_key_busy, "Running requests are using the key’s spending limit");
+});
+
 test("the route list and empty decision explain supplier limits in both languages", () => {
   const zh = names((text) => text);
   const en = names((_, text) => text);

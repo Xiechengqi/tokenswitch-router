@@ -25,6 +25,11 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.ok(html.includes(zh ? "运行中的请求可能用完余额" : "Running requests may use up the balance"));
   });
 
+  test(`running requests can reserve the key limit in ${locale}`, () => {
+    const html = render(locale, [{ ...row, reason: "token_market_key_busy" }]);
+    assert.ok(html.includes(zh ? "进行中的请求占用了 Key 额度" : "Running requests are using the key’s spending limit"));
+  });
+
   test(`refusals show separate counts, a translated reason and the routes link in ${locale}`, () => {
     const html = render(locale, [row]);
     assert.match(html, /gpt-6\.3-astra.*>55<.*>10<.*>4<.*>8</);

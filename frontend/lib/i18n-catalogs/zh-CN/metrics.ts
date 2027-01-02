@@ -414,6 +414,7 @@ export default {
  "metrics.refusals.reason.suspended_seller": "已暂停接单",
  "metrics.refusals.reason.token_market_balance_busy": "运行中的请求可能用完余额",
  "metrics.refusals.reason.token_market_balance_low": "余额不足",
+ "metrics.refusals.reason.token_market_key_busy": "进行中的请求占用了 Key 额度",
  "metrics.refusals.reason.token_market_key_limit": "额度用完",
  "metrics.refusals.reason.token_market_price_limit": "超过限价",
  "metrics.refusals.reason.token_market_search_unavailable": "不能联网搜索",

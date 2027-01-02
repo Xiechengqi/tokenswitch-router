@@ -106,10 +106,8 @@ impl Pool {
         let slot = self.schema as usize;
         let conn = match state.idle[slot].take() {
             Some(conn) => {
-                // Bounded analytics and gateway jobs can change both settings.
+                // Bounded analytics and gateway jobs can shorten this timeout.
                 conn.busy_timeout(Duration::from_secs(5))
-                    .map_err(metrics_error)?;
-                conn.pragma_update(None, "query_only", false)
                     .map_err(metrics_error)?;
                 conn
             }

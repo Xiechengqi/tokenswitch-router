@@ -445,6 +445,7 @@ Client 离线后，挂售仍在卖家列表里，选购页、供应商可售数�
 - 额度用完或卖家中断时，原本会按量继续的订阅改用红色提示说明暂停原因，不引导充值或前往 Token 市场。暂停期间生成的中断和额度通知不带 `overflowLimitUsd`。
 - `PUT /v1/share-daily/me/subscriptions/:id/overflow` 接收 `limitUsd`、`revision`、可选布尔值 `outage`（断线）、`account`（卖家账号用不了）和首次开通的 `acceptPaidThirdParty`。订阅返回 `overflow.outage`、`overflow.account`、`overflow.accountLimited`（官方限额中断）和 `overflow.accountUnavailable`（卖家账号暂时不可用）。原有账号授权涵盖这两种情况，单独授权断线不包含这两种情况。首次开通时省略 `outage` 按 `true`，省略 `account` 按 `false`。修改时省略的项保留原值。传 `limitUsd: null` 撤销 Key 并清除两项授权。
 - 沿用创建 Token Key 的登录、来源和第三方处理授权检查，在同一事务内创建不限模型和货源的专用日限额 Key。原地址和原密钥不变。改上限更新原 Key。专用 Key 不可查看原文、换新或单独使用。在 Token「API Key」页撤销也会关闭，订阅结束自动撤销。
+- 按量日限额被在途单占用时，Router 合计这份订阅新旧 Key 的预留，在买家队列最多等 20 秒。释放后重新准入。仍被占用时 Token 市场返回 429 `token_market_key_busy`，Share 保留原拒绝格式。实付已使剩余额度不足时直接拒绝。
 - Router 鉴权后按 UTC 日比较 `share_daily_usage.used_picos` 和当前额度。已用完就跳过该 Share。若 Client 先返回明确的 403 `value_quota_exhausted`，也可在输出前接续。扩容后有余量或 UTC 0 点重置即恢复使用 Share。
 - Router 启动后 90 秒内，停机前在线的 Share 最多等 15 秒。超时后，符合授权的请求照常按量继续，其他请求返回重连提示。平时卖家断线，直连重连等待最多 3 秒。没有注册路由，或中断已经成立且仍无可用路由时，无需等待。隧道在响应头前断开也可接续。路由恢复且仍有额度时，优先使用 Share。收到响应头后断流不接续。
 - 卖家账号的官方限额用完时，仍先请求 Share。只有在输出前收到 402 或 429、Client 报告账号限额用完、重置时间未知或未到，且中断已经成立时，才按买家的单独授权接续。中断可以从断线开始。检查周期约 20 秒，中断成立前仍可能收到 429。其他限流、模型限制、并发已满和 Share 总额度用完不触发这项接续。
