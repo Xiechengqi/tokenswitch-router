@@ -506,7 +506,8 @@ async function scenario(browser, locale, width) {
   const shares = Array.from({ length: 15 }, (_, i) => {
     const name = ["a-sale", "b-listed", "c-private"][i] ?? "other-" + i;
     return { ...share, shareId: name, subdomain: name, shareName: name, canConnect: false, freeAccess: false,
-      serviceReadiness: { ready: i !== 14, additionalBlockerCount: 0 } };
+      serviceReadiness: { ready: i !== 14, additionalBlockerCount: 0 },
+      ...(i === 0 && { appRuntimes: { codex: { app: "codex", modelPolicy: { mode: "single", upstreamModel: "gpt-6.3-astra" } } } }) };
   });
   const card = name => page.locator(`[data-share-id="${name}"]`);
   const buy = zh ? "去购买" : "Buy";
@@ -583,11 +584,18 @@ async function scenario(browser, locale, width) {
         await buying.getByRole("link", { name: link }).waitFor();
       }
       if (!available) continue;
-      const search = page.getByRole("textbox", { name: zh ? "搜索 Share、子域、供应商" : "Search share, subdomain, provider" });
+      const search = page.getByRole("textbox", { name: zh ? "搜索 Share、模型、供应商" : "Search share, model, provider" });
       await search.fill("c-private");
       await card("a-sale").waitFor({ state: "detached" });
-      assert.equal(await buying.textContent(), copy);
+      assert.equal(await buying.count(), 0);
+      await search.fill("gpt 6.3 astra");
+      await card("a-sale").waitFor();
+      await card("c-private").waitFor({ state: "detached" });
+      assert.equal(await buying.count(), 0);
+      await fits();
       await search.fill("");
+      await buying.waitFor();
+      assert.equal(await buying.textContent(), copy);
       const buyHref = await buyLinks.getAttribute("href");
       await openDetail("a-sale");
       assert.equal(await drawer.getByRole("link", { name: buy, exact: true }).getAttribute("href"), buyHref);
