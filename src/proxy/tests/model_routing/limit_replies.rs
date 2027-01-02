@@ -25,6 +25,16 @@ pub(super) async fn payload(r: Response) -> Value {
     serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 16384).await.unwrap()).unwrap()
 }
 
+async fn market_retrying(r: Response) {
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+    assert!(!r.headers().contains_key("x-should-retry"));
+    assert!(!r.headers().contains_key(limit_reply::PROMO));
+    let v = payload(r).await;
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("按量续用没有接上"), "{message}");
+}
+
 async fn fixture(raw: impl Into<Bytes>, headers: HeaderMap) -> QueueFixture {
     QueueFixture::with_replies(
         [true; 6],
@@ -1578,6 +1588,8 @@ async fn claude_and_opencode_stop_once_the_whole_rule_is_gone() {
             fingerprint("claude-code/2.1.329.json", 0),
         )
         .await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "5");
         assert!(!r.headers().contains_key("x-should-retry"));
 
         let mut routes = f.state.proxy.routes.write().await;
@@ -1619,6 +1631,86 @@ async fn codex_keeps_retrying_a_rule_that_is_only_offline() {
         let r = send(path, fingerprint("opencode/1.19.6.json", sample)).await;
         assert_eq!(r.status(), 400);
         assert!(!r.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(payload(r).await["error"]["type"], "invalid_request_error");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_market_purchase_keeps_every_tool_retrying() {
+    use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
+
+    const MESSAGES: &str = "/v1/messages";
+    const CHAT: &str = "/v1/chat/completions";
+    let mut statuses = [StatusCode::OK; 6];
+    statuses[1] = StatusCode::TOO_MANY_REQUESTS;
+    let f = QueueFixture::with_replies(
+        [true; 6],
+        statuses,
+        (HeaderMap::new(), ""),
+        (wait(7200), RAW),
+    )
+    .await;
+    enable_outage(&f).await;
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET enabled_claude=1 WHERE share_id='queue-0';
+            INSERT INTO share_bindings(share_id,app_type,provider_id)
+            VALUES('queue-0','claude','fixture-provider');",
+        )
+        .unwrap();
+    let mut codex_rule = quota::rule("*", false);
+    codex_rule.target_share_id = "queue-1".into();
+    codex_rule.candidates = vec!["queue-0".into()];
+    let claude_rule = UserModelRouteInput {
+        app_type: "claude".into(),
+        ..quota::rule("*", false)
+    };
+    f.save_rules(1, vec![codex_rule, claude_rule]).await;
+    f.quota_profile().await;
+    {
+        let mut routes = f.state.proxy.routes.write().await;
+        let slot = routes.get_mut("queue-0").unwrap();
+        slot.active = None;
+        slot.reconnecting_since = Instant::now() - Duration::from_secs(600);
+    }
+    let send = async |path: &str, headers: HeaderMap| {
+        let headers: Vec<_> = headers
+            .iter()
+            .filter(|(k, _)| *k != header::CONTENT_TYPE)
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+        f.send_with_headers(path, &headers).await
+    };
+    send(PATH, codex()).await;
+
+    market_retrying(send(PATH, codex()).await).await;
+    market_retrying(send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await).await;
+    market_retrying(send(MESSAGES, fingerprint("opencode/1.19.6.json", 0)).await).await;
+    market_retrying(send(CHAT, fingerprint("opencode/1.19.6.json", 3)).await).await;
+
+    f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE share_daily_subscriptions SET overflow_key_id=NULL",
+            [],
+        )
+        .unwrap();
+    let r = send(PATH, codex()).await;
+    promo(&r);
+    let r = send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["x-should-retry"], "false");
+    assert!(!r.headers().contains_key(header::RETRY_AFTER));
+    for (path, sample) in [(MESSAGES, 0), (CHAT, 3)] {
+        let r = send(path, fingerprint("opencode/1.19.6.json", sample)).await;
+        assert_eq!(r.status(), 400);
         assert_eq!(payload(r).await["error"]["type"], "invalid_request_error");
     }
 }

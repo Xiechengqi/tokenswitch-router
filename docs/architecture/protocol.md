@@ -1497,7 +1497,7 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 每次请求都重新判断。刚断线、断线后连上又断、Router 刚启动、隧道状态不明，或有一份因其他原因不可用，都保留 `503` 和 `Retry-After: 5`。断线的 Share 在 120 秒内回来时，Codex 会自动继续。未识别的工具不变。只改发给 Codex 的回复：选路、冷却、健康判断和计费不变，请求记录仍是 `503`，错误代码和正文文字不变。
 
-**整条规则短时间用不了时让 Claude Code 和 OpenCode 停下**。规则里每份 Share 都满足上面两类条件之一，且至少一份隧道已连续断开至少 120 秒时，也包括整条规则只有一份已断线 Share 的情况，统一网关给最终的 503 带上内部定局标记。Claude Code 调用 `POST /v1/messages` 时仍收到 503 和原正文，但去掉 `Retry-After` 并加 `x-should-retry: false`；它立即停下并显示原因。OpenCode 不认这个头且会重试每个 503，因此它发起推理时改用现有的 400 `invalid_request_error` 改写，正文文字、错误代码和 `details` 保留。只有断线、没有上游限额的 Codex 请求不变，避免误显示用量限额。只改发给这两种工具的回复：请求记录仍是 `503`，选路、冷却、健康判断和计费不变。
+**整条规则短时间用不了时让 Claude Code 和 OpenCode 停下**。规则里每份 Share 都满足上面两类条件之一，且至少一份隧道已连续断开至少 120 秒时，也包括整条规则只有一份已断线 Share 的情况，统一网关给最终的 503 带上内部定局标记。Claude Code 调用 `POST /v1/messages` 时仍收到 503 和原正文，但去掉 `Retry-After` 并加 `x-should-retry: false`；它立即停下并显示原因。OpenCode 不认这个头且会重试每个 503，因此它发起推理时改用现有的 400 `invalid_request_error` 改写，正文文字、错误代码和 `details` 保留。只有断线、没有上游限额的 Codex 请求不变，避免误显示用量限额。只改发给这两种工具的回复：请求记录仍是 `503`，选路、冷却、健康判断和计费不变。买家开了按量续用、这次向 Token 市场购买却没有成功时，Codex、Claude Code 和 OpenCode 都不提前停下，仍收到 `503` 和 `Retry-After: 5`。
 
 冷却仍按原来的时长和顺序重试。网关单独记住上游 `Retry-After` 给出的恢复时间，不受 30 分钟冷却上限影响。再次尝试收到 429 时，有新时间就更新，没给时间就保留尚未到期的旧时间。成功或改为其他原因后清除。冷却回复仍为 `503 user_model_route_target_unavailable`，时间已知时附 `details.resumesAt`（Unix 毫秒），`details.retryAfterSeconds` 和 `Retry-After` 取剩余冷却和距恢复时间的较大值。已知恢复时间超过 60 秒时附 `x-should-retry: false`，未知时不附。Responses 沿用原有协议，短等待保留 503 和 `Retry-After`，长等待返回 429、`error.type=usage_limit_reached` 和包含 Share 名称的 `x-codex-promo-message`，已知时间时 `error.resets_at` 用 Unix 秒。WebSocket 首条错误沿用同一提示。
 

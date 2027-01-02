@@ -1169,6 +1169,10 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
     let mut r = Box::pin(overflow::finish(state, peer, r)).await;
     let stopped = r.extensions_mut().remove::<overflow::Stopped>();
     let Some(mut hint) = hint else { return r };
+    if stopped.is_some() {
+        // The Token Market was asked, and may well answer the next try.
+        hint.settled = None;
+    }
     if matches!(hint.cause, Cause::Http(400)) && r.status() == StatusCode::BAD_REQUEST {
         return match hint.needs_history_hint {
             Some(true) => history_message(r, &hint.app, hint.lang),
