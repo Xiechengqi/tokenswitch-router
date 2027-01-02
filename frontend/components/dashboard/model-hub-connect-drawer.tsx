@@ -32,11 +32,13 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
 };
 
-export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, requests, viaSeller, allowWebSearch, onCopy }: {
+export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, sampleModel, requests, viaSeller, allowWebSearch, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
   agentKey: AgentKey | null; app: ModelRoutingProtocol; apiBaseUrl: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
   model: string;
+  /** Only for an import that must name a model. */
+  sampleModel?: string | null;
   /** Requests recognised as this tool in the traffic window; null when unknown. */
   requests: number | null;
   viaSeller: boolean;
@@ -93,7 +95,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
           </div> : null}
           {open && <ToolKey key={credentials.actor + agent} name={agent} credentials={credentials} />}
           {open && rawToken && tool && snippet && (
-            <AppImport key={tool} tool={tool} source="gateway" apiKey={rawToken} baseUrl={apiBaseUrl} model={selectedModel} allowWebSearch={allowWebSearch} />
+            <AppImport key={tool} tool={tool} source="gateway" apiKey={rawToken} baseUrl={apiBaseUrl} model={selectedModel} sampleModel={sampleModel && modelPattern.test(sampleModel) ? sampleModel : null} allowWebSearch={allowWebSearch} />
           )}
           {snippet ? <>
             <p>{snippet.file ? t("gateway.connect.file", { file: snippet.file }) : t("gateway.connect.shell")}</p>

@@ -52,9 +52,9 @@ export function AppImport({ onCopied, ...options }: AppImportOptions & { onCopie
         </a>
         {w("，再点一次。", " and try again.")}
       </p>
-      {options.tool === "other" && <p className={muted + " basis-full"}>
-        {w("导入后，在 Cherry Studio 里点「管理」添加模型。", "After importing, click Manage in Cherry Studio to add a model.")}
-      </p>}
+      <p className={muted + " basis-full"}>{options.tool === "other"
+        ? w("导入后，在 Cherry Studio 里点「管理」添加模型。", "After importing, click Manage in Cherry Studio to add a model.")
+        : w(`导入后，在 ${name} 里启用它才会生效。`, `After importing, enable it in ${name} to start using it.`)}</p>
     </div>
     <h5 className={heading}>{w("或者自己配置", "Or set up manually")}</h5>
   </>;
