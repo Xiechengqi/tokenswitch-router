@@ -1326,10 +1326,11 @@ async fn mixed_limit_and_offline_cooldowns_have_distinct_reasons() {
 async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes() {
     use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
     // A limit whose end is unknown, or close, always keeps the retries.
-    for (headers, settles) in [
-        (wait(7200), true),
-        (wait(50), false),
-        (HeaderMap::new(), false),
+    // Without any reset time, only the third refusal starts a wait.
+    for (headers, settles, limits) in [
+        (wait(7200), true, 1),
+        (wait(50), false, 1),
+        (HeaderMap::new(), false, 3),
     ] {
         let f = QueueFixture::with_replies(
             [true; 6],
@@ -1383,7 +1384,9 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
             payload(r).await["error"].take()
         };
         down(0).await;
-        assert_eq!(send(codex()).await.status(), 429); // The real limit.
+        for _ in 0..limits {
+            assert_eq!(send(codex()).await.status(), 429); // The real limit.
+        }
         let scope = f.target_scope().await;
         let wait = |id| {
             let breakers = &f.state.store.route_breakers;
@@ -1407,6 +1410,7 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         }
         if !settles {
             assert_eq!(retries(codex()).await["code"], before["code"]);
+            assert_eq!(f.counts(), [limits, 0, 0, 0, 0, 0]);
             continue;
         }
         let r = send(codex()).await;
