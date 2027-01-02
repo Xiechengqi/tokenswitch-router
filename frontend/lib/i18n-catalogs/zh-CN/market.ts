@@ -1,4 +1,5 @@
 export default {
+ "marketNotifications.kind.login_new_device": "新设备登录",
  "marketWallet.error.aggregate": "充值额度已用完，请晚点再试或联系站长。",
  "marketWallet.error.cancelling": "支付渠道还未确认撤销，请刷新核对付款状态，避免重复付款。",
  "marketWallet.error.changed": "充值状态已变化，请刷新核对后再操作。",

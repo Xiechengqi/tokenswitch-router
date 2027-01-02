@@ -20,8 +20,20 @@ fn migration_244_remembers_only_live_sources_including_parked_accounts() {
         INSERT INTO router_browser_accounts VALUES('hash','b','u','b',0,'rev',1);
     ").unwrap();
     apply(&c).unwrap();
-    assert_eq!(c.query_row("SELECT count(*) FROM user_login_devices", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    assert!(c.query_row("SELECT source_id='b' AND source_kind='auth_device' AND method='password'
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM user_login_devices", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(
+        c.query_row(
+            "SELECT source_id='b' AND source_kind='auth_device' AND method='password'
          AND first_login_at='2026-01-01' AND last_login_at='2026-02-01'
-         AND label IS NULL AND country IS NULL FROM user_login_devices", [], |r| r.get::<_, bool>(0)).unwrap());
+         AND label IS NULL AND country IS NULL FROM user_login_devices",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 }

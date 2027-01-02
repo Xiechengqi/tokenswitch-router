@@ -86,6 +86,7 @@ try {
     }, providers: [] });
     if (path.endsWith("/channels")) return json(route, []);
     if (path.endsWith("/topups") || path.endsWith("/transactions")) return json(route, { items: [], nextCursor: null });
+    if (path === "/v1/auth/devices") return json(route, { devices: [] });
     if (path.endsWith("/secret-protection")) return json(route, { block: false, items: [] });
     if (path === "/v1/market-wallet/upcoming") return json(route, null);
     if (path === "/v1/market-wallet/vouchers" || path.endsWith("/awaiting")) return json(route, { items: [], next: null });

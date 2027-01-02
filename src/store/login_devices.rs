@@ -1,22 +1,37 @@
 //! Device history only decides whether to notify. Live sessions, including
 //! parked accounts, are the authority for listing and signing out.
 use super::*;
-use serde_json::json;
+use crate::market_notifications::LocalizedCopy;
+use serde_json::{Value, json};
 
 fn label(ua: &[u8]) -> Option<String> {
-    let ua = std::str::from_utf8(&ua[..ua.len().min(512)]).ok()?;
+    let ua = String::from_utf8_lossy(&ua[..ua.len().min(512)]);
     let find = |patterns: &[(&str, &'static str)]| {
-        patterns.iter().find_map(|(token, name)| ua.contains(token).then_some(*name))
+        patterns
+            .iter()
+            .find_map(|(token, name)| ua.contains(token).then_some(*name))
     };
     let browser = find(&[
-        ("Edg/", "Edge"), ("EdgA/", "Edge"), ("EdgiOS/", "Edge"),
-        ("OPR/", "Opera"), ("SamsungBrowser/", "Samsung Internet"),
-        ("Firefox/", "Firefox"), ("FxiOS/", "Firefox"),
-        ("Chrome/", "Chrome"), ("CriOS/", "Chrome"), ("Safari/", "Safari"),
+        ("MicroMessenger/", "WeChat"),
+        ("Edg/", "Edge"),
+        ("EdgA/", "Edge"),
+        ("EdgiOS/", "Edge"),
+        ("OPR/", "Opera"),
+        ("SamsungBrowser/", "Samsung Internet"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("CriOS/", "Chrome"),
+        ("Safari/", "Safari"),
     ])?;
     let platform = find(&[
-        ("iPad", "iPad"), ("iPhone", "iPhone"), ("Android", "Android"),
-        ("Windows", "Windows"), ("Macintosh", "macOS"), ("CrOS", "ChromeOS"), ("Linux", "Linux"),
+        ("iPad", "iPad"),
+        ("iPhone", "iPhone"),
+        ("Android", "Android"),
+        ("Windows", "Windows"),
+        ("Macintosh", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
     ])?;
     Some(format!("{browser} · {platform}"))
 }
@@ -37,18 +52,36 @@ fn prune(tx: &Connection, user: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn record(tx: &Connection, access_hash: &str, ua: &[u8], country: Option<&str>) -> Result<(), AppError> {
-    let Some((user, kind, source, method, time)) = tx.query_row(
-        "SELECT user_id,auth_source_kind,auth_source_id,auth_method,authenticated_at
+fn record(
+    tx: &Connection,
+    access_hash: &str,
+    ua: &[u8],
+    country: Option<&str>,
+) -> Result<(), AppError> {
+    let Some((user, kind, source, method, time)) = tx
+        .query_row(
+            "SELECT user_id,auth_source_kind,auth_source_id,auth_method,authenticated_at
          FROM user_sessions WHERE access_token_hash=?1 AND revoked_at IS NULL",
-        params![access_hash],
-        |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
-                r.get::<_,String>(3)?, r.get::<_,String>(4)?)),
-    ).optional()? else { return Ok(()) };
+            params![access_hash],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
     let (count, known): (i64, bool) = tx.query_row(
         "SELECT count(*),coalesce(max(source_kind=?2 AND source_id=?3),0)
          FROM user_login_devices WHERE user_id=?1",
-        params![user,kind,source], |r| Ok((r.get(0)?,r.get(1)?)),
+        params![user, kind, source],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let label = label(ua);
     tx.execute(
@@ -74,14 +107,48 @@ fn record(tx: &Connection, access_hash: &str, ua: &[u8], country: Option<&str>) 
         params![user,time], |r| r.get::<_,bool>(0),
     )?;
     let event = Uuid::new_v4().to_string();
-    let mut payload = json!({"label":label,"method":method,"notificationTime":time,"external":external});
+    let mut payload =
+        json!({"label":label,"method":method,"notificationTime":time,"external":external});
     if let Some(country) = country {
         payload["country"] = json!(country);
     }
     crate::market_notifications::enqueue_user_notification_tx(
-        tx, "buyer", &user, "login_new_device", "login_notice", &event,
-        &format!("login_new_device:{event}"), payload, &time,
+        tx,
+        "buyer",
+        &user,
+        "login_new_device",
+        "login_notice",
+        &event,
+        &format!("login_new_device:{event}"),
+        payload,
+        &time,
     )
+}
+
+/// Mail lists the country separately. The bell localizes the code in brackets.
+pub(crate) fn copy(p: &Value, external: bool) -> LocalizedCopy {
+    let device = p["label"].as_str().filter(|v| !v.is_empty());
+    let (place_zh, place_en) = match p["country"].as_str() {
+        Some(code) if !external => (format!("（{code}）"), format!(" ({code})")),
+        _ => Default::default(),
+    };
+    let (how_zh, how_en) = if p["method"] == "password" {
+        ("密码", "your password")
+    } else {
+        ("邮箱验证码", "an email code")
+    };
+    LocalizedCopy {
+        title_zh: "新设备登录".into(),
+        title_en: "New device signed in".into(),
+        zh: format!(
+            "{}{place_zh}用{how_zh}登录了你的账号。如果不是你，请退出这台设备并修改登录密码。",
+            device.unwrap_or("一台未知设备")
+        ),
+        en: format!(
+            "{}{place_en} signed in to your account with {how_en}. If this wasn't you, sign out that device and change your password.",
+            device.unwrap_or("An unknown device")
+        ),
+    }
 }
 
 #[derive(Serialize)]
@@ -95,6 +162,8 @@ pub(crate) struct Device {
     last_used_at: String,
     current: bool,
     parked: bool,
+    #[serde(skip)]
+    source: (String, String),
     #[serde(skip)]
     sessions: Vec<String>,
 }
@@ -120,7 +189,8 @@ fn live(tx: &Connection, actor: &AuthSession) -> Result<Vec<Device>, AppError> {
          WHERE s.user_id=?1 AND s.revoked_at IS NULL AND s.auth_version=u.auth_version
            AND julianday(s.refresh_expires_at)>julianday('now')
          GROUP BY s.auth_source_kind,s.auth_source_id,coalesce(s.login_event_id,s.id)
-         ORDER BY signed_in DESC")?;
+         ORDER BY signed_in DESC",
+    )?;
     let mut devices = HashMap::new();
     for row in stmt.query_map(params![actor.user_id], |r| {
         let kind: String = r.get(0)?;
@@ -129,25 +199,41 @@ fn live(tx: &Connection, actor: &AuthSession) -> Result<Vec<Device>, AppError> {
         let digest = Sha256::digest(format!("{}\0{kind}\0{source}", actor.user_id));
         let last_used: String = r.get(7)?;
         let parked: bool = r.get(8)?;
-        let device = devices.entry((kind, source)).or_insert(Device {
-            id: hex::encode(&digest[..16]),
-            label: r.get(3)?, country: r.get(4)?, method: r.get(5)?, signed_in_at: r.get(6)?,
-            last_used_at: String::new(), current, parked, sessions: Vec::new(),
-        });
+        let device = devices
+            .entry((kind.clone(), source.clone()))
+            .or_insert(Device {
+                id: hex::encode(&digest[..16]),
+                label: r.get(3)?,
+                country: r.get(4)?,
+                method: r.get(5)?,
+                signed_in_at: r.get(6)?,
+                last_used_at: String::new(),
+                current,
+                parked,
+                source: (kind, source),
+                sessions: Vec::new(),
+            });
         if last_used > device.last_used_at {
             device.last_used_at = last_used;
         }
         device.parked &= parked;
         device.sessions.push(r.get(2)?);
         Ok(())
-    })? { row?; }
+    })? {
+        row?;
+    }
     let mut devices: Vec<_> = devices.into_values().collect();
-    devices.sort_by(|a,b| (b.current,&b.last_used_at).cmp(&(a.current,&a.last_used_at)));
+    devices.sort_by(|a, b| (b.current, &b.last_used_at).cmp(&(a.current, &a.last_used_at)));
     Ok(devices)
 }
 
 impl AppStore {
-    pub(crate) async fn record_login_device(&self, access_hash: &str, ua: &[u8], country: Option<&str>) {
+    pub(crate) async fn record_login_device(
+        &self,
+        access_hash: &str,
+        ua: &[u8],
+        country: Option<&str>,
+    ) {
         let conn = self.conn.lock().await;
         let result = (|| -> Result<(), AppError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -160,20 +246,30 @@ impl AppStore {
         }
     }
 
-    pub(crate) async fn login_devices(&self, actor: &AuthSession, op: Operation<'_>) -> Result<Vec<Device>, AppError> {
+    pub(crate) async fn login_devices(
+        &self,
+        actor: &AuthSession,
+        op: Operation<'_>,
+    ) -> Result<Vec<Device>, AppError> {
         let conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Check again under the write lock, including the parent of a browser cookie.
-        let actor = get_session_by_access_hash(&tx,&actor.access_token_hash)?
-            .filter(|s| s.auth_source_kind == AUTH_SOURCE_AUTH_DEVICE
-                && s.access_expires_at > Utc::now() && s.refresh_expires_at > Utc::now())
+        let actor = get_session_by_access_hash(&tx, &actor.access_token_hash)?
+            .filter(|s| {
+                s.auth_source_kind == AUTH_SOURCE_AUTH_DEVICE
+                    && s.access_expires_at > Utc::now()
+                    && s.refresh_expires_at > Utc::now()
+            })
             .ok_or_else(|| AppError::Unauthorized("Browser login required".into()))?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM auth_devices WHERE id=?1 AND kind='browser')",
-            params![actor.auth_source_id], |r| r.get::<_,bool>(0))? {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_devices WHERE id=?1 AND kind='browser')",
+            params![actor.auth_source_id],
+            |r| r.get::<_, bool>(0),
+        )? {
             return Err(AppError::Unauthorized("Browser login required".into()));
         }
         let mut devices = live(&tx, &actor)?;
-        if !matches!(op,Operation::List) {
+        if !matches!(op, Operation::List) {
             let selected = |d: &Device| match op {
                 Operation::SignOut(id) => d.id == id,
                 _ => !d.current,
@@ -183,16 +279,27 @@ impl AppStore {
             }
             for device in devices.iter().filter(|d| selected(d)) {
                 if device.current {
-                    return Err(AppError::Conflict("Use regular sign-out on this device.".into()));
+                    return Err(AppError::Conflict(
+                        "Use regular sign-out on this device.".into(),
+                    ));
                 }
                 for id in &device.sessions {
-                    browser_accounts::logout(&tx,id)?;
+                    browser_accounts::logout(&tx, id)?;
                 }
+                // Logins from before login events cannot be found through
+                // their replacement. Close their refresh grace period too.
+                tx.execute(
+                    "UPDATE user_sessions SET rotated_at=NULL WHERE user_id=?1
+                     AND auth_source_kind=?2 AND auth_source_id=?3 AND rotated_at IS NOT NULL",
+                    params![actor.user_id, device.source.0, device.source.1],
+                )?;
             }
             devices.retain(|d| !selected(d));
-            prune(&tx,&actor.user_id)?;
         }
         tx.commit()?;
         Ok(devices)
     }
 }
+
+#[cfg(test)]
+mod tests;

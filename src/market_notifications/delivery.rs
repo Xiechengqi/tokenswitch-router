@@ -116,6 +116,8 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "usage_high" => Some("usage_comparison"),
         "secret_exposed" => Some("secret_exposure"),
         "login_password_changed" => Some("login_password_changed"),
+        // Without a purpose a notice stays in the bell.
+        "login_new_device" if item.payload["external"] == true => Some("login_new_device"),
         "token_key_limit_low"
         | "token_key_limit_used"
         | "token_price_blocked"

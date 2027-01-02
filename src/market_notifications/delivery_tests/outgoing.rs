@@ -10,6 +10,9 @@ fn example(event: &str) -> Value {
         }
         "email_check" => json!({"notificationObjectKind":"email_check"}),
         "login_password_changed" => json!({"source":"web","firstSet":true}),
+        "login_new_device" => {
+            json!({"label":"Chrome · Windows","country":"US","method":"password","external":true})
+        }
         "chat_reply" => {
             json!({"count":2,"name":"访客","clientLabel":"上海","installationId":"install"})
         }
@@ -298,6 +301,40 @@ fn every_external_kind_has_bilingual_html_text_and_telegram() {
         check(&i);
         i.payload = json!({});
         check(&i);
+    }
+}
+
+#[test]
+fn a_new_device_notice_leaves_the_site_only_when_marked_and_names_no_address() {
+    let mut i = item("login_new_device", example("login_new_device"));
+    assert_eq!(purpose(&i), Some("login_new_device"));
+    let n = market_copy::outgoing(&i, ROOT);
+    assert_eq!(n.title, "新设备登录 / New device signed in");
+    assert!(n.intro.contains("请退出这台设备并修改登录密码"));
+    assert!(
+        n.intro
+            .contains("sign out that device and change your password")
+    );
+    assert_eq!(
+        n.rows,
+        vec![
+            ("设备 / Device", "Chrome · Windows".to_owned()),
+            ("国家或地区 / Country or region", "US".to_owned()),
+            ("时间 / Time", "2026-10-25 12:00 UTC".to_owned())
+        ]
+    );
+    assert_eq!(
+        n.url.as_deref(),
+        Some("https://router.example/account/security/#devices")
+    );
+    i.payload.as_object_mut().unwrap().remove("country");
+    i.payload["label"] = json!(null);
+    let n = market_copy::outgoing(&i, ROOT);
+    assert_eq!(n.rows.len(), 2);
+    assert_eq!(n.rows[0].1, "未知设备 / Unknown device");
+    for external in [json!(false), json!(null)] {
+        i.payload["external"] = external;
+        assert_eq!(purpose(&i), None);
     }
 }
 

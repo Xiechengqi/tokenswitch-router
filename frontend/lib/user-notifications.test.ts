@@ -202,6 +202,20 @@ test("password notices use the localized bell copy and always open account secur
   assert.equal(notificationCategoryKey({ ...entry, eventKind: "share_daily_started" }), "notificationCenter.category.service");
 });
 
+test("new device notices name the region and open the device list", () => {
+  const payload = { titleZh: "新设备登录", title: "New device signed in", country: "US", label: "Chrome · Windows", method: "password",
+    summaryZh: "Chrome · Windows（US）用密码登录了你的账号。", summaryEn: "Chrome · Windows (US) signed in to your account with your password." };
+  const entry: UserNotification = { ...item, category: "service", eventKind: "login_new_device", objectKind: "login_notice", payload };
+  assert.ok(MARKET_NOTIFICATION_KINDS.includes("login_new_device"));
+  assert.equal(notificationHref(entry), "/account/security/#devices");
+  assert.deepEqual(localizedNotice(entry, "zh-CN"), { title: "新设备登录", summary: "Chrome · Windows（美国）用密码登录了你的账号。" });
+  assert.deepEqual(localizedNotice(entry, "en"), { title: "New device signed in", summary: "Chrome · Windows (United States) signed in to your account with your password." });
+  const plain = { ...payload, country: undefined, summaryZh: "一台未知设备用邮箱验证码登录了你的账号。" };
+  assert.equal(localizedNotice({ ...entry, payload: plain }, "zh-CN")?.summary, plain.summaryZh);
+  assert.equal(messages["zh-CN"][notificationCategoryKey(entry)], "账户安全");
+  assert.equal(messages.en[notificationKindKey("login_new_device")], "New device signed in");
+});
+
 test("exposure notices use the masked summary and a local key management page", () => {
   const entry = { ...item, eventKind: "secret_exposed", objectKind: "secret_exposure",
     payload: { summaryZh: "请更换", summaryEn: "Rotate your key", href: "https://example.org" } };
@@ -456,7 +470,7 @@ test("notification center labels cover every category and known new kind in both
   const labeled = ["topup_credited", "contract_suspended", "client_offline", "client_recovered", "client_registered", "client_removed", "client_shutdown_by_router_owner", "client_termination_started", "client_termination_decision_required", "share_termination_updated", "share_access_granted", "share_access_ended", "share_quota_low", "share_quota_exhausted", "voucher_order_updated", "voucher_seller_changed", "voucher_card_redeemed",
     ...["started", "sold", "failed", "renewal", "renewal_short", "paused", "ended", "declined", "exit_available", "refunded", "claim", "down", "back", "quota_low", "quota_used", "self_use", "private_use"].map((kind) => "share_daily_" + kind),
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "market_access_requested", "market_access_approved", "market_access_rejected",
-    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
+    "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used", "token_claim", "secret_exposed", "login_password_changed", "login_new_device", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "token_listing_stopped", "token_listing_resumed", "token_source_verified", "token_source_declined",
     "market_sold", "seller_income_week", "client_ai_unreachable",
     ...["restricted", "released", "dismissed", "refunded", "matured", "unlist_failed"].map((kind) => "token_" + kind)];

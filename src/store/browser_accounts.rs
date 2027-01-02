@@ -166,7 +166,7 @@ pub(super) fn follow_rotation(tx: &Connection, from: &str, to: &str) -> Result<(
 fn retire(tx: &Connection, id: &str, park: bool, now: DateTime<Utc>) -> Result<(), AppError> {
     tx.execute(
         "UPDATE user_sessions SET revoked_at=coalesce(revoked_at,?2),rotated_at=NULL
-        WHERE (id=?1 OR (user_id,login_event_id)=(SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))
+        WHERE (id=?1 OR login_event_id=(SELECT login_event_id FROM user_sessions WHERE id=?1))
           AND (id<>?1 OR NOT ?3)",
         params![id, now.to_rfc3339(), park],
     )?;
@@ -195,8 +195,8 @@ fn retire(tx: &Connection, id: &str, park: bool, now: DateTime<Utc>) -> Result<(
     }
     tx.execute(
         "DELETE FROM router_browser_sessions WHERE session_id IN (
-           SELECT id FROM user_sessions WHERE id=?1 OR (user_id,login_event_id)=(
-             SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))",
+           SELECT id FROM user_sessions WHERE id=?1 OR login_event_id=(
+             SELECT login_event_id FROM user_sessions WHERE id=?1))",
         params![id],
     )?;
     Ok(())
@@ -209,8 +209,8 @@ pub(super) fn logout(tx: &Connection, id: &str) -> Result<(), AppError> {
         .query_row(
             "SELECT browser_hash,session_id FROM router_browser_accounts
                WHERE session_id IN (
-                 SELECT id FROM user_sessions WHERE id=?1 OR (user_id,login_event_id)=(
-                   SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))",
+                 SELECT id FROM user_sessions WHERE id=?1 OR login_event_id=(
+                   SELECT login_event_id FROM user_sessions WHERE id=?1))",
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

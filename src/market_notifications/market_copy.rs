@@ -1335,6 +1335,15 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             n.localized(super::copy_for(event, p, true)?);
             "账号安全 / Account security"
         }
+        "login_new_device" => {
+            n.localized(super::copy_for(event, p, true)?);
+            n.row(
+                "设备 / Device",
+                Some(display(p, "label").unwrap_or_else(|| "未知设备 / Unknown device".into())),
+            );
+            n.row("国家或地区 / Country or region", display(p, "country"));
+            "查看登录设备 / Review devices"
+        }
         _ => update(&mut n, item),
     };
     if n.title.is_empty() {
@@ -1365,7 +1374,7 @@ pub(super) fn notice(item: &Claimed, dashboard: &str) -> Option<Notice> {
             .any(|(_, value)| Some(value) == recorded.as_ref())
     {
         n.row(
-            if event == "login_password_changed" {
+            if matches!(event, "login_password_changed" | "login_new_device") {
                 "时间 / Time"
             } else if service {
                 "发生时间 / Event occurred"

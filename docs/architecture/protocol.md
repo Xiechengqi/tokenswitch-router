@@ -179,6 +179,20 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 切走时立即作废该次登录的访问令牌、刷新令牌、并发轮换宽限和旧窗口授权。切回时校验原刷新期限、用户状态及凭据版本，签发新会话并继承原始认证时间和登录事件。过期或撤销的记录可在清理前短期提供邮箱提示，通常保留至失效后七天。移除当前账号后保持未登录。普通 `POST /v1/auth/session/logout` 只退出对应登录。上述操作不变更账号的 API Token、Share 或租约。
 
+#### 已登录的设备
+
+迁移 0244 新增 `user_login_devices`，每个用户和登录来源（浏览器设备或 Client 安装）一行，保存设备名、国家代码、登录方式、首次和最近登录时间。验证码登录、密码登录和 Client 网页验证码登录成功后，用紧接着的短事务写入。已有记录而来源第一次出现时，在同一事务写入 `login_new_device` 通知。写入失败不影响登录。每个用户最多保留 50 行，超出时删除最旧且已没有有效登录的行。迁移会回填当时有效的会话。
+
+| 请求 | 成功结果 |
+| --- | --- |
+| `GET /v1/auth/devices` | `{devices: [{id, label, country, method, signedInAt, lastUsedAt, current, parked}]}` |
+| `POST /v1/auth/devices/:id/sign-out` | 退出一台设备，返回剩余列表 |
+| `POST /v1/auth/devices/sign-out-others` | 退出本机以外的全部设备，返回剩余列表 |
+
+列表来自仍有效的会话，同一设备的多次登录合并成一行，本机在前，其余按最近使用倒序。`parked` 表示该浏览器已切到其他账号但还能切回。`label` 和 `country` 可能为空。`id` 是不可逆的摘要，不能用来推出会话或设备号。`lastUsedAt` 随请求更新，最多每 5 分钟写一次。
+
+只接受 browser 设备的登录会话。API Token、Share Key 和 Client 安装会话返回 401。写操作与改密相同，要求显式 Bearer 和同源 Origin，不接受 Cookie。目标是本机时返回 409，不存在或属于别人时返回 404。退出复用浏览器账号管理的撤销流程，访问令牌、刷新令牌、并发轮换宽限、切回资格、浏览器 Cookie 和派生的 Client 窗口同时失效。响应使用 `Cache-Control: private, no-store`，不含 IP、令牌、会话号或设备号。
+
 #### 首页增量刷新
 
 `GET /v1/dashboard` 可同时带 `If-None-Match` 和 `X-Dashboard-Patch: 1`。当前 ETag 命中仍返回 304。否则仅当请求启用补丁、同一访客身份有对应的基准指纹且补丁 gzip 大小小于整份的一半时，返回 200、`X-Dashboard-Patch: 1`、`Cache-Control: private, no-store` 和新整份的 ETag（gzip 时加 `-gzip`）。其他情况返回整份。

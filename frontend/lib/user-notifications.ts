@@ -149,7 +149,7 @@ export function notificationCategoryKey(item: UserNotification): MessageKey {
   if (item.eventKind === "chat_reply") return "notificationCenter.kind.chat_reply";
   if (ownShareLimit(item)) return "notificationCenter.category.ownLimit";
   if (item.objectKind === "share_access") return "notificationCenter.category.shareAccess";
-  return `notificationCenter.category.${item.eventKind === "login_password_changed" ? "security" : item.category}`;
+  return `notificationCenter.category.${item.eventKind === "login_password_changed" || item.eventKind === "login_new_device" ? "security" : item.category}`;
 }
 
 export function notificationKindKey(kind: string): MessageKey {
@@ -382,7 +382,7 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
     "client_lease_changed", "client_lease_restored", "client_price_increase", "client_price_changed", "client_price_decision",
     "client_lease_expiring", "client_termination_settled", "client_termination_claim", "renewal_upcoming_shortfall",
     "contract_suspended", "contract_terminating_soon", "contract_resumed",
-    "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
+    "share_daily_claim", "token_claim", "secret_exposed", "login_password_changed", "login_new_device", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",
     "share_pool_reached", "share_pool_bound", "share_pool_failed", "share_termination_updated",
     "share_daily_sold", "share_daily_started", "share_daily_failed", "share_daily_ended", "share_daily_declined", "share_daily_exit_available", "share_daily_self_use", "share_daily_private_use",
     "token_restricted", "token_released", "token_dismissed", "token_refunded", "token_matured", "token_unlist_failed",
@@ -394,6 +394,11 @@ export function localizedNotice(item: UserNotification, locale: string, at = (ms
     ? payload.titleZh
     : typeof payload.title === "string" ? payload.title : null;
   const summary = zh ? payload.summaryZh : payload.summaryEn;
+  const country = payload.country;
+  if (eventKind === "login_new_device" && typeof summary === "string" && typeof country === "string" && /^[A-Z]{2}$/.test(country)) {
+    const name = new Intl.DisplayNames([locale], { type: "region" }).of(country) ?? country;
+    return { title, summary: summary.replace(zh ? `（${country}）` : `(${country})`, zh ? `（${name}）` : `(${name})`) };
+  }
   if (eventKind === "share_listing_expiring" && typeof summary === "string") {
     return { title, summary: summary.replace(/(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC/g, (stamp, date, time) => {
       const ms = Date.parse(`${date}T${time}:00Z`);
@@ -653,6 +658,7 @@ export function notificationHref(item: UserNotification): string {
     return shareMarketHref({ workspace: "selling", shareId: String(item.payload.shareId ?? "") });
   }
   if (item.eventKind === "login_password_changed") return DASHBOARD_ACCOUNT_SECURITY_PATH;
+  if (item.eventKind === "login_new_device") return DASHBOARD_ACCOUNT_SECURITY_PATH + "#devices";
   if (item.eventKind === "secret_exposed") {
     if (item.payload.tokenMarket === true) return "/token-market/?view=keys";
     return item.payload.shareKey === true ? "/account/security/#api-token-title" : "/account/security/#secret-protection";

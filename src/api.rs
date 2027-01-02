@@ -167,9 +167,11 @@ where
 
 mod browser_accounts;
 pub(crate) mod dashboard_patch;
-mod login_devices;
 #[cfg(test)]
 mod email_code_tests;
+mod login_devices;
+#[cfg(test)]
+mod login_devices_tests;
 mod share_keys;
 mod ui_assets;
 mod ui_seo;
@@ -4581,9 +4583,18 @@ async fn verify_client_web_email_code(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(input): Json<ClientWebVerifyEmailCodeRequest>,
 ) -> Result<Json<VerifyEmailCodeResponse>, AppError> {
-    let login = state.store.verify_client_web_email_code(&state.config, input)
-        .await.map_err(map_email_verification_error)?;
-    login_devices::record(&state, &headers, addr, &crate::store::hash_token(&login.access_token)).await;
+    let login = state
+        .store
+        .verify_client_web_email_code(&state.config, input)
+        .await
+        .map_err(map_email_verification_error)?;
+    login_devices::record(
+        &state,
+        &headers,
+        addr,
+        &crate::store::hash_token(&login.access_token),
+    )
+    .await;
     Ok(Json(login))
 }
 

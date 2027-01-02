@@ -720,6 +720,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "登录密码已修改",
     },
     NotificationKind {
+        kind: "login_new_device",
+        mandatory: true,
+        subject_en: "New device signed in",
+        subject_zh: "新设备登录",
+    },
+    NotificationKind {
         kind: "token_price_blocked",
         mandatory: false,
         subject_en: "Token Market price exceeds your cap",
@@ -2217,6 +2223,7 @@ fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
                 en: en.into(),
             })
         }
+        "login_new_device" => Some(crate::store::login_devices::copy(p, external)),
         "token_price_blocked" | "token_price_up" => {
             crate::token_market::price_notices::copy_for(event, p, external)
         }
