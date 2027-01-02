@@ -130,7 +130,11 @@ pub(crate) fn copy(p: &Value, external: bool) -> LocalizedCopy {
     let device = p["label"].as_str().filter(|v| !v.is_empty());
     let (place_zh, place_en) = match p["country"].as_str() {
         Some(code) if !external => (format!("（{code}）"), format!(" ({code})")),
-        _ => Default::default(),
+        // A Latin name needs a space before the next Chinese character.
+        _ => (
+            if device.is_some() { " " } else { "" }.into(),
+            String::new(),
+        ),
     };
     let (how_zh, how_en) = if p["method"] == "password" {
         ("密码", "your password")
