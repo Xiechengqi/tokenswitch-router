@@ -919,25 +919,25 @@ export async function resolveMarketFinanceCase(id: string, reasonCode: string) {
 export type MarketFinanceOverview = {
   walletPostedUnits: string;
   walletHeldUnits: string;
-  voucherOutstandingUnits?: string;
-  unfulfilledUnits: string;
-  providerPendingUnits: string;
-  providerAvailableUnits: string;
-  providerHeldUnits: string;
+  voucherOutstandingUnits: string;
   buyerRefundHeldUnits: string;
+  unusedUnits: string;
+  sellerPendingUnits: string;
+  sellerFrozenUnits: string;
+  sellerCreditedUnits: string;
+  uncreditedCoverUnits: string;
   ownerLossUnits: string;
   platformCoverUnits?: string;
   estimatedGatewayCostMinor: number;
   creditedTopupMinor: number;
   grossTopupMinor: number;
   maintenanceRevenueUnits: string;
-  commissionPendingUnits: string;
+  commissionOutstandingUnits: string;
   commissionRevenueUnits: string;
   commissionReversedUnits: string;
-  earningConvertedUnits: string;
   openCases: number;
   openCriticalCases: number;
-  heldEarningLots: number;
+  frozenEarningLots: number;
 };
 
 export async function getMarketFinanceOverview() {
@@ -950,10 +950,10 @@ export type MarketFinanceUserLookup = {
   userId: string;
   email: string;
   wallet: { assetCode: string; postedUnits: string; heldUnits: string; availableUnits: string; version: number };
-  provider: { pendingUnits: string; availableUnits: string; withdrawalHeldUnits: string; convertedUnits: string };
+  provider: MarketProviderFinance["summary"];
   transactions: MarketWalletTransaction[];
   topups: MarketWalletTopup[];
-  earningHolds: MarketEarningHold[];
+  earningHolds: MarketProviderHold[];
 };
 
 export async function lookupMarketFinanceUser(email: string) {

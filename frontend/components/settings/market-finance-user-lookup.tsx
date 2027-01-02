@@ -1,6 +1,6 @@
 "use client";
 
-/* Owner lookup of one user's wallet, Provider balances and recent activity. */
+/* Owner lookup of one user's wallet, seller earnings and recent activity. */
 
 import { MoneyError } from "@/components/wallet/money-error";
 import * as React from "react";
@@ -13,10 +13,14 @@ import { getMarketFinanceTopups, lookupMarketFinanceUser, type MarketFinanceTopu
 import { financeDeskHref, perpayOrderHref } from "@/lib/finance-navigation";
 import { fullyReversed, reversalForm } from "@/lib/topup-reversal";
 import { MarketFinanceTopupOwnerActionDialog } from "@/components/settings/market-finance-topup-owner-actions";
+import { incomeText } from "@/lib/earning-settlement";
+import { ownerHoldHref } from "@/lib/market-todos";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
 import { paymentTokenLabel } from "@/lib/market-payment-tokens";
 import { ledgerEntryKey } from "@/lib/wallet-ledger";
 import { codeLabel, OwnerField, ownerDateText, ownerErrorText } from "@/components/settings/market-finance-shared";
+
+const HEADING = "text-xs font-semibold uppercase tracking-wide text-slate-500";
 
 export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) {
   const { locale, t } = useLocaleText();
@@ -39,6 +43,8 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
   };
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
   const isZero = (raw: string) => { try { return BigInt(raw) === 0n; } catch { return false; } };
+
+  const holds = result ? incomeText(locale, t, 0).holds(result.earningHolds, 0) : [];
 
   React.useEffect(() => {
     if (!search) return;
@@ -84,27 +90,25 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
               <p className="break-all font-mono text-xs text-muted-foreground">{result.userId}</p>
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
-              <dl className="grid gap-1 rounded-xl bg-muted/50 p-3 text-xs">
-                <dt className="mb-1 font-mono text-[0.68rem] uppercase tracking-[0.15em] text-accent">{t("settings.marketFinance.lookup.wallet")}</dt>
-                {([["lookup.posted", result.wallet.postedUnits], ["lookup.held", result.wallet.heldUnits], ["lookup.available", result.wallet.availableUnits]] as const).map(([key, value]) => (
-                  <div key={key} className="flex justify-between gap-3"><span className="text-muted-foreground">{t(`settings.marketFinance.${key}`)}</span><span className="font-medium tabular-nums">{units(value)}</span></div>
-                ))}
-              </dl>
-              <dl className="grid gap-1 rounded-xl bg-muted/50 p-3 text-xs">
-                <dt className="mb-1 font-mono text-[0.68rem] uppercase tracking-[0.15em] text-accent">{t("settings.marketFinance.lookup.provider")}</dt>
-                {([
-                  [t("marketProviderFinance.pending"), result.provider.pendingUnits],
-                  [t("settings.marketFinance.lookup.providerAvailable"), result.provider.availableUnits],
-                  [t("marketProviderFinance.holdsTitle"), result.provider.withdrawalHeldUnits],
-                  [t("earningConversion.total"), result.provider.convertedUnits ?? "0"],
-                ] as const).map(([label, value]) => (
-                  <div key={label} className="flex justify-between gap-3"><span className="text-muted-foreground">{label}</span><span className="font-medium tabular-nums">{units(value)}</span></div>
-                ))}
-              </dl>
+              {([
+                ["settings.marketFinance.lookup.wallet", [["settings.marketFinance.lookup.posted", result.wallet.postedUnits],
+                  ["settings.marketFinance.lookup.held", result.wallet.heldUnits], ["settings.marketFinance.lookup.available", result.wallet.availableUnits]]],
+                ["settings.marketFinance.lookup.provider", [["earningSettlement.pending", result.provider.pendingUnits],
+                  ["earningSettlement.restricted", result.provider.restrictedUnits], ["earningSettlement.credited", result.provider.creditedUnits]]],
+              ] as const).map(([title, rows]) => (
+                <div key={title} className="grid content-start gap-2 rounded-xl bg-muted/50 p-3">
+                  <h5 className={HEADING}>{t(title)}</h5>
+                  <dl className="grid gap-1 text-xs">
+                    {rows.map(([key, value]) => (
+                      <div key={key} className="flex justify-between gap-3"><dt className="text-muted-foreground">{t(key)}</dt><dd className="font-medium tabular-nums">{units(value)}</dd></div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
             </div>
             <div className="grid gap-4 lg:grid-cols-2">
               <div className="grid content-start gap-2">
-                <h5 className="text-xs font-semibold">{t("settings.marketFinance.lookup.transactions")}</h5>
+                <h5 className={HEADING}>{t("settings.marketFinance.lookup.transactions")}</h5>
                 {result.transactions.length ? <ul className="grid gap-1">{result.transactions.slice(0, 20).map((entry) => (
                   <li key={entry.id} className="flex min-w-0 justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
                     <span className="min-w-0">
@@ -118,7 +122,7 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
                 ))}</ul> : <p className="text-xs text-muted-foreground">{t("settings.marketFinance.lookup.none")}</p>}
               </div>
               <div className="grid content-start gap-2">
-                <h5 className="text-xs font-semibold">{t("settings.marketFinance.lookup.topups")}</h5>
+                <h5 className={HEADING}>{t("settings.marketFinance.lookup.topups")}</h5>
                 {result.topups.length ? <ul className="grid gap-1">{result.topups.slice(0, 20).map((order) => (
                   <li key={order.id} className="flex min-w-0 flex-wrap justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
                     <span className="min-w-0"><span className="font-medium tabular-nums">{formatMinorUsd(order.amountMinor)}</span> <span className="text-muted-foreground">· {ownerDateText(order.createdAt, locale)}{order.paymentTokenId ? ` · ${paymentTokenLabel(order.paymentTokenId).label}` : ""}</span></span>
@@ -135,13 +139,16 @@ export function MarketFinanceUserLookup({ refreshKey }: { refreshKey: number }) 
               </div>
             </div>
             <div className="grid gap-2">
-              <h5 className="text-xs font-semibold">{t("settings.marketFinance.lookup.holds")}</h5>
-              {result.earningHolds.length ? <ul className="grid gap-1">{result.earningHolds.map((hold) => (
-                <li key={`${hold.reasonKind}:${hold.reasonRef}`} className="flex min-w-0 flex-wrap justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
-                  <span>{codeLabel(t, "settings.marketFinance.holds.reason.", hold.reasonKind)} · <span className="break-all font-mono">{hold.reasonRef}</span></span>
-                  <span className="tabular-nums">{units(hold.heldUnits)}</span>
-                </li>
-              ))}</ul> : <p className="text-xs text-muted-foreground">{t("settings.marketFinance.lookup.none")}</p>}
+              <h5 className={HEADING}>{t("settings.marketFinance.lookup.holds")}</h5>
+              {holds.length ? <ul className="grid gap-1">{holds.map((hold) => {
+                const href = ownerHoldHref(hold);
+                return (
+                  <li key={`${hold.reasonKind}:${hold.reasonRef}`} className="flex min-w-0 flex-wrap justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1.5 text-xs">
+                    {href ? <a className="min-w-0 break-words text-accent hover:underline" href={href}>{hold.title}</a> : <span className="min-w-0 break-words">{hold.title}</span>}
+                    <span className="tabular-nums">{units(hold.heldUnits)}</span>
+                  </li>
+                );
+              })}</ul> : <p className="text-xs text-muted-foreground">{t("settings.marketFinance.lookup.none")}</p>}
             </div>
           </div>
         ) : null}

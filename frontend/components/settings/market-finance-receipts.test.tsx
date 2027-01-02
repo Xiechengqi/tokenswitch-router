@@ -6,7 +6,7 @@ import { financeDeskHref, financeDeskLocation, FINANCE_VIEWS } from "@/lib/finan
 import { interpolate, type MessageKey, type MessageValues } from "@/lib/i18n";
 import { messages } from "@/lib/i18n-all";
 import { differenceAmounts, presetPeriod, receiptHref, receiptPeriod, zoneLabel, type Receipts } from "@/lib/market-finance-receipts";
-import { CaseCounts, unexplainedLoss } from "./market-finance-overview";
+import { CaseCounts, totalPayableUnits, unexplainedLoss } from "./market-finance-overview";
 import { ReceiptSummary } from "./market-finance-receipts";
 import { codeLabel } from "./market-finance-shared";
 
@@ -53,6 +53,17 @@ test("mismatch amounts read as USD and never look equal", () => {
   const pair = (expected: string, actual: string) => differenceAmounts({ kind: "due", expected, actual });
   assert.deepEqual(pair("8640000", "0"), { a: "$1.00", b: "$0.00" });
   assert.deepEqual(pair("8640001", "8640000"), { a: "$1.00 (8640001)", b: "$1.00 (8640000)" });
+});
+
+test("payables include unused service and frozen income once, even above Number precision", () => {
+  const amounts = {
+    walletPostedUnits: "9007199254740993", walletHeldUnits: "100",
+    voucherOutstandingUnits: "10", buyerRefundHeldUnits: "20", unusedUnits: "-7",
+    sellerPendingUnits: "40", sellerFrozenUnits: "50", uncreditedCoverUnits: "30",
+    sellerCreditedUnits: "200", commissionOutstandingUnits: "300",
+  };
+  assert.equal(totalPayableUnits(amounts), "9007199254741106");
+  assert.equal(totalPayableUnits({ ...amounts, walletPostedUnits: "0", unusedUnits: "-127" }), "-7");
 });
 
 test("losses stand out only beyond the downtime payments", () => {

@@ -4,6 +4,7 @@ import { parseJson } from "@/lib/api";
 import { clientTerminationHref } from "@/lib/client-termination";
 import { buildDashboardHref, DASHBOARD_SHARE_MARKET_PATH, PROVIDER_ACCESS_HREF, shareDailyHref, voucherMarketHref } from "@/lib/dashboard-nav";
 import { financeDeskHref } from "@/lib/finance-navigation";
+import type { MarketProviderHold } from "@/lib/market-wallet-api";
 import { walletTopupHref } from "@/lib/market-wallet-money";
 
 export const consequence = {
@@ -89,6 +90,16 @@ export const shareTerminationHref = (id: string) => `/share-market/?terminationI
 
 export const accessRequestHref = (id: string) => `${PROVIDER_ACCESS_HREF}#access-request-${encodeURIComponent(id)}`;
 
+const ownerClaimsHref = (market: "share" | "token") =>
+  market === "token" ? "/token-market/?view=manage&tab=risk#tm-claims" : "/share-market/?view=manage#daily-claims-0";
+
+/** Where the owner handles one of a seller's holds. */
+export function ownerHoldHref({ reasonKind, market }: Pick<MarketProviderHold, "reasonKind" | "market">) {
+  if (reasonKind === "dispute") return financeDeskHref("disputes");
+  if (reasonKind === "claim" && market) return ownerClaimsHref(market);
+  if (reasonKind === "review") return "/token-market/?view=manage&tab=risk";
+}
+
 export function todoHref({ kind, market, objectId: id, amountUnits }: MarketTodo): string {
   switch (kind) {
     case "share_claim": return sellerClaimHref("share", id);
@@ -101,7 +112,7 @@ export function todoHref({ kind, market, objectId: id, amountUnits }: MarketTodo
     case "daily_confirm": return shareDailyHref("mine", id);
     case "daily_short":
     case "lease_short": return walletTopupHref(amountUnits ?? "0", kind === "daily_short" ? shareDailyHref("mine") : "");
-    case "owner_claims": return market === "token" ? "/token-market/?view=manage&tab=risk#tm-claims" : "/share-market/?view=manage#daily-claims-0";
+    case "owner_claims": return ownerClaimsHref(market === "token" ? "token" : "share");
     case "owner_supplier_prices": return "/settings/?section=model_prices&status=unpriced";
     case "owner_prices": return "/token-market/?view=manage&tab=settings#tm-products";
     case "owner_sources": return "/token-market/?view=manage&tab=settings#tm-custom";

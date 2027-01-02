@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import { WalletSectionLabel } from "@/components/market/wallet-primitives";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { getMarketFinanceOverview, type MarketFinanceOverview } from "@/lib/market-wallet-api";
 import { formatMinorUsd, formatWalletUnits } from "@/lib/market-wallet-money";
@@ -9,7 +8,8 @@ import type { MessageKey } from "@/lib/i18n";
 import { financeDeskHref } from "@/lib/finance-navigation";
 import { cn } from "@/lib/utils";
 
-type Stat = { key: MessageKey; value: React.ReactNode; alert?: boolean };
+type Stat = { key: MessageKey; value: React.ReactNode; note?: string; alert?: boolean };
+type Group = { key: MessageKey; total?: string; note?: string; stats: Stat[] };
 
 export function CaseCounts({ open, critical, label }: { open: number; critical: number; label: string }) {
   const href = financeDeskHref("cases");
@@ -23,6 +23,12 @@ export function CaseCounts({ open, critical, label }: { open: number; critical: 
 }
 
 const positive = (raw: string) => { try { return BigInt(raw) > 0n; } catch { return false; } };
+
+/** What the platform owes its users. Reservations are already part of the wallets; service fees are its own. */
+export const totalPayableUnits = (o: Pick<MarketFinanceOverview, "walletPostedUnits" | "voucherOutstandingUnits" | "buyerRefundHeldUnits"
+  | "unusedUnits" | "sellerPendingUnits" | "sellerFrozenUnits">) =>
+  [o.walletPostedUnits, o.voucherOutstandingUnits, o.buyerRefundHeldUnits, o.unusedUnits, o.sellerPendingUnits, o.sellerFrozenUnits]
+    .reduce((sum, raw) => sum + BigInt(raw), 0n).toString();
 
 /** Downtime payments are a planned expense, not something to look into. */
 export function unexplainedLoss({ ownerLossUnits, platformCoverUnits = "0" }: Pick<MarketFinanceOverview, "ownerLossUnits" | "platformCoverUnits">) {
@@ -47,56 +53,77 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
   }
 
   const units = (raw: string) => formatWalletUnits(raw, "$", locale);
-  const stats: Stat[] = [
-    { key: "settings.marketFinance.overview.walletPosted", value: units(overview.walletPostedUnits) },
-    { key: "settings.marketFinance.overview.walletHeld", value: units(overview.walletHeldUnits) },
-    ...(overview.voucherOutstandingUnits !== undefined ? [{
-      key: "settings.marketFinance.overview.voucherOutstanding" as const,
-      value: units(overview.voucherOutstandingUnits),
-    }] : []),
-    { key: "settings.marketFinance.overview.unfulfilled", value: units(overview.unfulfilledUnits) },
-    ...(positive(overview.buyerRefundHeldUnits) ? [{ key: "settings.marketFinance.overview.buyerRefundHeld" as MessageKey, value: units(overview.buyerRefundHeldUnits) }] : []),
-    { key: "settings.marketFinance.overview.providerPending", value: units(overview.providerPendingUnits) },
-    { key: "settings.marketFinance.overview.providerAvailable", value: units(overview.providerAvailableUnits) },
-    { key: "settings.marketFinance.overview.providerHeld", value: units(overview.providerHeldUnits) },
-    { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits),
-      alert: unexplainedLoss(overview) },
-    { key: "settings.marketFinance.overview.platformCover", value: units(overview.platformCoverUnits ?? "0") },
-    { key: "settings.marketFinance.overview.creditedTopups", value: formatMinorUsd(overview.creditedTopupMinor) },
-    { key: "marketFinanceOverview.gross", value: formatMinorUsd(overview.grossTopupMinor) },
-    { key: "marketFinanceOverview.maintenance", value: units(overview.maintenanceRevenueUnits ?? "0") },
-    { key: "commission.pending", value: units(overview.commissionPendingUnits ?? "0") },
-    { key: "commission.revenue", value: units(overview.commissionRevenueUnits ?? "0") },
-    { key: "commission.reversed", value: units(overview.commissionReversedUnits ?? "0") },
-    { key: "earningConversion.overview", value: units(overview.earningConvertedUnits ?? "0") },
-    { key: "settings.marketFinance.overview.gatewayCost", value: formatMinorUsd(overview.estimatedGatewayCostMinor) },
-    { key: "settings.marketFinance.overview.openCases", alert: overview.openCriticalCases > 0,
-      value: <CaseCounts open={overview.openCases} critical={overview.openCriticalCases}
-        label={t("settings.receipts.critical", { n: overview.openCriticalCases })} /> },
-    { key: "settings.marketFinance.overview.heldLots", value: overview.heldEarningLots.toLocaleString(locale) },
+  const groups: Group[] = [
+    {
+      key: "settings.marketFinance.overview.payable",
+      total: units(totalPayableUnits(overview)),
+      note: positive(overview.uncreditedCoverUnits)
+        ? t("settings.marketFinance.overview.uncreditedCover", { amount: units(overview.uncreditedCoverUnits) }) : undefined,
+      stats: [
+        { key: "settings.marketFinance.overview.walletPosted", value: units(overview.walletPostedUnits),
+          note: positive(overview.walletHeldUnits)
+            ? t("settings.marketFinance.overview.walletHeld", { amount: units(overview.walletHeldUnits) }) : undefined },
+        { key: "settings.marketFinance.overview.unused", value: units(overview.unusedUnits), alert: overview.unusedUnits.startsWith("-") },
+        { key: "settings.marketFinance.overview.sellerPending", value: units(overview.sellerPendingUnits) },
+        { key: "settings.marketFinance.overview.sellerFrozen", value: units(overview.sellerFrozenUnits) },
+        { key: "settings.marketFinance.overview.voucherOutstanding", value: units(overview.voucherOutstandingUnits) },
+        ...(positive(overview.buyerRefundHeldUnits)
+          ? [{ key: "settings.marketFinance.overview.buyerRefundHeld" as const, value: units(overview.buyerRefundHeldUnits) }] : []),
+      ],
+    },
+    {
+      key: "settings.marketFinance.overview.income",
+      stats: [
+        { key: "marketFinanceOverview.gross", value: formatMinorUsd(overview.grossTopupMinor) },
+        { key: "settings.marketFinance.overview.creditedTopups", value: formatMinorUsd(overview.creditedTopupMinor) },
+        { key: "marketFinanceOverview.maintenance", value: units(overview.maintenanceRevenueUnits) },
+        { key: "commission.pending", value: units(overview.commissionOutstandingUnits) },
+        { key: "commission.revenue", value: units(overview.commissionRevenueUnits) },
+        { key: "commission.reversed", value: units(overview.commissionReversedUnits) },
+      ],
+    },
+    {
+      key: "settings.marketFinance.overview.costs",
+      stats: [
+        { key: "settings.marketFinance.overview.ownerLoss", value: units(overview.ownerLossUnits), alert: unexplainedLoss(overview) },
+        { key: "settings.marketFinance.overview.platformCover", value: units(overview.platformCoverUnits ?? "0") },
+        { key: "settings.marketFinance.overview.gatewayCost", value: formatMinorUsd(overview.estimatedGatewayCostMinor) },
+      ],
+    },
+    {
+      key: "settings.marketFinance.overview.activity",
+      stats: [
+        { key: "settings.marketFinance.overview.sellerCredited", value: units(overview.sellerCreditedUnits) },
+        { key: "settings.marketFinance.overview.openCases", alert: overview.openCriticalCases > 0,
+          value: <CaseCounts open={overview.openCases} critical={overview.openCriticalCases}
+            label={t("settings.receipts.critical", { n: overview.openCriticalCases })} /> },
+        { key: "settings.marketFinance.overview.frozenLots", value: overview.frozenEarningLots.toLocaleString(locale) },
+      ],
+    },
   ];
 
   return (
-    <section
-      aria-labelledby="market-finance-overview-title"
-      className="rounded-xl border border-border bg-muted/30 p-5 text-foreground sm:p-7"
-    >
-      <div className="grid gap-2">
-        <WalletSectionLabel>{t("settings.marketFinance.overview.label")}</WalletSectionLabel>
-        <h4 id="market-finance-overview-title" className="font-display text-xl font-semibold tracking-tight sm:text-2xl">
-          {t("settings.marketFinance.overview.title")}
-        </h4>
-      </div>
-      <dl className="mt-5 grid grid-cols-2 gap-x-4 gap-y-5 lg:grid-cols-4">
-        {stats.map((stat) => (
-          <div key={stat.key} className="min-w-0 border-l border-border pl-3">
-            <dt className="text-xs text-muted-foreground">{t(stat.key)}</dt>
-            <dd className={cn("mt-1 break-all text-lg font-semibold tabular-nums tracking-tight sm:text-xl", stat.alert && "text-amber-700")}>
-              {stat.value}
-            </dd>
+    <div className="grid gap-5 rounded-xl border border-border bg-muted/30 p-5 text-foreground sm:p-7">
+      {groups.map((group, index) => (
+        <section key={group.key} aria-labelledby={`finance-group-${index}`} className={cn("min-w-0", index > 0 && "border-t border-slate-200 pt-5")}>
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <h4 id={`finance-group-${index}`} className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t(group.key)}</h4>
+            {group.total ? <strong className="break-all text-lg tabular-nums tracking-tight sm:text-xl">{group.total}</strong> : null}
           </div>
-        ))}
-      </dl>
-    </section>
+          {group.note ? <p className="mt-1 text-xs text-muted-foreground">{group.note}</p> : null}
+          <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-5 lg:grid-cols-4">
+            {group.stats.map((stat) => (
+              <div key={stat.key} className="min-w-0 border-l border-border pl-3">
+                <dt className="text-xs text-muted-foreground">{t(stat.key)}</dt>
+                <dd className={cn("mt-1 break-all text-lg font-semibold tabular-nums tracking-tight sm:text-xl", stat.alert && "text-amber-700")}>
+                  {stat.value}
+                </dd>
+                {stat.note ? <dd className="text-xs text-muted-foreground">{stat.note}</dd> : null}
+              </div>
+            ))}
+          </dl>
+        </section>
+      ))}
+    </div>
   );
 }
