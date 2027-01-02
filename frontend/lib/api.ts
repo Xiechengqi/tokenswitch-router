@@ -1,3 +1,4 @@
+import { applyDashboardPatch } from "./dashboard-patch";
 import { parseRequestMetering } from "./share-request-metering";
 import type { OwnerAlertEmail } from "./alerting";
 import { parseGrantCapabilityPreview, type GrantCapabilityInput } from "./share-grant-capabilities";
@@ -261,29 +262,39 @@ export async function getDashboard(signal?: AbortSignal) {
   const started = readAuthState();
   const actor = loginContextKey(started);
   if (dashboardGetCache && dashboardGetCache.actor !== actor) dashboardGetCache = undefined;
-  const cached = dashboardGetCache?.actor === actor ? dashboardGetCache.entry : undefined;
-  const request = (etag?: string) => authFetch("/v1/dashboard", {
-    cache: "no-cache",
-    signal,
-    headers: etag ? { "If-None-Match": etag } : undefined,
-  }, started);
-  let response = await request(cached?.etag);
-  assertCurrentLoginContext(started, signal);
-  if (response.status === 304) {
-    if (!cached) {
-      response = await request();
-      assertCurrentLoginContext(started, signal);
-    } else {
+  let cached = dashboardGetCache?.entry;
+  for (let attempt = 0; ; attempt++) {
+    const etag = cached?.etag;
+    const response = await authFetch("/v1/dashboard", {
+      cache: attempt ? "no-store" : "no-cache",
+      signal,
+      headers: etag ? { "If-None-Match": etag, "X-Dashboard-Patch": "1" } : undefined,
+    }, started);
+    assertCurrentLoginContext(started, signal);
+    if (response.status === 304 && cached) {
       const body = { ...cached.body, generatedAt: new Date().toISOString() };
-      dashboardGetCache = { actor, entry: { etag: cached.etag, body } };
+      dashboardGetCache = { actor, entry: { etag, body } };
       return body;
     }
+    if (response.status === 304 && !attempt) continue;
+    let body = await parseJson<DashboardResponse>(response);
+    assertCurrentLoginContext(started, signal);
+    const patch = response.headers.get("X-Dashboard-Patch");
+    if (patch !== null) {
+      try {
+        if (patch !== "1" || !cached || !etag) throw new TypeError("Unexpected dashboard patch");
+        body = applyDashboardPatch(cached.body, etag, body);
+      } catch (error) {
+        if (attempt) throw error;
+        if (dashboardGetCache?.entry === cached) dashboardGetCache = undefined;
+        cached = undefined;
+        continue;
+      }
+    }
+    if (loginContextKey(readAuthState()) !== actor) throw callerAbortError();
+    dashboardGetCache = { actor, entry: { etag: response.headers.get("etag") || undefined, body } };
+    return body;
   }
-  const body = await parseJson<DashboardResponse>(response);
-  assertCurrentLoginContext(started, signal);
-  if (loginContextKey(readAuthState()) !== actor) throw callerAbortError();
-  dashboardGetCache = { actor, entry: { etag: response.headers.get("etag") || undefined, body } };
-  return body;
 }
 
 /** The signed-in account's own latest AI requests, for the map's "mine only" view. */

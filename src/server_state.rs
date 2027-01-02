@@ -12,6 +12,7 @@ use crate::abuse::{AbuseTracker, ShareAbuseTracker};
 use crate::admin::settings::SettingsRuntimeSnapshot;
 use crate::admin::upgrade::SharedUpgradeRegistry;
 use crate::alerting::AlertingService;
+use crate::api::dashboard_patch::{EncodedPatch, Fingerprint};
 use crate::client_logs::ClientLogAccessLimiter;
 use crate::clock_health::ClockHealthService;
 use crate::config::Config;
@@ -107,6 +108,7 @@ pub struct DashboardSnapshotCache {
 struct DashboardSnapshots {
     generation: u64,
     entries: VecDeque<DashboardSnapshotCacheEntry>,
+    history: VecDeque<(String, Arc<Fingerprint>)>,
     builders: HashMap<String, Weak<Mutex<()>>>,
 }
 
@@ -116,28 +118,30 @@ struct DashboardSnapshotCacheEntry {
     snapshot: DashboardSnapshot,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct DashboardSnapshot {
     pub body: Bytes,
     pub gzip: Option<Bytes>,
     pub etag: String,
+    pub patches: Arc<[EncodedPatch]>,
+    pub fingerprint: Option<Arc<Fingerprint>>,
 }
 
 impl DashboardSnapshot {
-    // Only the single builder compresses, after all store reads have finished.
-    pub(crate) async fn new(body: Bytes, etag: String) -> Self {
-        let source = body.clone();
-        let gzip = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
-            encoder.write_all(&source).ok()?;
-            encoder.finish().ok().map(Bytes::from)
-        })
-        .await
-        .ok()
-        .flatten();
-        Self { body, gzip, etag }
+    pub(crate) fn new(body: Bytes, etag: String) -> Self {
+        Self {
+            gzip: Self::compress(&body),
+            body,
+            etag,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn compress(source: &[u8]) -> Option<Bytes> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
+        encoder.write_all(source).ok()?;
+        encoder.finish().ok().map(Bytes::from)
     }
 }
 
@@ -161,6 +165,15 @@ impl DashboardSnapshotCache {
         inner.generation
     }
 
+    pub(crate) fn fingerprints(&self, viewer_key: &str) -> Vec<Arc<Fingerprint>> {
+        self.inner()
+            .history
+            .iter()
+            .filter(|(key, _)| key == viewer_key)
+            .map(|(_, fingerprint)| fingerprint.clone())
+            .collect()
+    }
+
     pub(crate) fn get(&self, viewer_key: &str) -> Option<DashboardSnapshot> {
         let inner = self.inner();
         let now = CacheInstant::now();
@@ -176,9 +189,25 @@ impl DashboardSnapshotCache {
         &self,
         generation: u64,
         viewer_key: String,
-        snapshot: DashboardSnapshot,
+        mut snapshot: DashboardSnapshot,
     ) -> bool {
         let mut inner = self.inner();
+        // Even a build overtaken by a write goes back to its caller.
+        if let Some(fingerprint) = snapshot.fingerprint.take() {
+            let history = &mut inner.history;
+            history.retain(|(key, old)| *key != viewer_key || old.base != fingerprint.base);
+            let mut viewer = history
+                .iter()
+                .enumerate()
+                .filter(|(_, (key, _))| *key == viewer_key);
+            if let Some((oldest, _)) = viewer.nth_back(3) {
+                history.remove(oldest);
+            }
+            if history.len() == 64 {
+                history.pop_front();
+            }
+            history.push_back((viewer_key.clone(), fingerprint));
+        }
         if generation != inner.generation {
             return false;
         }

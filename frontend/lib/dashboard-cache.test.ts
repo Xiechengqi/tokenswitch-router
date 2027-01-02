@@ -443,3 +443,106 @@ test("public market preloads still work without a Bearer or dashboard timing met
     assert.equal(requests.length, 0);
   });
 });
+
+const dashboardPatch = {
+  base: "dash", generatedAt: "patched", set: { stats: { clients: 8 } }, unset: [], lists: {},
+};
+const patchHeaders = { etag: '"next-gzip"', "X-Dashboard-Patch": "1" };
+
+test("dashboard negotiates a patch after preload and revalidates the merged body", async () => {
+  await withDashboard(async () => {
+    preload(Promise.resolve(snapshot()));
+    const first = await getDashboard();
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, home);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("If-None-Match"), 'W/"dash-gzip"');
+      assert.equal(headers.get("X-Dashboard-Patch"), "1");
+      return Response.json(dashboardPatch, { headers: patchHeaders });
+    };
+    const merged = await getDashboard();
+    assert.equal(merged.generatedAt, "patched");
+    assert.equal(merged.stats.clients, 8);
+    assert.equal(first.stats.clients, 7);
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(new Headers(init?.headers).get("If-None-Match"), '"next-gzip"');
+      return new Response(null, { status: 304 });
+    };
+    assert.equal((await getDashboard()).stats, merged.stats);
+  });
+});
+
+test("a bad patch drops the base and retries exactly once without either request header", async () => {
+  for (const retryAlsoPatched of [false, true]) {
+    await withDashboard(async () => {
+      preload(Promise.resolve(snapshot()));
+      await getDashboard();
+      let calls = 0;
+      globalThis.fetch = async (url, init) => {
+        assert.equal(url, home);
+        const headers = new Headers(init?.headers);
+        if (++calls === 1) return Response.json({ ...dashboardPatch, base: "wrong" }, { headers: patchHeaders });
+        assert.equal(headers.has("If-None-Match"), false);
+        assert.equal(headers.has("X-Dashboard-Patch"), false);
+        if (retryAlsoPatched) return Response.json(dashboardPatch, { headers: patchHeaders });
+        return Response.json({ generatedAt: "full" });
+      };
+      if (retryAlsoPatched) await assert.rejects(getDashboard(), TypeError);
+      else assert.equal((await getDashboard()).generatedAt, "full");
+      assert.equal(calls, 2);
+      globalThis.fetch = async (_url, init) => {
+        assert.equal(new Headers(init?.headers).has("If-None-Match"), false);
+        return Response.json({ generatedAt: "next" });
+      };
+      await getDashboard();
+    });
+  }
+});
+
+test("login changes and aborts during patch parsing prevent both merge and fallback", async () => {
+  for (const switchAccount of [true, false]) {
+    await withDashboard(async (_requests, login) => {
+      preload(Promise.resolve(snapshot()));
+      await getDashboard();
+      const controller = new AbortController();
+      let calls = 0;
+      let merged = false;
+      globalThis.fetch = async () => {
+        calls++;
+        const response = Response.json({}, { headers: patchHeaders });
+        response.json = async () => {
+          if (switchAccount) login(buyer, false);
+          else controller.abort();
+          return { ...dashboardPatch, get base() { merged = true; return "dash"; } };
+        };
+        return response;
+      };
+      await assert.rejects(getDashboard(controller.signal), { name: "AbortError" });
+      assert.equal(calls, 1);
+      assert.equal(merged, false);
+      if (switchAccount) login(buyer);
+      globalThis.fetch = async (_url, init) => {
+        assert.equal(new Headers(init?.headers).get("If-None-Match"), switchAccount ? null : 'W/"dash-gzip"');
+        return Response.json({ generatedAt: "next" });
+      };
+      await getDashboard();
+    });
+  }
+});
+
+test("dashboard accepts ordinary full responses from a Router that ignores patch negotiation", async () => {
+  await withDashboard(async () => {
+    let calls = 0;
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, home);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("X-Dashboard-Patch"), calls ? "1" : null);
+      assert.equal(headers.get("If-None-Match"), calls ? '"full-1"' : null);
+      calls++;
+      return Response.json({ generatedAt: "full-" + calls }, { headers: { etag: '"full-' + calls + '"' } });
+    };
+    assert.equal((await getDashboard()).generatedAt, "full-1");
+    assert.equal((await getDashboard()).generatedAt, "full-2");
+    assert.equal(calls, 2);
+  });
+});
