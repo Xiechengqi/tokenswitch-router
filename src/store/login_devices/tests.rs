@@ -166,7 +166,11 @@ fn a_notice_names_the_device_and_method_and_says_what_to_do() {
     assert!(bell.en.starts_with(
         "Safari · iPhone (DE) signed in to your account with your password. If this wasn't you,"
     ));
-    assert!(!copy(&p, true).zh.contains("DE"));
+    assert!(
+        copy(&p, true)
+            .zh
+            .starts_with("Safari · iPhone 用密码登录了")
+    );
     let unknown = copy(&json!({"label":null,"method":"email"}), false);
     assert!(unknown.zh.starts_with("一台未知设备用邮箱验证码登录"));
     assert!(unknown.en.starts_with("An unknown device signed in"));

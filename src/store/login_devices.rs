@@ -130,7 +130,11 @@ pub(crate) fn copy(p: &Value, external: bool) -> LocalizedCopy {
     let device = p["label"].as_str().filter(|v| !v.is_empty());
     let (place_zh, place_en) = match p["country"].as_str() {
         Some(code) if !external => (format!("（{code}）"), format!(" ({code})")),
-        _ => Default::default(),
+        // A Latin name needs a space before the next Chinese character.
+        _ => (
+            if device.is_some() { " " } else { "" }.into(),
+            String::new(),
+        ),
     };
     let (how_zh, how_en) = if p["method"] == "password" {
         ("密码", "your password")
@@ -292,6 +296,27 @@ impl AppStore {
                     "UPDATE user_sessions SET rotated_at=NULL WHERE user_id=?1
                      AND auth_source_kind=?2 AND auth_source_id=?3 AND rotated_at IS NOT NULL",
                     params![actor.user_id, device.source.0, device.source.1],
+                )?;
+                // Whoever was signed out here counts as new when they return.
+                tx.execute(
+                    "DELETE FROM user_login_devices
+                     WHERE user_id=?1 AND source_kind=?2 AND source_id=?3",
+                    params![actor.user_id, device.source.0, device.source.1],
+                )?;
+            }
+            // An empty history would make that return look like a first login.
+            if let Some(device) = devices.iter().find(|d| d.current) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO user_login_devices
+                     (user_id,source_kind,source_id,method,first_login_at,last_login_at)
+                     VALUES(?1,?2,?3,?4,?5,?5)",
+                    params![
+                        actor.user_id,
+                        device.source.0,
+                        device.source.1,
+                        device.method,
+                        device.signed_in_at
+                    ],
                 )?;
             }
             devices.retain(|d| !selected(d));

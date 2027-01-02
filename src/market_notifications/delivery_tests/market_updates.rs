@@ -141,7 +141,7 @@ fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
         };
         let notice = item(
             entry.kind,
-            json!({"role":role,"items":[],"action":"paid","stage":"settled","actorRole":"system"}),
+            json!({"role":role,"items":[],"action":"paid","stage":"settled","actorRole":"system","external":true}),
         );
         assert_eq!(
             purpose(&notice).is_none(),
