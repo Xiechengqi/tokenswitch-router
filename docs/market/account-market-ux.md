@@ -98,6 +98,8 @@ New accounts start without a management key. Existing **Account management keys*
 
 ## 接入工具
 
+电脑上取得完整 Key 后，选 Claude Code、Codex 或 Gemini CLI，点「导入到 CC&nbsp;Switch」并在应用中确认。Codex 优先用所选模型，没有指定时用示例模型，两者都没有时保留手动配置。「其他工具」可以导入 Cherry Studio，导入后点「管理」添加模型。手机和平板使用下方手动步骤。
+
 Share 每日额度、整租或试用显示「已生效」（It is ready）后，主按钮「接入工具」（Connect a tool）直接打开这份订阅的配置，次按钮「查看我的订阅」（My subscriptions）返回订阅列表。卡片标题栏保留「连接」（Connect）。仅当订阅已生效、没有停服且 `everUsed` 明确为 `false` 时，卡片补充未使用提示和接入按钮。拼团和预订等生效后再提示，旧版 Router 缺少该字段时不提示。
 
 1. 每日订阅、旧车位结账、租赁详情、Client 的租赁恢复卡片和仪表盘接入页共用这套步骤。按 Share 支持的应用先展示 Claude Code、Codex 或 Gemini CLI。多个模型默认选第一项，可以切换。仪表盘从运行时的固定模型或允许列表取值。没有列表时提示「这个 Share 不限定模型，工具用自己的默认模型」，省略工具的模型设置。有可用的模型或探测示例才提供 curl。

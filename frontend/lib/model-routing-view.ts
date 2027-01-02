@@ -247,6 +247,17 @@ export function fixedAnswerModel(share: UserModelRoutingShare | undefined, app: 
   return model && model !== requestedModel.trim() ? model : null;
 }
 
+/** A model the rule can answer now, for tools whose setup must name one. */
+export function sampleRouteModel(targets: RouteTargetView[], app: ModelRoutingApp) {
+  for (const { share, state } of targets) {
+    if (!share || state === "unavailable") continue;
+    const health = shareCapability(share, app)?.modelHealthStatus;
+    const model = fixedAnswerModel(share, app, "") || (health?.state === "healthy" && health.model);
+    if (model) return model;
+  }
+  return null;
+}
+
 /** Map insertion order breaks ties in favour of the first Share in the draft. */
 export function mixedAnswerModels(targets: RouteTargetView[], app: ModelRoutingApp, requestedModel: string) {
   const counts = new Map<string | null, number>();

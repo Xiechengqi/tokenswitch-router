@@ -503,6 +503,24 @@ const offer: MarketProviderDailySupply = {
   steady: true,
 };
 
+for (const locale of ["zh-CN", "en"] as const) {
+  test(`daily supply in provider details hides the amount only when sold out in ${locale}`, ctx => {
+    const useState = React.useState;
+    ctx.mock.method(React, "useState", (initial: unknown) => useState(initial === "en" ? locale : initial));
+    const t = translate(locale);
+    for (const [amount, available, soldOut] of [[0, false, true], [10, false, true], [15, false, false], [30, true, false]] as const) {
+      const item = { ...offer, availableDailyUsd: amount, available };
+      const detail = { ...provider("seller"), dailySupply: [item], shareSupply: [], clientSupply: [] };
+      const children = createElement(ProviderDetailDialog, {
+        providerId: detail.id, generation: null, detail, loading: false, error: "", onClose() {},
+      });
+      const html = renderToStaticMarkup(createElement(LocaleProvider, { children }));
+      assert.equal(html.includes(t("providers.detail.left", { amount })), !soldOut);
+      assert.equal(html.includes(t("providers.detail.soldOut")), soldOut);
+    }
+  });
+}
+
 test("retired seats are a separate last item for both snapshots and live offers", () => {
   const base = {
     ...provider("seller").inventory, activeShareCount: 1, availableShareSeats: 1, hasShareMarket: true,
