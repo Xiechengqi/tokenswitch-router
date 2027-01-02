@@ -1635,9 +1635,10 @@ async fn half_dollar_key_waits_only_for_reservations_including_daily_continuatio
             .unwrap();
         }
         let exhausted = timeout(Duration::from_secs(1), call()).await.unwrap();
-        assert_eq!(exhausted.status(), 402);
+        // 402, or 429 with the reset time for Codex: its own test covers both.
+        let status = exhausted.status();
         let body: Value =
             serde_json::from_slice(&to_bytes(exhausted.into_body(), 8192).await.unwrap()).unwrap();
-        assert_eq!(body["code"], "token_market_key_limit");
+        assert_eq!(body["code"], "token_market_key_limit", "{status} {body}");
     }
 }
