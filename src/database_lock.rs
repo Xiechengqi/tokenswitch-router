@@ -209,6 +209,7 @@ impl DerefMut for DatabaseGuard<'_> {
 impl Drop for DatabaseGuard<'_> {
     fn drop(&mut self) {
         let end = self.db.origin.elapsed();
+        let phases = self.phases(); // The next holder restarts them.
         // Tests can replace the writer or its query log. Publish the change
         // before unlocking so readers can still run while the next writer holds it.
         #[cfg(test)]
@@ -218,12 +219,19 @@ impl Drop for DatabaseGuard<'_> {
         });
         drop(self.inner.take());
         let warning = self.db.stats().finish(self.id, end);
-        if let Some(((file, line), sample, suppressed)) = warning {
+        if let Some(slow) = warning {
+            let (file, line) = slow.site;
+            let ms = |spent: Duration| spent.as_millis() as u64;
             tracing::warn!(
                 location = %format_args!("{file}:{line}"),
-                held_ms = sample.held.as_millis() as u64,
-                waited_ms = sample.waited.as_millis() as u64,
-                suppressed,
+                held_ms = ms(slow.sample.held),
+                waited_ms = ms(slow.sample.waited),
+                suppressed = slow.suppressed,
+                queue_ms = ms(slow.queue),
+                begin_ms = phases.map(|p| ms(p.begin)),
+                work_ms = phases.map(|p| ms(slow.sample.held.saturating_sub(p.total()))),
+                commit_ms = phases.map(|p| ms(p.commit)),
+                autocommit_ms = phases.map(|p| ms(p.autocommit)),
                 "slow main database lock"
             );
         }
@@ -397,9 +405,9 @@ impl DatabaseLock {
     ) -> DatabaseGuard<'a> {
         let since = self.origin.elapsed();
         let mut stats = self.stats();
-        if let Some(mut waiter) = waiter {
-            stats.leave(std::mem::take(&mut waiter.id), since);
-        }
+        let queue = waiter.map_or(Duration::ZERO, |mut waiter| {
+            stats.leave(std::mem::take(&mut waiter.id), since)
+        });
         stats.current = stats.current.wrapping_add(1);
         let id = stats.current;
         let queued = stats.waiters.len() as u32;
@@ -410,8 +418,10 @@ impl DatabaseLock {
                 changed: since,
                 queued,
                 waited: Duration::ZERO,
+                queue,
             },
         );
+        guard.restart_phases();
         DatabaseGuard {
             inner: Some(guard),
             db: self,
@@ -477,6 +487,15 @@ struct Hold {
     changed: Duration,
     queued: u32,
     waited: Duration,
+    // How long this holder itself had waited for the lock.
+    queue: Duration,
+}
+
+struct Slow {
+    site: Site,
+    sample: Totals,
+    queue: Duration,
+    suppressed: u64,
 }
 
 impl Hold {
@@ -540,12 +559,14 @@ impl Stats {
     }
 
     /// A wait that was given up counts too. Its caller lost that time.
-    fn leave(&mut self, id: u64, now: Duration) {
-        if let Some(waiter) = self.waiters.remove(&id) {
-            let waited = now.saturating_sub(waiter.since);
-            let minute = self.minute(now);
-            minute.longest_wait = minute.longest_wait.max(waited);
-        }
+    fn leave(&mut self, id: u64, now: Duration) -> Duration {
+        let Some(waiter) = self.waiters.remove(&id) else {
+            return Duration::ZERO;
+        };
+        let waited = now.saturating_sub(waiter.since);
+        let minute = self.minute(now);
+        minute.longest_wait = minute.longest_wait.max(waited);
+        waited
     }
 
     fn queue_changed(&mut self, now: Duration) {
@@ -555,7 +576,7 @@ impl Stats {
         }
     }
 
-    fn finish(&mut self, id: u64, end: Duration) -> Option<(Site, Totals, u64)> {
+    fn finish(&mut self, id: u64, end: Duration) -> Option<Slow> {
         let mut hold = self.holds.remove(&id)?;
         hold.settle(end);
         let Entry { site, since } = hold.entry;
@@ -580,7 +601,12 @@ impl Stats {
             suppressed = count;
         }
         self.warnings.insert(site, (end, 0));
-        Some((site, sample, suppressed))
+        Some(Slow {
+            site,
+            sample,
+            queue: hold.queue,
+            suppressed,
+        })
     }
 }
 
