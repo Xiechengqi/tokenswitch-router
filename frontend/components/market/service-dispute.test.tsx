@@ -7,6 +7,7 @@ import { LocaleProvider } from "@/components/i18n/locale-provider";
 import { AdminDispute } from "@/components/settings/market-finance-disputes-panel";
 import { incomeText } from "@/lib/earning-settlement";
 import { FinancialConfirmCancelled } from "@/lib/financial-confirm";
+import { registerMessages } from "@/lib/i18n";
 import { interpolate, messages, type AppLocale, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { AdminServiceDispute, MarketProviderHold, MarketServiceDispute } from "@/lib/market-wallet-api";
 import { disputeText, failedDisputeDecision, refundMinor, validDisputeNote } from "@/lib/service-dispute";
@@ -85,7 +86,7 @@ test("failed decisions keep the draft and retry against the same dispute's lates
   assert.deepEqual(failedDisputeDecision(draft, rejected, [other]), { draft: null, error: rejected });
 });
 
-test("buyer, seller and owner each see the original violation note once, separate from the seller's response", () => {
+test("buyer, seller and owner each see the original violation note once, separate from the seller's response", t => {
   const reclaim = { terminationId: "exit", state: "deciding" as const, capUnits: item.refundableUnits,
     violation: true, sellerNote: "Original <claim>\nline two" };
   const disputed = { ...adminItem, reclaim, sellerNote: "Later response" };
@@ -95,6 +96,18 @@ test("buyer, seller and owner each see the original violation note once, separat
     assert.match(html, /Later response/);
   }
   assert.doesNotMatch(render({ ...item, reclaim: { ...reclaim, violation: false } }, "buyer"), /Original/);
+
+  // LocaleProvider always starts in English during static rendering.
+  t.after(() => registerMessages("en", messages.en));
+  for (const locale of ["en", "zh-CN"] as const) {
+    registerMessages("en", messages[locale]);
+    const html = render({ ...closed, reclaim }, "buyer").replaceAll("&#x27;", "'");
+    const zh = locale === "zh-CN";
+    assert.match(html, zh ? /收回时写的理由：Original/ : /Reason given for the reclaim: Original/);
+    assert.doesNotMatch(html, /卖家说明：|Seller's note:/);
+    assert.match(html, zh ? />卖家说明</ : />Seller’s statement</);
+    assert.equal(html.match(zh ? /没有说明/g : /No statement/g)?.length, 2);
+  }
 });
 
 test("automatic reclaim compensation shows the outcome without a statement section", () => {

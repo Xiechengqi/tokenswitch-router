@@ -4490,6 +4490,7 @@ export type MessageKey =
   | "marketWallet.disputes.empty"
   | "marketWallet.disputes.length"
   | "marketWallet.disputes.ownerHint"
+  | "marketWallet.disputes.reclaimNote"
   | "marketWallet.disputes.seller"
   | "marketWallet.disputes.sellerHint"
   | "marketWallet.disputes.service"

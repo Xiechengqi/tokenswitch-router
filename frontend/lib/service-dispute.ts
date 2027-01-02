@@ -51,7 +51,7 @@ export function disputeText(item: MarketServiceDispute, locale: string, t: (key:
       item.resolvedAt && t("marketWallet.disputes.resolved", { date: date.format(new Date(item.resolvedAt)) }),
     ].filter(Boolean).join(" · "),
     reclaimNote: item.reclaim?.violation && item.reclaim.sellerNote
-      ? t("clientMarket.mine.reclaimNote", { note: item.reclaim.sellerNote }) : null,
+      ? t("marketWallet.disputes.reclaimNote", { note: item.reclaim.sellerNote }) : null,
     buyer: item.buyerNote || empty,
     seller: item.sellerNote || (canWriteDisputeNote(item, "seller") ? t("marketWallet.disputes.waiting") : empty),
     result: item.status === "open" ? null : BigInt(item.refundedUnits) > 0n

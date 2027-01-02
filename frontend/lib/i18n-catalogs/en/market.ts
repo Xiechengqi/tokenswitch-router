@@ -546,6 +546,7 @@ export default {
  "marketWallet.disputes.empty": "No statement",
  "marketWallet.disputes.length": "5–1000 characters. You can’t edit this after submitting.",
  "marketWallet.disputes.ownerHint": "Explain your decision to the buyer and seller.",
+ "marketWallet.disputes.reclaimNote": "Reason given for the reclaim: {note}",
  "marketWallet.disputes.seller": "Seller’s statement",
  "marketWallet.disputes.sellerHint": "Explain what happened on your side. The buyer and site owner can read this. Don’t include passwords or API keys.",
  "marketWallet.disputes.service": "Rental service",

@@ -546,6 +546,7 @@ export default {
  "marketWallet.disputes.empty": "没有说明",
  "marketWallet.disputes.length": "5–1000 字。提交后不能修改。",
  "marketWallet.disputes.ownerHint": "请向买家和卖家说明裁定依据。",
+ "marketWallet.disputes.reclaimNote": "收回时写的理由：{note}",
  "marketWallet.disputes.seller": "卖家说明",
  "marketWallet.disputes.sellerHint": "写下你的情况，买家和站长会看到，不要写密码和 Key。",
  "marketWallet.disputes.service": "租用服务",
