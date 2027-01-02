@@ -1,8 +1,15 @@
+import "@/lib/heroui-test-stub";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import React, { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LocaleProvider } from "@/components/i18n/locale-provider";
+import { messages } from "@/lib/i18n-all";
 import type { ShareMarketSeat } from "@/lib/types";
-import { DAY, listedOffers, type Offer, type Words } from "./model";
+import { leftoverNotice } from "./messages";
+import { DAY, listedOffers, newBuyerQuota, type ListingEdit, type Offer, type Policy, type Words } from "./model";
+import { Edit, Listing } from "./selling";
 import { filterSelling, hasRefunds, listingExpanded, listingSales, linkedDeparture, oldSeatRows, relistHint, sellingOverview, sellingRows, sellingTarget } from "./selling-model";
 
 const zh: Words = (a) => a;
@@ -125,6 +132,144 @@ test("expired failures, neutral or stale endings, idle advice and spare room are
 });
 
 const summary = { monthNetUnits: "43200000", pendingUnits: "8640000", buyers: 2, refunded30dUnits: "0" };
+const policy: Policy = {
+  version: 1, salesEnabled: true, minDailyUsd: 15, maxBuyers: 10, maxParallel: 10,
+  outageMinutes: 10, outageFailures: 3, trialUsdMicros: 1_000_000, trialHours: 2,
+};
+const small = offer("small", { totalDailyUsd: 30, soldDailyUsd: 20, soldParts: [20], minDailyUsd: 15, availableDailyUsd: 10 });
+const full = offer("full", { totalDailyUsd: 190, soldDailyUsd: 150, soldParts: Array(10).fill(15), buyers: 10, availableDailyUsd: 40 });
+
+test("only a positive, unsellable remainder needs an explanation and the overview excludes it", () => {
+  for (const [item, rules, reason, available] of [
+    [{ ...small, availableDailyUsd: 15 }, policy, null, 15],
+    [small, policy, "sold_out", 0],
+    [{ ...small, availableDailyUsd: 0 }, policy, null, 0],
+    [{ ...small, minDailyUsd: 10 }, policy, "sold_out", 0],
+    [{ ...small, minDailyUsd: 10 }, undefined, null, 10],
+    [small, undefined, "sold_out", 0],
+    [full, policy, "buyers_full", 0],
+    [{ ...full, availableDailyUsd: 10 }, policy, "buyers_full", 0],
+    [full, undefined, null, 40],
+    [{ ...small, whole: true }, policy, null, 0],
+  ] as const) {
+    const quota = newBuyerQuota(item, rules);
+    assert.equal(quota.leftoverReason, reason);
+    assert.equal(sellingOverview([item], summary, rules)?.available, available);
+    assert.equal(!!leftoverNotice(item, quota, zh), !!reason);
+  }
+});
+
+test("an actionable shortfall ranks last and never flags a paused listing or one at the buyer limit", () => {
+  for (const w of [zh, en]) {
+    const items = [full, { ...small, minDailyUsd: 10 }, { ...small, id: "paused", status: "paused" as const },
+      { ...small, id: "down", ...issues[0] }, offer("unstable", issues[6])];
+    const rows = sellingRows(items, now, w, policy);
+    const { matching, attentionCount } = filterSelling(rows, "", true, w);
+    assert.equal(attentionCount, 3);
+    assert.deepEqual(matching.map(row => row.offer.id), ["down", "unstable", "small"]);
+    assert.equal(matching[0].attention?.text, w("Client 离线等 2 件", "Client offline +1"));
+    assert.equal(matching[2].attention?.text, w("剩 $10/天，新买家买不了", "$10 a day left, below the minimum"));
+  }
+});
+
+test("a shortfall adds an issue only when the seller can lower the minimum or raise the total", () => {
+  const account = { ...load, account: { ...load.account, shares: 2, listedDailyUsd: 100 }, advice: null };
+  const capacity = (dailyUsd: number) => ({ dailyUsd, windowDays: 7, usedMilli: 800, observedMs: now });
+  const cases: [Offer, ListingEdit | undefined][] = [
+    [{ ...small, minDailyUsd: 25, totalDailyUsd: 40, availableDailyUsd: 20 }, { minDailyUsd: 20 }],
+    [{ ...small, minDailyUsd: 20, totalDailyUsd: 35, availableDailyUsd: 15, load: issues[5].load }, { minDailyUsd: 15 }],
+    [small, { totalDailyUsd: 35 }],
+    [{ ...small, minDailyUsd: 10 }, { totalDailyUsd: 35, minDailyUsd: 15 }],
+    [{ ...small, minDailyUsd: 25 }, { totalDailyUsd: 45 }],
+    [{ ...small, load: account, capacity: capacity(105) }, { totalDailyUsd: 35 }],
+    [{ ...small, load: account, capacity: capacity(100) }, undefined],
+    [{ ...small, load: { ...account, advice: { kind: "full" } } }, undefined],
+    [{ ...small, load: { ...account, advice: { kind: "over" } } }, undefined],
+    [{ ...small, totalDailyUsd: 99_995 }, { totalDailyUsd: 100_000 }],
+    [{ ...small, totalDailyUsd: 100_000 }, undefined],
+    [full, undefined],
+  ];
+  for (const [item, expected] of cases) {
+    const notice = leftoverNotice(item, newBuyerQuota(item, policy), en);
+    assert.ok(notice);
+    assert.deepEqual(notice.prefill, expected);
+    assert.equal(!!notice.action, !!expected);
+    const rows = sellingRows([item], now, en, policy);
+    if (item.load?.advice?.kind === "full") {
+      // The capacity warning is a separate, higher-priority issue.
+      assert.equal(rows[0].attention?.text, expected ? "Near capacity +1" : "Near capacity");
+    } else {
+      assert.equal(filterSelling(rows, "", true, en).attentionCount, expected ? 1 : 0);
+    }
+  }
+});
+
+test("without policy the expanded row still explains the shortfall but offers no edit or attention", () => {
+  const notice = leftoverNotice(small, newBuyerQuota(small), zh);
+  assert.ok(notice);
+  assert.equal(notice.prefill, undefined);
+  assert.equal(sellingRows([small], now, zh)[0].attention, undefined);
+});
+
+for (const [locale, w] of [["zh-CN", zh], ["en", en]] as const) {
+  test(`expanded listings explain unsellable quota and replace only the room suggestion in ${locale}`, ctx => {
+    const useState = React.useState;
+    ctx.mock.method(React, "useState", (initial: unknown) => useState(initial === "en" ? locale : initial));
+    const listing = (item: Offer) => renderToStaticMarkup(createElement(LocaleProvider, {
+      children: createElement(Listing, { offer: item, policy, shop: [], focused: false, reviews: { settled: true, reload() {} }, changed() {} }),
+    }));
+    const title = w("剩下的 $10/天不到最低 $15/天，新买家买不了。", "The remaining $10 a day is below the $15 minimum, so new buyers can’t take it.");
+    const add = w("现在的买家可以加购。", " Current buyers can add it.");
+    for (const item of [small, { ...small, status: "paused" as const }, { ...small, ...issues[0] }]) {
+      const html = listing(item);
+      assert.ok(html.includes(title + add));
+      assert.ok(html.includes(w(">剩 $10/天<", ">$10 a day left<")));
+      assert.ok(html.includes(w("总量加到 $35/天", "Raise the total to $35")));
+    }
+    assert.ok(!listing({ ...small, status: "closed" }).includes(title));
+    const empty = listing({ ...small, totalDailyUsd: 10, minDailyUsd: 10, soldParts: [], soldDailyUsd: 0, buyers: 0 });
+    assert.ok(empty.includes(title) && !empty.includes(add));
+    assert.ok(empty.includes(w("最低 $15/天", "from $15 a day")));
+    assert.ok(!empty.includes(w("最低 $10/天", "from $10 a day")));
+    assert.ok(listing(full).includes(w("已有 10 个买家，到了本站上限。剩下的 $40/天只能卖给现在的买家。",
+      "This Share has 10 buyers, the site limit. Only they can take the remaining $40 a day.")));
+
+    const room = {
+      capacity: { dailyUsd: 350, windowDays: 7, usedMilli: 800, observedMs: now },
+      load: { ...load, advice: { kind: "room" as const, addDailyUsd: 50 } },
+    };
+    const raise = messages[locale]["shareMarket.load.raise"];
+    assert.ok(listing(offer("sellable", room)).includes(raise));
+    for (const [left, min, action] of [
+      [10, 15, w("总量加到 $305/天", "Raise the total to $305")],
+      [20, 25, w("最低改成 $20/天", "Lower the minimum to $20")],
+    ] as const) {
+      const html = listing(offer("room", { ...room, minDailyUsd: min, availableDailyUsd: left, soldDailyUsd: 300 - left, soldParts: [300 - left] }));
+      assert.ok(html.includes(action));
+      assert.ok(!html.includes(raise) && !html.includes(w("还能多挂", "can list $50")));
+      assert.ok(html.includes("$350") && html.includes(w("账号已挂 $300/天", "$300 a day listed on this account")));
+    }
+  });
+
+  test(`editing the total or minimum updates the warning without disabling save in ${locale}`, ctx => {
+    const useState = React.useState;
+    ctx.mock.method(React, "useState", (initial: unknown) => useState(initial === "en" ? locale : initial));
+    for (const [totalDailyUsd, minDailyUsd, soldDailyUsd, warn] of [
+      [30, 15, 20, true], [35, 15, 20, false], [35, 20, 20, true], [40, 20, 20, false],
+      [20, 15, 20, false], [15, 15, 20, false], [10, 10, 0, false],
+    ] as const) {
+      const children = createElement(Edit, {
+        offer: { ...small, soldDailyUsd, soldParts: soldDailyUsd ? [soldDailyUsd] : [] },
+        initial: { totalDailyUsd, minDailyUsd }, policy, peers: [], close() {}, done() {},
+      });
+      const html = renderToStaticMarkup(createElement(LocaleProvider, { children }));
+      const left = totalDailyUsd - soldDailyUsd;
+      assert.equal(html.includes(w(`这样会剩 $${left}/天，不到最低，新买家买不了。`,
+        `This would leave $${left} a day, below the minimum for new buyers.`)), warn);
+      assert.ok(html.includes(w("<button>保存</button>", "<button>Save</button>")));
+    }
+  });
+}
 
 test("the overview requires both a listing and a successful summary", () => {
   assert.equal(sellingOverview([], summary), undefined);

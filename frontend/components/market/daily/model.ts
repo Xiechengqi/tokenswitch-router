@@ -701,8 +701,22 @@ export function parallelRange(item: Item, daily: number) {
   return { max, min };
 }
 
-/** Every amount that can be bought. Nothing may be left that is smaller than
- * the seller's minimum: nobody could buy it. */
+/** Catalog items already carry the effective minimum and buyer limit. Seller
+ * offers carry the original minimum and get the site rules separately. */
+export function newBuyerQuota(
+  stock: Pick<Offer, "whole" | "minDailyUsd" | "availableDailyUsd" | "soldParts"> & { maxBuyers?: number },
+  policy?: Pick<Policy, "minDailyUsd" | "maxBuyers">,
+) {
+  const { whole, availableDailyUsd, soldParts } = stock;
+  const minDailyUsd = whole || !policy ? stock.minDailyUsd : Math.max(stock.minDailyUsd, policy.minDailyUsd);
+  const limit = policy?.maxBuyers ?? stock.maxBuyers;
+  const blockedReason = limit != null && soldParts.length >= limit ? "buyers_full"
+    : availableDailyUsd < minDailyUsd ? "sold_out" : null;
+  const leftoverReason = !whole && availableDailyUsd > 0 ? blockedReason : null;
+  return { minDailyUsd, siteMinDailyUsd: policy?.minDailyUsd, availableDailyUsd, blockedReason, leftoverReason } as const;
+}
+
+/** Every amount that can be bought without leaving less than the minimum. */
 export function choices({ minDailyUsd: min, availableDailyUsd: left }: Pick<Item, "minDailyUsd" | "availableDailyUsd">) {
   const out: number[] = [];
   for (let daily = min; daily <= left; daily += STEP) if (daily === left || left - daily >= min) out.push(daily);
@@ -719,9 +733,8 @@ export const nearest = (options: number[], wanted: number) =>
 const BY_AMOUNT = new Set(["buyers_full", "sold_out", "below_minimum", "not_enough", "remainder"]);
 export function refusal(item: Item, wanted: number) {
   if (item.blockedReason && !BY_AMOUNT.has(item.blockedReason)) return item.blockedReason;
-  const { minDailyUsd: min, availableDailyUsd: left } = item;
-  if (item.soldParts.length >= item.maxBuyers) return "buyers_full";
-  if (left < min) return "sold_out";
+  const { minDailyUsd: min, availableDailyUsd: left, blockedReason } = newBuyerQuota(item);
+  if (blockedReason) return blockedReason;
   if (wanted < min) return "below_minimum";
   if (wanted > left) return "not_enough";
   if (left !== wanted && left - wanted < min) return "remainder";

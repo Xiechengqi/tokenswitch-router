@@ -2,11 +2,12 @@
 //! Only earnings that have not been allocated to an external payout can be
 //! returned to the buyer. Every refund is a new balanced journal entry.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::ServerState;
@@ -56,13 +57,28 @@ fn is_reclaim(reason: &str) -> bool {
     matches!(reason, RECLAIM_PAY | RECLAIM_CONTEST)
 }
 
+/// product_ref identifies the rental. service_ref can be the host installation.
+pub(crate) fn services_sql() -> &'static str {
+    "SELECT c.*, COALESCE(s.share_name,j.host_label,j.alias) AS service_name
+     FROM market_platform_contracts c
+     LEFT JOIN share_market_subscriptions rental ON c.product_kind='share' AND rental.id=c.product_ref
+     LEFT JOIN shares s ON s.share_id=rental.share_id
+     LEFT JOIN online_client_leases j ON c.product_kind='client_host' AND j.id=c.product_ref"
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DisputeView {
     pub(crate) id: String,
     contract_id: String,
+    #[serde(skip)]
     buyer_user_id: String,
+    #[serde(skip)]
     provider_user_id: String,
+    service_name: Option<String>,
+    buyer_note: String,
+    seller_note: String,
+    decision_note: String,
     reason_code: String,
     status: String,
     resolution_code: Option<String>,
@@ -75,46 +91,59 @@ pub(crate) struct DisputeView {
     resolved_at: Option<String>,
     /// Set when the seller took the machine back early.
     #[serde(skip_serializing_if = "Option::is_none")]
-    reclaim: Option<crate::client_market_termination::ReclaimContext>,
+    reclaim: Option<serde_json::Value>,
+    #[serde(flatten)]
+    admin: Option<serde_json::Value>,
+}
+
+const VIEW_COLUMNS: &str = "d.id,d.contract_id,d.buyer_user_id,d.provider_user_id,d.reason_code,
+    d.status,d.resolution_code,d.refunded_units,d.version,d.created_at,d.resolved_at,
+    c.service_name,d.buyer_note,d.seller_note,d.decision_note";
+
+fn read_view(row: &crate::db::Row<'_>) -> crate::db::Result<DisputeView> {
+    Ok(DisputeView {
+        id: row.get(0)?,
+        contract_id: row.get(1)?,
+        buyer_user_id: row.get(2)?,
+        provider_user_id: row.get(3)?,
+        reason_code: row.get(4)?,
+        status: row.get(5)?,
+        resolution_code: row.get(6)?,
+        refunded_units: row.get(7)?,
+        refundable_units: 0,
+        version: row.get(8)?,
+        created_at: row.get(9)?,
+        resolved_at: row.get(10)?,
+        service_name: row.get(11)?,
+        buyer_note: row.get(12)?,
+        seller_note: row.get(13)?,
+        decision_note: row.get(14)?,
+        reclaim: None,
+        admin: None,
+    })
 }
 
 fn view_tx(conn: &Connection, id: &str) -> Result<DisputeView, AppError> {
     let mut view = conn
         .query_row(
-            "SELECT id, contract_id, buyer_user_id, provider_user_id, reason_code,
-                status, resolution_code, refunded_units, version, created_at, resolved_at
-         FROM market_service_disputes WHERE id = ?1",
+            &format!(
+                "SELECT {VIEW_COLUMNS} FROM market_service_disputes d
+                JOIN ({}) c ON c.id=d.contract_id WHERE d.id=?1",
+                services_sql()
+            ),
             params![id],
-            |row| {
-                Ok(DisputeView {
-                    id: row.get(0)?,
-                    contract_id: row.get(1)?,
-                    buyer_user_id: row.get(2)?,
-                    provider_user_id: row.get(3)?,
-                    reason_code: row.get(4)?,
-                    status: row.get(5)?,
-                    resolution_code: row.get(6)?,
-                    refunded_units: row.get(7)?,
-                    refundable_units: 0,
-                    version: row.get(8)?,
-                    created_at: row.get(9)?,
-                    resolved_at: row.get(10)?,
-                    reclaim: None,
-                })
-            },
+            read_view,
         )
-        .map_err(db_error("read service dispute"))?;
-    view.refundable_units = refundable_lots_tx(conn, id)?
-        .iter()
-        .try_fold(0_i64, |sum, lot| {
-            sum.checked_add(lot.refundable_gross())
-                .ok_or_else(|| AppError::Internal("service refund capacity overflow".into()))
-        })?;
+        .optional()
+        .map_err(db_error("read service dispute"))?
+        .ok_or_else(|| AppError::NotFound("service dispute not found".into()))?;
+    view.refundable_units = refund_capacity(&refundable_lots_tx(conn, id)?)?;
     if let Some(cap) = crate::client_market_termination::dispute_cap_tx(conn, id)? {
         view.refundable_units = view.refundable_units.min(cap);
     }
-    view.reclaim =
+    let reclaim: Option<crate::client_market_termination::ReclaimContext> =
         crate::client_market_termination::dispute_context_tx(conn, id, &view.contract_id)?;
+    view.reclaim = reclaim.map(|context| json!(context));
     Ok(view)
 }
 
@@ -262,7 +291,8 @@ pub(crate) fn open_dispute_tx(
     view_tx(conn, &id)
 }
 
-#[derive(Debug)]
+// The list query reads JSON arrays in REFUNDABLE_COLUMNS order.
+#[derive(Debug, Deserialize)]
 struct RefundableLot {
     id: String,
     amount: i64,
@@ -270,10 +300,10 @@ struct RefundableLot {
     unlocked: i64,
     held: i64,
     paid: i64,
-    converted: i64,
     fee: i64,
     fee_reversed: i64,
     fee_unlocked: i64,
+    converted: i64,
 }
 
 const REFUNDABLE_COLUMNS: &str = "lot.id, lot.amount_units, lot.reversed_units, lot.unlocked_units,
@@ -325,6 +355,13 @@ impl RefundableLot {
         }
         low
     }
+}
+
+fn refund_capacity(lots: &[RefundableLot]) -> Result<i64, AppError> {
+    lots.iter().try_fold(0_i64, |sum, lot| {
+        sum.checked_add(lot.refundable_gross())
+            .ok_or_else(|| AppError::Internal("service refund capacity overflow".into()))
+    })
 }
 
 fn refundable_lots_tx(conn: &Connection, dispute_id: &str) -> Result<Vec<RefundableLot>, AppError> {
@@ -588,6 +625,25 @@ pub(crate) fn resolve_dispute_tx(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OpenRequest {
     reason_code: String,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteRequest {
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Side {
+    Buyer,
+    Seller,
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    side: Option<Side>,
 }
 
 #[derive(Deserialize)]
@@ -596,6 +652,120 @@ struct ResolveRequest {
     expected_version: i64,
     resolution_code: String,
     refund_amount_minor: i64,
+    note: Option<String>,
+}
+
+fn checked_note(raw: &str) -> Result<&str, AppError> {
+    let note = raw.trim();
+    if !(5..=1000).contains(&note.chars().count()) {
+        return Err(AppError::BadRequest(
+            "a statement must be 5–1000 characters".into(),
+        ));
+    }
+    Ok(note)
+}
+
+fn open_request_tx(
+    conn: &Connection,
+    id: &str,
+    buyer: &str,
+    request: &OpenRequest,
+    time: &str,
+) -> Result<DisputeView, AppError> {
+    if is_reclaim(&request.reason_code) {
+        return Err(AppError::BadRequest(
+            "this dispute is opened from the rental's end record".into(),
+        ));
+    }
+    let note = request.note.as_deref().map(checked_note).transpose()?;
+    let mut result = open_dispute_tx(conn, id, buyer, &request.reason_code, time)?;
+    if let Some(note) = note.filter(|_| result.buyer_note.is_empty()) {
+        conn.execute(
+            "UPDATE market_service_disputes SET buyer_note=?2 WHERE id=?1 AND buyer_note=''",
+            params![result.id, note],
+        )?;
+        result.buyer_note = note.to_owned();
+    }
+    Ok(result)
+}
+
+fn write_note_tx(
+    conn: &Connection,
+    id: &str,
+    user: &str,
+    note: &str,
+) -> Result<DisputeView, AppError> {
+    let mut d = view_tx(conn, id)?;
+    let (column, field) = if user == d.buyer_user_id {
+        ("buyer_note", &mut d.buyer_note)
+    } else if user == d.provider_user_id {
+        ("seller_note", &mut d.seller_note)
+    } else {
+        return Err(AppError::NotFound("service dispute not found".into()));
+    };
+    if d.status != "open" || d.reason_code == RECLAIM_PAY {
+        return Err(AppError::coded_conflict(
+            "SERVICE_DISPUTE_NOTE_CLOSED",
+            "this dispute is closed to statements",
+            json!({}),
+        ));
+    }
+    let note = checked_note(note)?;
+    if conn.execute(
+        &format!(
+            "UPDATE market_service_disputes SET {column}=?2
+        WHERE id=?1 AND status='open' AND {column}=''"
+        ),
+        params![id, note],
+    )? != 1
+    {
+        return Err(AppError::coded_conflict(
+            "SERVICE_DISPUTE_NOTE_EXISTS",
+            "you have already submitted a statement",
+            json!({}),
+        ));
+    }
+    *field = note.to_owned();
+    Ok(d)
+}
+
+fn decide_tx(
+    conn: &Connection,
+    id: &str,
+    owner: &str,
+    request: &ResolveRequest,
+    time: &str,
+) -> Result<DisputeView, AppError> {
+    let note = request.note.as_deref().map(checked_note).transpose()?;
+    let units = if request.refund_amount_minor == 0 {
+        0
+    } else {
+        units_from_minor(request.refund_amount_minor)?
+    };
+    if (request.resolution_code == "refund" && units == 0)
+        || (request.resolution_code == "no_refund" && units > 0)
+    {
+        return Err(AppError::BadRequest(
+            "refund amount does not match the decision".into(),
+        ));
+    }
+    let mut result = resolve_dispute_tx(
+        conn,
+        id,
+        owner,
+        request.expected_version,
+        &request.resolution_code,
+        units,
+        time,
+    )?;
+    if let Some(note) = note {
+        conn.execute(
+            "UPDATE market_service_disputes SET decision_note=?2 WHERE id=?1",
+            params![id, note],
+        )?;
+        result.decision_note = note.to_owned();
+    }
+    Ok(result)
 }
 
 pub fn router() -> Router<ServerState> {
@@ -604,9 +774,10 @@ pub fn router() -> Router<ServerState> {
             "/v1/market-wallet/contracts/:id/disputes",
             post(open_dispute),
         )
+        .route("/v1/market-wallet/service-disputes", get(list_disputes))
         .route(
-            "/v1/market-wallet/service-disputes",
-            get(list_buyer_disputes),
+            "/v1/market-wallet/service-disputes/:id/note",
+            post(write_note),
         )
         .route(
             "/v1/admin/market-finance/service-disputes",
@@ -627,17 +798,12 @@ async fn open_dispute(
     Json(request): Json<OpenRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
-    if is_reclaim(&request.reason_code) {
-        return Err(AppError::BadRequest(
-            "this dispute is opened from the rental's end record".into(),
-        ));
-    }
     let conn = state.store.conn.lock().await;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error("begin service dispute"))?;
     let time = now();
-    let result = open_dispute_tx(&tx, &id, &session.user_id, &request.reason_code, &time)?;
+    let result = open_request_tx(&tx, &id, &session.user_id, &request, &time)?;
     crate::market_notifications::owner_signal_tx(
         &tx,
         "dispute_opened",
@@ -651,28 +817,136 @@ async fn open_dispute(
     Ok((no_store(), Json(result)))
 }
 
-async fn list_buyer_disputes(
+async fn write_note(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<NoteRequest>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let session = require_session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
-    let mut statement = conn
-        .prepare(
-            "SELECT id FROM market_service_disputes WHERE buyer_user_id = ?1
-             ORDER BY created_at DESC, id DESC LIMIT 50",
-        )
-        .map_err(db_error("prepare buyer service disputes"))?;
-    let ids = statement
-        .query_map(params![session.user_id], |row| row.get::<_, String>(0))
-        .map_err(db_error("query buyer service disputes"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error("read buyer service disputes"))?;
-    let items = ids
-        .iter()
-        .map(|id| view_tx(&conn, id))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((no_store(), Json(items)))
+    let result = crate::market_common::atomic(&conn, |tx| {
+        write_note_tx(tx, &id, &session.user_id, &request.note)
+    })?;
+    Ok((no_store(), Json(result)))
+}
+
+enum Scope<'a> {
+    Buyer(&'a str),
+    Seller(&'a str),
+    Owner,
+}
+
+fn disputes_tx(conn: &Connection, scope: Scope<'_>) -> Result<Vec<DisputeView>, AppError> {
+    let (filter, args) = match scope {
+        Scope::Buyer(id) => (
+            "d.buyer_user_id=?1 ORDER BY d.created_at DESC,d.id DESC LIMIT 50",
+            params![id],
+        ),
+        // Every active hold must have a destination, even for a busy seller.
+        Scope::Seller(id) => (
+            "d.provider_user_id=?1 AND (d.status='open' OR d.id IN (
+            SELECT id FROM market_service_disputes WHERE provider_user_id=?1 AND status='resolved'
+            ORDER BY created_at DESC,id DESC LIMIT 50))
+            ORDER BY d.status,d.created_at DESC,d.id DESC",
+            params![id],
+        ),
+        Scope::Owner => (
+            "d.status='open' ORDER BY d.created_at,d.id LIMIT 200",
+            params![],
+        ),
+    };
+    // Sum independent sources separately so each period and refund counts once.
+    let owner = matches!(scope, Scope::Owner);
+    let (users, facts) = if owner {
+        ("LEFT JOIN users buyer ON buyer.id=d.buyer_user_id
+          LEFT JOIN users seller ON seller.id=d.provider_user_id",
+         ",buyer.email_normalized,seller.email_normalized,
+          COALESCE(c.activated_at,c.paid_started_at,c.created_at),
+          COALESCE((SELECT sum(amount_units) FROM market_platform_periods WHERE contract_id=c.id),0)
+            + COALESCE((SELECT sum(amount_units) FROM market_usage_posting_batches WHERE contract_id=c.id),0),
+          COALESCE((SELECT sum(refunded_units) FROM market_platform_periods WHERE contract_id=c.id),0)
+            + COALESCE((SELECT sum(refunded_units) FROM market_service_disputes
+                        WHERE buyer_user_id=d.buyer_user_id AND contract_id=c.id),0)")
+    } else {
+        ("", "")
+    };
+    // One snapshot. Keep each lot's exact split and avoid repeating the notes for every hour.
+    let mut statement = conn.prepare(&format!(
+        "SELECT {VIEW_COLUMNS},
+          (SELECT json_group_array(json_array({REFUNDABLE_COLUMNS}))
+           FROM market_service_dispute_lots scope
+           JOIN market_provider_earning_lots lot ON lot.id=scope.earning_lot_id
+           JOIN market_delivery_slices slice ON slice.id=lot.delivery_slice_id
+           WHERE scope.dispute_id=d.id),
+          w.termination_id,w.dispute_id IS d.id,w.cap_units,w.contest_until IS NOT NULL,t.claim
+          {facts}
+         FROM market_service_disputes d JOIN ({}) c ON c.id=d.contract_id
+         {users}
+         LEFT JOIN client_reclaim_compensations w ON w.contract_id=d.contract_id AND
+          (w.dispute_id=d.id OR (w.dispute_id IS NULL AND w.state IN ('pending','contested') AND d.status='open'))
+         LEFT JOIN client_market_terminations t ON t.id=w.termination_id
+         WHERE {filter}",
+        services_sql()
+    ))?;
+    let rows = statement.query_map(args, |r| {
+        let mut d = read_view(r)?;
+        if owner {
+            d.admin = Some(json!({
+                "buyerUserId": d.buyer_user_id,
+                "providerUserId": d.provider_user_id,
+                "buyerEmail": r.get::<_, Option<String>>(21)?,
+                "sellerEmail": r.get::<_, Option<String>>(22)?,
+                "startedAt": r.get::<_, String>(23)?,
+                "paidUnits": r.get::<_, i64>(24)?.to_string(),
+                "totalRefundedUnits": r.get::<_, i64>(25)?.to_string(),
+            }));
+        }
+        let reclaim = match r.get::<_, Option<String>>(16)? {
+            Some(id) => Some((
+                id,
+                r.get::<_, bool>(17)?,
+                r.get::<_, i64>(18)?,
+                r.get::<_, bool>(19)?,
+                r.get::<_, String>(20)?,
+            )),
+            None => None,
+        };
+        Ok((d, r.get::<_, String>(15)?, reclaim))
+    })?;
+    rows.map(|row| {
+        let (mut d, lots, reclaim) = row?;
+        let lots: Vec<RefundableLot> = serde_json::from_str(&lots)
+            .map_err(|e| AppError::Internal(format!("read dispute lots: {e}")))?;
+        d.refundable_units = refund_capacity(&lots)?;
+        if let Some((id, deciding, mut cap, violation, note)) = reclaim {
+            if deciding {
+                d.refundable_units = d.refundable_units.min(cap);
+                cap = crate::market_common::floor_minor_units(d.refundable_units)
+                    * crate::market_common::MONEY_UNITS_PER_MINOR;
+            }
+            d.reclaim = Some(json!({
+                "terminationId": id, "state": if deciding { "deciding" } else { "waiting" },
+                "capUnits": cap.to_string(), "violation": violation, "sellerNote": note,
+            }));
+        }
+        Ok(d)
+    })
+    .collect()
+}
+
+async fn list_disputes(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    let session = require_session(&state, &headers).await?;
+    let scope = match query.side.unwrap_or(Side::Buyer) {
+        Side::Buyer => Scope::Buyer(&session.user_id),
+        Side::Seller => Scope::Seller(&session.user_id),
+    };
+    let conn = state.store.conn.lock().await;
+    Ok((no_store(), Json(disputes_tx(&conn, scope)?)))
 }
 
 async fn list_owner_disputes(
@@ -681,22 +955,7 @@ async fn list_owner_disputes(
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     crate::api::require_admin_session(&state, &headers).await?;
     let conn = state.store.conn.lock().await;
-    let mut statement = conn
-        .prepare(
-            "SELECT id FROM market_service_disputes WHERE status = 'open'
-             ORDER BY created_at, id LIMIT 200",
-        )
-        .map_err(db_error("prepare open service disputes"))?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(db_error("query open service disputes"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error("read open service disputes"))?;
-    let items = ids
-        .iter()
-        .map(|id| view_tx(&conn, id))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((no_store(), Json(items)))
+    Ok((no_store(), Json(disputes_tx(&conn, Scope::Owner)?)))
 }
 
 async fn resolve_dispute(
@@ -714,11 +973,6 @@ async fn resolve_dispute(
             "refunds above $50 require the Router owner".into(),
         ));
     }
-    let units = if request.refund_amount_minor == 0 {
-        0
-    } else {
-        units_from_minor(request.refund_amount_minor)?
-    };
     let conn = state.store.conn.lock().await;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -728,15 +982,7 @@ async fn resolve_dispute(
         &session,
         &crate::market_wallet::now(),
     )?;
-    let result = resolve_dispute_tx(
-        &tx,
-        &id,
-        &session.user_id,
-        request.expected_version,
-        &request.resolution_code,
-        units,
-        &now(),
-    )?;
+    let result = decide_tx(&tx, &id, &session.user_id, &request, &now())?;
     crate::market_notifications::enqueue_user_notification_tx(
         &tx,
         "buyer",
@@ -767,9 +1013,17 @@ mod tests {
         BillingModel, PrepareContract, activate_contract_tx, prepare_contract_tx,
     };
     use crate::market_wallet::{credit_verified_topup_tx, reconcile_wallet_tx, wallet_snapshot_tx};
+    use serde_json::json;
+
+    const AT: &str = "2026-10-02T00:00:00+00:00";
 
     fn setup() -> (Connection, String) {
         let conn = crate::test_support::database().unwrap();
+        let id = seed(&conn);
+        (conn, id)
+    }
+
+    fn seed(conn: &Connection) -> String {
         let time = "2026-10-01T00:00:00+00:00";
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -817,7 +1071,324 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        (conn, contract_id)
+        contract_id
+    }
+
+    fn open(
+        conn: &Connection,
+        contract: &str,
+        note: Option<&str>,
+    ) -> Result<DisputeView, AppError> {
+        let mut body = json!({"reasonCode": "service_quality"});
+        if let Some(note) = note {
+            body["note"] = json!(note);
+        }
+        open_request_tx(
+            conn,
+            contract,
+            "buyer",
+            &serde_json::from_value(body).unwrap(),
+            AT,
+        )
+    }
+
+    fn conflict(result: Result<DisputeView, AppError>, expected: &str) {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), Some(expected));
+        assert!(matches!(
+            error,
+            AppError::Coded {
+                status: axum::http::StatusCode::CONFLICT,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn statements_are_once_per_party_and_retries_keep_the_first() {
+        let (c, contract) = setup();
+        let d = open(&c, &contract, Some("  连不上\n超时  ")).unwrap();
+        assert_eq!(d.buyer_note, "连不上\n超时");
+        let replay = open(&c, &contract, Some("不能覆盖原说明")).unwrap();
+        assert_eq!((replay.id, replay.buyer_note), (d.id.clone(), d.buyer_note));
+        assert!(matches!(
+            write_note_tx(&c, &d.id, "other", "我不是当事人"),
+            Err(AppError::NotFound(_))
+        ));
+        let reply = write_note_tx(&c, &d.id, "provider", "已检查过网络").unwrap();
+        assert_eq!(reply.seller_note, "已检查过网络");
+        for actor in ["buyer", "provider"] {
+            conflict(
+                write_note_tx(&c, &d.id, actor, "尝试再写一次"),
+                "SERVICE_DISPUTE_NOTE_EXISTS",
+            );
+        }
+        assert_eq!(view_tx(&c, &d.id).unwrap().seller_note, reply.seller_note);
+    }
+
+    #[test]
+    fn legacy_requests_can_add_a_statement_once_by_retry_or_by_note() {
+        for retry in [false, true] {
+            let (c, contract) = setup();
+            let d = open(&c, &contract, None).unwrap();
+            assert!(d.buyer_note.is_empty());
+            let note = "中".repeat(1000);
+            let added = if retry {
+                open(&c, &contract, Some(&note))
+            } else {
+                write_note_tx(&c, &d.id, "buyer", &note)
+            }
+            .unwrap();
+            assert_eq!(added.id, d.id);
+            assert_eq!(added.buyer_note, note);
+            conflict(
+                write_note_tx(&c, &d.id, "buyer", "第二次不能写"),
+                "SERVICE_DISPUTE_NOTE_EXISTS",
+            );
+        }
+    }
+
+    #[test]
+    fn validate_trimmed_character_count_for_all_three_notes() {
+        let (c, contract) = setup();
+        let invalid = [" 四个汉字 ".to_string(), "字".repeat(1001), String::new()];
+        for note in &invalid {
+            assert!(matches!(
+                open(&c, &contract, Some(note)),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+        let d = open(&c, &contract, Some("五个汉字呀")).unwrap();
+        for note in &invalid {
+            assert!(matches!(
+                write_note_tx(&c, &d.id, "provider", note),
+                Err(AppError::BadRequest(_))
+            ));
+            assert!(matches!(
+                decide_tx(&c, &d.id, "owner", &decision(0, Some(note)), AT),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+        assert_eq!(
+            write_note_tx(&c, &d.id, "provider", "五个汉字呀")
+                .unwrap()
+                .seller_note,
+            "五个汉字呀"
+        );
+    }
+
+    #[test]
+    fn explicit_decisions_must_match_the_amount() {
+        let (c, contract) = setup();
+        let d = open(&c, &contract, None).unwrap();
+        for (minor, code) in [(0, "refund"), (1, "no_refund")] {
+            let mut request = decision(minor, Some("处理金额和选项应一致"));
+            request.resolution_code = code.into();
+            assert!(matches!(
+                decide_tx(&c, &d.id, "owner", &request, AT),
+                Err(AppError::BadRequest(_))
+            ));
+        }
+        assert_eq!(view_tx(&c, &d.id).unwrap().status, "open");
+    }
+
+    #[test]
+    fn only_contested_reclaims_allow_statements_and_only_while_open() {
+        for reason in [RECLAIM_PAY, RECLAIM_CONTEST] {
+            let (c, contract) = setup();
+            let d = open_dispute_tx(&c, &contract, "buyer", reason, AT).unwrap();
+            if reason == RECLAIM_PAY {
+                for actor in ["buyer", "provider"] {
+                    conflict(
+                        write_note_tx(&c, &d.id, actor, "这是自动补偿"),
+                        "SERVICE_DISPUTE_NOTE_CLOSED",
+                    );
+                }
+            } else {
+                let added = write_note_tx(&c, &d.id, "buyer", "没有违规操作").unwrap();
+                assert_eq!(added.buyer_note, "没有违规操作");
+                conflict(
+                    write_note_tx(&c, &d.id, "buyer", "第二次不能写"),
+                    "SERVICE_DISPUTE_NOTE_EXISTS",
+                );
+            }
+        }
+        let (c, contract) = setup();
+        let d = open(&c, &contract, None).unwrap();
+        decide_tx(&c, &d.id, "owner", &decision(0, Some("服务记录正常")), AT).unwrap();
+        for actor in ["buyer", "provider"] {
+            conflict(
+                write_note_tx(&c, &d.id, actor, "已经裁定了呀"),
+                "SERVICE_DISPUTE_NOTE_CLOSED",
+            );
+        }
+    }
+
+    fn decision(minor: i64, note: Option<&str>) -> ResolveRequest {
+        let mut body = json!({"expectedVersion":1, "refundAmountMinor":minor,
+            "resolutionCode": if minor == 0 { "no_refund" } else { "refund" }});
+        if let Some(note) = note {
+            body["note"] = json!(note);
+        }
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_failed_decision_or_note_write_leaves_no_refund_or_reason() {
+        let (c, contract) = setup();
+        let d = open(&c, &contract, None).unwrap();
+        let before = wallet_snapshot_tx(&c, "buyer").unwrap().posted_units;
+        c.execute_batch(
+            "CREATE TRIGGER reject_reason BEFORE UPDATE OF decision_note
+            ON market_service_disputes BEGIN SELECT RAISE(ABORT, 'fail note'); END;",
+        )
+        .unwrap();
+        for minor in [101, 50] {
+            {
+                let tx = c.transaction().unwrap();
+                assert!(
+                    decide_tx(
+                        &tx,
+                        &d.id,
+                        "owner",
+                        &decision(minor, Some("只退故障时段")),
+                        AT
+                    )
+                    .is_err()
+                );
+            }
+            let unchanged = view_tx(&c, &d.id).unwrap();
+            assert_eq!(unchanged.status, "open");
+            assert!(unchanged.decision_note.is_empty());
+            assert_eq!(unchanged.refunded_units, 0);
+            assert_eq!(
+                wallet_snapshot_tx(&c, "buyer").unwrap().posted_units,
+                before
+            );
+            assert_eq!(
+                crate::market_provider_finance::checked_holds(&c, "provider").len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_changes_no_money_and_both_parties_see_it() {
+        let run = |note: Option<&str>| {
+            let (c, contract) = setup();
+            let d = open(&c, &contract, None).unwrap();
+            let tx = c.transaction().unwrap();
+            let mut request = decision(50, note);
+            if note.is_none() {
+                request.resolution_code = "partial_refund".into();
+            }
+            let result = decide_tx(&tx, &d.id, "owner", &request, AT).unwrap();
+            tx.commit().unwrap();
+            for scope in [Scope::Buyer("buyer"), Scope::Seller("provider")] {
+                let items = disputes_tx(&c, scope).unwrap();
+                assert_eq!(items[0].decision_note, note.unwrap_or_default());
+            }
+            let holds = crate::market_provider_finance::checked_holds(&c, "provider");
+            assert!(holds.is_empty());
+            reconcile_wallet_tx(&c, "buyer").unwrap();
+            (
+                result.refunded_units,
+                wallet_snapshot_tx(&c, "buyer").unwrap().posted_units,
+                json!(provider_summary_tx(&c, "provider").unwrap()),
+                holds,
+            )
+        };
+        let original = run(None);
+        assert_eq!(original.0, 50 * 86_400);
+        assert_eq!(run(Some("只退故障时段")), original);
+    }
+
+    #[test]
+    fn client_lists_keep_identities_private_and_count_rent_and_reclaim_refunds_once() {
+        let c = crate::client_market_termination::paid_reclaim();
+        c.execute("UPDATE online_client_leases SET host_label='北区主机'", [])
+            .unwrap();
+        let auto = disputes_tx(&c, Scope::Buyer("buyer")).unwrap().remove(0);
+        assert_eq!(auto.reason_code, RECLAIM_PAY);
+        let original = view_tx(&c, &auto.id).unwrap();
+        assert_eq!(auto.reclaim, original.reclaim);
+        assert_eq!(auto.refundable_units, original.refundable_units);
+        let d = open(&c, &auto.contract_id, Some("经常无法登录")).unwrap();
+        let reply = write_note_tx(&c, &d.id, "provider", "故障已经修复").unwrap();
+        let private = |view: &DisputeView| {
+            let wire = json!(view);
+            assert_eq!(wire["serviceName"], "北区主机");
+            for key in [
+                "buyerUserId",
+                "providerUserId",
+                "sellerUserId",
+                "buyerEmail",
+                "sellerEmail",
+                "providerEmail",
+            ] {
+                assert!(wire.get(key).is_none());
+            }
+            assert!(!wire.to_string().contains("\"provider\""));
+            assert!(!wire.to_string().contains("\"buyer\""));
+            assert!(!wire.to_string().contains("@example.test"));
+        };
+        private(&d);
+        private(&reply);
+        for scope in [Scope::Buyer("buyer"), Scope::Seller("provider")] {
+            let items = disputes_tx(&c, scope).unwrap();
+            assert_eq!(items.len(), 2);
+            for item in &items {
+                private(item);
+            }
+            assert_eq!(items[0].buyer_note, d.buyer_note);
+            assert_eq!(items[0].seller_note, reply.seller_note);
+        }
+        for user in ["buyer", "another-seller"] {
+            assert!(disputes_tx(&c, Scope::Seller(user)).unwrap().is_empty());
+        }
+        let admin = json!(disputes_tx(&c, Scope::Owner).unwrap());
+        assert_eq!(admin.as_array().unwrap().len(), 1);
+        let item = &admin[0];
+        assert_eq!(item["serviceName"], "北区主机");
+        assert_eq!(item["buyerEmail"], "buyer@example.test");
+        assert_eq!(item["sellerEmail"], "provider@example.test");
+        assert_eq!(item["buyerNote"], d.buyer_note);
+        assert_eq!(item["sellerNote"], reply.seller_note);
+        assert_eq!(item["startedAt"], "2026-01-01T00:00:00+00:00");
+        assert_eq!(item["paidUnits"], (10000_i64 * 86_400).to_string());
+        assert_eq!(item["totalRefundedUnits"], (6000_i64 * 86_400).to_string());
+        assert_eq!(item["refundableUnits"], (4000_i64 * 86_400).to_string());
+        let holds = crate::market_provider_finance::checked_holds(&c, "provider");
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0]["label"], "北区主机");
+        assert_eq!(holds[0]["reasonRef"], d.id);
+        assert_eq!(holds[0]["heldUnits"], (3600_i64 * 86_400).to_string());
+    }
+
+    #[test]
+    fn upgrading_an_old_dispute_leaves_all_notes_empty() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::schema::install_previous_for_test(&c);
+        let contract = seed(&c);
+        c.execute(
+            "INSERT INTO market_service_disputes
+            (id,contract_id,buyer_user_id,provider_user_id,reason_code,status,created_at)
+            VALUES ('old',?1,'buyer','provider','service_quality','open',?2)",
+            params![contract, AT],
+        )
+        .unwrap();
+        crate::schema::apply(&c).unwrap();
+        let d = view_tx(&c, "old").unwrap();
+        assert!(d.buyer_note.is_empty() && d.seller_note.is_empty() && d.decision_note.is_empty());
+        for column in ["buyer_note", "seller_note", "decision_note"] {
+            assert!(
+                c.execute(
+                    &format!("UPDATE market_service_disputes SET {column}=?1"),
+                    params!["字".repeat(1001)]
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
