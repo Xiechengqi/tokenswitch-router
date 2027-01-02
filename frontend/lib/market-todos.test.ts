@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { consequence, latestNotificationTime, notificationBadge, notificationSeenAt, parseMarketTodos, todoHref, type MarketTodos } from "./market-todos";
+import { consequence, latestNotificationTime, notificationBadge, notificationSeenAt, ownerHoldHref, parseMarketTodos, todoHref, type MarketTodos } from "./market-todos";
 import { financeDeskHref, financeDeskLocation } from "./finance-navigation";
 import { notificationHref, type UserNotification } from "./user-notifications";
 
@@ -150,4 +150,12 @@ test("past notifications newer than the last open do not trigger the dot", () =>
   assert.equal(notificationBadge(0, 1, [past, recent], seenAt), "dot");
   assert.equal(notificationBadge(0, 1, [past], 0), "dot");
   assert.equal(notificationBadge(1, 1, [past, recent], seenAt), "1");
+});
+
+test("the owner opens each seller hold where it is decided, not on the seller's page", () => {
+  assert.equal(ownerHoldHref({ reasonKind: "claim", market: "share" }), "/share-market/?view=manage#daily-claims-0");
+  assert.equal(ownerHoldHref({ reasonKind: "claim", market: "token" }), "/token-market/?view=manage&tab=risk#tm-claims");
+  assert.equal(ownerHoldHref({ reasonKind: "review" }), "/token-market/?view=manage&tab=risk");
+  assert.equal(ownerHoldHref({ reasonKind: "dispute" }), "/operations/?section=finance&view=disputes");
+  assert.equal(ownerHoldHref({ reasonKind: "manual" }), undefined);
 });

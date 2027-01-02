@@ -992,6 +992,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn one_sellers_totals_use_the_seller_keys() {
+        let c = crate::test_support::database().unwrap();
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", totals_sql(true)))
+            .unwrap()
+            .query_map(params!["seller"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<crate::db::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        for key in [
+            "(audience=? AND subject=?)",
+            "share_daily_cover_seller (seller_user_id=?)",
+            "subject_id=?",
+        ] {
+            assert!(plan.contains(key), "{key}\n{plan}");
+        }
+    }
+
+    #[test]
     fn legacy_rent_schedules_only_the_unheld_uncredited_remainder() {
         let c = crate::test_support::database().unwrap();
         let at = "2024-10-01T00:00:00Z";

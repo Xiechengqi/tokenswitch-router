@@ -56,7 +56,7 @@ try {
     headless: true,
     args: ["--no-sandbox"],
   });
-  const page = await browser.newPage();
+  const page = await (await browser.newContext()).newPage();
   const pageErrors = [];
   page.context().on("page", (tab) => tab.on("pageerror", (error) => pageErrors.push(error.message)));
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -953,7 +953,7 @@ try {
   await lookup.getByLabel("Email", { exact: true }).fill("seller@example.invalid");
   await lookup.getByRole("button", { name: "Look up", exact: true }).click();
   await lookup.locator('a[href="/share-market/?view=manage#daily-claims-0"]').filter({ hasText: "Blue" }).waitFor();
-  const seller = lookup.locator("dl").filter({ hasText: "Seller" });
+  const seller = lookup.locator("div").filter({ has: page.getByRole("heading", { name: "Seller", exact: true }) }).last();
   assert.deepEqual(await seller.locator("dd").allTextContents(), ["$3.00", "$2.00", "$90.00"]);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.setViewportSize({ width: 1360, height: 900 });
