@@ -142,6 +142,7 @@ export function names(w: Words): Record<string, string> {
     token_market_supplier_scope: w("Key 限定的供应商没有卖家", "Key's suppliers have no seller"),
     reach: w("用户账号数已达上限", "Buyer's account limit"),
     token_market_price_limit: w("超出 Key 限价", "Over the key's price cap"),
+    token_market_key_busy: w("进行中的请求占用了 Key 额度", "Running requests are using the key’s spending limit"),
     token_market_key_limit: w("Key 额度用完", "Key limit reached"),
     token_market_key_paused: w("Key 已暂停", "Key paused"),
     token_market_key_expired: w("Key 已过期", "Key expired"),

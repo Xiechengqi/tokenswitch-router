@@ -146,7 +146,7 @@ fn model_refusals(
     end_ms: i64,
     limit: Option<usize>,
 ) -> rusqlite::Result<Vec<ModelRefusal>> {
-    conn.prepare(include_str!("refusals.sql"))?
+    conn.prepare_cached(include_str!("refusals.sql"))?
         .query_map(
             params![
                 start_ms,
@@ -181,13 +181,12 @@ fn model_refusals(
 /// The index of refusals answers the usual case, that there were none, however
 /// many orders the window holds.
 fn supply_refused(conn: &Connection, start_ms: i64, end_ms: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM token_route_decisions INDEXED BY idx_token_route_refused
            WHERE order_id IS NULL AND minute BETWEEN ?1 AND ?2
              AND reason IN ('model_temporarily_unavailable','market_busy'))",
-        params![start_ms / 60_000, end_ms / 60_000],
-        |r| r.get(0),
-    )
+    )?
+    .query_row(params![start_ms / 60_000, end_ms / 60_000], |r| r.get(0))
 }
 
 /// refusals.sql returns one row per model, ordered by refusal count. Its latest
@@ -291,19 +290,19 @@ fn read(r: &Row<'_>) -> rusqlite::Result<(i64, RouteDecision)> {
 
 fn insert(conn: &mut Connection, items: &[RouteDecision]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    let mut stmt = tx.prepare_cached(
+            "INSERT INTO token_route_decisions(at_ms,minute,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates,session,share,pool,supplier)
+             VALUES(?1,?1/60000,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             ON CONFLICT(minute,buyer,key_id,model,api,reason) WHERE order_id IS NULL DO UPDATE SET
+                requests=requests+excluded.requests,at_ms=max(at_ms,excluded.at_ms),candidates=excluded.candidates,session=excluded.session",
+        )?;
     for d in items {
         let chosen = d
             .candidates
             .as_array()
             .and_then(|list| list.iter().find(|x| x["state"] == "chosen"));
         let part = |key: &str| chosen.and_then(|x| x[key].as_str());
-        tx.prepare_cached(
-            "INSERT INTO token_route_decisions(at_ms,minute,order_id,attempt_id,position,buyer,key_id,model,api,class,reason,requests,candidates,session,share,pool,supplier)
-             VALUES(?1,?1/60000,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-             ON CONFLICT(minute,buyer,key_id,model,api,reason) WHERE order_id IS NULL DO UPDATE SET
-                requests=requests+excluded.requests,at_ms=max(at_ms,excluded.at_ms),candidates=excluded.candidates,session=excluded.session",
-        )?
-        .execute(params![
+        stmt.execute(params![
             d.at_ms,
             d.order_id,
             d.attempt_id,
@@ -325,6 +324,7 @@ fn insert(conn: &mut Connection, items: &[RouteDecision]) -> rusqlite::Result<()
             super::market_suspects::count(&tx, d.at_ms, &d.buyer, pool, part("supplier"))?;
         }
     }
+    drop(stmt);
     tx.commit()
 }
 
@@ -445,7 +445,7 @@ impl MetricsStore {
     async fn read_share_replies(&self, ids: String, now_ms: i64) -> Result<ShareReplies, AppError> {
         self.timed_read(SUPPLY_TIMEOUT, move |c| {
             let mut counts = ShareReplies::new();
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare_cached(
                 "SELECT share_id,trim(actual_model),coalesce(app_type,''),count(*)
                  FROM llm_analytics WHERE service_time BETWEEN ?1 AND ?2 AND service_ok=1
                    AND share_id IN (SELECT value FROM json_each(?3)) AND actual_model <> ''
@@ -480,7 +480,16 @@ impl MetricsStore {
             let result = task(c);
             // Revoke the interrupt before the next borrower can run SQL.
             active.lock().unwrap().take();
-            result.map_err(metrics_error)
+            let value = result.map_err(metrics_error)?;
+            // Only timed reads enable query_only. Setting even an unchanged
+            // flag emits OP_Expire and recompiles every cached writer statement.
+            if c.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))
+                .map_err(metrics_error)?
+            {
+                c.pragma_update(None, "query_only", false)
+                    .map_err(metrics_error)?;
+            }
+            Ok(value)
         });
         if let Ok(result) = tokio::time::timeout(limit, query).await {
             return result
@@ -749,6 +758,7 @@ pub(crate) mod tests {
         let mut items = Vec::new();
         for (i, code) in [
             "token_market_balance_low",
+            "token_market_key_busy",
             "token_market_key_limit",
             "token_market_price_limit",
             "rate_limited",
@@ -768,7 +778,7 @@ pub(crate) mod tests {
         assert!(at(&conn, 600_000).is_none());
         let row = &model_refusals(&conn, 0, 600_000, Some(10)).unwrap()[0];
         assert_eq!(row.reason, "rate_limited");
-        assert_eq!((row.limited, row.unavailable, row.busy), (700, 0, 0));
+        assert_eq!((row.limited, row.unavailable, row.busy), (800, 0, 0));
         items.extend([decision(0, None), decision(1, None), decision(60_000, None)]);
         let details = at(&routes(&items), 600_000).unwrap();
         assert_eq!(details["refused"], 3);

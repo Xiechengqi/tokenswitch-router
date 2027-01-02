@@ -237,7 +237,7 @@ fn insert(
             tx.execute_batch(SCHEMA)?;
         }
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO gateway_requests(user_id,started_ms,ended_ms,tool,trouble,outcome,switched,event)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT DO NOTHING"
             )?;

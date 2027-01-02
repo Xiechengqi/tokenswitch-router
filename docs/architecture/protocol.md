@@ -1111,6 +1111,8 @@ Router 收完正文后，第90秒仍没收到响应头时，先发 HTTP 200、`C
 
 #### Token 市场保活
 
+**Client 兼容说明**　建单前，Router 会等待在途请求释放余额或 Key 额度。HTTP 429 的 `token_market_balance_busy` 和 `token_market_key_busy` 均可按 `Retry-After` 重试，分别为 5 秒和 1 秒。`details.runningOrders` 给出占用数。收到 402 `token_market_key_limit` 时应等待额度重置或调整上限。旧版 Client 可沿用通用 429 处理。Share 按量继续沿用原 Share 拒绝格式。
+
 Token 市场的买家 Key 和网页试用也从收完请求正文起算。四种接口的非流式请求按上述方式发送空白。建单前不先发 200，排队或等重启超过 90 秒时，建单后才开始保活。提前响应带上 `x-tokenswitch-order-id` 和已知的删减头。由 Share 转来的请求只由直连或网关保活一次。
 
 Token 市场的 Responses、Chat Completions 和 Messages 流式请求在建单后，若到第 90 秒仍未收到上游响应头，先发 HTTP 200、`Content-Type: text/event-stream` 和一条 `: keepalive\n\n` 注释。响应头发出后，每静默 15 秒发一条注释，收到字节就重新计时。注释只在事件之间发送，终态后停止，不计首字或输出，不延长任何时限。Gemini 流式不发注释，也不提前发 200，因为 Google SDK 从缓冲区开头匹配 `data:`。

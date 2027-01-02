@@ -637,7 +637,7 @@ impl AppStore {
             return;
         }
         let conn = self.conn.lock().await;
-        let result = (|| {
+        let result = crate::db::blocking(|| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -648,7 +648,7 @@ impl AppStore {
                 AppError::Internal(format!("commit request health evidence: {error}"))
             })?;
             Ok::<_, AppError>(outcome)
-        })();
+        });
         drop(conn);
         match result {
             Ok(outcome) => self

@@ -3,7 +3,7 @@
 WITH routes AS NOT MATERIALIZED (
     SELECT model, at_ms, minute, seq, order_id, reason, requests, candidates,
            order_id IS NULL AND reason IN ('model_temporarily_unavailable', 'market_busy') AS supply,
-           order_id IS NULL AND reason IN ('token_market_balance_low', 'token_market_key_limit',
+           order_id IS NULL AND reason IN ('token_market_balance_low', 'token_market_key_busy', 'token_market_key_limit',
                                           'token_market_price_limit', 'token_market_search_unavailable',
                                           'token_market_supplier_scope', 'rate_limited',
                                           'token_market_rate_limit','token_market_parallel_limit',

@@ -267,10 +267,7 @@ fn trial_respects_key_reservations_and_price_caps_without_charging_the_key() {
     let (key, _) = keys::create_tx(&c, &vault, "b", rules(Some(MINIMUM), "day"), T).unwrap();
     let call = |key: &str, ts| buy(&c, Api::Responses, key, &[willing("a")], ts);
     let a = call(&key, T).unwrap();
-    assert!(matches!(
-        call(&key, T + 1),
-        Err(AppError::RateLimited { .. })
-    ));
+    assert_eq!(call(&key, T + 1).unwrap_err().code(), Some(keys::BUSY));
     let mut limited = rules(None, "day");
     limited.max_coefficient_ppm = Some(Some(50_000));
     let (second, _) = keys::create_tx(&c, &vault, "b", limited, T + 2).unwrap();
@@ -1515,4 +1512,118 @@ fn only_a_new_unpaid_disconnect_with_output_invalidates_the_account_check() {
     )
     .unwrap();
     assert_eq!(limits::restriction_tx(&c, buyer, T + 4).unwrap(), Some(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_dollar_key_waits_only_for_reservations_including_daily_continuation() {
+    use crate::share_daily::usage::{Reason, overflow_tx};
+    use axum::{
+        body::{Bytes, to_bytes},
+        response::IntoResponse,
+    };
+    use tokio::time::{Duration, Instant, timeout};
+
+    for (buyer, daily) in [("key-wait", false), ("key-wait-sub", true)] {
+        let (state, secret) = queued_trial(buyer).await;
+        let (grant, orders) = {
+            let c = state.store.conn.lock().await;
+            let ts = now();
+            wallet::credit_verified_topup_tx(
+                &c,
+                buyer,
+                "paid",
+                100_000,
+                "proof",
+                &time(ts).unwrap(),
+            )
+            .unwrap();
+            let id: String = c
+                .query_row(
+                    "UPDATE token_market_keys SET limit_units=?1 WHERE buyer=?2 RETURNING id",
+                    params![5 * MINIMUM, buyer],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let grant = daily.then(|| {
+                c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+                    app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+                    VALUES('o','daily','i','s','seller@example.org','codex','codex_oauth',10,10,50,'active',1,1)").unwrap();
+                c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,
+                    buyer_email,provider_user_id,entitlement_id,status,current_daily_usd,period_first_day,created_ms,updated_ms,overflow_key_id)
+                    VALUES('sub','paid','o','daily','i',?1,'queue@example.org','s','e','active',10,?2,1,1,?3)",
+                    params![buyer,ts/86_400_000,id]).unwrap();
+                audit(&c,buyer,"share_daily_overflow",&id,json!({"subscriptionId":"sub"}),ts).unwrap();
+                overflow_tx(&c, "daily", buyer, "queue@example.org", Reason::Quota, ts).unwrap().grant.unwrap()
+            });
+            let orders: Vec<_> = (0..5)
+                .map(|n| {
+                    let pool = format!("held-{n}");
+                    buy_as(&c, buyer, Api::Responses, &id, &[offer(&pool, &pool)], ts)
+                        .unwrap()
+                        .order
+                })
+                .collect();
+            (grant, orders)
+        };
+        let call = || async {
+            let req = trial_request(&secret);
+            if let Some(grant) = &grant {
+                inference::continue_share(
+                    &state,
+                    grant.clone(),
+                    "127.0.0.1:1234".parse().unwrap(),
+                    req.uri(),
+                    req.headers(),
+                    Bytes::from_static(br#"{"model":"astra","input":"hi"}"#),
+                )
+                .await
+                .unwrap_or_else(IntoResponse::into_response)
+            } else {
+                inference::handle(state.clone(), req).await
+            }
+        };
+        let start = Instant::now();
+        let refused = call().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+        assert_eq!(refused.status(), 429);
+        assert_eq!(refused.headers()["retry-after"], "1");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(refused.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["code"], keys::BUSY);
+        assert_eq!(body["details"]["runningOrders"], 5);
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("5 个进行中的请求")
+        );
+
+        let mut waiting = Box::pin(call());
+        assert!(
+            timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        {
+            let c = state.store.conn.lock().await;
+            assert_eq!(running_tx(&c, buyer).unwrap().held, 5 * MINIMUM);
+            atomic(&c, |c| {
+                settle_tx(c, &orders[0], Outcome::Failed("failed"), now())
+            })
+            .unwrap();
+        }
+        let admitted = timeout(Duration::from_secs(1), waiting).await.unwrap();
+        assert!(admitted.headers().contains_key("x-tokenswitch-order-id"));
+        {
+            let c = state.store.conn.lock().await;
+            for order in &orders[1..] {
+                atomic(&c, |c| settle_tx(c, order, complete(100_000), now())).unwrap();
+            }
+        }
+        let exhausted = timeout(Duration::from_secs(1), call()).await.unwrap();
+        assert_eq!(exhausted.status(), 402);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(exhausted.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "token_market_key_limit");
+    }
 }

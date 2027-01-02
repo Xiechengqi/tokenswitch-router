@@ -1065,26 +1065,32 @@ impl AppStore {
         let operation = parse_value_operation(action, &input.payload)?;
         let outcome = {
             let conn = self.conn.lock().await;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db_error)?;
-            // The key may have rotated or the installation retired meanwhile.
-            if get_installation(&tx, &input.installation_id)?
-                .is_none_or(|installation| installation.public_key != public_key)
-            {
-                return Err(AppError::Unauthorized("installation not found".into()));
-            }
-            consume_authenticated_installation_nonce(
-                &tx,
-                &input.installation_id,
-                action,
-                &input.nonce,
-                Utc::now(),
-            )?;
-            let outcome =
-                apply_value_operation(&tx, &input.installation_id, operation, input.timestamp_ms)?;
-            tx.commit().map_err(db_error)?;
-            outcome
+            crate::db::blocking(|| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                // The key may have rotated or the installation retired meanwhile.
+                if get_installation(&tx, &input.installation_id)?
+                    .is_none_or(|installation| installation.public_key != public_key)
+                {
+                    return Err(AppError::Unauthorized("installation not found".into()));
+                }
+                consume_authenticated_installation_nonce(
+                    &tx,
+                    &input.installation_id,
+                    action,
+                    &input.nonce,
+                    Utc::now(),
+                )?;
+                let outcome = apply_value_operation(
+                    &tx,
+                    &input.installation_id,
+                    operation,
+                    input.timestamp_ms,
+                )?;
+                tx.commit().map_err(db_error)?;
+                Ok::<_, AppError>(outcome)
+            })?
         };
         match outcome {
             ValueOutcome::Ready(value) => Ok(value),

@@ -414,6 +414,7 @@ export default {
  "metrics.refusals.reason.suspended_seller": "Orders suspended",
  "metrics.refusals.reason.token_market_balance_busy": "Running requests may use up the balance",
  "metrics.refusals.reason.token_market_balance_low": "Insufficient balance",
+ "metrics.refusals.reason.token_market_key_busy": "Running requests are using the key’s spending limit",
  "metrics.refusals.reason.token_market_key_limit": "Spending limit reached",
  "metrics.refusals.reason.token_market_price_limit": "Price limit exceeded",
  "metrics.refusals.reason.token_market_search_unavailable": "Web search is unavailable",

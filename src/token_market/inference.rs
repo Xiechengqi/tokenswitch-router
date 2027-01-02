@@ -651,18 +651,23 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
         AppError::RateLimited { .. }
         | AppError::Coded {
             code:
-                trial::BUSY | billing::BALANCE_BUSY | limits::RATE | limits::PARALLEL | limits::DROP,
+                trial::BUSY
+                | billing::BALANCE_BUSY
+                | keys::BUSY
+                | limits::RATE
+                | limits::PARALLEL
+                | limits::DROP,
             ..
         } => "rate_limited",
         _ => error.code().unwrap_or("rejected"),
     }
 }
 
-// Keep the specific buyer limit on the route, even though all three
+// Keep the specific buyer limit on the route, even though these
 // belong to the same refusal category for supply accounting.
 fn route_reason(error: &AppError) -> &'static str {
     match error.code() {
-        Some(code @ (limits::RATE | limits::PARALLEL | limits::DROP)) => code,
+        Some(code @ (keys::BUSY | limits::RATE | limits::PARALLEL | limits::DROP)) => code,
         _ => refusal_reason(error),
     }
 }
@@ -1271,7 +1276,13 @@ async fn execute(
                 (Err(e), _)
                     if matches!(
                         e.code(),
-                        Some(trial::BUSY | billing::BALANCE_BUSY | limits::PARALLEL | limits::DROP)
+                        Some(
+                            trial::BUSY
+                                | billing::BALANCE_BUSY
+                                | keys::BUSY
+                                | limits::PARALLEL
+                                | limits::DROP
+                        )
                     ) =>
                 {
                     Some(queue::Capacity::Buyer(b.uid.clone()))
@@ -1295,7 +1306,7 @@ async fn execute(
                     ticket = join(capacity);
                 }
                 if let Some(slot) = &mut ticket
-                    && (matches!(&result, Err(e) if e.code() == Some(billing::BALANCE_BUSY))
+                    && (matches!(&result, Err(e) if matches!(e.code(), Some(billing::BALANCE_BUSY | keys::BUSY)))
                         || trace
                             .borrow()
                             .iter()
@@ -4374,6 +4385,7 @@ pub(crate) mod tests {
             limits::too_many(64, true),
             trial::busy(false),
             billing::balance_busy(0, 1),
+            keys::busy(2, false),
         ] {
             let mut r = inference_error(&state.config, path, err);
             let headers = r.headers().clone();
@@ -4402,6 +4414,16 @@ pub(crate) mod tests {
         ] {
             for zh in [true, false] {
                 for (error, code, retry, message) in [
+                    (
+                        keys::busy(5, zh),
+                        keys::BUSY,
+                        "1",
+                        if zh {
+                            "这把 Key 的额度正被 5 个进行中的请求占用，请稍后重试。"
+                        } else {
+                            "5 running requests are using this API key's remaining spending limit. Try again shortly."
+                        },
+                    ),
                     (
                         limits::too_fast(600, 11, zh),
                         limits::RATE,

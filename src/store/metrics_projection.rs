@@ -117,6 +117,10 @@ impl AppStore {
 
     pub(crate) async fn metric_page(&self, cursors: [i64; 2]) -> Result<Page, AppError> {
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| Self::read_metric_page(&conn, cursors))
+    }
+
+    fn read_metric_page(conn: &Connection, cursors: [i64; 2]) -> Result<Page, AppError> {
         let mut page = Page {
             cursors,
             ..Default::default()
