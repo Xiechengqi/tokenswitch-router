@@ -521,6 +521,64 @@ async fn signing_out_other_devices_keeps_this_one_and_api_keys() {
 }
 
 #[tokio::test]
+async fn a_device_signed_out_remotely_sends_a_notice_when_it_returns() {
+    let _hash = HASH_TEST_LOCK.lock().await;
+    let (_dir, state) = fixture();
+    let external = || async {
+        let sent = notices(&state).await;
+        sent.iter()
+            .map(|n| n["external"].as_bool().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut a = Browser::new(&state, "browser-a").await;
+    a.code_login(EMAIL, None).await;
+    a.set_password().await;
+    let mut b = Browser::new(&state, "browser-b").await;
+    b.password_login().await;
+    let mut c = Browser::new(&state, "browser-c").await;
+    c.code_login(EMAIL, None).await;
+    assert_eq!(external().await, [true, false]);
+
+    // Regular sign-out keeps the device known.
+    let logout = "/v1/auth/session/logout";
+    let (status, _) = b.send("POST", logout, true, None, Value::Null).await;
+    assert_eq!(status, 200);
+    b.password_login().await;
+    assert_eq!(external().await, [true, false]);
+
+    // Signed out on its own. The other devices stay known, and a missing row
+    // for this browser must not make the return look like a first login.
+    let conn = state.store.conn.lock().await;
+    conn.execute(
+        "DELETE FROM user_login_devices WHERE source_id<>'browser-b'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let devices = a.devices().await;
+    let mut others = devices.iter().filter(|d| d["current"] == false);
+    let device = others.find(|d| d["method"] == "password").unwrap();
+    let id = device["id"].as_str().unwrap();
+    assert_eq!(a.sign_out(&format!("{id}/sign-out")).await.0, 200);
+    b.password_login().await;
+    assert_eq!(external().await, [true, false, true]);
+    b.password_login().await;
+    a.password_login().await;
+    assert_eq!(external().await, [true, false, true]);
+
+    // All others at once, until the five external notices of a day are used.
+    let mut want = vec![true, false, true];
+    for left in [true, true, true, false] {
+        assert_eq!(a.sign_out("sign-out-others").await.0, 200);
+        b.password_login().await;
+        want.push(left);
+        assert_eq!(external().await, want);
+    }
+    a.password_login().await;
+    assert_eq!(external().await, want);
+}
+
+#[tokio::test]
 async fn a_failed_record_or_notice_never_blocks_the_login() {
     let (_dir, state) = fixture();
     Browser::new(&state, "browser-a")

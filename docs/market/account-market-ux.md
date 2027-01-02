@@ -94,9 +94,9 @@ New accounts start without a management key. Existing **Account management keys*
 
 「账户 → 安全 → 已登录的设备」列出还登录着这个账号的浏览器，显示设备、国家或地区、上次使用时间和登录方式。本机排第一。点「退出」立即退出那台设备。「退出其他设备」只留下本机，其他浏览器需要重新登录，API Key 不受影响。看到不认识的设备时，先退出它，再修改登录密码，并检查 API Key。
 
-没登录过的设备登录后，铃铛会提醒你。如果对方用的是密码，还会发邮件和已绑定的 Telegram。
+没登录过的设备登录后，铃铛会提醒你。如果对方用的是密码，还会发邮件和已绑定的 Telegram。在这里被你退出的设备再次登录时，也会这样提醒。
 
-**Account → Security → Signed-in devices** · Review every browser still signed in to your account and sign one out, or choose **Sign out other devices** to keep only this one. API keys keep working. The bell tells you when a new device signs in. Password sign-ins also send an email and, if linked, a Telegram message.
+**Account → Security → Signed-in devices** · Review every browser still signed in to your account and sign one out, or choose **Sign out other devices** to keep only this one. API keys keep working. The bell tells you when a new device signs in. Password sign-ins also send an email and, if linked, a Telegram message. A device you signed out here counts as new when it signs in again.
 
 ### 密钥保护
 
