@@ -1,6 +1,7 @@
 import type { Api } from "../components/market/token/common";
-import { setupSteps, type Tool } from "../components/market/token/setup";
-import { agentEntryBase } from "./agent-access";
+import { setupSteps, openCodeProtocol, type Tool } from "../components/market/token/setup";
+import type { ModelLimits } from "./share-catalog";
+import { agentEntryBase, openCodeProvider } from "./agent-access";
 import type { AppLocale } from "./i18n";
 
 export type ImportSource = "token" | "gateway" | { shareName: string };
@@ -12,6 +13,8 @@ export type AppImportOptions = {
   model: string;
   sampleModel?: string | null;
   apis?: readonly Api[];
+  api?: Api;
+  limits?: ModelLimits;
   responsesWebsocket?: boolean;
   allowWebSearch?: boolean;
 };
@@ -26,7 +29,7 @@ const cherryApp = desktopApp("Cherry", "Studio", "https://www.cherry-ai.com");
 
 export function importTarget({ tool, apiKey, baseUrl, model, sampleModel, apis }: AppImportOptions) {
   if (!apiKey?.trim() || /[•…*]|^<.*>$/.test(apiKey) || !baseUrl || tool === "curl") return;
-  if (tool === "codex" && !model.trim() && !sampleModel?.trim()) return;
+  if ((tool === "codex" || tool === "opencode") && !model.trim() && !sampleModel?.trim()) return;
   if (tool === "other") return apis?.length ? cherryApp : undefined;
   return switchApp;
 }
@@ -64,10 +67,17 @@ export function appImportLink(options: AppImportOptions, homepage: string, local
     return `${target.scheme}://providers/api-keys?${params}`;
   }
 
-  const endpoint = tool === "codex" ? baseUrl + "/v1" : baseUrl;
+  const model = options.model.trim() || ((tool === "codex" || tool === "opencode") && options.sampleModel?.trim());
+  const provider = tool === "opencode" && model
+    ? openCodeProvider(baseUrl, openCodeProtocol(options.api ?? apis[0] ?? "responses"), model, options.limits) : undefined;
+  const endpoint = provider?.options.baseURL ?? (tool === "codex" ? baseUrl + "/v1" : baseUrl);
   const apiFormat = tool === "codex" ? "openai_responses" : tool === "gemini" ? "gemini_native" : "anthropic";
   const params = new URLSearchParams({ resource: "provider", app: tool, name, homepage, endpoint, apiKey, apiFormat });
-  const model = options.model.trim() || (tool === "codex" && options.sampleModel?.trim());
+  if (provider) {
+    params.delete("apiFormat");
+    params.set("config", base64(JSON.stringify({ ...provider, name })));
+    params.set("configFormat", "json");
+  }
   if (model) {
     params.set("model", model);
     if (tool === "claude") {

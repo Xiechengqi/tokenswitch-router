@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Model } from "./common";
-import { modelGroups, offerStatus, readyPercent, setupAlternatives } from "./model-groups";
+import { capabilityText, modelGroups, offerStatus, readyPercent, setupAlternatives } from "./model-groups";
 import type { UsageView } from "./usage-view";
 
 const offer = (supplier: string, model: string, ppm: number, rest: Partial<Model> = {}) =>
@@ -142,4 +142,12 @@ test("a supplier whose sellers all report high usage goes by its actual price", 
   assert.equal(one(rows.map((m) => ({ ...m, burnMilli: null }))), "ab");
   const cards = modelGroups([rows[0], rows[2]].map((m) => ({ ...m, estimateMixes: { coding: null, calls: null } }) as Model), true, "price");
   assert.deepEqual(cards.map((g) => g.model), ["two", "one"]);
+});
+
+test("model details hide unknown capabilities and only describe declared inputs", () => {
+  const zh = (text: string) => text;
+  const en = (_: string, text: string) => text;
+  assert.equal(capabilityText({}, en), "");
+  assert.equal(capabilityText({ contextWindow: 272000, inputs: ["text", "image"] }, zh), "上下文 272K · 支持图片");
+  assert.equal(capabilityText({ inputs: ["text"], tools: false }, en), "Text only · No tools");
 });

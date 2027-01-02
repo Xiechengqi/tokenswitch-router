@@ -383,7 +383,7 @@ function ConnectionFields({ shareId, shareName, baseUrl, credentials, apps = [],
   const busy = loading || credentials.loading || (!!session?.authenticated && !credentials.matchesActor);
   return (
     <div className="grid min-w-0 gap-3">
-      <ShareSetupGuide key={shareId} shareName={shareName} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
+      <ShareSetupGuide key={shareId} shareId={shareId} shareName={shareName} apps={apps} baseUrl={baseUrl} credentials={credentials} loading={busy} onCopied={onCopied}
         runtimes={runtimes} responsesWebsocket={responsesWebsocket} allowWebSearch={allowWebSearch} models={models} sampleModel={sampleModel} />
       {children}
       <div className="grid min-w-0 gap-1.5">

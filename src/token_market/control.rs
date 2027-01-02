@@ -280,7 +280,22 @@ fn catalog_tx(c: &Connection, state: &ServerState, network: Snapshot) -> Result<
                 }
             }
         }
-        rows.push(json!({"trialAvailable":trial_available,"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
+        let mut capabilities = crate::store::catalog::Capabilities::default();
+        for (i, _) in &view.open {
+            let o = &view.offers[*i];
+            let b = &o.binding;
+            if o.quote.is_some()
+                && let Some(facts) =
+                    state
+                        .store
+                        .catalogs
+                        .facts(&o.share, &b.installation, &b.provider, &b.app)
+                && let Some(model) = facts.models.get(&p.model)
+            {
+                capabilities.merge(model);
+            }
+        }
+        rows.push(json!({"capabilities":capabilities,"trialAvailable":trial_available,"officialChange":change,"searchPicos":search.map(|n|n.to_string()),"quote":terms.as_ref().map(|t|inference::quote(t,&p.model,supplier,p.api)).transpose()?,"model":p.model,"hours":online,"windows":windows,"readyMinutes":ready,"supplier":supplier,"coefficientPpm":p.coefficient(supplier),"sources":[supplier],"price":terms.map(|t|t.price),"estimateMixes":mixes,"available":view.pools,"busy":view.busy,
             "usageComparison":usage_check::public(c,"token",supplier,Some(&p.model),None)?,
             "burnMilli":view.burn(&burns,supplier,&p.model),
             "speed":speeds.public(&p.model,supplier,p.api,ts),

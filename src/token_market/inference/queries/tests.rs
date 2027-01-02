@@ -247,6 +247,19 @@ async fn model_details_and_gemini_follow_the_same_scope_and_price_cap() {
     let items = list["data"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[1]["id"], "org/chat+v2");
+    assert!(items[1].get("context_length").is_none());
+    assert_eq!(
+        get(&state, &key, "/v1/models?client_version=%20", 200).await,
+        list
+    );
+    let manifest = get(&state, &key, "/v1/models?client_version=0.169.0", 200).await;
+    let names = manifest["models"].as_array().unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0]["slug"], "org/chat+v2");
+    assert_eq!(names[0]["context_window"], 272000);
+    assert_eq!(names[0]["shell_type"], "shell_command");
+    assert_eq!(names[0]["input_modalities"], json!(["text", "image"]));
+    get(&state, &key, "/v1/models/gem?client_version=v", 404).await;
     for path in ["/v1/models/org/chat+v2", "/v1/models/org%2Fchat%2Bv2"] {
         assert_eq!(get(&state, &key, path, 200).await, items[1]);
     }

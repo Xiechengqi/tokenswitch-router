@@ -3482,6 +3482,9 @@ impl AppStore {
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit Client subdomain takeover failed: {error}"))
         })?;
+        for id in &source_share_ids {
+            self.catalogs.forget_share(id);
+        }
         Ok(ClientSubdomainTakeoverCommit {
             id: row.id,
             target_installation_id: row.target_installation_id,
@@ -9089,8 +9092,12 @@ impl AppStore {
         user_email: &str,
         app_type: &str,
     ) -> Result<Vec<String>, AppError> {
-        self.list_agent_model_names(user_id, user_email, app_type, None, None)
-            .await
+        Ok(self
+            .list_agent_model_names(user_id, user_email, app_type, None, None)
+            .await?
+            .targets
+            .into_keys()
+            .collect())
     }
 
     /// Model names to advertise on the unified host for one app and Agent.
@@ -9112,71 +9119,19 @@ impl AppStore {
     /// Best-effort by design: an unprobed or no-longer-authorized wildcard target
     /// contributes nothing and the list may come back empty. That is not an error,
     /// and it does not limit which model names the wildcard route will forward.
-    pub async fn list_agent_model_names(
+    pub(crate) async fn list_agent_model_names(
         &self,
         user_id: &str,
         user_email: &str,
         app_type: &str,
         agent: Option<crate::agent_detect::AgentKey>,
         key: Option<&UserApiTokenPrincipal>,
-    ) -> Result<Vec<String>, AppError> {
+    ) -> Result<catalog::GatewayModels, AppError> {
         let email = normalize_email(user_email)?;
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
         let rules = load_effective_layer_rules(&conn, user_id, &app_type, agent)?;
-        let mut models = Vec::with_capacity(rules.len());
-        let exact: HashSet<_> = rules.iter().map(|r| r.requested_model.as_str()).collect();
-        let mut policies = HashMap::new();
-        for rule in &rules {
-            let mut targets = Vec::new();
-            if matches!(
-                inspect_model_route_target(&conn, &email, &rule.target_share_id, &app_type)?,
-                ModelRouteTargetAccess::Eligible { .. }
-            ) {
-                targets.push(rule.target_share_id.clone());
-            }
-            targets.extend(
-                load_route_candidates(&conn, &rule.id, &email, &app_type)?
-                    .into_iter()
-                    .filter(|c| c.unavailable.is_none())
-                    .map(|c| c.target_share_id),
-            );
-            if rule.requested_model != WILDCARD_REQUESTED_MODEL
-                && targets.is_empty()
-                && key.is_none_or(|k| k.share_ids.is_empty())
-            {
-                // Preserve configured model names when there is no current admission evidence.
-                models.push(rule.requested_model.clone());
-            }
-            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
-            for id in targets {
-                if !policies.contains_key(&id) {
-                    policies.insert(id.clone(), model_filters::stored_rules(&conn, &id)?);
-                }
-                let filter = policies[&id].get(&app_type).and_then(|r| r.filter.as_ref());
-                let names = if rule.requested_model == WILDCARD_REQUESTED_MODEL {
-                    let mut query = conn.prepare("SELECT DISTINCT requested_model FROM share_model_health_slots
-                        WHERE share_id=?1 AND app_type=?2 AND status IN ('success','degraded') AND requested_model!=''").map_err(|e|AppError::Internal(e.to_string()))?;
-                    query
-                        .query_map(params![id, app_type], |r| r.get::<_, String>(0))
-                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                        .map_err(|e| AppError::Internal(e.to_string()))?
-                        .into_iter()
-                        .filter(|name| !exact.contains(name.as_str()))
-                        .collect()
-                } else {
-                    vec![rule.requested_model.clone()]
-                };
-                models.extend(names.into_iter().filter(|name| {
-                    !self.is_requested_model_blocked(&id, &app_type, name)
-                        && filter.is_none_or(|f| f.allows(name))
-                }));
-            }
-        }
-
-        models.sort();
-        models.dedup();
-        Ok(models)
+        self.gateway_models(&conn, &rules, &email, &app_type, key)
     }
 
     pub(crate) async fn client_share_matches(
@@ -9911,57 +9866,10 @@ impl AppStore {
         agent: Option<crate::agent_detect::AgentKey>,
         key: Option<&UserApiTokenPrincipal>,
     ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, AppError> {
-        let email = normalize_email(user_email)?;
-        let conn = self.conn.lock().await;
-        let mut catalog = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-        let rules = load_effective_layer_rules(&conn, user_id, "gemini", agent)?;
-        let exact: HashSet<_> = rules.iter().map(|r| r.requested_model.as_str()).collect();
-        for rule in &rules {
-            let mut targets = Vec::new();
-            if matches!(
-                inspect_model_route_target(&conn, &email, &rule.target_share_id, "gemini")?,
-                ModelRouteTargetAccess::Eligible { .. }
-            ) {
-                targets.push(rule.target_share_id.clone());
-            }
-            targets.extend(
-                load_route_candidates(&conn, &rule.id, &email, "gemini")?
-                    .into_iter()
-                    .filter(|c| c.unavailable.is_none())
-                    .map(|c| c.target_share_id),
-            );
-            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
-            for id in targets {
-                let Some(binding) = gemini_binding(&conn, &id)? else {
-                    continue;
-                };
-                let models = if rule.requested_model == WILDCARD_REQUESTED_MODEL {
-                    let mut stmt = conn.prepare("SELECT DISTINCT requested_model FROM share_model_health_slots WHERE share_id=?1 AND app_type='gemini' AND status IN ('success','degraded') AND requested_model != ''")
-                        .map_err(|e| AppError::Internal(format!("read Gemini catalog: {e}")))?;
-                    stmt.query_map(params![id], |r| r.get::<_, String>(0))
-                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                        .map_err(|e| AppError::Internal(format!("read Gemini models: {e}")))?
-                        .into_iter()
-                        .filter(|name| !exact.contains(name.as_str()))
-                        .collect()
-                } else {
-                    vec![rule.requested_model.clone()]
-                };
-                let rules = model_filters::stored_rules(&conn, &id)?;
-                let filter = rules.get("gemini").and_then(|r| r.filter.as_ref());
-                for model in models {
-                    if !self.is_requested_model_blocked(&id, "gemini", &model)
-                        && filter.is_none_or(|f| f.allows(&model))
-                    {
-                        catalog
-                            .entry(model)
-                            .or_default()
-                            .extend(binding.generation_methods().iter().map(|m| (*m).to_owned()));
-                    }
-                }
-            }
-        }
-        Ok(catalog)
+        Ok(self
+            .list_agent_model_names(user_id, user_email, "gemini", agent, key)
+            .await?
+            .gemini())
     }
 
     pub async fn gemini_share_allows(
@@ -12505,6 +12413,7 @@ impl AppStore {
         retire_share_tx(&tx, &input.share_id, &input.installation_id)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit share delete failed: {e}")))?;
+        self.catalogs.forget_share(&input.share_id);
         Ok(())
     }
 
@@ -12797,6 +12706,9 @@ impl AppStore {
         )?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit share prune failed: {e}")))?;
+        if pruned > 0 {
+            self.catalogs.prune_deleted(&conn);
+        }
         Ok(pruned)
     }
 
@@ -12887,6 +12799,10 @@ impl AppStore {
             .collect::<HashSet<_>>();
         let mut acks = Vec::new();
         let mut recoveries = HashMap::new();
+        let deleting = input
+            .ops
+            .iter()
+            .any(|op| matches!(op.kind.as_str(), "delete" | "delete_all"));
         for op in input.ops {
             match op.kind.as_str() {
                 "upsert" => {
@@ -12978,6 +12894,9 @@ impl AppStore {
         }
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit batch sync failed: {e}")))?;
+        if deleting {
+            self.catalogs.prune_deleted(&conn);
+        }
         // Still under the Store connection. Failed signatures, stale descriptors
         // and rolled-back batches must never shorten a breaker.
         self.route_breakers.recover_claude_limits(&recoveries);
@@ -16321,6 +16240,7 @@ impl AppStore {
             tx.commit()
                 .map_err(|e| AppError::Internal(format!("commit cleanup tx failed: {e}")))?;
 
+            self.catalogs.prune_deleted(&conn);
             (
                 CleanupResult {
                     unlisted_clients,
@@ -37857,6 +37777,9 @@ pub(crate) mod tests {
                 .list_agent_model_names(&key.user_id, email, "codex", None, Some(key))
                 .await
                 .unwrap()
+                .targets
+                .into_keys()
+                .collect::<Vec<_>>()
         };
         assert!(
             names(&key).await.is_empty(),
@@ -38995,7 +38918,10 @@ pub(crate) mod tests {
             store
                 .list_agent_model_names(&user_id, email, "codex", Some(AgentKey::Grok), None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .targets
+                .into_keys()
+                .collect::<Vec<_>>(),
             vec!["grok-only".to_string()]
         );
         assert!(
@@ -51069,7 +50995,7 @@ pub(crate) mod tests {
             .catalogs
             .observe("menu", "inst-1", Some("b".repeat(64)))
             .await;
-        assert_eq!(public().await.unwrap()["apps"][0]["state"], "pending");
+        assert_eq!(public().await.unwrap()["apps"][0]["state"], "stale");
         server.abort();
         let _ = std::fs::remove_file(&config.database.path);
     }

@@ -19,7 +19,7 @@ import {
 import { routingDrafts } from "@/lib/model-routing-session";
 import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
-  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, firstRoutingProblem, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
+  DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, firstRoutingProblem, fixedAnswerModel, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
   requestRuleAction, requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, sampleRouteModel, shareDisplayName, suggestedRouteTargets,
   toggleGatewayTool, visibleLayerProtocols,
   type RequestRuleTarget, type RoutingDraft, type RoutingEdit,
@@ -410,6 +410,12 @@ export function ModelHubPanel({ controller, focus }: {
         onFix={item => { setFlagged(item.clientId); openRule({ layer: item.layer, protocol: item.app, clientId: item.clientId }); }} /> : null}
 
       {canConnect ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
+        modelTargets={(protocol, model) => {
+          const view = protocolOutlet(profile, draft, layer, protocol);
+          const rule = view.rules.find(r => r.requestedModel.trim() === model) ?? view.wildcard;
+          return rule ? routeTargetViews(profile, rule).flatMap(({ share, state, shareId }) =>
+            share && state !== "unavailable" ? [{ shareId, model: fixedAnswerModel(share, protocol, model) || model }] : []) : [];
+        }}
         apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""} sampleModel={sampleRouteModel(outlet.targets, app)}
         allowWebSearch={outlet.targets.length > 0 && outlet.targets.every(({ share }) => share?.allowWebSearch)}
         viaSeller={outlet.rules.some(rule => routeTargetViews(profile, rule).some(({ share }) => share && share.access !== "owner"))}
