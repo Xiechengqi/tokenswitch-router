@@ -179,6 +179,12 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 切走时立即作废该次登录的访问令牌、刷新令牌、并发轮换宽限和旧窗口授权。切回时校验原刷新期限、用户状态及凭据版本，签发新会话并继承原始认证时间和登录事件。过期或撤销的记录可在清理前短期提供邮箱提示，通常保留至失效后七天。移除当前账号后保持未登录。普通 `POST /v1/auth/session/logout` 只退出对应登录。上述操作不变更账号的 API Token、Share 或租约。
 
+#### 首页增量刷新
+
+`GET /v1/dashboard` 可同时带 `If-None-Match` 和 `X-Dashboard-Patch: 1`。当前 ETag 命中仍返回 304。否则仅当请求启用补丁、同一访客身份有对应的基准指纹且补丁 gzip 大小小于整份的一半时，返回 200、`X-Dashboard-Patch: 1`、`Cache-Control: private, no-store` 和新整份的 ETag（gzip 时加 `-gzip`）。其他情况返回整份。
+
+补丁形如 `{"base":"旧标签","generatedAt":"…","set":{"stats":{}},"unset":["pendingClients"],"lists":{"shares":[0,[1,{"requestsCount":5}],{"shareId":"s"}]}}`。`base` 去掉 `W/`、引号和 `-gzip`。`set` 整体替换新增或变化的顶层字段，`unset` 删除消失的字段。`lists` 仅重建新旧都是数组且有变化的 `shares`、`tickerShares`（按 `shareId`）、`clients`（按 `installation.id`）和 `recentRequestEvents`（按 `requestId`）。按新顺序逐项给出旧下标（从 0 起）、`[旧下标, 覆盖字段]` 或完整新对象。嵌套字段整体替换，身份缺失、重复或旧字段消失时发整条。页面仅凭响应头识别补丁，基准不符、下标越界或格式错误时丢弃缓存，去掉两个请求头重取一次整份。
+
 ### 3.3 Client Web 窗口登录
 
 #### 安装与 Client 登录
