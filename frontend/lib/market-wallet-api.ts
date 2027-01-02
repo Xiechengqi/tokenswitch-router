@@ -397,11 +397,16 @@ export async function updateShareAfterTrial(contractId: string, afterTrial: "con
   );
 }
 
+export type DisputeSide = "buyer" | "seller";
+export type DisputeDecision = "refund" | "no_refund";
+
 export type MarketServiceDispute = {
   id: string;
   contractId: string;
-  buyerUserId: string;
-  providerUserId: string;
+  serviceName: string | null;
+  buyerNote: string;
+  sellerNote: string;
+  decisionNote: string;
   reasonCode: string;
   status: "open" | "resolved";
   resolutionCode: string | null;
@@ -412,6 +417,14 @@ export type MarketServiceDispute = {
   resolvedAt: string | null;
   /** The seller took a Client back early: this dispute decides its compensation, or comes before it. */
   reclaim?: { terminationId: string; state: "deciding" | "waiting"; capUnits: string; violation: boolean; sellerNote: string } | null;
+};
+
+export type AdminServiceDispute = MarketServiceDispute & {
+  buyerEmail: string | null;
+  sellerEmail: string | null;
+  startedAt: string;
+  paidUnits: string;
+  totalRefundedUnits: string;
 };
 
 export type MarketFinanceCaseSummary = {
@@ -577,33 +590,41 @@ export async function getMarketProviderIncomeDays(before?: string) {
   );
 }
 
-export async function openMarketServiceDispute(contractId: string, reasonCode: string) {
+export async function openMarketServiceDispute(contractId: string, reasonCode: string, note: string) {
   return parseJson<MarketServiceDispute>(await authFetch(
     `/v1/market-wallet/contracts/${encodeURIComponent(contractId)}/disputes`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reasonCode }),
+      body: JSON.stringify({ reasonCode, note }),
     },
   ));
 }
 
-export async function getMarketServiceDisputes() {
+export async function addMarketServiceDisputeNote(id: string, note: string) {
+  return parseJson<MarketServiceDispute>(await authFetch(
+    `/v1/market-wallet/service-disputes/${encodeURIComponent(id)}/note`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note }),
+    },
+  ));
+}
+
+export async function getMarketServiceDisputes(side: DisputeSide = "buyer") {
   return parseJson<MarketServiceDispute[]>(
-    await authFetch("/v1/market-wallet/service-disputes", { cache: "no-store" }),
+    await authFetch(`/v1/market-wallet/service-disputes${side === "seller" ? "?side=seller" : ""}`, { cache: "no-store" }),
   );
 }
 
 export async function getAdminMarketServiceDisputes() {
-  return parseJson<MarketServiceDispute[]>(
+  return parseJson<AdminServiceDispute[]>(
     await authFetch("/v1/admin/market-finance/service-disputes", { cache: "no-store" }),
   );
 }
 
 export async function resolveMarketServiceDispute(id: string, expectedVersion: number,
-  resolutionCode: string, refundAmountMinor: number) {
+  resolutionCode: DisputeDecision, refundAmountMinor: number, note: string) {
   return parseJson<MarketServiceDispute>(await authFetch(
     `/v1/admin/market-finance/service-disputes/${encodeURIComponent(id)}/resolve`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ expectedVersion, resolutionCode, refundAmountMinor }),
+      body: JSON.stringify({ expectedVersion, resolutionCode, refundAmountMinor, note }),
     },
   ));
 }

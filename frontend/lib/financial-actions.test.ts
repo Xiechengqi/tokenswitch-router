@@ -84,6 +84,8 @@ const cases: [string, string, object | "", string][] = [
   ["POST", topup + "/cancel", "", "topupCancel"],
   ["POST", finance + "/service-disputes/d/resolve", { refundAmountMinor: 1 }, "disputeRefund"],
   ["POST", finance + "/service-disputes/d/resolve", { refundAmountMinor: 0 }, "disputeClose"],
+  ["POST", finance + "/service-disputes/d/resolve", { expectedVersion: 1, resolutionCode: "refund", refundAmountMinor: 5001, note: "Service failed" }, "disputeRefund"],
+  ["POST", finance + "/service-disputes/d/resolve", { expectedVersion: 1, resolutionCode: "no_refund", refundAmountMinor: 0, note: "Service delivered" }, "disputeClose"],
 
   ["POST", channels, {}, "channelAdd"],
   ["PUT", channels + "/c", {}, "channelReplace"],
