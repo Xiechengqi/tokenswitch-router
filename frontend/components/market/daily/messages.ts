@@ -10,8 +10,9 @@ import outage from "@/lib/share-daily-outage.json";
 import listing from "@/lib/token-listing.json";
 import { relativePrice } from "@/lib/market-price";
 import { aboutPpm } from "../actual-price";
+import { MAX_TOTAL } from "./list-many-model";
 import { discountText } from "./share";
-import { cost, DAY, duration, HOUR, isPlatformOutage, money, percent, waitingStart, WHOLE, type DailyAccess, type DepartedBuyer, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
+import { cost, DAY, duration, HOUR, isPlatformOutage, money, newBuyerQuota, percent, waitingStart, WHOLE, type DailyAccess, type DepartedBuyer, type Ending, type ListingAdvice, type ListingEdit, type Offer, type OfficialLimits, type outageContinuation, type Policy, type RenewalSummary, type ServiceChange, type Subscription, type Words } from "./model";
 
 export function routerPerformance(speed: Offer["speed"], w: Words) {
   if (speed?.successMilli == null || speed.samples < 20) return;
@@ -356,8 +357,33 @@ export function endingNotice({ ending }: Pick<Offer, "ending">, now: number, w: 
       `The account plan ends on ${date}, and ${covered}. If it doesn’t renew automatically, renew it before then.`) };
 }
 
+export function leftoverNotice(offer: Offer, quota: ReturnType<typeof newBuyerQuota>, w: Words) {
+  const { leftoverReason, availableDailyUsd: left, minDailyUsd: min, siteMinDailyUsd } = quota;
+  if (!leftoverReason || offer.status === "closed") return;
+  const buyers = offer.soldParts.length;
+  if (leftoverReason === "buyers_full") {
+    return { title: w(`已有 ${buyers} 个买家，到了本站上限。剩下的 $${left}/天只能卖给现在的买家。`,
+      `This Share has ${buyers} ${buyers === 1 ? "buyer" : "buyers"}, the site limit. Only they can take the remaining $${left} a day.`) };
+  }
+  const title = w(`剩下的 $${left}/天不到最低 $${min}/天，新买家买不了。`,
+    `The remaining $${left} a day is below the $${min} minimum, so new buyers can’t take it.`)
+    + (buyers ? w("现在的买家可以加购。", " Current buyers can add it.") : "");
+  if (siteMinDailyUsd == null) return { title };
+  if (left >= siteMinDailyUsd) {
+    return { title, action: w(`最低改成 $${left}/天`, `Lower the minimum to $${left}`), prefill: { minDailyUsd: left } };
+  }
+  const { load, capacity, totalDailyUsd } = offer;
+  const add = min - left;
+  const total = totalDailyUsd + add;
+  if (total > MAX_TOTAL || load?.advice?.kind === "full" || load?.advice?.kind === "over" ||
+      (capacity && (load?.account.listedDailyUsd ?? totalDailyUsd) + add > capacity.dailyUsd)) return { title };
+  // An older listing may predate a higher site minimum. Saving checks both fields.
+  const prefill = offer.minDailyUsd < min ? { totalDailyUsd: total, minDailyUsd: min } : { totalDailyUsd: total };
+  return { title, action: w(`总量加到 $${total}/天`, `Raise the total to $${total}`), prefill };
+}
+
 /** Priority on the seller's collapsed row, highest first. */
-export function sellingAttention(o: Offer, now: number, w: Words) {
+export function sellingAttention(o: Offer, now: number, w: Words, policy?: Policy) {
   const issues = [
     hasOutage(o) && sellerCause(o.outageReason, null, w, String).label,
     !!o.orderWaiting?.count && w("有订单等 Client 接上", "Orders awaiting Client"),
@@ -370,6 +396,8 @@ export function sellingAttention(o: Offer, now: number, w: Words) {
       ? w("已售超过估算，先别多卖", "Sold above capacity estimate")
       : w("快到上限，先别多卖", "Near capacity")),
     o.steady === false && o.uptimeMilli != null && w(`近 7 天可用 ${percent(o.uptimeMilli)}`, `7-day uptime ${percent(o.uptimeMilli)}`),
+    o.status === "active" && leftoverNotice(o, newBuyerQuota(o, policy), w)?.prefill &&
+      w(`剩 $${o.availableDailyUsd}/天，新买家买不了`, `$${o.availableDailyUsd} a day left, below the minimum`),
   ];
   const rank = issues.findIndex(Boolean);
   if (rank < 0) return;
