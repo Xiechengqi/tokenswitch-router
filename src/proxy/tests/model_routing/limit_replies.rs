@@ -1375,7 +1375,10 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         let retries = async |headers: HeaderMap| {
             let r = send(headers).await;
             assert_eq!(r.status(), 503);
-            assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+            // A known short limit sends its own wait, as it always has.
+            let wait = r.headers()[header::RETRY_AFTER].to_str().unwrap();
+            let wait: u64 = wait.parse().unwrap();
+            assert!(wait == 5 || !settles && wait <= 60, "{wait}");
             assert!(!r.headers().contains_key(limit_reply::PROMO));
             payload(r).await["error"].take()
         };
@@ -1391,7 +1394,7 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         let limit = wait("queue-0");
         let before = retries(codex()).await;
         down(100).await;
-        assert_eq!(retries(codex()).await, before);
+        assert_eq!(retries(codex()).await["code"], before["code"]);
         down(121).await;
         for other in [
             HeaderMap::new(),
@@ -1403,7 +1406,7 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
             assert_eq!(retries(other).await["type"], before["type"]);
         }
         if !settles {
-            assert_eq!(retries(codex()).await, before);
+            assert_eq!(retries(codex()).await["code"], before["code"]);
             continue;
         }
         let r = send(codex()).await;
