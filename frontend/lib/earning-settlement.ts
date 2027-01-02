@@ -1,8 +1,9 @@
 import { DAY, remaining } from "../components/market/daily/model";
 import { messages, type MessageKey } from "./i18n";
 import { sellerClaimHref } from "./market-todos";
-import type { MarketProviderArrival, MarketProviderFinance, MarketProviderHold, MarketProviderIncomeDay, MarketProviderIncomeDayItem } from "./market-wallet-api";
+import type { MarketProviderArrival, MarketProviderFinance, MarketProviderHold, MarketProviderIncomeDay, MarketProviderIncomeDayItem, MarketServiceDispute } from "./market-wallet-api";
 import { roundWalletUnits } from "./market-wallet-money";
+import { canWriteDisputeNote } from "./service-dispute";
 
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
 type IncomeRow = MarketProviderIncomeDay | MarketProviderIncomeDayItem;
@@ -115,8 +116,15 @@ export function incomeText(locale: string, t: Translate, now: number) {
     return [market && markets[market], t("clientTermination.serviceIncome")].filter(Boolean).join(" · ");
   }
 
-  function holdText(hold: MarketProviderHold, now: number): { title: string; detail?: string; href?: string } {
+  function holdText(hold: MarketProviderHold, now: number, dispute?: MarketServiceDispute): { title: string; detail?: string; href?: string; action?: string } {
     const { reasonKind, label, lots, claimId, market, day, deadlineMs } = hold;
+    if (reasonKind === "dispute" && (label || dispute)) {
+      return {
+        title: t("marketProviderFinance.disputeTitle", { label: label || dispute?.serviceName || t("marketWallet.disputes.service") }),
+        href: dispute && `#service-dispute-${dispute.id}`,
+        action: dispute && t(canWriteDisputeNote(dispute, "seller") ? "marketProviderFinance.disputeReply" : "common.view"),
+      };
+    }
     if (reasonKind === "claim" && market && claimId && day != null) {
       const title = t("marketProviderFinance.claimTitle", {
         label: label || markets[market], date: short.format(day * DAY), problem: t(`market.claim.${hold.problem ?? "other"}`),
@@ -139,9 +147,10 @@ export function incomeText(locale: string, t: Translate, now: number) {
     state,
     creditDate,
     schedule,
-    holds(holds: MarketProviderHold[], now: number) {
+    holds(holds: MarketProviderHold[], now: number, disputes: MarketServiceDispute[] = []) {
       const due = (h: MarketProviderHold) => h.stage === "seller" ? h.deadlineMs ?? Infinity : Infinity;
-      return [...holds].sort((a, b) => due(a) - due(b)).map(h => ({ ...h, ...holdText(h, now) }));
+      const byId = new Map(disputes.map(item => [item.id, item]));
+      return [...holds].sort((a, b) => due(a) - due(b)).map(h => ({ ...h, ...holdText(h, now, byId.get(h.reasonRef)) }));
     },
     next(next: MarketProviderFinance["next"], upcoming?: MarketProviderFinance["upcoming"]) {
       return schedule(next, upcoming).text;

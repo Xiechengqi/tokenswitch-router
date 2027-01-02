@@ -16,7 +16,7 @@ import { Button } from "@heroui/react";
 import { ArrowRight, ArrowUpRight, CheckCircle2, Clock3, RefreshCw, WalletCards } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { AccountSectionHeader } from "@/components/dashboard/account-section";
-import { MarketBuyerDisputesList } from "@/components/dashboard/market-buyer-disputes-list";
+import { MarketServiceDisputesList } from "@/components/dashboard/market-buyer-disputes-list";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { UnderlineTabs } from "@/components/common/underline-tabs";
 import { useVoucherView } from "@/components/dashboard/voucher-market/voucher-controls";
@@ -362,7 +362,7 @@ export function PlatformWalletPanel({ initialWallet, initialWalletFresh, remembe
           onSendBack={transferBusy ? undefined : (email, amountUnits) => { setPrefill({ email, amount: unitsToDollarInput(amountUnits) }); setTab("send"); focusActions(); }}
         />
       ) : null}
-      {wallet.hasWalletActivity ? <MarketBuyerDisputesList /> : null}
+      {wallet.hasWalletActivity ? <MarketServiceDisputesList key={actorId} side="buyer" refresh={wallet} /> : null}
     </div>
   );
 }
