@@ -11312,7 +11312,8 @@ fn validate_managed_grant_applied_at(
     let latest_allowed = parse_time(observed_at)?
         .checked_add_signed(Duration::seconds(MANAGED_GRANT_MAX_FUTURE_SKEW_SECS))
         .ok_or_else(|| AppError::Internal("managed grant clock-skew boundary overflowed".into()))?;
-    if applied_at < subscription_created_at || applied_at > latest_allowed {
+    // Clients report whole milliseconds, so compare the start at that precision.
+    if applied_at_ms < subscription_created_at.timestamp_millis() || applied_at > latest_allowed {
         return Err(AppError::Conflict(
             "client reported a managed grant application time outside the rental lifetime".into(),
         ));
@@ -21113,6 +21114,15 @@ pub(crate) mod tests {
             )
             .expect("read retried billing revoke");
         assert_eq!(action, "revoke");
+    }
+
+    #[test]
+    fn a_grant_applied_in_the_millisecond_of_the_rental_is_valid() {
+        let created = "2027-01-02T02:25:04.123900+00:00";
+        let check = |ms| validate_managed_grant_applied_at(created, ms, created);
+        let ms = parse_time(created).unwrap().timestamp_millis();
+        assert!(check(ms).is_ok());
+        assert!(check(ms - 1).is_err());
     }
 
     #[tokio::test]
