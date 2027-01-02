@@ -3,7 +3,9 @@
 import * as React from "react";
 import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
+import { AppImport } from "@/components/dashboard/lazy-share-connect";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
+import type { ImportSource } from "@/lib/app-import";
 import { CopyValue, modelName, muted, providerName, tab, useStatusNames, useWords, type Api, type Model } from "./common";
 import { apiNames } from "./endpoints";
 import { setupAlternatives, type OfferStatus } from "./model-groups";
@@ -33,7 +35,7 @@ export function SetupGuide({
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
   market?: { models: Model[]; open: boolean; choose: (m: Model) => void; running?: boolean };
-  share?: { loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
+  share?: { source: ImportSource; loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
   const { t } = useLocaleText();
@@ -111,8 +113,12 @@ export function SetupGuide({
   }
   const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
   const secret = connection?.secret ?? suppliedKey;
+  const options = {
+    baseUrl, model, sampleModel: share?.sampleModel, responsesWebsocket: share?.responsesWebsocket,
+    allowWebSearch: share ? share.allowWebSearch : allowWebSearch,
+  };
   const steps = pasteSteps(tool, {
-    baseUrl, model, key: secret || "", api, share: !!share, responsesWebsocket: share?.responsesWebsocket, allowWebSearch: share ? share.allowWebSearch : allowWebSearch, sampleModel: share?.sampleModel, powershell,
+    ...options, key: secret || "", api, share: !!share, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">
@@ -121,6 +127,9 @@ export function SetupGuide({
         <p className={muted}>{suppliedKey ? marketSearchText(w).notice : w("此入口当前不支持联网搜索。", "Web search is unavailable on this API.")}</p>
       )}
       {connection?.field}
+      {secret && !share?.loading && tool !== "curl" && (
+        <AppImport key={tool} {...options} tool={tool} apis={apis} apiKey={secret} source={share?.source ?? "token"} onCopied={share?.onCopied} />
+      )}
       {tool === "curl" && apis.length > 1 ? (
         <div role="group" aria-label="API" className="flex flex-wrap gap-1">
           {apis.map((id) => (
@@ -162,7 +171,8 @@ export function SetupGuide({
               "If your tool has a Usage Query, pick “General Template” or “Sub2API” and enter the API address and key above to see your balance.",
             )}
           </p>}
-          {model && <CopyValue label={w("模型 ID", "Model ID")} value={model} disabled={share?.loading} />}
+          {model ? <CopyValue label={w("模型 ID", "Model ID")} value={model} disabled={share?.loading} />
+            : share?.sampleModel && <CopyValue label={w("示例模型 ID", "Sample model ID")} value={share.sampleModel} disabled={share.loading} />}
           {!share && <p className={muted}>
             {w("支持的 API：", "APIs: ") + apis.map((id) => apiNames[id]).join(w("、", ", "))}
             {w("。地址带不带 /v1 都可以。", ". The address works with or without /v1.")}

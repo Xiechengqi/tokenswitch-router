@@ -632,7 +632,7 @@ async fn list_days(
 // Likewise, token_market_daily counts a disputed order once regardless of how
 // many restrictions it has. Only read the partial index of frozen orders.
 fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, AppError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "WITH legacy AS (
             SELECT coalesce(h.reason_kind,CASE WHEN v.disputed!=0 THEN 'dispute' ELSE 'other' END) AS kind,coalesce(h.reason_ref,'income') AS ref,
                    coalesce(h.created_at,v.created_at) AS created,
@@ -666,7 +666,11 @@ fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, App
             WHERE market IN ('share','token') AND response IN ('waiting','manual','declined')
               AND closed_ms IS NULL AND seller=?1
         )
-        SELECT kind,ref,count(*),sum(amount),min(created),NULL,NULL,NULL,NULL,NULL,NULL
+        SELECT kind,ref,count(*),sum(amount),min(created),NULL,
+               CASE WHEN kind='dispute' THEN (
+                    SELECT c.service_name FROM market_service_disputes d JOIN ({}) c ON c.id=d.contract_id
+                    WHERE d.id=legacy.ref AND d.provider_user_id=?1
+               ) END,NULL,NULL,NULL,NULL
         FROM legacy GROUP BY kind,ref HAVING sum(amount)>0
         UNION ALL
         SELECT CASE WHEN x.claim_id IS NOT NULL THEN 'claim' WHEN x.market='token' THEN 'review' ELSE 'other' END,
@@ -678,7 +682,8 @@ fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, App
         FROM frozen x LEFT JOIN feedback f USING(market,claim_id)
         LEFT JOIN shares s ON s.share_id=x.share_id
         GROUP BY x.market,x.claim_id,x.share_id ORDER BY 5,1,2",
-    )?;
+        crate::market_service_disputes::services_sql()
+    ))?;
     stmt.query_map(params![user], |r| {
         let kind: String = r.get(0)?;
         let reference: String = r.get(1)?;
@@ -687,8 +692,8 @@ fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, App
             "lots":r.get::<_,i64>(2)?, "heldUnits":r.get::<_,i64>(3)?.to_string(),
             "createdAt":r.get::<_,String>(4)?,
         });
-        if kind == "claim" || kind == "review" {
-            hold["label"] = r.get::<_, String>(6)?.into();
+        if matches!(kind.as_str(), "claim" | "review" | "dispute") {
+            hold["label"] = r.get::<_, Option<String>>(6)?.into();
         }
         if kind == "claim" {
             hold["market"] = r.get::<_, String>(5)?.into();
