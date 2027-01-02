@@ -1840,6 +1840,28 @@ mod tests {
     }
 
     #[test]
+    fn capacity_reports_parse_with_and_without_a_meter() {
+        let parse = |extra: serde_json::Value| {
+            let mut item = serde_json::json!({"shareId":"s","windowDays":7,"usedMilli":400,
+                "meteredPicos":"9000000000","observedMs":1});
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_value_operation("share_daily_capacity", &serde_json::json!({"items":[item]}))
+        };
+        for (extra, meter) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"meter":2}), Some(2)),
+        ] {
+            let Ok(ValueOperation::DailyCapacity(items)) = parse(extra) else {
+                panic!("old and new Clients are both understood");
+            };
+            assert_eq!(items[0].meter, meter);
+        }
+        assert!(parse(serde_json::json!({"apps":2})).is_err());
+    }
+
+    #[test]
     fn value_quota_unpriced_usage_defaults_to_zero_and_round_trips() {
         use crate::share_value_pricing::{UnpricedUsage, ValueQuota};
         let legacy: ValueQuota = serde_json::from_value(

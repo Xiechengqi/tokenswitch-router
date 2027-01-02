@@ -91,7 +91,7 @@
 
 Share 和 Token 市场的「挂售」页在安装 Client、创建 Share 两步上方列出实测档位。先列四种，点「全部 N 种」/ “All N plans” 展开。已有 Share、进入定价或浏览 Client 市场时不显示。没有可用实测就不留空位。
 
-- `plans` 和指南一起缓存 30 秒。关联 `share_daily_capacity` 与 `shares`，只读近 14 天每份 Share 当前保留的读数。按主 App 的绑定找账号，沿用 `subscription_usage::accounts` 的订阅判断和 `plans::of_account` 的档位识别。只发布能归为标准名称的 Claude、ChatGPT、Grok 订阅。跳过绑定不一致、自定义来源、未知档位和自由填写的文字。
+- `plans` 和指南一起缓存 30 秒。关联 `share_daily_capacity` 与 `shares`，只读近 14 天每份 Share 当前保留的读数，并且只用每个请求只算一次的新算法读数（`meter: 2`）。按主 App 的绑定找账号，沿用 `subscription_usage::accounts` 的订阅判断和 `plans::of_account` 的档位识别。只发布能归为标准名称的 Claude、ChatGPT、Grok 订阅。跳过绑定不一致、自定义来源、未知档位和自由填写的文字。
 - 每天约能供的官方价美元 = 窗口内 Client 计价的美元 ÷ 已用比例 ÷ 窗口天数。与卖家容量共用公式，卖家自己的读数仍看 3 天。已用不足 5%（`used_milli < 50`）或每天不足 $15 的样本不参与。Client 外的使用会增加已用比例，却没有对应的计价金额，会把估算拉低。因此同一 `provider` 和 `plan` 取最高值，向下取整到 $10，按 `dailyUsd` 降序最多八种。例如 $1,932.93 ÷ 63% ÷ 7 天，显示每天 $430。
 - 复用指南现有目录。同家族可买、没有用量虚高结论的每日额度挂售各计一次，排除整租，能买其他额度的也计入。`shareRateMilli` 是折扣中位数，按挂售表单取整到千分之一。`tokenRatePpm` 是同家族可比 Token 最低价，单位是官方价的百万分之一。两边独立取价，缺价为 `null`。读取实测失败只记录警告并返回 `plans: []`。
 - 档位只公开示例中的六个字段。没有 Share、账号、主人、原始读数、观测时间和账号数量。没有单个账号的闲置量或使用明细。

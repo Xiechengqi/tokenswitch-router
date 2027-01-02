@@ -4023,6 +4023,8 @@ impl AppStore {
                 crate::share_daily::CAPABILITY.into(),
                 // `POST /v1/shares/self-use` for Shares rented as a whole.
                 crate::share_daily::whole::CAPABILITY.into(),
+                // Items of `POST /v1/shares/daily-capacity` may carry `meter`.
+                crate::share_daily::usage::ACCOUNT_METER.into(),
                 crate::share_daily::search::CAPABILITY.into(),
             ],
         };
