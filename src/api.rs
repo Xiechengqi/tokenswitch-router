@@ -166,6 +166,7 @@ where
 }
 
 mod browser_accounts;
+mod login_devices;
 #[cfg(test)]
 mod email_code_tests;
 mod share_keys;
@@ -489,6 +490,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/auth/session/refresh", post(refresh_session))
         .route("/v1/auth/session/logout", post(logout_session))
         .route("/v1/auth/session/me", get(session_me))
+        .merge(login_devices::router())
         .route("/v1/auth/accounts", get(browser_accounts::list))
         .route("/v1/auth/accounts/switch", post(browser_accounts::switch))
         .route("/v1/auth/accounts/:id", delete(browser_accounts::remove))
@@ -4511,6 +4513,7 @@ fn map_email_verification_error(error: AppError) -> AppError {
 async fn verify_email_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(input): Json<VerifyEmailCodeRequest>,
 ) -> Result<Response, AppError> {
     let response = state
@@ -4518,7 +4521,7 @@ async fn verify_email_code(
         .verify_email_code(&state.config, input)
         .await
         .map_err(map_email_verification_error)?;
-    browser_accounts::signed_in(&state, &headers, response).await
+    login_devices::signed_in(&state, &headers, addr, response).await
 }
 
 async fn password_login(
@@ -4547,7 +4550,7 @@ async fn password_login(
             extract_client_metadata(&headers, addr),
         )
         .await?;
-    browser_accounts::signed_in(&state, &headers, response).await
+    login_devices::signed_in(&state, &headers, addr, response).await
 }
 
 async fn update_password(
@@ -4578,15 +4581,14 @@ async fn update_password(
 
 async fn verify_client_web_email_code(
     State(state): State<ServerState>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(input): Json<ClientWebVerifyEmailCodeRequest>,
 ) -> Result<Json<VerifyEmailCodeResponse>, AppError> {
-    Ok(Json(
-        state
-            .store
-            .verify_client_web_email_code(&state.config, input)
-            .await
-            .map_err(map_email_verification_error)?,
-    ))
+    let login = state.store.verify_client_web_email_code(&state.config, input)
+        .await.map_err(map_email_verification_error)?;
+    login_devices::record(&state, &headers, addr, &crate::store::hash_token(&login.access_token)).await;
+    Ok(Json(login))
 }
 
 async fn refresh_session(

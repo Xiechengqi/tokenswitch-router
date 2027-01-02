@@ -166,7 +166,7 @@ pub(super) fn follow_rotation(tx: &Connection, from: &str, to: &str) -> Result<(
 fn retire(tx: &Connection, id: &str, park: bool, now: DateTime<Utc>) -> Result<(), AppError> {
     tx.execute(
         "UPDATE user_sessions SET revoked_at=coalesce(revoked_at,?2),rotated_at=NULL
-        WHERE (id=?1 OR login_event_id=(SELECT login_event_id FROM user_sessions WHERE id=?1))
+        WHERE (id=?1 OR (user_id,login_event_id)=(SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))
           AND (id<>?1 OR NOT ?3)",
         params![id, now.to_rfc3339(), park],
     )?;
@@ -195,22 +195,22 @@ fn retire(tx: &Connection, id: &str, park: bool, now: DateTime<Utc>) -> Result<(
     }
     tx.execute(
         "DELETE FROM router_browser_sessions WHERE session_id IN (
-           SELECT id FROM user_sessions WHERE id=?1 OR login_event_id=(
-             SELECT login_event_id FROM user_sessions WHERE id=?1))",
+           SELECT id FROM user_sessions WHERE id=?1 OR (user_id,login_event_id)=(
+             SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))",
         params![id],
     )?;
     Ok(())
 }
 
-// With a conventional session logout, remove just the matching active
-// account. An unrelated browser cookie must not log out a different user.
+// A conventional logout can only present an active token. A remote sign-out
+// can also target a parked account, which must bump the browser revision too.
 pub(super) fn logout(tx: &Connection, id: &str) -> Result<(), AppError> {
     let browser: Option<(String, String)> = tx
         .query_row(
             "SELECT browser_hash,session_id FROM router_browser_accounts
-               WHERE active=1 AND session_id IN (
-                 SELECT id FROM user_sessions WHERE id=?1 OR login_event_id=(
-                   SELECT login_event_id FROM user_sessions WHERE id=?1))",
+               WHERE session_id IN (
+                 SELECT id FROM user_sessions WHERE id=?1 OR (user_id,login_event_id)=(
+                   SELECT user_id,login_event_id FROM user_sessions WHERE id=?1))",
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

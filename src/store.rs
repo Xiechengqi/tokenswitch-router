@@ -141,6 +141,7 @@ pub(crate) mod client_chat;
 pub(crate) mod client_lifecycle;
 pub(crate) mod client_subdomain_change;
 pub(crate) mod client_web_sessions;
+pub(crate) mod login_devices;
 pub(crate) mod model_filters;
 pub(crate) mod model_health;
 pub(crate) mod model_routing_history;
@@ -7858,20 +7859,9 @@ impl AppStore {
     }
 
     pub async fn revoke_session_by_access_token(&self, access_token: &str) -> Result<(), AppError> {
-        let access_token = access_token.trim();
-        if access_token.is_empty() {
-            return Ok(());
+        if !access_token.trim().is_empty() {
+            self.logout_browser(Some(access_token.trim()), None).await?;
         }
-        let now = Utc::now();
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "UPDATE user_sessions
-             SET revoked_at = ?2,
-                 last_used_at = ?2
-             WHERE access_token_hash = ?1 AND revoked_at IS NULL",
-            params![hash_token(access_token), now.to_rfc3339()],
-        )
-        .map_err(|e| AppError::Internal(format!("revoke session failed: {e}")))?;
         Ok(())
     }
 

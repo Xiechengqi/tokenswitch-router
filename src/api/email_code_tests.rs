@@ -218,6 +218,8 @@ async fn verify(
 ) -> Result<Json<VerifyEmailCodeResponse>, AppError> {
     verify_client_web_email_code(
         State(state.clone()),
+        HeaderMap::new(),
+        ConnectInfo("127.0.0.1:1234".parse().unwrap()),
         Json(ClientWebVerifyEmailCodeRequest {
             email: EMAIL.into(),
             installation_id: SOURCE.into(),
@@ -289,6 +291,7 @@ async fn verification_errors_keep_their_http_status_and_message() {
     let error = verify_email_code(
         State(state.clone()),
         HeaderMap::new(),
+        ConnectInfo("127.0.0.1:1234".parse().unwrap()),
         Json(VerifyEmailCodeRequest {
             email: EMAIL.into(),
             auth_device_id: SOURCE.into(),
