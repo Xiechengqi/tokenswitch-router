@@ -1,14 +1,25 @@
 import type { ShareMarketAppCapability } from "./types";
 
-export type CatalogModel = {
-  id: string;
+export type ModelCapabilities = {
   contextWindow?: number;
   maxOutput?: number;
   reasoning?: string[];
   defaultReasoning?: string;
   inputs?: string[];
   tools?: boolean;
+  freeformApplyPatch?: boolean;
 };
+export type CatalogModel = ModelCapabilities & { id: string };
+export type ModelLimits = Pick<ModelCapabilities, "contextWindow" | "maxOutput">;
+
+export function smallestLimits(rows: (ModelLimits | undefined)[]): ModelLimits {
+  const min = (field: keyof ModelLimits) => {
+    const values = rows.map(row => row?.[field]).filter((n): n is number => !!n && n > 0);
+    return values.length ? Math.min(...values) : undefined;
+  };
+  return { contextWindow: min("contextWindow"), maxOutput: min("maxOutput") };
+}
+
 export type CatalogGroup = {
   app: string;
   state: "ready" | "pending" | "stale" | "published";

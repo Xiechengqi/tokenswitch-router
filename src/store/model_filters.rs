@@ -186,6 +186,28 @@ pub(super) fn publish_descriptor(
     Ok(())
 }
 
+// A missing binding row only means unknown capabilities, never an unusable Share.
+pub(super) fn catalog_binding(
+    conn: &Connection,
+    id: &str,
+    app: &str,
+) -> Result<(String, String, Option<ShareProviderModelPolicy>), AppError> {
+    let (installation, provider, raw) = conn.query_row(
+        "SELECT s.installation_id, COALESCE(b.provider_id,''), s.provider_model_policies_json
+         FROM shares s LEFT JOIN share_bindings b ON s.share_id=b.share_id AND b.app_type=?2
+         WHERE s.share_id=?1",
+        params![id, app],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)),
+    )?;
+    let mut published: Published =
+        serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(err)?;
+    Ok((
+        installation,
+        provider,
+        published.remove(app).and_then(|p| p.policy),
+    ))
+}
+
 pub(crate) fn stored_rules(conn: &Connection, id: &str) -> Result<Rules, AppError> {
     if let Some(published) = read_published(conn, id)? {
         return Ok(binding_rules(&published));

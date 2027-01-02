@@ -1,13 +1,17 @@
 //! Read-only discovery and spending reports for a single Token Market key.
 use super::*;
-use crate::store::AppStore;
+use crate::store::{AppStore, catalog::Capabilities};
 use percent_encoding::percent_decode_str;
 
 #[cfg(test)]
 mod tests;
 
 pub(super) enum Query {
-    Models { gemini: bool, id: Option<String> },
+    Models {
+        gemini: bool,
+        codex: bool,
+        id: Option<String>,
+    },
     Balance(Format),
 }
 
@@ -39,7 +43,13 @@ impl Query {
                 } else {
                     Some(path.strip_prefix("/models/")?.to_owned())
                 };
-                return Some(Self::Models { gemini, id });
+                let codex = !gemini
+                    && !parts.headers.contains_key("anthropic-version")
+                    && url::form_urlencoded::parse(
+                        parts.uri.query().unwrap_or_default().as_bytes(),
+                    )
+                    .any(|(k, v)| k == "client_version" && !v.trim().is_empty());
+                return Some(Self::Models { gemini, codex, id });
             }
         };
         Some(Self::Balance(format))
@@ -50,7 +60,8 @@ impl Query {
             self,
             Self::Models {
                 gemini: false,
-                id: None
+                id: None,
+                ..
             }
         )
     }
@@ -69,8 +80,8 @@ impl Query {
                 verify(c, &b, ts)?;
                 let rules = keys::usable_tx(c, &b.key, ts)?;
                 match self {
-                    Self::Models { gemini, id } => {
-                        models(c, &store, &rules, ts, gemini, id.as_deref())
+                    Self::Models { gemini, codex, id } => {
+                        models(c, &store, &rules, ts, gemini, codex, id.as_deref())
                     }
                     Self::Balance(format) => balance(c, &b, &rules, ts, format),
                 }
@@ -92,12 +103,71 @@ impl Query {
     }
 }
 
+// Quotes are keyed by supplier, not Share. Index the signed declarations
+// of current listings once per request, without running allocation or pricing.
+fn listed_capabilities(
+    c: &Connection,
+    store: &AppStore,
+    ts: i64,
+) -> Result<HashMap<(Api, String, String), Capabilities>> {
+    let mut result = HashMap::new();
+    let market = store.market_email.as_str();
+    let shares = crate::store::matching_shares(c, None, Some(market))?;
+    supply::prepare(c, &shares)?;
+    for (installation, share) in shares {
+        let Some(grant) = admission::grant(&share, market) else {
+            continue;
+        };
+        if admission::issue(&share, market, ts).is_some() {
+            continue;
+        }
+        let source = admission::Source::load(c, &installation, &share, market)?;
+        for api in Api::ALL {
+            let app = api.app();
+            let Some(provider) = api
+                .provider(&share)
+                .filter(|v| v.enabled && api.enabled(&share))
+            else {
+                continue;
+            };
+            if !grant.policy.allowed_apps.is_empty()
+                && !grant.policy.allowed_apps.iter().any(|a| a == app)
+            {
+                continue;
+            }
+            let Some(facts) =
+                store
+                    .catalogs
+                    .facts(&share.share_id, &installation, &provider.id, app)
+            else {
+                continue;
+            };
+            for (id, caps) in &facts.models {
+                let Some(supplier) = source.route(&share, api, id, ts) else {
+                    continue;
+                };
+                if source.listing.covers(&share, api, supplier, id)
+                    && supply::allowed(id, provider)
+                    && !store.is_requested_model_blocked(&share.share_id, app, id)
+                {
+                    result
+                        .entry((api, supplier.to_owned(), id.clone()))
+                        .or_insert_with(Capabilities::default)
+                        .merge(caps);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn models(
     c: &Connection,
     store: &AppStore,
     rules: &keys::Rules,
     ts: i64,
     gemini: bool,
+    codex: bool,
     id: Option<&str>,
 ) -> Result<Value> {
     let missing = || AppError::Coded {
@@ -111,22 +181,39 @@ fn models(
         .map(|s| percent_decode_str(s).decode_utf8())
         .transpose()
         .map_err(|_| missing())?;
+    let facts = if gemini {
+        HashMap::new()
+    } else {
+        // Discovery must still work when the optional catalog projection is unavailable.
+        listed_capabilities(c, store, ts).unwrap_or_default()
+    };
     let mut items = supply::products(c)?
         .into_iter()
         .filter(|p| p.enabled && id.as_deref().is_none_or(|name| p.model == name))
         .filter_map(|p| keys::Scope::narrow(rules.scope.as_ref(), p))
         .filter_map(|p| {
-            let apis: Vec<_> = p
-                .variants()
-                .filter(|v| !gemini || v.api == Api::Gemini)
-                .filter(|v| {
-                    supply::quotes(c, store, v, ts).is_ok_and(|q| {
-                        q.values()
-                            .any(|t| rules.cap().is_none_or(|m| t.coefficient_ppm <= m))
-                    })
-                })
-                .map(|v| v.api)
-                .collect();
+            let mut caps = Capabilities::default();
+            let mut apis = Vec::new();
+            for v in p.variants().filter(|v| {
+                (!gemini || v.api == Api::Gemini) && (!codex || v.api == Api::Responses)
+            }) {
+                let Ok(quotes) = supply::quotes(c, store, &v, ts) else {
+                    continue;
+                };
+                let mut quoted = false;
+                for (supplier, terms) in quotes {
+                    if rules.cap().is_some_and(|m| terms.coefficient_ppm > m) {
+                        continue;
+                    }
+                    quoted = true;
+                    if let Some(model) = facts.get(&(v.api, supplier, p.model.clone())) {
+                        caps.merge(model);
+                    }
+                }
+                if quoted {
+                    apis.push(v.api);
+                }
+            }
             if apis.is_empty() {
                 None
             } else if gemini {
@@ -135,13 +222,19 @@ fn models(
                     "supportedGenerationMethods":["generateContent","streamGenerateContent"]}),
                 )
             } else {
-                Some(json!({"object":"model","id":p.model,"owned_by":"tokenswitch","apis":apis}))
+                Some(if codex {
+                    caps.codex(&p.model)
+                } else {
+                    caps.openai(
+                        json!({"object":"model","id":p.model,"owned_by":"tokenswitch","apis":apis}),
+                    )
+                })
             }
         })
         .collect::<Vec<_>>();
     if id.is_some() {
         items.pop().ok_or_else(missing)
-    } else if gemini {
+    } else if gemini || codex {
         Ok(json!({"models":items}))
     } else {
         Ok(json!({"object":"list","data":items}))

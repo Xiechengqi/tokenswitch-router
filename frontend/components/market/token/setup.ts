@@ -1,5 +1,6 @@
 import type { Api, Words } from "./common";
-import { AGENT_ACCESS_API_KEY_ENV, codexAccessConfig } from "../../../lib/agent-access";
+import type { ModelLimits } from "../../../lib/share-catalog";
+import { AGENT_ACCESS_API_KEY_ENV, codexAccessConfig, openCodeConfig, type OpenCodeProtocol } from "../../../lib/agent-access";
 import type { ShareProviderModelPolicy } from "../../../lib/types";
 import { samplePath, sampleRequest } from "./endpoints";
 
@@ -14,11 +15,12 @@ export function marketSearchText(w: Words) {
 }
 
 /** What the buyer connects. `other` lists the values any other client asks for. */
-export type Tool = "claude" | "codex" | "gemini" | "curl" | "other";
+export type Tool = "claude" | "codex" | "gemini" | "opencode" | "curl" | "other";
 export const toolNames: Record<Exclude<Tool, "other">, string> = {
   claude: "Claude Code",
   codex: "Codex",
   gemini: "Gemini CLI",
+  opencode: "OpenCode",
   curl: "curl",
 };
 const TOOL_API = { claude: "messages", codex: "responses", gemini: "gemini" } as const satisfies Partial<
@@ -30,7 +32,7 @@ export const apiOf = (tool: Tool): Api | undefined => (TOOL_API as Partial<Recor
 /** Only the tools that these APIs can serve. */
 export const toolsFor = (apis: Api[], curl = true): Tool[] => [
   ...(Object.keys(TOOL_API) as (keyof typeof TOOL_API)[]).filter((tool) => apis.includes(TOOL_API[tool])),
-  ...(curl ? ["curl" as const] : []),
+  ...(curl ? (["opencode", "curl"] as const) : []),
   "other",
 ];
 /** In the Token Market these tabs also explain how to switch models. */
@@ -56,12 +58,17 @@ export function policyModels(policy?: ShareProviderModelPolicy) {
 
 export const maskKey = (key: string) => key.length > 14 ? key.slice(0, 8) + "••••" + key.slice(-6) : "••••••••";
 
-export type Step = { target: "terminal" | "~/.codex/config.toml"; code: string };
+export function openCodeProtocol(api: Api): OpenCodeProtocol {
+  return api === "messages" ? "claude" : api === "responses" ? "codex" : api;
+}
+
+export type Step = { target: "terminal" | "~/.codex/config.toml" | "opencode.json"; code: string };
 type Setup = {
   baseUrl: string;
   model: string;
   key: string;
   api: Api;
+  limits?: ModelLimits;
   share?: boolean;
   responsesWebsocket?: boolean;
   allowWebSearch?: boolean;
@@ -82,7 +89,7 @@ export function pasteSteps(tool: Tool, setup: Setup, placeholder: string) {
 /** What to paste, in order. */
 export function setupSteps(
   tool: Exclude<Tool, "other">,
-  { baseUrl, model, key, api, share = false, responsesWebsocket = false, allowWebSearch, sampleModel, powershell = false }: Setup,
+  { baseUrl, model, key, api, limits, share = false, responsesWebsocket = false, allowWebSearch, sampleModel, powershell = false }: Setup,
 ): Step[] {
   const setModel = !share || !!model;
   const env = (name: string, value: string) => powershell
@@ -104,22 +111,21 @@ export function setupSteps(
       ];
     case "codex": {
       const keyName = share ? AGENT_ACCESS_API_KEY_ENV : "TOKEN_MARKET_KEY";
-      const provider = share ? codexAccessConfig(baseUrl + "/v1", responsesWebsocket, allowWebSearch) : [
-        'model_provider = "tokenswitch"',
-        ...(allowWebSearch ? [] : ['web_search = "disabled"']),
-        "",
-        "[model_providers.tokenswitch]",
-        'name = "TokenSwitch"',
-        `base_url = ${JSON.stringify(baseUrl + "/v1")}`,
-        'env_key = "TOKEN_MARKET_KEY"',
-        'wire_api = "responses"',
-      ].join("\n");
+      const provider = codexAccessConfig(baseUrl + "/v1", share && responsesWebsocket, allowWebSearch, keyName);
       return [
         {
           target: "~/.codex/config.toml",
           code: (setModel ? `model = ${JSON.stringify(model)}\n` : "") + provider,
         },
         { target: "terminal", code: [env(keyName, key), "codex"].join("\n") },
+      ];
+    }
+    case "opencode": {
+      const id = model || sampleModel;
+      if (!id) return [];
+      return [
+        { target: "opencode.json", code: openCodeConfig(baseUrl, openCodeProtocol(api), id, limits) },
+        { target: "terminal", code: [env(AGENT_ACCESS_API_KEY_ENV, key), "opencode"].join("\n") },
       ];
     }
     case "gemini":

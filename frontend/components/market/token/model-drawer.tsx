@@ -33,7 +33,7 @@ import {
 } from "./common";
 import { apiNames } from "./endpoints";
 import { trialOffer } from "./first-call";
-import { offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
+import { capabilityText, offerStatus, readyPercent, type ModelGroup, type OfferStatus } from "./model-groups";
 import { priceBadge } from "./pricing";
 import { firstToken, outputRate, seconds } from "./speed";
 import { searchRate } from "./search";
@@ -408,6 +408,7 @@ export function ModelDrawer({
   React.useEffect(() => {
     if (m.api && m.api !== api) setApi(m.api);
   }, [m.api, api]);
+  const capabilities = capabilityText(m.capabilities, w);
   const others = otherUses(m, usage);
   const show = (next: Pane) => {
     if (next === "try") setTried(true);
@@ -450,6 +451,7 @@ export function ModelDrawer({
             <Drawer.Heading className="min-w-0 pr-12 text-xl font-semibold leading-7 tracking-tight [overflow-wrap:anywhere]">
               {modelName(group.model)}
             </Drawer.Heading>
+            {capabilities && <p className={muted}>{capabilities}</p>}
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 pr-12 pt-1">
               <CopyId id={group.model} />
               <ShareButton href={offerHref(idOf(offer), usage.use)} text={modelName(group.model) + " · " + sharePrice} />

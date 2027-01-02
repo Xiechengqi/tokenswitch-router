@@ -1,5 +1,9 @@
 //! Share discovery uses the signed Client control plane. Only a Client that
 //! advertises a catalog generation can opt into shared, user-independent data.
+mod capabilities;
+mod gateway;
+pub(crate) use capabilities::{Capabilities, ModelFacts, codex_defaults};
+pub(crate) use gateway::GatewayModels;
 mod zen;
 mod zen_probes;
 use super::*;
@@ -16,6 +20,7 @@ pub(crate) use zen::{V2 as ZEN_DIAGNOSTICS_V2, ZenQuery};
 pub(crate) const SCOPE: &str = "x-tokenswitch-catalog-scope";
 const TTL: u64 = 900;
 const ACTIVE: u64 = 1800;
+const IDLE: u64 = 6 * 3600;
 const MAX_AGE: u64 = 3600;
 const MAX_SLOTS: usize = 96;
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -25,6 +30,8 @@ const APPS: [&str; 3] = ["codex", "claude", "gemini"];
 pub(crate) struct Catalogs {
     scopes: RwLock<HashMap<String, (String, String, Instant)>>,
     slots: RwLock<HashMap<Key, Arc<CatalogSlot>>>,
+    // One snapshot per Share/app. Installation and provider must also match.
+    facts: RwLock<HashMap<(String, String), Arc<ModelFacts>>>,
     zen_reads: zen::ReadLimit,
     zen_probe_reads: zen::ReadLimit,
 }
@@ -118,6 +125,47 @@ impl Catalogs {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|key, _| key.installation != installation);
+        self.facts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, f| f.installation != installation);
+    }
+
+    pub(super) fn forget_share(&self, id: &str) {
+        self.scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.slots
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k.id != id);
+        self.facts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(share, _), _| share != id);
+    }
+
+    // A bulk prune can preserve leased Shares. Only forget committed deletions.
+    pub(super) fn prune_deleted(&self, conn: &Connection) {
+        let ids = self
+            .facts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(mut query) = conn.prepare("SELECT value FROM json_each(?1) WHERE NOT EXISTS (SELECT 1 FROM shares WHERE share_id=value)") else { return };
+        if let Ok(missing) =
+            query.query_map(params![json!(ids).to_string()], |r| r.get::<_, String>(0))
+        {
+            for id in missing.flatten() {
+                self.forget_share(&id);
+            }
+        }
     }
 
     pub(super) async fn observe(&self, id: &str, installation: &str, scope: Option<String>) {
@@ -137,6 +185,14 @@ impl Catalogs {
             return Some(slot.clone());
         }
         if read == Read::Peek {
+            return None;
+        }
+        // Evicting large response bodies must not restart the idle timer.
+        if read == Read::Maintain
+            && self
+                .facts(&key.id, &key.installation, &key.provider, &key.app)
+                .is_some_and(|f| f.when.elapsed().as_secs() < IDLE)
+        {
             return None;
         }
         // Never evict a hot entry just to prewarm an idle Share.
@@ -189,7 +245,7 @@ impl Slot {
             return false;
         }
         if read == Read::Maintain
-            && self.attempt.is_some()
+            && self.attempt.is_some_and(|v| v.elapsed().as_secs() < IDLE)
             && self.used.is_none_or(|v| v.elapsed().as_secs() > ACTIVE)
         {
             return false;
@@ -218,6 +274,18 @@ impl AppStore {
         if seen.elapsed().as_secs() > 660 {
             return None;
         }
+        self.catalog_binding(id, app, version, installation, scope)
+            .await
+    }
+
+    async fn catalog_binding(
+        &self,
+        id: &str,
+        app: &str,
+        version: Option<&str>,
+        installation: String,
+        scope: String,
+    ) -> Option<Key> {
         let conn = self.conn.lock().await;
         if !crate::online_client_market::allow_traffic(&conn, &installation, id).ok()? {
             return None;
@@ -439,6 +507,9 @@ impl AppStore {
         if changed {
             bytes = serde_json::to_vec(&doc).map_err(|_| false)?
         }
+        let updated = Utc::now().timestamp();
+        let when = Instant::now();
+        self.catalogs.remember(key, rows, updated, when);
         let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
         Ok(Catalog {
             models,
@@ -446,8 +517,8 @@ impl AppStore {
             body: bytes.into(),
             filtered,
             etag,
-            updated: Utc::now().timestamp(),
-            when: Instant::now(),
+            updated,
+            when,
         })
     }
 
@@ -545,6 +616,9 @@ impl AppStore {
 
 // An absent capability is unknown. Never infer a limitation from the name.
 fn explicitly_no_thinking(row: &Value) -> bool {
+    if capabilities::unverified(row) {
+        return false;
+    }
     for key in [
         "supports_reasoning",
         "supportsReasoning",
@@ -577,43 +651,68 @@ pub(crate) fn model_id(row: &Value) -> Option<&str> {
 // Browser projections are allowlisted. Raw manifests can contain instructions,
 // account metadata and client-specific fields that do not belong on the dashboard.
 fn public_model(row: &Value) -> Option<Value> {
-    let id = model_id(row)?;
-    if row
-        .get("visibility")
-        .and_then(Value::as_str)
-        .is_some_and(|v| v != "list")
-        || row.get("supported_in_api") == Some(&Value::Bool(false))
-    {
-        return None;
-    }
-    let field = |raw: &str, standard: &str| row.get(raw).unwrap_or(&row[standard]);
-    let levels = field("supported_reasoning_levels", "reasoningEfforts")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.get("effort").unwrap_or(v).as_str())
-        .filter(|v| v.len() < 32)
-        .take(12)
-        .collect::<Vec<_>>();
-    let modalities = field("input_modalities", "inputModalities")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| matches!(*s, "text" | "image" | "audio" | "video"))
-        .collect::<Vec<_>>();
-    Some(json!({
-        "id": id,
-        "contextWindow":field("context_window","contextWindow").as_u64(),
-        "maxOutput":field("max_output_tokens","maxOutputTokens").as_u64(),
-        "reasoning":levels,
-        "defaultReasoning":field("default_reasoning_level","defaultReasoningEffort").as_str().filter(|s|levels.contains(s)),
-        "inputs":modalities,
-        "tools":field("supports_tools","supportsTools").as_bool().or_else(||row["supports_parallel_tool_calls"].as_bool().filter(|v|*v))
-    }))
+    let (id, caps) = capabilities::listed(row)?;
+    Some(public_row(id, &caps))
+}
+
+fn public_row(id: &str, caps: &Capabilities) -> Value {
+    let mut row = json!(caps);
+    row["id"] = json!(id);
+    row
 }
 
 impl AppStore {
+    fn visible_models(&self, key: &Key, models: impl Iterator<Item = Value>) -> Vec<Value> {
+        use crate::models::ShareProviderModelPolicy;
+        let Ok(policy) = serde_json::from_str::<Option<ShareProviderModelPolicy>>(&key.policy)
+        else {
+            return vec![];
+        };
+        models
+            .filter(|row| {
+                let Some(id) = model_id(row) else {
+                    return false;
+                };
+                let id = if key.app == "gemini" {
+                    id.strip_prefix("models/").unwrap_or(id)
+                } else {
+                    id
+                };
+                !self.is_requested_model_blocked(&key.id, &key.app, id)
+                    && match &policy {
+                        Some(ShareProviderModelPolicy::Single { upstream_model }) => {
+                            upstream_model == id
+                        }
+                        Some(p) => p.request_filter().is_none_or(|f| f.allows(id)),
+                        None => true,
+                    }
+            })
+            .collect()
+    }
+
+    async fn stale_group(&self, id: &str, app: &str) -> Option<Value> {
+        let facts = self
+            .catalogs
+            .facts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(id.to_owned(), app.to_owned()))
+            .cloned()?;
+        // Re-check the live binding and its current policy even after a failed
+        // refresh. A scope is needed for control reads, never for this projection.
+        let key = self
+            .catalog_binding(id, app, None, facts.installation.clone(), String::new())
+            .await?;
+        if key.provider != facts.provider {
+            return None;
+        }
+        let rows = self.visible_models(
+            &key,
+            facts.models.iter().map(|(id, caps)| public_row(id, caps)),
+        );
+        Some(json!({"app":app,"state":"stale","updatedAt":facts.updated,"models":rows}))
+    }
+
     pub(crate) async fn catalog_online(
         &self,
         id: &str,
@@ -651,6 +750,7 @@ impl AppStore {
         for app in APPS {
             let version = (app == "codex").then_some("0.177.0");
             let Some(key) = self.catalog_key(id, app, version).await else {
+                apps.extend(self.stale_group(id, app).await);
                 continue;
             };
             let allowed = if let Some(email) = email {
@@ -668,7 +768,11 @@ impl AppStore {
                 Read::Peek
             };
             let Some(value) = self.catalog_read(config, &key, mode).await else {
-                apps.push(json!({"app":app,"state":"pending","models":[]}));
+                apps.push(
+                    self.stale_group(id, app)
+                        .await
+                        .unwrap_or_else(|| json!({"app":app,"state":"pending","models":[]})),
+                );
                 continue;
             };
             let Ok(doc) = serde_json::from_slice::<Value>(&value.body) else {
@@ -678,8 +782,8 @@ impl AppStore {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(public_model)
-                .collect::<Vec<_>>();
+                .filter_map(public_model);
+            let rows = self.visible_models(&key, rows);
             let mut group = json!({
                 "app":app, "updatedAt":value.updated,
                 "state":if online && value.when.elapsed().as_secs()<TTL {"ready"} else {"stale"},
@@ -695,7 +799,7 @@ impl AppStore {
             apps.push(group);
         }
         Ok(
-            json!({"shareId":id,"apps":apps,"supported":self.catalogs.scopes.read().unwrap_or_else(|e|e.into_inner()).contains_key(id)}),
+            json!({"shareId":id,"apps":apps,"supported":!apps.is_empty() || self.catalogs.scopes.read().unwrap_or_else(|e|e.into_inner()).contains_key(id)}),
         )
     }
 }
@@ -835,6 +939,9 @@ mod tests {
         assert!(!slot.should_fetch(Read::Manual));
         slot.attempt = Some(Instant::now() - Duration::from_secs(1000));
         assert!(!slot.should_fetch(Read::Maintain));
+        slot.attempt = Some(Instant::now() - Duration::from_secs(IDLE));
+        assert!(slot.should_fetch(Read::Maintain));
+        slot.attempt = Some(Instant::now() - Duration::from_secs(1000));
         slot.used = Some(Instant::now());
         assert!(slot.should_fetch(Read::Maintain));
         slot.value = Some(Arc::new(Catalog {
