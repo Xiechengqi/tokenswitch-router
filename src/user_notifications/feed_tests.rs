@@ -522,3 +522,154 @@ fn quota_bell_rechecks_live_advice_once_per_page_and_does_not_write_snapshots() 
     }
     assert_eq!(snapshot(&c), original);
 }
+
+#[test]
+fn grouped_updates_have_one_read_boundary_and_no_first_buyer_projection() {
+    let c = crate::test_support::database().unwrap();
+    let who = viewer(false);
+    let ts = "2026-12-28T00:00:00+00:00";
+    c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+        app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+        VALUES('o','s','i','reader','reader@example.test','codex','codex_oauth',100,30,50,'closed',1,1);
+        INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+        provider_user_id,entitlement_id,status,created_ms,updated_ms)
+        VALUES('a','paid','o','s','i','other','private@example.test','reader','a','ended',1,1)").unwrap();
+    let send = |key: &str| {
+        crate::market_notifications::enqueue_user_notification_tx(
+        &c,"provider","reader","share_daily_ended","share_daily",key,key,
+        json!({"subscriptionId":key,"share":"source","shareId":"s","role":"provider","reason":"cancelled"}),ts
+    ).unwrap()
+    };
+    send("a");
+    let first = feed_tx(&c, &who, None).unwrap();
+    assert_eq!(first.items[0].payload["buyerEmail"], "private@example.test");
+    send("b");
+    let second = feed_tx(&c, &who, None).unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].id, first.items[0].id);
+    let p = &second.items[0].payload;
+    assert_eq!(p["titleZh"], "2 份订阅已结束");
+    assert_eq!(p["title"], "2 subscriptions have ended");
+    assert!(p.get("shareId").is_none() && p.get("whole").is_none());
+    assert!(!p.to_string().contains("buyerEmail") && !p.to_string().contains("dedupeKey"));
+    assert_eq!(
+        read_for_test(
+            &c,
+            &who,
+            "all",
+            &ReadRequest {
+                through: first.read_through
+            }
+        )
+        .unwrap()
+        .unread,
+        1
+    );
+    assert_eq!(
+        read_for_test(&c, &who, &second.items[0].id, &ReadRequest::default())
+            .unwrap()
+            .unread,
+        0
+    );
+    send("c");
+    let last = feed_tx(&c, &who, None).unwrap();
+    assert_eq!((last.items.len(), last.unread), (2, 1));
+    crate::market_notifications::enqueue_user_notification_tx(
+        &c,
+        "provider",
+        "reader",
+        "token_restricted",
+        "token_order",
+        "order",
+        "order",
+        json!({"orderId":"order","role":"provider","amountUnits":"8640000","model":"alpha"}),
+        ts,
+    )
+    .unwrap();
+    crate::market_notifications::enqueue_user_notification_tx(
+        &c,
+        "provider",
+        "reader",
+        "token_restricted",
+        "token_order",
+        "next",
+        "next",
+        json!({"orderId":"next","role":"provider","amountUnits":"8640000","model":"alpha"}),
+        ts,
+    )
+    .unwrap();
+    let page = feed_tx(&c, &who, None).unwrap();
+    let token = page
+        .items
+        .iter()
+        .find(|i| i.event_kind == "token_restricted")
+        .unwrap();
+    assert_eq!(token.payload["titleZh"], "2 笔 Token 订单收益已冻结");
+    assert!(
+        token.payload["summaryEn"]
+            .as_str()
+            .unwrap()
+            .contains("alpha ×2")
+    );
+}
+
+#[test]
+fn exit_bells_show_the_remaining_choices_then_age_out_together() {
+    let c = crate::test_support::database().unwrap();
+    let who = viewer(false);
+    let event = "share_daily_exit_available";
+    c.execute_batch("INSERT INTO share_daily_offers(id,share_id,installation_id,provider_user_id,provider_email,
+        app_type,provider_type,total_daily_usd,min_daily_usd,rate_milli,status,created_ms,updated_ms)
+        VALUES('o','a','i','seller','s@example.test','codex','codex_oauth',100,30,50,'active',1,1)").unwrap();
+    for (id, reason) in [("a", "outage"), ("b", "outage"), ("c", "downgraded")] {
+        c.execute("INSERT INTO share_daily_subscriptions(id,kind,offer_id,share_id,installation_id,buyer_user_id,buyer_email,
+            provider_user_id,entitlement_id,status,exit_notice_ms,created_ms,updated_ms)
+            VALUES(?1,'paid','o',?1,'i','reader','reader@example.test','seller',?1,'active',1,1,1)",params![id]).unwrap();
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "buyer",
+            "reader",
+            event,
+            "share_daily",
+            id,
+            id,
+            json!({"role":"buyer","reason":reason,"shareId":id,"share":id,"subscriptionId":id}),
+            "2026-12-28T00:00:00+00:00",
+        )
+        .unwrap();
+    }
+    let all = feed_tx(&c, &who, None).unwrap();
+    assert_eq!((all.items.len(), all.unread), (2, 2));
+    let group = all.items.iter().find(|n| n.object_id == "a").unwrap();
+    assert_eq!(group.payload["titleZh"], "2 份订阅可以提前退出并退款");
+    c.execute(
+        "UPDATE share_daily_subscriptions SET exit_notice_ms=NULL WHERE id!='b'",
+        [],
+    )
+    .unwrap();
+    let left = feed_tx(&c, &who, None).unwrap();
+    let live = left.items.iter().find(|n| !n.ended).unwrap();
+    assert_eq!(left.unread, 1);
+    assert_eq!(live.id, group.id);
+    assert_eq!(live.object_id, "b");
+    assert_eq!(live.payload["titleZh"], "当前订阅可提前退出并退款");
+    c.execute(
+        "UPDATE share_daily_subscriptions SET status='ended' WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    let past = feed_tx(&c, &who, None).unwrap();
+    assert_eq!(past.unread, 0);
+    assert!(past.items.iter().all(|n| n.ended && n.read_at.is_none()));
+    assert_eq!(
+        past.items
+            .iter()
+            .find(|n| n.id == group.id)
+            .unwrap()
+            .payload["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

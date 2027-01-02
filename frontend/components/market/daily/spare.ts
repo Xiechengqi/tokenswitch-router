@@ -1,6 +1,6 @@
 /** What an upstream account leaves unused, and what the listing form starts
  * with. Only its owner gets these figures; none of them limits anything. */
-import { STEP, type Candidate, type Capacity, type Policy, type Words } from "./model";
+import { cost, STEP, type Candidate, type Capacity, type Policy, type Terms, type Words } from "./model";
 
 export type Spare = {
   capacityDailyUsd: number;
@@ -42,6 +42,20 @@ export function startTerms(share: Pick<Candidate, "shareId" | "spare">, policy: 
     totalDailyUsd: share.spare?.suggestDailyUsd || Math.max(30, Math.ceil(policy.minDailyUsd / STEP) * STEP),
     rateMilli: median(peers) ?? DEFAULT_SHARE_RATE_MILLI,
   };
+}
+
+export type SharedTerms = Omit<Terms, "totalDailyUsd" | "rateMilli" | "whole">;
+
+export function sharedTerms(policy: Pick<Policy, "minDailyUsd">): SharedTerms {
+  return { allowSevenDays: true, minDailyUsd: Math.max(15, policy.minDailyUsd), trialEnabled: true };
+}
+
+/** The same 30-day estimate for one Share or several at the same rate. */
+export function listingSummary(totals: number[], rate: number | null, bps?: number) {
+  const total = totals.reduce((sum, amount) => sum + amount, 0);
+  const full = rate === null ? null : cost(total, rate);
+  const fee = full !== null && bps !== undefined ? (full * BigInt(bps)) / 10_000n : null;
+  return { count: totals.length, total, full, fee, net: full === null || fee === null ? null : full - fee };
 }
 
 /** `own` is what the listing being edited already takes from the account; a new one has none. */

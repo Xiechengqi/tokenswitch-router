@@ -29,7 +29,7 @@ import {
 import { CountryFlag } from "@/components/common/country-flag";
 import { Discount, InterruptionTag, discountText, useWords } from "@/components/market/daily/common";
 import { field } from "@/components/market/token/common";
-import { forcedRefundText, money, percent } from "@/components/market/daily/model";
+import { forcedRefundText, money, percent, rankComparison } from "@/components/market/daily/model";
 import { SellerHistory } from "@/components/market/daily/seller-record";
 import { ClientSellerRecord } from "@/components/dashboard/client-market/seller-record-block";
 import { ShareProviderLogo } from "@/components/dashboard/share-provider-logo";
@@ -59,6 +59,7 @@ import { replaceCurrentSearch } from "@/lib/url-search";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import {
   actorBoundValue,
+  buyerCountText,
   canReuseProviderOffers,
   clientOfferText,
   clientReclaimText,
@@ -201,7 +202,7 @@ function DailySummary({ items, sort }: { items: MarketProviderDailySupply[]; sor
 }
 
 /** On small screens quality and supply wrap below the name and score. */
-function ProviderRankRow({
+export function ProviderRankRow({
   provider,
   generation,
   items,
@@ -236,7 +237,7 @@ function ProviderRankRow({
     >
       <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 sm:gap-x-4 md:flex-nowrap">
         <span className="flex shrink-0 items-center md:min-w-20">
-          <RankMark provider={provider} inline />
+          <RankMark provider={provider} rankedCount={generation.rankedCount} inline />
         </span>
         <span className="flex min-w-20 flex-1 flex-wrap items-center gap-2">
           <strong className="min-w-0 max-w-full wrap-anywhere text-sm font-semibold text-foreground" title={nameOf(provider)}>
@@ -259,6 +260,7 @@ function ProviderRankRow({
               total: provider.quality.fulfillmentTotal,
             }) : <RankProgressChips provider={provider} generation={generation} />}
           </span>
+          {ranked ? <span className="min-w-0 wrap-anywhere tabular-nums">{buyerCountText(provider, t)}</span> : null}
           {refunds ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{refunds}</span> : null}
           {reclaims ? <span className="min-w-0 wrap-anywhere font-medium tabular-nums text-amber-800">{reclaims}</span> : null}
           <SupplySummary provider={provider} items={items} clients={clients} />
@@ -437,11 +439,12 @@ function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySu
   const { t } = useLocaleText();
   const w = useWords();
   const verified = item.source?.verification;
+  const soldOut = dailySupplySoldOut(item);
   return (
     <OfferRow
       href={dailySupplyHref(item)}
       inDialog={inDialog}
-      unavailable={t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}
+      unavailable={t(soldOut ? "providers.detail.soldOut" : "providers.detail.unavailable")}
       title={(
         <>
           <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
@@ -466,7 +469,7 @@ function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySu
         {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
       </span>
       <InterruptionTag steady={item.steady} w={w} />
-      {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
+      {!item.whole && !soldOut ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
     </OfferRow>
   );
 }
@@ -531,7 +534,7 @@ export function ProviderClientSupply({ detail }: {
   );
 }
 
-function ProviderDetailDialog({
+export function ProviderDetailDialog({
   providerId,
   summary,
   generation,
@@ -550,7 +553,8 @@ function ProviderDetailDialog({
 }) {
   const { locale, t } = useLocaleText();
   const nameOf = useProviderName();
-  const provider = detail ?? summary;
+  // The list carries the generation for these scores and positions. Live offers refresh separately.
+  const provider = summary ?? detail;
   const w = useWords();
   const ranked = provider ? isFormallyRanked(provider) : false;
   const shareGroups = React.useMemo(() => shareSupplyGroups(detail?.shareSupply ?? []), [detail]);
@@ -558,7 +562,7 @@ function ProviderDetailDialog({
   const hasPerformance = performance?.averageTtftMs != null || performance?.averageTps != null;
   const uptime = provider && providerUptime(provider.quality);
   const facts = provider ? [
-    [t("providers.independentBuyers"), String(provider.independentBuyerCount)],
+    [t("providers.independentBuyers"), buyerCountText(provider, t, "detail")],
     [t("providers.observationDays"), String(provider.observationDays)],
     [t("providers.quality"), `${provider.quality.fulfillmentSuccesses}/${provider.quality.fulfillmentTotal}`],
     ...(uptime ? [[t("providers.uptimeDays", { days: generation?.windows?.shareQualityDays ?? 90 }), uptime]] : []),
@@ -568,11 +572,11 @@ function ProviderDetailDialog({
     <DialogShell open={!!providerId} width="wide" onClose={onClose}>
       <Modal.Header className="border-0 pb-2 shadow-none">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 pr-10">
-          {provider ? <RankMark provider={provider} inline /> : null}
+          {provider ? <RankMark provider={provider} rankedCount={generation?.rankedCount} inline showTotal /> : null}
           <Modal.Heading className="min-w-0 text-lg [overflow-wrap:anywhere]">
-            {provider ? nameOf(provider) : t("providers.detail.title")}
+            {provider ? nameOf(detail ?? provider) : t("providers.detail.title")}
           </Modal.Heading>
-          {provider ? <ProviderBadges provider={provider} /> : null}
+          {provider ? <ProviderBadges provider={detail ?? provider} /> : null}
         </div>
       </Modal.Header>
       <Modal.Body className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start gap-3 overflow-y-auto pb-6">
@@ -589,6 +593,9 @@ function ProviderDetailDialog({
         ) : null}
         {provider ? (
           <>
+            {ranked && rankComparison(generation?.rankedCount).single ? (
+              <p className="text-xs leading-5 text-muted-foreground">{t("providers.onlyRanked.hint")}</p>
+            ) : null}
             <section className="grid min-w-0 gap-3 rounded-lg bg-muted/60 px-3 py-3" aria-label={ranked ? t("providers.score") : t("providers.progress.label")}>
               {ranked ? (
                 <div className="grid min-w-0 gap-3 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center sm:gap-5">
@@ -975,7 +982,9 @@ export function ProvidersPage() {
   );
   const selectedSummary = providers?.find((provider) => provider.id === providerId);
   const filtersActive = !!query || marketFilter !== "all" || sort !== "rank";
-  const noneRanked = !!providers?.length && !providers.some(isFormallyRanked);
+  const noneRanked = !!providers?.length && (generation?.rankedCount == null
+    ? !providers.some(isFormallyRanked)
+    : generation.rankedCount === 0);
   const waiting = providerLoading && !providerList;
 
   const resetFilters = () => {
@@ -1073,6 +1082,10 @@ export function ProvidersPage() {
                         buyers: generation.minimumIndependentBuyers,
                         days: generation.minimumObservationDays,
                       })}
+                    </InfoHint>
+                  ) : rankComparison(generation?.rankedCount).single ? (
+                    <InfoHint label={t("providers.onlyRanked.label")}>
+                      {t("providers.onlyRanked.hint")}
                     </InfoHint>
                   ) : null}
                 </span>

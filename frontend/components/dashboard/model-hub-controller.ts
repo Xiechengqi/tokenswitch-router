@@ -98,15 +98,18 @@ export function useModelRoutingController(active: boolean, viewerKey: string): M
       const focus = result.focus;
       const applyFocus = (retry = true) => {
         const section = document.getElementById(modelRouteEditorId(focus.clientId));
-        if (!section && focus.control !== "add" && retry) {
+        const append = command.kind === "append_targets";
+        const selector = append ? "[data-model-route-row]" : "[data-model-route-target]";
+        const target = section && focus.shareId && Array.from(section.querySelectorAll<HTMLElement>(selector))
+          .find(node => node.dataset.modelRouteTarget === focus.shareId || node.dataset.modelRouteRow === focus.shareId);
+        if (retry && (append ? !target : !section && focus.control !== "add")) {
           requestAnimationFrame(() => applyFocus(false));
           return;
         }
-        const target = section && Array.from(section.querySelectorAll<HTMLElement>("[data-model-route-target]"))
-          .find(node => node.dataset.modelRouteTarget === focus.shareId);
         const node = focus.control === "add" ? document.querySelector<HTMLElement>("[data-add-model-route]")
           : focus.control === "model" ? section?.querySelector<HTMLElement>("input") || section
           : target || section;
+        if (append) node?.scrollIntoView({ block: "center" });
         node?.focus();
       };
       requestAnimationFrame(() => applyFocus());

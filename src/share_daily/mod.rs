@@ -555,9 +555,32 @@ fn buyers(c: &Connection, share: &str) -> Result<i64> {
     )?)
 }
 
-fn notice_label(name: Option<String>) -> String {
-    name.filter(|s| !s.is_empty() && !s.contains('@') && !s.contains(char::is_control))
+fn safe_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.contains('@') && !name.contains(char::is_control)
+}
+
+pub(crate) fn notice_label(name: Option<String>) -> String {
+    name.filter(|s| safe_name(s))
         .unwrap_or_else(|| "Share".into())
+}
+
+/// Only this subscription's closing event can replace a deleted Share.
+pub(crate) fn subscription_name(
+    c: &Connection,
+    subscription: &str,
+    current: Option<String>,
+) -> Result<Option<String>> {
+    let name = match current {
+        Some(name) => Some(name),
+        None => c.batch_scalar(
+            By::Subscription,
+            "SELECT (SELECT CASE WHEN json_type(detail_json,'$.share')='text'
+                     THEN detail_json->>'share' END FROM share_daily_events
+                     WHERE subject=?1 AND kind='closing' ORDER BY seq DESC LIMIT 1)",
+            params![subscription],
+        )?,
+    };
+    Ok(name.filter(|s| safe_name(s)))
 }
 
 fn notify(
@@ -570,20 +593,16 @@ fn notify(
     detail: Value,
     ts: i64,
 ) -> Result<()> {
-    let name: Option<String> = c
-        .query_row(
-            "SELECT subdomain FROM shares WHERE share_id=?1",
-            params![s.share],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let mut payload = json!({"share": name, "subscriptionId": s.id, "role": audience});
-    if audience == "provider"
-        && matches!(
-            kind,
-            "share_daily_sold" | "share_daily_ended" | "share_daily_claim"
-        )
-    {
+    let name = subscription_name(c, &s.id, views::share_name(c, &s.share)?)?;
+    let mut payload =
+        json!({"share": notice_label(name), "subscriptionId": s.id, "role": audience});
+    let include_share_id = match (audience, kind) {
+        ("provider", "share_daily_sold" | "share_daily_claim" | "share_daily_ended")
+        | ("buyer", "share_daily_exit_available") => true,
+        ("buyer", "share_daily_ended") => !s.trial && detail["reason"] != "exit",
+        _ => false,
+    };
+    if include_share_id {
         payload["shareId"] = json!(s.share);
     }
     if let (Some(to), Some(from)) = (payload.as_object_mut(), detail.as_object()) {

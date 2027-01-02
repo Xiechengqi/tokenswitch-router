@@ -44,6 +44,8 @@ mod delivery_tests;
 mod diagnostics;
 mod email;
 mod email_check;
+mod grouped;
+pub(crate) use grouped::strip_group_keys;
 mod market_copy;
 pub(crate) mod owner_alert;
 mod policy;
@@ -779,12 +781,12 @@ pub(crate) fn enqueue_user_notification_tx(
     {
         return Ok(());
     }
-    let inserted = conn
-        .execute(
+    let insert = |p: &Value, next: &str| {
+        conn.execute(
             "INSERT OR IGNORE INTO market_notification_outbox
          (id, audience, recipient_user_id, event_kind, object_kind, object_id, dedupe_key,
           payload_json, mandatory, status, next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', ?10, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', ?11, ?10)",
             params![
                 Uuid::new_v4().to_string(),
                 audience,
@@ -793,12 +795,27 @@ pub(crate) fn enqueue_user_notification_tx(
                 object_kind,
                 object_id,
                 dedupe_key,
-                payload.to_string(),
+                p.to_string(),
                 entry.mandatory,
-                time
+                time,
+                next
             ],
         )
-        .map_err(db_error("enqueue market notification"))?;
+        .map_err(db_error("enqueue market notification"))
+    };
+    if grouped::enqueue_tx(
+        conn,
+        recipient_user_id,
+        audience,
+        event_kind,
+        dedupe_key,
+        &payload,
+        time,
+        insert,
+    ) {
+        return Ok(());
+    }
+    let inserted = insert(&payload, time)?;
     // A fresh password event is unique. A skipped insert must roll it back.
     if event_kind == "login_password_changed" && inserted != 1 {
         return Err(AppError::Internal("password notice was not queued".into()));
@@ -950,6 +967,7 @@ fn feed_tx(conn: &Connection, user_id: &str, cursor: Option<&str>) -> Result<Fee
     let has_more = items.len() > 50;
     items.truncate(50);
     for item in &mut items {
+        strip_group_keys(&item.event_kind, &mut item.payload);
         if item.event_kind == "share_daily_renewal" {
             crate::share_daily::renewal_plan::filter_fit_tx(conn, user_id, &mut item.payload)?;
         }
@@ -1300,7 +1318,7 @@ fn daily_share(p: &Value) -> &str {
         .unwrap_or("Share")
 }
 
-fn daily_list(items: &[Value], zh: bool, label: impl Fn(&Value) -> String) -> String {
+fn daily_list<T>(items: &[T], zh: bool, unit: &str, label: impl Fn(&T) -> String) -> String {
     let mut list = items
         .iter()
         .take(5)
@@ -1309,7 +1327,7 @@ fn daily_list(items: &[Value], zh: bool, label: impl Fn(&Value) -> String) -> St
         .join(if zh { "、" } else { ", " });
     if items.len() > 5 {
         list += &if zh {
-            format!(" 等 {} 个 Share", items.len())
+            format!(" 等 {} {unit}", items.len())
         } else {
             format!(" and {} more", items.len() - 5)
         };
@@ -1433,7 +1451,7 @@ fn refund_copy(p: &Value) -> Option<LocalizedCopy> {
     let total = dollars(p)?;
     let late = p["late"] == true;
     let list = |zh| {
-        daily_list(items, zh, |part| {
+        daily_list(items, zh, "个 Share", |part| {
             format!(
                 "{} {}",
                 daily_share(part),
@@ -1607,7 +1625,7 @@ fn outage_copy(event: &str, payload: &Value, external: bool) -> LocalizedCopy {
             if mixed {
                 label = COPY["buyer"]["account"][lang].as_str().unwrap().into();
             }
-            let list = daily_list(items, zh, |v| {
+            let list = daily_list(items, zh, "个 Share", |v| {
                 let share = daily_share(v);
                 if seller && !back {
                     if unsold(v) {

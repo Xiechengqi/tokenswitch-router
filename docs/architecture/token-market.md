@@ -236,7 +236,9 @@ Router 开市期间每分钟复用商品可用性采样。按卖家和 Share 合
 
 ### API Key
 
-所有 Key 共用 `https://token.<Router 域名>`，路径带不带 `/v1` 都可以。每个账号最多 20 个。在「Token 市场 → API Key」点击「查看」可再次查看、隐藏和复制完整 Key，无需重复登录。复制按钮始终复制完整值。屏幕上隐去 Key，复制的命令带完整 Key。Codex 的 Key 只写入环境变量，不写进 `config.toml`。模型广场「接入」页的命令相同，Key 处为占位符。完整 Key 可以从钱包扣款，请妥善保管。
+所有 Key 共用 `https://token.<Router 域名>`，路径带不带 `/v1` 都可以。每个账号最多 20 个。在「Token 市场 → API Key」点击「查看」可再次查看、隐藏和复制完整 Key，无需重复登录。复制按钮始终复制完整值。屏幕上隐去 Key，复制的命令带完整 Key。手动配置 Codex 时，Key 只写入环境变量，不写进 `config.toml`。模型广场「接入」页的命令相同，Key 处为占位符。完整 Key 可以从钱包扣款，请妥善保管。
+
+在电脑上打开 Key 弹窗，选好模型和工具后点「导入到 CC&nbsp;Switch」，在本机应用中确认。导入后，供应商卡片每 30 分钟通过 `GET /usage`（Codex 用 `/v1/usage`）查询这把 Key 的可用余额。「其他工具」可导入 Cherry Studio，随后点「管理」，添加弹窗里的模型 ID。导入链接含完整 Key，仅在点击时生成，请勿转发。
 
 模型抽屉和 Key 弹窗都显示 Claude Code（Messages）、Codex（Responses）、curl 和「其他工具」，支持 Gemini 时才显示 Gemini CLI。默认优先选有供给的入口。所选模型不支持 Claude Code 或 Codex 时，点开会说明原因，并列出最多三个当前能接单的模型，点击即可切换。Key 弹窗只列符合该 Key 范围和限价的模型。未开放 Chat Completions 时，「其他工具」会提示多数聊天软件需要这个 API。
 

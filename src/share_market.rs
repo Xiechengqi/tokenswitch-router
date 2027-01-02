@@ -12269,6 +12269,9 @@ pub(crate) fn retire_deleted_share_market_tx(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ).optional()?;
         if let Some((seller, product)) = listing {
+            let name = crate::share_daily::notice_label(crate::share_daily::views::share_name(
+                conn, share_id,
+            )?);
             crate::market_notifications::enqueue_user_notification_tx(
                 conn,
                 "provider",
@@ -12277,7 +12280,7 @@ pub(crate) fn retire_deleted_share_market_tx(
                 &product,
                 share_id,
                 &format!("client_gone:{share_id}:{now}"),
-                serde_json::json!({"role":"provider","reason":reason,"shareId":share_id}),
+                serde_json::json!({"role":"provider","reason":reason,"shareId":share_id,"share":name}),
                 now,
             )?;
         }

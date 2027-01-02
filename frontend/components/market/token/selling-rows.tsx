@@ -33,7 +33,7 @@ import { cardClass, focusRing } from "./route-table";
 import { ScheduleLine, scheduleText } from "./schedule-editor";
 import { reviewable, SourceReview } from "./source-review";
 import { firstToken, seconds } from "./speed";
-import { availableText, demandDetail, extraApiOffers, lead, listingChanges, listingHint, offersOf, offerText, rentedClientText, supplyState, targetId } from "./supply-state";
+import { availableText, canKeepGrant, demandDetail, extraApiOffers, lead, listingChanges, listingHint, mustRenew, offersOf, offerText, rentedClientText, supplyState, targetId } from "./supply-state";
 import { cn } from "@/lib/utils";
 
 export function periodNames(w: Words): Record<ShareTokenPeriod, string> {
@@ -201,11 +201,6 @@ export function useRemaining(s: Supply, email: string, version: number) {
   };
 }
 
-/** An earlier listing that has to be confirmed again, even when nothing is edited. */
-export const mustRenew = (s: Supply) =>
-  s.authorized &&
-  ((!!s.policy?.expiresAt && s.policy.expiresAt <= (s.serverNowMs ?? Date.now())) || s.schedule?.confirmed === false);
-
 export function UsageEvidence({ s }: { s: Supply }) {
   const w = useWords();
   const usage = s.usageRejected;
@@ -324,7 +319,7 @@ export function ListingBar({
   const ends = s.policy?.expiresAt;
   const plan = s.schedule?.plan;
   // With nothing to sell, only a confirmed listing can still change its limits or hours.
-  const settable = offersOf(list).length > 0 || (!!s.schedule?.confirmed && s.authorized && !s.needsConsent);
+  const settable = offersOf(list).length > 0 || canKeepGrant(s);
   // Offers the seller left out are no problem of this listing.
   const chosen = list.filter((x) => x.selected);
   const resting = ["cooldown", "quota"].includes(s.reason) && !!s.cooldownUntil;

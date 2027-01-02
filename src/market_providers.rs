@@ -28,6 +28,7 @@ const GENERATION_STALE_AFTER_SECS: i64 =
 #[serde(rename_all = "camelCase")]
 pub struct MarketProviderRankGenerationView {
     pub id: String,
+    pub ranked_count: i64,
     pub algorithm_version: String,
     pub published_at: String,
     pub stale: bool,
@@ -97,6 +98,8 @@ pub(crate) struct ClientReclaims {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketProviderQualityView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_buyer_count: Option<i64>,
     pub share_probe_successes: i64,
     pub share_probe_total: i64,
     pub share_service_seconds: i64,
@@ -205,6 +208,8 @@ pub struct MarketProviderDetailView {
 #[serde(rename_all = "camelCase")]
 struct StoredMetrics {
     #[serde(default)]
+    paid_buyer_count: Option<i64>,
+    #[serde(default)]
     share_probe_successes: i64,
     #[serde(default)]
     share_probe_total: i64,
@@ -257,24 +262,25 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-const LATEST_PUBLISHED: &str = "FROM market_provider_rank_generations
-    WHERE state = 'published' ORDER BY published_at DESC, created_at DESC LIMIT 1";
+// Count the published entries before filtering out profiles retired since publication.
+const LATEST_PUBLISHED: &str = "SELECT g.id, g.algorithm_version, g.published_at,
+        (SELECT COUNT(*) FROM market_provider_rank_entries
+         WHERE generation_id = g.id AND rank_state = 'ranked') AS ranked_count
+    FROM market_provider_rank_generations g
+    WHERE g.state = 'published' ORDER BY g.published_at DESC, g.created_at DESC LIMIT 1";
 const PUBLIC_PROFILE: &str = "profile.status IN ('active', 'paused')";
 
 pub(crate) fn latest_generation_row(
     conn: &crate::db::Connection,
-) -> Result<Option<(String, String, String)>, AppError> {
-    conn.query_row(
-        &format!("SELECT id, algorithm_version, published_at {LATEST_PUBLISHED}"),
-        [],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
-    )
+) -> Result<Option<(String, String, String, i64)>, AppError> {
+    conn.query_row(LATEST_PUBLISHED, [], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })
     .optional()
     .map_err(map_db("read public Market Provider generation"))
 }
@@ -295,6 +301,7 @@ fn latest_generation_view(
         id: row.0,
         algorithm_version: row.1,
         published_at: row.2,
+        ranked_count: row.3,
         stale,
         weights: MarketProviderRankWeightsView {
             service_quality: rank::RANK_WEIGHTS.service_quality,
@@ -353,6 +360,8 @@ pub(crate) struct SellerProfile {
     official: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     rank_position: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ranked_count: Option<i64>,
 }
 
 /// Read after the page snapshot has closed. A failed optional read then
@@ -374,15 +383,19 @@ pub(crate) async fn public_seller_profiles<'a>(
         .store
         .read(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT profile.user_id, profile.id, profile.display_name, profile.canonical_email,
-                    CASE WHEN entry.rank_state = 'ranked' THEN entry.rank_position END
-             FROM market_provider_profiles profile
-             JOIN market_provider_rank_entries entry ON entry.market_provider_id = profile.id
-             WHERE entry.generation_id = (SELECT id {LATEST_PUBLISHED})
-               AND {PUBLIC_PROFILE} AND profile.user_id IN (SELECT value FROM json_each(?1))"
+                "WITH latest AS MATERIALIZED ({LATEST_PUBLISHED})
+             SELECT profile.user_id, profile.id, profile.display_name, profile.canonical_email,
+                    CASE WHEN entry.rank_state = 'ranked' THEN entry.rank_position END,
+                    latest.ranked_count
+             FROM latest
+             JOIN market_provider_rank_entries entry ON entry.generation_id = latest.id
+             JOIN market_provider_profiles profile ON profile.id = entry.market_provider_id
+             WHERE {PUBLIC_PROFILE} AND profile.user_id IN (SELECT value FROM json_each(?1))"
             ))?;
             let rows = stmt.query_map(params![ids], |row| {
                 let id = row.get::<_, String>(1)?;
+                let rank_position = row.get(4)?;
+                let ranked_count: i64 = row.get(5)?;
                 let (display_name, official) = provider_name(
                     &id,
                     &row.get::<_, String>(2)?,
@@ -395,7 +408,8 @@ pub(crate) async fn public_seller_profiles<'a>(
                         id,
                         display_name,
                         official,
-                        rank_position: row.get(4)?,
+                        rank_position,
+                        ranked_count: rank_position.map(|_| ranked_count),
                     },
                 ))
             })?;
@@ -506,6 +520,7 @@ fn internal_provider_views(
                 observation_days: row.14,
                 inventory: metrics.inventory,
                 quality: MarketProviderQualityView {
+                    paid_buyer_count: metrics.paid_buyer_count,
                     share_probe_successes: metrics.share_probe_successes,
                     share_probe_total: metrics.share_probe_total,
                     share_service_seconds: metrics.share_service_seconds,
@@ -1437,6 +1452,7 @@ mod tests {
                     ..Default::default()
                 },
                 quality: MarketProviderQualityView {
+                    paid_buyer_count: Some(1),
                     share_probe_successes: 1,
                     share_probe_total: 1,
                     share_service_seconds: 0,
@@ -1473,7 +1489,13 @@ mod tests {
                         assert!(!key.contains("email"), "public key leaks email: {key}");
                         assert!(!key.contains("userid"), "public key leaks user id: {key}");
                         assert!(!key.contains("reason"), "public key leaks reason: {key}");
-                        assert!(!key.contains("buyer") || key == "independentbuyercount");
+                        assert!(
+                            !key.contains("buyer")
+                                || matches!(
+                                    key.as_str(),
+                                    "independentbuyercount" | "paidbuyercount"
+                                )
+                        );
                         assert_ne!(key, "downtime");
                         assert!(!key.contains("funding"), "public key leaks funding: {key}");
                         assert!(!key.contains("balance"), "public key leaks balance: {key}");
@@ -2353,6 +2375,29 @@ mod tests {
         assert!(mine.generation.is_none() && mine.standing.is_none());
     }
     #[test]
+    fn ranked_count_retains_a_retired_leader_in_the_published_generation() {
+        let c = database();
+        let now = rank::tests::tied_sellers(&c);
+        rank::generate_conn(&c, now, None).unwrap();
+        let generation = latest_generation_view(&c, now).unwrap();
+        assert_eq!(generation.ranked_count, 2);
+        let mine = json!(my_market_provider_view(&c, "b", None).unwrap());
+        assert_eq!(mine["generation"]["rankedCount"], 2);
+        assert_eq!(mine["standing"]["quality"]["paidBuyerCount"], 3);
+        assert_eq!(mine["standing"]["scoreBps"], 4668);
+        assert_eq!(mine["standing"]["rankPosition"], 2);
+
+        c.execute("UPDATE market_provider_profiles SET status='retired',updated_at='retired' WHERE id='mp_a'", []).unwrap();
+        let current = latest_generation_view(&c, now).unwrap();
+        assert_eq!(current.id, generation.id);
+        assert_eq!(current.ranked_count, 2);
+        let list = published_providers(&c, &current.id, None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].rank_position, Some(2));
+        assert!(list[0].rank_position.unwrap() <= current.ranked_count);
+    }
+
+    #[test]
     fn rank_change_compares_a_day_earlier_under_the_same_algorithm() {
         let conn = database();
         let now = Utc::now();
@@ -2415,6 +2460,11 @@ mod tests {
         entry("current", "mp_riser", Some(1));
         entry("current", "mp_faller", Some(2));
         entry("current", "mp_new", Some(3));
+
+        // These pre-count entries have the default empty metrics JSON.
+        for row in internal_provider_views(&conn, "current", None).unwrap() {
+            assert!(json!(row.public)["quality"].get("paidBuyerCount").is_none());
+        }
 
         let change = |generation_id: &str, provider_id: &str| {
             internal_provider_views(&conn, generation_id, None)

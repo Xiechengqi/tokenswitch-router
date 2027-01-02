@@ -1,7 +1,7 @@
 "use client";
 
 import { Button, toast } from "@heroui/react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { ConfirmAlertDialog } from "@/components/common/confirm-alert-dialog";
@@ -14,7 +14,6 @@ import {
   DEFAULT_MODEL_ROUTING_LAYER,
   MAX_USER_MODEL_ROUTES,
   replaceConsumedModelRouteDeepLink,
-  windowSearchString,
   type GatewayRuleFocus,
 } from "@/lib/model-routing";
 import { gatewayDeepLink } from "@/lib/model-routing-view";
@@ -54,12 +53,18 @@ function GatewayWorkspace({ controller }: { controller: ModelRoutingController }
   const { t } = useLocaleText();
   const { profile, routes, agentLayers, addRouteForShare } = controller;
   const [focus, setFocus] = React.useState<GatewayRuleFocus | null>(null);
+  const searchString = useSearchParams().toString();
   const consumedDeepLinkRef = React.useRef("");
+  const readLink = React.useCallback((search: string) =>
+    profile && gatewayDeepLink(search, { routes, agentLayers }, profile), [profile, routes, agentLayers]);
+  const onRecommendation = React.useCallback((search: string) => {
+    const target = readLink(search)?.focus;
+    if (target) setFocus(target);
+  }, [readLink]);
 
   // Only a Share card's add-route action edits the draft.
   React.useEffect(() => {
-    const searchString = windowSearchString();
-    const link = gatewayDeepLink(searchString, profile ? { routes, agentLayers } : null);
+    const link = readLink(searchString);
     if (!link || !profile) {
       consumedDeepLinkRef.current = "";
       return;
@@ -78,12 +83,12 @@ function GatewayWorkspace({ controller }: { controller: ModelRoutingController }
       if (protocol) setFocus({ protocol, layer: DEFAULT_MODEL_ROUTING_LAYER });
     }
     replaceConsumedModelRouteDeepLink();
-  }, [addRouteForShare, agentLayers, profile, routes, t]);
+  }, [addRouteForShare, profile, readLink, routes, searchString, t]);
 
   return (
     <>
       <ModelHubPanel controller={controller} focus={focus} />
-      <UnsavedNavigationGuard dirty={controller.dirty} />
+      <UnsavedNavigationGuard dirty={controller.dirty} onRecommendation={onRecommendation} />
     </>
   );
 }
@@ -93,13 +98,22 @@ function GatewayWorkspace({ controller }: { controller: ModelRoutingController }
  * tab is covered by the controller's beforeunload prompt; this catches in-app
  * links and menu navigation and asks first.
  */
-function UnsavedNavigationGuard({ dirty }: { dirty: boolean }) {
+function UnsavedNavigationGuard({ dirty, onRecommendation }: { dirty: boolean; onRecommendation: (search: string) => void }) {
   const { t } = useLocaleText();
   const router = useRouter();
   const [pendingHref, setPendingHref] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!dirty) return;
+    const navigate = (href: string) => {
+      const url = new URL(href, window.location.href);
+      // Opening a recommendation on this page needs no navigation or draft discard.
+      if (url.origin === window.location.origin && url.pathname === window.location.pathname && url.searchParams.has("add")) {
+        onRecommendation(url.search);
+        return;
+      }
+      setPendingHref(href);
+    };
     const onClick = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
@@ -112,13 +126,13 @@ function UnsavedNavigationGuard({ dirty }: { dirty: boolean }) {
       // Next.js Link never starts its navigation.
       event.preventDefault();
       event.stopPropagation();
-      setPendingHref(`${url.pathname}${url.search}${url.hash}`);
+      navigate(`${url.pathname}${url.search}${url.hash}`);
     };
     const onNavigate = (event: Event) => {
       const href = (event as CustomEvent<RouterBeforeNavigateDetail>).detail?.href;
       if (!href) return;
       event.preventDefault();
-      setPendingHref(href);
+      navigate(href);
     };
     document.addEventListener("click", onClick, true);
     window.addEventListener(ROUTER_BEFORE_NAVIGATE_EVENT, onNavigate);
@@ -126,7 +140,7 @@ function UnsavedNavigationGuard({ dirty }: { dirty: boolean }) {
       document.removeEventListener("click", onClick, true);
       window.removeEventListener(ROUTER_BEFORE_NAVIGATE_EVENT, onNavigate);
     };
-  }, [dirty]);
+  }, [dirty, onRecommendation]);
 
   return (
     <ConfirmAlertDialog

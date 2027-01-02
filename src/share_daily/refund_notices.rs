@@ -83,12 +83,12 @@ pub(super) fn send(c: &Connection, row: &str, ts: i64) -> Result<()> {
     }
     let parts = rows(
         c,
-        "SELECT s.share_id, h.subdomain, SUM(d.refund_units), MAX(d.rowid), MIN(d.settled_ms)
+        "SELECT s.share_id, h.subdomain, SUM(d.refund_units), MAX(d.rowid), MIN(d.settled_ms), s.id
          FROM share_daily_lots l JOIN share_daily_subscriptions s ON s.id=l.subscription_id
          JOIN share_daily_settlements d ON d.lot_id=l.id AND d.day=?2
          LEFT JOIN shares h ON h.share_id=s.share_id
          WHERE l.buyer_user_id=?1 AND d.rowid>?3 AND d.settled_ms>=?4
-         GROUP BY s.share_id ORDER BY SUM(d.refund_units) DESC,s.share_id",
+         GROUP BY s.id ORDER BY s.id",
         params![buyer, day, previous.unwrap_or(0), (day + 1) * DAY_MS],
         |r| {
             Ok((
@@ -97,20 +97,29 @@ pub(super) fn send(c: &Connection, row: &str, ts: i64) -> Result<()> {
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
             ))
         },
     )?;
     let mut start = ts;
     let mut through = 0;
     let mut total = 0;
-    let mut items = Vec::new();
-    for (id, name, amount, row, settled) in parts {
+    let names = c.page();
+    names.page_keys(
+        By::Subscription,
+        parts.iter().filter(|p| p.1.is_none()).map(|p| p.5.as_str()),
+    );
+    let mut shares = std::collections::BTreeMap::new();
+    for (id, name, amount, row, settled, sub) in parts {
         start = start.min(settled);
         through = through.max(row);
         if amount > 0 {
             total += amount;
-            items
-                .push(json!({"shareId":id,"share":notice_label(name),"amountUnits":units(amount)}));
+            let (label, sum) = shares.entry(id).or_insert((None, 0));
+            if label.is_none() {
+                *label = subscription_name(&names, &sub, name)?;
+            }
+            *sum += amount;
         }
     }
     if total == 0 {
@@ -131,6 +140,11 @@ pub(super) fn send(c: &Connection, row: &str, ts: i64) -> Result<()> {
         params![buyer,REFUND,day])?;
     let send = !legacy && total >= MONEY_UNITS_PER_MINOR && !opted_out_tx(c, &buyer, REFUND)?;
     if send {
+        let mut parts: Vec<_> = shares.into_iter().collect();
+        parts.sort_by_key(|(_, (_, amount))| std::cmp::Reverse(*amount));
+        let items: Vec<_> = parts.into_iter().map(|(id, (name, amount))|
+            json!({"shareId":id,"share":notice_label(name),"amountUnits":units(amount)})
+        ).collect();
         enqueue_user_notification_tx(
             c,
             "buyer",

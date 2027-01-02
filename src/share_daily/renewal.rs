@@ -52,7 +52,11 @@ pub(super) fn close(c: &Connection, s: &Sub, reason: &str, ts: i64) -> Result<()
          revision=revision+1,updated_ms=?3 WHERE id=?1",
         params![s.id, reason, ts],
     )?;
-    event(c, &s.id, ROUTER, "closing", json!({"reason": reason}), ts)?;
+    let mut closing_detail = json!({"reason": reason});
+    if let Some(name) = views::share_name(c, &s.share)?.filter(|s| safe_name(s)) {
+        closing_detail["share"] = json!(name);
+    }
+    event(c, &s.id, ROUTER, "closing", closing_detail, ts)?;
     let closing = sub(c, &s.id)?;
     control::revoke(c, &closing, ts)?;
     if s.trial {

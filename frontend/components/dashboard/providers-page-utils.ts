@@ -403,6 +403,19 @@ export function rowQuality(provider: MarketProvider, locale: string) {
 
 type Translate = (key: MessageKey, values?: MessageValues) => string;
 
+export function buyerCountText(
+  { independentBuyerCount: count, quality: { paidBuyerCount: paid } }: Pick<MarketProvider, "independentBuyerCount" | "quality">,
+  t: Translate,
+  context: "row" | "detail" = "row",
+) {
+  const buyers = context === "detail" ? String(count) : t(count === 1 ? "providers.buyers.one" : "providers.buyers.many", { count });
+  if (paid == null || count === 0) return buyers;
+  if (count === 1) return t(paid ? "providers.buyers.paid" : "providers.buyers.notPaid", { buyers });
+  if (paid === 0) return t("providers.buyers.nonePaid", { buyers });
+  if (paid === count) return t("providers.buyers.allPaid", { buyers });
+  return t("providers.buyers.somePaid", { buyers, paid });
+}
+
 export function clientReclaimText(
   counts: MarketProvider["quality"]["clientReclaims"],
   t: Translate,

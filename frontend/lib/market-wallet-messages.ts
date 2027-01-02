@@ -49,13 +49,13 @@ export const marketWalletMessagesEn = {
 
   // Buyer disputes
   "marketWallet.disputes.title": "Service disputes",
-  "marketWallet.disputes.help": "Issues you reported about a service, and how the Owner resolved them.",
+  "marketWallet.disputes.help": "The buyer and seller can each submit one statement. The site owner can decide at any time. If the seller doesn’t reply, there’s no automatic refund.",
   "marketWallet.disputes.statusOpen": "Under review",
   "marketWallet.disputes.statusResolved": "Resolved",
   "marketWallet.disputes.opened": "Opened {date}",
   "marketWallet.disputes.resolved": "Resolved {date}",
-  "marketWallet.disputes.refunded": "{amount} refunded to your wallet",
-  "marketWallet.disputes.noRefund": "Resolved without a refund",
+  "marketWallet.disputes.refunded": "Refunded {amount} to the buyer",
+  "marketWallet.disputes.noRefund": "No refund",
 
   // Provider finance
   "marketProviderFinance.title": "Seller earnings",
@@ -235,13 +235,13 @@ export const marketWalletMessagesZh = {
 
 
   "marketWallet.disputes.title": "服务争议",
-  "marketWallet.disputes.help": "你反馈过的服务问题及站长的处理结果。",
+  "marketWallet.disputes.help": "裁定前，买家和卖家各能写一次说明。站长随时可以裁定。卖家不回应也不会自动退款。",
   "marketWallet.disputes.statusOpen": "处理中",
   "marketWallet.disputes.statusResolved": "已处理",
   "marketWallet.disputes.opened": "提交于 {date}",
   "marketWallet.disputes.resolved": "处理于 {date}",
-  "marketWallet.disputes.refunded": "已退回钱包 {amount}",
-  "marketWallet.disputes.noRefund": "已处理，未退款",
+  "marketWallet.disputes.refunded": "退给买家 {amount}",
+  "marketWallet.disputes.noRefund": "未退款",
 
   "marketProviderFinance.title": "卖家收入",
   "marketProviderFinance.restArrives": "其余 {date}到账",

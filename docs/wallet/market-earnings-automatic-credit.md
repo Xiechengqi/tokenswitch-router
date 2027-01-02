@@ -24,9 +24,14 @@
 
 ## 页面与 API
 
-账户 → 供应商中心 → 收入（`/account/provider-settings/?tab=income`） 汇总 Share 按天订阅、Share 与 Client 租赁及退租补偿、Token 销售。页面显示待到账、已到账和下一笔到账的日期与合计金额，有冻结款时另列冻结金额。展开「每日收入」可按来源查看退款、平台服务费和净收入。按天订阅归入服务日，Token 按结算日展示扣除退款后的金额。
+账户 → 供应商中心 → 收入（`/account/provider-settings/?tab=income`）显示待到账、已到账和冻结金额。只有一个到账日时，页头显示下一笔金额和日期。有多个到账日时，「到账安排」按日列出金额。日期按 UTC 计算。当天写「今天」。解锁日已过但尚未入账的款项写「处理中」。
 
-- `GET /v1/market-provider-finance/me` 返回个人汇总及下一笔到账，`GET /v1/market-provider-finance/days?before=YYYY-MM-DD` 按 UTC 倒序返回最多 30 个有收入的日期，不含游标当天。首页省略 `before`，冻结明细仍由 `GET /v1/market-provider-finance/holds` 提供。
+「每日收入」按服务日归集 Share 按天订阅，按结算日归集 Token 销售。两者同日的收入可能分批到账。展开后可按来源查看退款、平台服务费和净收入，也可查看租赁、退租补偿和平台补款。日行和来源行都单列已到账部分和冻结部分。两批待到账时列出各自的日期和金额。已有部分到账或达到三批时，多批款项显示日期范围和批数。
+
+- `GET /v1/market-provider-finance/me` 返回汇总和全部到账日 `upcoming`。每个日期的金额等于所有分页中该日的待到账金额之和。合计等于 `summary.pendingUnits`。`next` 取首批，`next.at` 保留原时间戳。
+- `GET /v1/market-provider-finance/days?before=YYYY-MM-DD` 按收入日倒序返回最多 30 天。首页省略 `before`。下一页不含游标当天。日行和来源行都返回 `creditedUnits` 和 `arrivals`。已到账、各批待到账和冻结金额之和等于净收入。`unlockAt` 仍为最早的待到账时间，周报沿用此字段。
+- `arrivals` 和 `upcoming` 都按 UTC 解锁日升序排列。每项含 `date`（`YYYY-MM-DD`）和 `amountUnits`（整数单位字符串）。只计入正数待到账款项。申诉中和冻结的金额均排除。
+- `GET /v1/market-provider-finance/holds` 返回冻结明细。
 - 收益到账历史 `GET .../wallet-conversions` 及单条读取继续保留，便于审计。
 - 原提现申请、审批、付款登记、地址和地址验证码接口统一返回 `410 PROVIDER_PAYOUTS_RETIRED`。
 - 原手动收益报价和确认写接口返回 `410 MANUAL_EARNING_CONVERSIONS_RETIRED`。

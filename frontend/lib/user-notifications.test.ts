@@ -4,7 +4,7 @@ import { messages } from "./i18n-all";
 import { notificationCenterMessagesEn, notificationCenterMessagesZh } from "./notification-center-messages";
 import { MARKET_NOTIFICATION_KINDS } from "./market-wallet-api";
 import { historyReasonKey, historyStatusKeys } from "./notification-history";
-import { groupNotifications, pastNotificationSummary, appendNotificationPage, hasQuotaFit, isNotificationUnread, canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, shouldLoadMoreForUnread, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
+import { groupedMarketAction, groupNotifications, pastNotificationSummary, appendNotificationPage, hasQuotaFit, isNotificationUnread, canMarkNotificationRead, clientLeaseActions, clientNotificationActions, localizedNotice, markNotificationRead, notificationAmount, notificationFeed, notificationHref, notificationCategoryKey, shareAccessActionKey, notificationKindKey, notificationTypeKey, reconcileNotificationPage, shareTrialAction, shouldLoadMoreForUnread, updateNotificationRead, voucherOrderNotice, type UserNotification } from "./user-notifications";
 import { marketTarget, takeIntent } from "../components/market/daily/route";
 import { linkedItem, loaded, signInTarget } from "../components/market/personal-link";
 import sellerNotices from "./seller-notices.test.json";
@@ -824,6 +824,32 @@ test("usage notices open the affected subscription or the seller's listings", ()
   assert.equal(notificationHref(notice), "/share-market/?view=mine&daily=s%2F1&adjust=usage");
   assert.equal(notificationHref({ ...notice, payload: { tokenMarket: true } }), "/token-market/?view=selling");
   assert.equal(notificationHref({ ...notice, payload: { role: "provider", shareId: "sh" } }), "/share-market/?view=selling&focus=sh");
+});
+
+test("grouped updates use the localized snapshot and never focus the first buyer or order", () => {
+  for (const [eventKind, objectKind, role, href, zh, en] of [
+    ["share_daily_ended", "share_daily", "buyer", "/share-market/?view=mine", "查看订阅", "View subscriptions"],
+    ["share_daily_exit_available", "share_daily", "buyer", "/share-market/?view=mine", "查看订阅", "View subscriptions"],
+    ["share_daily_ended", "share_daily", "provider", "/share-market/?view=selling", "查看挂售", "View listings"],
+    ["share_daily_ended", "token_listing", "provider", "/share-market/?view=selling", "查看挂售", "View listings"],
+    ["token_restricted", "token_order", "provider", "/token-market/?view=selling", "查看订单", "View orders"],
+    ["token_restricted", "token_order", "buyer", "/token-market/?view=usage", "查看订单", "View orders"],
+  ]) {
+    const payload = { role, items: [{ shareId: "one", subscriptionId: "s" }, { orderId: "two" }],
+      titleZh: "标题", title: "Title", summaryZh: "正文", summaryEn: "Summary" };
+    const row = { ...item, eventKind, objectKind, objectId: "first", payload };
+    assert.deepEqual(localizedNotice(row, "zh-CN"), { title: "标题", summary: "正文" });
+    assert.deepEqual(localizedNotice(row, "en"), { title: "Title", summary: "Summary" });
+    assert.deepEqual(groupedMarketAction(row), { zh, en });
+    assert.equal(notificationHref(row), href);
+    assert.equal(groupedMarketAction({ ...row, ended: true }), null);
+    assert.equal(notificationHref({ ...row, ended: true }), href);
+  }
+  const single = { ...item, eventKind: "token_restricted", objectKind: "token_order", objectId: "o/1", payload: { role: "provider" } };
+  assert.equal(groupedMarketAction(single), null);
+  assert.equal(notificationHref(single), "/token-market/?view=selling&order=o%2F1");
+  assert.equal(notificationHref({ ...item, eventKind: "share_daily_ended", objectKind: "share_daily", objectId: "one",
+    payload: { role: "provider", reason: "client_gone", shareId: "one" } }), "/share-market/?view=selling&focus=one");
 });
 
 test("daily seller notices focus the listing and the subscription independently", () => {

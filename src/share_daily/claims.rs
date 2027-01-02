@@ -158,6 +158,8 @@ fn send_signal(c: &Connection, claim: &str, s: &Sub, ts: i64, resolved: bool) ->
                 Ok(())
             },
         ).optional()?;
+        facts["share"] =
+            subscription_name(c, &s.id, facts["share"].as_str().map(str::to_owned))?.into();
     }
     crate::market_notifications::owner_signal_tx(
         c,

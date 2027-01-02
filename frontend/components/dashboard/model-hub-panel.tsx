@@ -20,7 +20,7 @@ import { routingDrafts } from "@/lib/model-routing-session";
 import { routeShareTraffic, trafficEnded } from "@/lib/model-routing-traffic";
 import {
   DEFAULT_GATEWAY_TOOLS, copyRulesForLayer, firstRoutingProblem, gatewayToolList, moveGatewayTool, protocolOutlet, requestHadFailure,
-  requestRuleAction, requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, shareDisplayName, suggestedRouteTargets,
+  requestRuleAction, requestTool, requestedModelSuggestions, routeTargetViews, routingEdits, ruleProblem, sampleRouteModel, shareDisplayName, suggestedRouteTargets,
   toggleGatewayTool, visibleLayerProtocols,
   type RequestRuleTarget, type RoutingDraft, type RoutingEdit,
 } from "@/lib/model-routing-view";
@@ -34,7 +34,7 @@ import type { ModelRoutingController } from "./model-hub-controller";
 import { OutletSentence } from "./model-hub-destination";
 import { ModelHubHistoryDrawer } from "./model-hub-history-drawer";
 import { ModelHubRequests, chip } from "./model-hub-requests";
-import { ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
+import { ModelHubRuleBackup, ModelHubRuleEditor, ModelHubRuleSetup, RULE_SETUP_ID, emptyBox, modelRouteEditorId } from "./model-hub-rule-editor";
 import { ModelHubSaveBar } from "./model-hub-save-bar";
 import { type QueueAction } from "./model-hub-share-queue";
 import { ModelHubTestDrawer } from "./model-hub-test-drawer";
@@ -103,6 +103,9 @@ export function ModelHubPanel({ controller, focus }: {
   const protocols = visibleLayerProtocols(draft, layer);
   const wanted = isProtocol(savedProtocol) ? savedProtocol : profile ? defaultModelRoutingProtocol(routes, profile.eligibleShares) : "codex";
   const app = protocols.includes(wanted) ? wanted : protocols[0];
+  // Gemini CLI uses the default Gemini rules and has no dedicated Agent layer.
+  const canConnect = !!agentKey || app === "gemini";
+  const linked = focus?.protocol === app && (!layered || focus.layer === layer) ? focus : null;
   const protocolLabel = (value: ModelRoutingApp) => isProtocol(value) ? t(PROTOCOL_KEYS[value]) : value;
 
   const showProtocol = React.useCallback(({ layer, protocol }: GatewayRuleFocus) => {
@@ -112,8 +115,22 @@ export function ModelHubPanel({ controller, focus }: {
     showView("routes");
   }, [setSavedLayer, setSavedProtocol, showView]);
   React.useEffect(() => {
-    if (focus) showProtocol(focus);
+    if (!focus) return;
+    showProtocol(focus);
+    if (!focus.expand?.length) return;
+    const expanded = Object.fromEntries(focus.expand.map(id => [id, true]));
+    setOpenRules(current => ({ ...current, ...expanded }));
   }, [focus, showProtocol]);
+  // Wait for the selected tool and expanded cards to render. Refreshes must not scroll again.
+  const scrolled = React.useRef<GatewayRuleFocus | null>(null);
+  React.useEffect(() => {
+    if (!linked?.expand?.length || scrolled.current === linked || view !== "routes" || !detail
+      || !linked.expand.every(id => openRules[id])) return;
+    scrolled.current = linked;
+    const notes = Array.from(document.querySelectorAll<HTMLElement>("#model-hub [data-rule-backup]"));
+    const note = notes.find(item => item.dataset.ruleBackup === linked.add) ?? notes[0];
+    note?.scrollIntoView({ block: "center" });
+  }, [linked, view, detail, openRules]);
 
   const { traffic, status: trafficStatus } = useModelRoutingTraffic(!!profile, controller.actorKey);
   const events = traffic.events;
@@ -234,6 +251,7 @@ export function ModelHubPanel({ controller, focus }: {
       readOnly={inherited} disabled={busy} problem={shown}
       traffic={live.length ? routeShareTraffic(live, rule.clientId, Date.now()) : undefined} answering={answering}
       suggestions={fallback || inherited ? [] : requestedModelSuggestions(events, draft, app, layerRoutes.filter(other => other.appType === app).map(other => other.requestedModel))}
+      backup={<ModelHubRuleBackup controller={controller} route={rule} targets={targets} layer={layer} inherited={inherited} add={linked?.add} t={t} />}
       addShare={<ModelHubAddShare isDisabled={busy} app={app} model={model} keepLast={fallback} onAction={act} selected={modelRouteTargets(rule)}
         options={ids.length ? routeTargetViews(profile, { ...rule, targetShareId: ids[0], candidates: ids.slice(1) }) : []} />}
       onAction={act}
@@ -263,8 +281,8 @@ export function ModelHubPanel({ controller, focus }: {
           <p className="text-[13px] leading-5 text-slate-600"><OutletSentence outlet={outlet} locale={locale} t={t} /></p>
         </div>
         <div className="flex min-w-0 flex-wrap gap-2 max-sm:w-full max-sm:[&>*]:grow">
-          {agentKey ? <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("connect")}>
-            <Plug className="size-4" aria-hidden />{t("gateway.connect.open")}</Button> : null}
+          {canConnect ? <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("connect")}>
+            <Plug className="size-4" aria-hidden />{agentKey ? t("gateway.connect.open") : t("gateway.connect.title", { agent: "Gemini CLI" })}</Button> : null}
           <Button size="sm" variant="outline" className="h-9 pointer-coarse:h-11" onPress={() => setDrawer("test")}>
             <Play className="size-4" aria-hidden />{t("gateway.test.open")}</Button>
           {profile.revision > 0 && <Button size="sm" variant="outline" className={cn("h-9 !outline-offset-[-2px] pointer-coarse:h-11", focusRing)} onPress={() => setDrawer("history")}>
@@ -391,11 +409,11 @@ export function ModelHubPanel({ controller, focus }: {
         onSave={() => void save()} onReload={() => setConfirm("reload")}
         onFix={item => { setFlagged(item.clientId); openRule({ layer: item.layer, protocol: item.app, clientId: item.clientId }); }} /> : null}
 
-      {agentKey ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
-        apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""}
+      {canConnect ? <ModelHubConnectDrawer open={drawer === "connect"} onOpenChange={open => setDrawer(open ? "connect" : null)} agentKey={agentKey} app={app}
+        apiBaseUrl={profile.apiBaseUrl} model={modelIdeas[0] || ""} sampleModel={sampleRouteModel(outlet.targets, app)}
         allowWebSearch={outlet.targets.length > 0 && outlet.targets.every(({ share }) => share?.allowWebSearch)}
         viaSeller={outlet.rules.some(rule => routeTargetViews(profile, rule).some(({ share }) => share && share.access !== "owner"))}
-        requests={trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
+        requests={agentKey && trafficStatus === "ready" ? requestStats[agentKey]?.count || 0 : null} onCopy={value => void copy(value)} /> : null}
       {drawer === "history" && <ModelHubHistoryDrawer key={`${controller.actorKey}:${profile.revision}`} layer={layer} saved={saved}
         shares={profile.eligibleShares} unsaved={controller.dirty || !!edits.length} busy={busy} conflict={controller.conflict}
         locale={locale} t={t} protocolLabel={protocolLabel} onClose={() => setDrawer(null)}

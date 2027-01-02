@@ -719,8 +719,14 @@ fn supply_page(
             }
         }
     }
+    let (revision, trials_enabled): (i64, bool) = c.query_row(
+        "SELECT revision,trials_enabled FROM token_market_settings WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok((
-        json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,"revision":c.query_row("SELECT revision FROM token_market_settings WHERE id=1",[],|r|r.get::<_,i64>(0))?}),
+        json!({"items":rows,"serverNowMs":ts,"schedules":schedules,"scheduleVersion":1,
+            "revision":revision,"trialsEnabled":trials_enabled}),
         waiting,
     ))
 }

@@ -23,6 +23,8 @@ pub(crate) const PERFORMANCE_WINDOW_DAYS: i64 = 30;
 pub(crate) const GENERATION_RETENTION_DAYS: i64 = 30;
 pub(crate) const MIN_INDEPENDENT_BUYERS: i64 = 3;
 pub(crate) const MIN_OBSERVATION_DAYS: i64 = 7;
+const PAID_CHOICE_WEIGHT_MILLIS: i64 = 1_000;
+const FREE_CHOICE_WEIGHT_MILLIS: i64 = 250;
 
 /// Score weights in percent. The public method view publishes these exact
 /// values, so the explanation cannot drift from the arithmetic.
@@ -141,6 +143,7 @@ struct ProviderMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     client_reclaims: Option<ClientReclaims>,
     effective_choice_weight_millis: i64,
+    paid_buyer_count: i64,
     #[serde(flatten)]
     inventory: crate::market_providers::MarketProviderInventoryView,
     performance_samples: i64,
@@ -356,7 +359,7 @@ macro_rules! with_selections {
         with_paid_daily!(scored, concat!(", selections(profile, buyer, first_at, last_at, source, weight) AS (
             SELECT w.market_provider_id, s.renter_user_id, s.activated_at, s.activated_at, 1,
                    CASE WHEN s.daily_rate_minor IS NULL AND s.cycle_price_minor IS NULL
-                        THEN 250 ELSE 1000 END
+                        THEN ?13 ELSE ?12 END
             FROM share_market_subscriptions s
             JOIN market_provider_share_windows w ON w.listing_id=s.listing_id
              AND julianday(s.activated_at)>=julianday(w.starts_at)
@@ -371,7 +374,7 @@ macro_rules! with_selections {
             SELECT p.id, r.buyer_id,
                    strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'),
                    strftime('%Y-%m-%dT%H:%M:%SZ',r.activated_at,'unixepoch'), 2,
-                   CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 THEN 250 ELSE 1000 END
+                   CASE WHEN coalesce(c.cycle_price_minor,q.cycle_price_minor)=0 THEN ?13 ELSE ?12 END
             FROM online_client_leases r JOIN online_client_quotes q ON q.id=r.quote_id
             LEFT JOIN market_platform_contracts c ON c.product_kind='client_host' AND c.product_ref=r.id
             JOIN market_provider_profiles p ON p.user_id=r.seller_id
@@ -382,14 +385,14 @@ macro_rules! with_selections {
             UNION ALL
             SELECT p.id, d.buyer,
                    strftime('%Y-%m-%dT00:00:00Z',MIN(d.day)*86400,'unixepoch'),
-                   strftime('%Y-%m-%dT00:00:00Z',MAX(d.day)*86400,'unixepoch'), 1, 1000
+                   strftime('%Y-%m-%dT00:00:00Z',MAX(d.day)*86400,'unixepoch'), 1, ?12
             FROM paid_daily d JOIN market_provider_profiles p ON p.user_id=d.seller
             WHERE d.service_seconds>d.down_seconds
             GROUP BY p.id,d.buyer
             UNION ALL
             SELECT p.id, o.buyer,
                    strftime('%Y-%m-%dT%H:%M:%SZ',MIN(o.started_ms)/1000,'unixepoch'),
-                   strftime('%Y-%m-%dT%H:%M:%SZ',MAX(o.started_ms)/1000,'unixepoch'), 1, 1000
+                   strftime('%Y-%m-%dT%H:%M:%SZ',MAX(o.started_ms)/1000,'unixepoch'), 1, ?12
             FROM token_market_orders o INDEXED BY token_market_orders_history
             JOIN market_provider_profiles p ON p.user_id=o.seller
             WHERE o.started_ms BETWEEN ?10 AND ?11 AND o.status='success' AND o.paid_units>0
@@ -500,12 +503,14 @@ windows(profile,share_id,installation_id,starts,ends) AS MATERIALIZED (
 ), fulfillment AS (
     SELECT profile,SUM(success) AS fulfilled,COUNT(*) AS total FROM outcomes GROUP BY profile
 ), choices AS (
-    SELECT profile,COUNT(*) AS buyers,SUM(weight) AS weight FROM effective GROUP BY profile
+    SELECT profile,COUNT(*) AS buyers,SUM(weight) AS weight,
+           COUNT(*) FILTER (WHERE weight=?12) AS paid_buyers
+    FROM effective GROUP BY profile
 )
 SELECT p.id,COALESCE(q.successes,0),COALESCE(q.probes,0),COALESCE(q.online,0),
        COALESCE(q.observed,0),COALESCE(q.days,0),COALESCE(c.buyers,0),COALESCE(c.weight,0),
        COALESCE(f.fulfilled,0),COALESCE(f.total,0),s.ttft,s.tps,COALESCE(s.samples,0),
-       COALESCE(t.service,0),COALESCE(t.down,0)
+       COALESCE(t.service,0),COALESCE(t.down,0),COALESCE(c.paid_buyers,0)
 FROM market_provider_profiles p
 LEFT JOIN quality q ON q.profile=p.id LEFT JOIN speed s ON s.profile=p.id
 LEFT JOIN paid_time t ON t.seller=p.user_id
@@ -530,6 +535,8 @@ fn history_params(now: DateTime<Utc>) -> impl crate::db::Params {
         selection.to_rfc3339(),
         selection.timestamp_millis(),
         now.timestamp_millis(),
+        PAID_CHOICE_WEIGHT_MILLIS,
+        FREE_CHOICE_WEIGHT_MILLIS,
     ]
 }
 
@@ -566,6 +573,7 @@ fn candidates_tx(
             host_online_samples: r.get(3)?,
             host_observed_samples: r.get(4)?,
             effective_choice_weight_millis: r.get(7)?,
+            paid_buyer_count: r.get(15)?,
             fulfillment_successes: r.get(8)?,
             fulfillment_total: r.get(9)?,
             forced_refunds: None,
@@ -827,7 +835,7 @@ fn startup_schedule(
 fn schedule_conn(conn: &Connection, started: DateTime<Utc>) -> (bool, DateTime<Utc>) {
     crate::market_providers::latest_generation_row(conn)
         .and_then(|last| {
-            let Some((_, version, published)) = last else {
+            let Some((_, version, published, _)) = last else {
                 return Ok(startup_schedule(None, started));
             };
             let at = published.parse().map_err(|_| {
@@ -1406,10 +1414,12 @@ pub(crate) mod tests {
         let buyers = c
             .prepare(
                 "SELECT buyer_user_id FROM market_provider_effective_selections
-                              WHERE source_mask=1 AND weight_millis=1000 ORDER BY buyer_user_id",
+                              WHERE source_mask=1 AND weight_millis=?1 ORDER BY buyer_user_id",
             )
             .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map(params![PAID_CHOICE_WEIGHT_MILLIS], |r| {
+                r.get::<_, String>(0)
+            })
             .unwrap()
             .collect::<crate::db::Result<Vec<_>>>()
             .unwrap();
@@ -1417,6 +1427,7 @@ pub(crate) mod tests {
         let candidate = candidate_tx(&c.transaction().unwrap(), "mp_seller", now).unwrap();
         let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
         assert_eq!(candidate.signals.independent_buyers, 3);
+        assert_eq!(metrics["paidBuyerCount"], 3);
         assert_eq!(metrics["fulfillmentSuccesses"], 3);
         assert_eq!(metrics["fulfillmentTotal"], 5);
     }
@@ -1638,7 +1649,7 @@ pub(crate) mod tests {
                         "shareProbeSuccesses":7,"shareProbeTotal":7,"shareServiceSeconds":1814400,
                         "shareDownSeconds":0,"hostOnlineSamples":0,"hostObservedSamples":0,
                         "fulfillmentSuccesses":3,"fulfillmentTotal":3,"forcedRefunds":0,
-                        "effectiveChoiceWeightMillis":3000,"dailyShareCount":1,"dailyAvailableCount":0,
+                        "effectiveChoiceWeightMillis":3000,"paidBuyerCount":3,"dailyShareCount":1,"dailyAvailableCount":0,
                         "tokenShareCount":0,"hasTokenMarket":false,"activeShareCount":0,"availableShareSeats":0,
                         "hostTotal":0,"idleHostTotal":0,"countryCount":0,"appCount":1,
                         "hasShareMarket":true,"hasClientMarket":false,"performanceSamples":0
@@ -1652,7 +1663,7 @@ pub(crate) mod tests {
                     day(7),
                     day(1),
                     1,
-                    1000,
+                    PAID_CHOICE_WEIGHT_MILLIS,
                     now.to_rfc3339()
                 ]));
             }
@@ -1674,7 +1685,7 @@ pub(crate) mod tests {
             };
             let c = store.conn.lock().await;
             let now = tied_sellers(&c);
-            c.execute("INSERT INTO market_provider_effective_selections VALUES('mp_b','stale','old','old',2,1000,'old')",[]).unwrap();
+            c.execute("INSERT INTO market_provider_effective_selections VALUES('mp_b','stale','old','old',2,?1,'old')",params![PAID_CHOICE_WEIGHT_MILLIS]).unwrap();
             let guard = (!memory).then_some(c);
             let snapshot = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -2064,14 +2075,21 @@ pub(crate) mod tests {
                     .collect::<Result<Vec<_>, _>>()
             })
             .expect("read effective choices");
-        assert_eq!(selections, vec![("active-buyer".into(), 250)]);
+        assert_eq!(
+            selections,
+            vec![("active-buyer".into(), FREE_CHOICE_WEIGHT_MILLIS)]
+        );
 
         let candidate = candidate_tx(&tx, "mp_share", now).expect("calculate candidate");
         let metrics: serde_json::Value =
             serde_json::from_str(&candidate.metrics_json).expect("decode candidate metrics");
         assert_eq!(metrics["fulfillmentSuccesses"], 1);
         assert_eq!(metrics["fulfillmentTotal"], 2);
-        assert_eq!(metrics["effectiveChoiceWeightMillis"], 250);
+        assert_eq!(
+            metrics["effectiveChoiceWeightMillis"],
+            FREE_CHOICE_WEIGHT_MILLIS
+        );
+        assert_eq!(metrics["paidBuyerCount"], 0);
         drop(tx);
     }
 
@@ -2449,9 +2467,36 @@ pub(crate) mod tests {
         for (profile, count) in [("mp_original", 1), ("mp_next", 0)] {
             let candidate = candidate_tx(&tx, profile, now).unwrap();
             let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
+            assert_eq!(candidate.signals.independent_buyers, count);
+            assert_eq!(metrics["paidBuyerCount"], 0);
             assert_eq!(metrics["fulfillmentSuccesses"], count);
             assert_eq!(metrics["fulfillmentTotal"], count);
         }
+
+        // The same buyer pays for Share after a free Client rental. A self-purchase adds nothing.
+        daily_listing(&tx, "seller", "daily");
+        for buyer in ["buyer", "seller"] {
+            settled_days(&tx, "daily", buyer, "paid", paid_days(now).1, 1, (60, 0));
+        }
+        refresh_effective_selections_tx(&tx, now).unwrap();
+        let choices: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM market_provider_effective_selections
+             WHERE market_provider_id='mp_original' AND buyer_user_id='buyer'
+               AND source_mask=3 AND weight_millis=?1",
+                params![PAID_CHOICE_WEIGHT_MILLIS],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(choices, 1);
+        let candidate = candidate_tx(&tx, "mp_original", now).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&candidate.metrics_json).unwrap();
+        assert_eq!(candidate.signals.independent_buyers, 1);
+        assert_eq!(metrics["paidBuyerCount"], 1);
+        assert_eq!(
+            metrics["effectiveChoiceWeightMillis"],
+            PAID_CHOICE_WEIGHT_MILLIS
+        );
     }
 
     #[test]
