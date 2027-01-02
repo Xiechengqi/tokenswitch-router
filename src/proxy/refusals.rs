@@ -401,6 +401,14 @@ pub(super) fn late_error(app: &str, status: StatusCode, language: Option<&Header
 #[derive(Clone, Copy)]
 pub(super) struct RouterRefusal;
 
+/// No Share in the rule can answer soon, and at least one has no tunnel.
+/// Only the Router sets this, just before the final refusal.
+#[derive(Clone, Copy)]
+pub(super) struct Settled {
+    /// At least one Share is at an upstream limit.
+    limited: bool,
+}
+
 #[derive(Clone)]
 struct OriginalError(Value);
 
@@ -531,8 +539,8 @@ struct Hint {
     attempts: Vec<(String, Cause, Option<String>)>,
     total: usize,
     original: Option<(&'static str, Value)>,
-    // Every Share in the rule is limited or gone for a while.
-    settled: bool,
+    // Every Share in the rule is limited or gone for a while, and at least one is gone.
+    settled: Option<Settled>,
 }
 
 impl Hint {
@@ -603,7 +611,7 @@ pub(super) fn tag(
             attempts: Vec::new(),
             total: 0,
             original: None,
-            settled: false,
+            settled: None,
         });
     }
     r
@@ -865,9 +873,10 @@ pub(super) async fn note_limits(
     }
 }
 
-/// Whether no Share in this rule can answer soon, because at least one is at an
-/// upstream limit and every other one is too or has had no tunnel for `GONE`.
-/// Anything else, or anything unknown, keeps the ordinary retry advice.
+/// Whether no Share in this rule can answer soon and at least one has had no
+/// tunnel for `GONE`. Every other one is at a long upstream limit or gone too.
+/// Limits alone do not settle the rule. Anything else, or anything unknown,
+/// keeps the ordinary retry advice.
 pub(super) async fn settle(
     state: &ServerState,
     r: &mut Response,
@@ -876,9 +885,7 @@ pub(super) async fn settle(
     inactive: &[&str],
     cooldown: impl Fn(&str) -> Option<crate::route_breaker::Cooldown>,
 ) {
-    if r.status() != StatusCode::SERVICE_UNAVAILABLE
-        || !r.extensions().get::<Hint>().is_some_and(|h| h.responses)
-    {
+    if r.status() != StatusCode::SERVICE_UNAVAILABLE || r.extensions().get::<Hint>().is_none() {
         return;
     }
     let soon = Utc::now().timestamp_millis() + RETRY_SOON.as_millis() as i64;
@@ -911,11 +918,8 @@ pub(super) async fn settle(
         }
         limited = true;
     }
-    if limited
-        && gone
-        && let Some(hint) = r.extensions_mut().get_mut::<Hint>()
-    {
-        hint.settled = true;
+    if gone && let Some(hint) = r.extensions_mut().get_mut::<Hint>() {
+        hint.settled = Some(Settled { limited });
     }
 }
 
@@ -1390,10 +1394,13 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(at) = limit {
             r.extensions_mut()
                 .insert(limit_reply::Limit::new(at, &en, &url));
-        } else if hint.settled {
+        } else if hint.settled.is_some_and(|s| s.limited) {
             r.extensions_mut()
                 .insert(limit_reply::Limit::settled(&en, &url));
         }
+    }
+    if let Some(settled) = hint.settled {
+        r.extensions_mut().insert(settled);
     }
     details["url"] = json!(url);
     let mut message = if link.starts_with(LIMITS) {

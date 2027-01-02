@@ -1495,7 +1495,9 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 - 因上游限额在冷却，恢复时间在 60 秒以后；没给恢复时间的，剩余冷却超过 60 秒。
 - 隧道已连续断开至少 120 秒。
 
-每次请求都重新判断。刚断线、断线后连上又断、Router 刚启动、隧道状态不明，或有一份因其他原因不可用，都保留 `503` 和 `Retry-After: 5`。断线的 Share 在 120 秒内回来时，Codex 会自动继续。其他工具和未识别的工具不变。只改发给 Codex 的回复：选路、冷却、健康判断和计费不变，请求记录仍是 `503`，错误代码和正文文字不变。
+每次请求都重新判断。刚断线、断线后连上又断、Router 刚启动、隧道状态不明，或有一份因其他原因不可用，都保留 `503` 和 `Retry-After: 5`。断线的 Share 在 120 秒内回来时，Codex 会自动继续。未识别的工具不变。只改发给 Codex 的回复：选路、冷却、健康判断和计费不变，请求记录仍是 `503`，错误代码和正文文字不变。
+
+**整条规则短时间用不了时让 Claude Code 和 OpenCode 停下**。规则里每份 Share 都满足上面两类条件之一，且至少一份隧道已连续断开至少 120 秒时，也包括整条规则只有一份已断线 Share 的情况，统一网关给最终的 503 带上内部定局标记。Claude Code 调用 `POST /v1/messages` 时仍收到 503 和原正文，但去掉 `Retry-After` 并加 `x-should-retry: false`；它立即停下并显示原因。OpenCode 不认这个头且会重试每个 503，因此它发起推理时改用现有的 400 `invalid_request_error` 改写，正文文字、错误代码和 `details` 保留。只有断线、没有上游限额的 Codex 请求不变，避免误显示用量限额。只改发给这两种工具的回复：请求记录仍是 `503`，选路、冷却、健康判断和计费不变。
 
 冷却仍按原来的时长和顺序重试。网关单独记住上游 `Retry-After` 给出的恢复时间，不受 30 分钟冷却上限影响。再次尝试收到 429 时，有新时间就更新，没给时间就保留尚未到期的旧时间。成功或改为其他原因后清除。冷却回复仍为 `503 user_model_route_target_unavailable`，时间已知时附 `details.resumesAt`（Unix 毫秒），`details.retryAfterSeconds` 和 `Retry-After` 取剩余冷却和距恢复时间的较大值。已知恢复时间超过 60 秒时附 `x-should-retry: false`，未知时不附。Responses 沿用原有协议，短等待保留 503 和 `Retry-After`，长等待返回 429、`error.type=usage_limit_reached` 和包含 Share 名称的 `x-codex-promo-message`，已知时间时 `error.resets_at` 用 Unix 秒。WebSocket 首条错误沿用同一提示。
 
@@ -1533,10 +1535,10 @@ Codex 目录请求带非空 `client_version` 时，透传模式将原查询交�
 为让工具立即显示拒绝原因，Router 只在发出回复前按唯一匹配的工具指纹调整明确拒绝。统一入口和直连 Share 使用相同规则。
 
 - Codex 调用 `POST /v1/responses` 或其 `/compact` 接口时收到 400 和原 `message` 纯文本。Responses WebSocket 握手探测（`Probe`）遇到明确拒绝的 401、403、429 时也这样返回，例如 Key 错误、没有使用权或 Key 达到每日上限。普通 GET、成功升级的 101 和连接数上限的空正文 429 照旧。升级后，只有本轮尚未发出事件时才将拒绝事件的 `status` 改为 400。
-- OpenCode 发起推理时，Router 只将带 `x-should-retry: false` 的明确拒绝 429、503 改为 400。503 还须带超过 60 秒的 `Retry-After`。Responses、Chat Completions 和 Anthropic Messages 同时将 JSON 的 `error.type` 改为 `invalid_request_error`，避免工具按原错误类型继续重试。Gemini 错误没有 `type` 时将 `error.status` 改为 `INVALID_ARGUMENT`，数字 `error.code` 改为 400。其余字段和值均保留，包括顶层 `type`、`code`、`message` 和 `details`。缺少 `error` 对象、错误类型不是字符串或缺少对应协议所需字段时，整条回复照旧。
-- Claude Code 调用 `POST /v1/messages` 时，Router 对自己生成且带 `x-should-retry: false` 的明确拒绝只把 404 改为 403，让工具显示原提示，正文和全部响应头保持原样。
+- OpenCode 发起推理时，Router 只将带 `x-should-retry: false` 的明确拒绝 429、503 改为 400。503 还须带超过 60 秒的 `Retry-After`。Responses、Chat Completions 和 Anthropic Messages 同时将 JSON 的 `error.type` 改为 `invalid_request_error`，避免工具按原错误类型继续重试。Gemini 错误没有 `type` 时将 `error.status` 改为 `INVALID_ARGUMENT`，数字 `error.code` 改为 400。其余字段和值均保留，包括顶层 `type`、`code`、`message` 和 `details`。缺少 `error` 对象、错误类型不是字符串或缺少对应协议所需字段时，整条回复照旧。整条规则短时间用不了且至少一份断线时，最终 503 不按上述等待条件判断，同样按上一段改为 400。
+- Claude Code 调用 `POST /v1/messages` 时，Router 对自己生成且带 `x-should-retry: false` 的明确拒绝只把 404 改为 403，让工具显示原提示，正文和全部响应头保持原样。整条规则短时间用不了且至少一份断线时，最终 503 按上一段保留状态码和正文，只去掉 `Retry-After` 并加 `x-should-retry: false`。
 
-Codex 和 OpenCode 改写正文时去掉 `Retry-After` 和旧的 `Content-Length`，保留错误码头。Token 市场只处理 Codex 买家的 401、402、403。指纹未知或冲突、检测关闭时的回复均保持原样。上游原始回复、60 秒以内的限流、并发占满、排队超时、离线、卖家账号登录失效及已发保活的回复也照旧。请求记录、统计和熔断仍用原状态码。
+Codex 和 OpenCode 改写正文时去掉 `Retry-After` 和旧的 `Content-Length`，保留错误码头。Token 市场只处理 Codex 买家的 401、402、403。指纹未知或冲突、检测关闭时的回复均保持原样。上游原始回复、60 秒以内的限流、并发占满、排队超时、不符合上述条件的离线、卖家账号登录失效及已发保活的回复也照旧。请求记录、统计和熔断仍用原状态码。
 
 统一入口、直连 Share 和 Token Market 的密钥错误都提供 `error.message`。统一入口另带 `details: {}`。OpenAI 返回 `error.type`（`authentication_error` 或 `rate_limit_error`）、`error.code` 和 `param: null`。Messages 返回顶层 `type: "error"` 以及相同的错误类型和代码。Gemini 的 `/v1beta/` 路径返回数字 `error.code` 和 `error.status`（`UNAUTHENTICATED` 或 `RESOURCE_EXHAUSTED`），稳定字符串代码仍在顶层。
 

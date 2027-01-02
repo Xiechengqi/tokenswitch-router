@@ -129,7 +129,10 @@ pub(super) fn tag(r: Response, agent: Option<AgentKey>, method: &Method, path: &
         return r;
     }
     if agent == Some(AgentKey::ClaudeCode)
-        && r.status() == StatusCode::NOT_FOUND
+        && matches!(
+            r.status(),
+            StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+        )
         && method == Method::POST
         && path == "/v1/messages"
     {
@@ -220,7 +223,21 @@ pub(crate) async fn market(r: Response, state: &ServerState, parts: &Parts) -> R
 }
 
 async fn send(mut r: Response, client: Client) -> Response {
-    let Some(format) = rewrite(r.status(), advice(r.headers()), client) else {
+    let settled = r.status() == StatusCode::SERVICE_UNAVAILABLE
+        && r.extensions().get::<refusals::Settled>().is_some();
+    if settled && client.0 == AgentKey::ClaudeCode {
+        // It obeys this header at once, and shows the message of a 503.
+        r.headers_mut().remove(header::RETRY_AFTER);
+        r.headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("false"));
+        return r;
+    }
+    let format = if settled && client.0 == AgentKey::OpenCode {
+        // It ignores the header, and retries every 503.
+        Rewrite::Json
+    } else if let Some(format) = rewrite(r.status(), advice(r.headers()), client) {
+        format
+    } else {
         return r;
     };
     // Claude Code hides the message on 404. Keep the original headers and

@@ -1402,7 +1402,6 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         for other in [
             HeaderMap::new(),
             fingerprint("claude-code/2.1.329.json", 0),
-            fingerprint("opencode/1.19.6.json", 1),
             fingerprint("negative/2026-11-30.json", 1),
             fingerprint("negative/2026-11-30.json", 3),
         ] {
@@ -1456,6 +1455,171 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         drop(routes);
         assert_eq!(send(codex()).await.status(), 200);
         assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn claude_and_opencode_stop_once_the_whole_rule_is_gone() {
+    use crate::proxy::tool_refusal::tests::fixture as fingerprint;
+
+    const MESSAGES: &str = "/v1/messages";
+    for lone in [false, true] {
+        let mut statuses = [StatusCode::OK; 6];
+        statuses[0] = StatusCode::TOO_MANY_REQUESTS;
+        let f = QueueFixture::with_replies(
+            [true; 6],
+            statuses,
+            (wait(7200), RAW),
+            (HeaderMap::new(), ""),
+        )
+        .await;
+        f.state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "UPDATE shares SET enabled_claude=1 WHERE share_id IN ('queue-0','queue-1');
+                INSERT INTO share_bindings(share_id,app_type,provider_id)
+                VALUES('queue-0','claude','fixture-provider'),('queue-1','claude','fixture-provider');",
+            )
+            .unwrap();
+        let mut input = UserModelRouteInput {
+            app_type: "claude".into(),
+            ..quota::rule("*", true)
+        };
+        if lone {
+            input.target_share_id = "queue-1".into();
+            input.candidates.clear();
+        }
+        f.save_rules(1, vec![input]).await;
+        f.quota_profile().await;
+        let tunnel = f
+            .state
+            .proxy
+            .routes
+            .write()
+            .await
+            .get_mut("queue-1")
+            .unwrap()
+            .active
+            .take()
+            .unwrap();
+        let down = async |seconds| {
+            let mut routes = f.state.proxy.routes.write().await;
+            routes.get_mut("queue-1").unwrap().reconnecting_since =
+                Instant::now() - Duration::from_secs(seconds);
+        };
+        let send = async |path: &str, headers: HeaderMap| {
+            let headers: Vec<_> = headers
+                .iter()
+                .filter(|(k, _)| *k != header::CONTENT_TYPE)
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                .collect();
+            f.send_with_headers(path, &headers).await
+        };
+        down(0).await;
+        if !lone {
+            let r = send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await;
+            assert_eq!(r.status(), 429);
+        }
+        down(100).await;
+        let r = send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+        assert!(!r.headers().contains_key("x-should-retry"));
+        let code = r.headers()["x-tokenswitch-error-code"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let before = payload(r).await;
+        assert_eq!(before["error"]["type"], "overloaded_error");
+        let message = before["error"]["message"].as_str().unwrap().to_owned();
+
+        down(121).await;
+        let r = send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await;
+        assert_eq!(r.status(), 503);
+        assert!(!r.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        assert_eq!(r.headers()["x-tokenswitch-error-code"], code);
+        let v = payload(r).await;
+        assert_eq!(v["error"]["type"], "overloaded_error");
+        assert_eq!(v["error"]["message"].as_str(), Some(message.as_str()));
+
+        let r = send(MESSAGES, fingerprint("opencode/1.19.6.json", 0)).await;
+        assert_eq!(r.status(), 400);
+        assert!(!r.headers().contains_key(header::RETRY_AFTER));
+        let v = payload(r).await;
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["message"].as_str(), Some(message.as_str()));
+        let seen = f
+            .state
+            .store
+            .get_user_model_routing_traffic(OWNER, None, None)
+            .await
+            .unwrap()
+            .events
+            .pop()
+            .unwrap();
+        assert_eq!(seen.status_code, Some(503));
+
+        for headers in [
+            HeaderMap::new(),
+            fingerprint("negative/2026-11-30.json", 1),
+            fingerprint("negative/2026-11-30.json", 3),
+        ] {
+            let r = send(MESSAGES, headers).await;
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+            assert!(!r.headers().contains_key("x-should-retry"));
+        }
+        let r = send(
+            "/v1/messages/count_tokens",
+            fingerprint("claude-code/2.1.329.json", 0),
+        )
+        .await;
+        assert!(!r.headers().contains_key("x-should-retry"));
+
+        let mut routes = f.state.proxy.routes.write().await;
+        routes.get_mut("queue-1").unwrap().active = Some(tunnel);
+        drop(routes);
+        let r = send(MESSAGES, fingerprint("claude-code/2.1.329.json", 0)).await;
+        assert_eq!(r.status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn codex_keeps_retrying_a_rule_that_is_only_offline() {
+    use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
+
+    let f = QueueFixture::new([true; 6], [StatusCode::OK; 6]).await;
+    let mut input = quota::rule("*", false);
+    input.target_share_id = "queue-1".into();
+    f.save_rules(1, vec![input]).await;
+    f.quota_profile().await;
+    let mut routes = f.state.proxy.routes.write().await;
+    let slot = routes.get_mut("queue-1").unwrap();
+    slot.active = None;
+    slot.reconnecting_since = Instant::now() - Duration::from_secs(600);
+    drop(routes);
+    let send = async |path: &str, headers: HeaderMap| {
+        let headers: Vec<_> = headers
+            .iter()
+            .filter(|(k, _)| *k != header::CONTENT_TYPE)
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+        f.send_with_headers(path, &headers).await
+    };
+
+    let r = send(PATH, codex()).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+    assert!(!r.headers().contains_key(limit_reply::PROMO));
+    for (path, sample) in [(PATH, 1), ("/v1/chat/completions", 3)] {
+        let r = send(path, fingerprint("opencode/1.19.6.json", sample)).await;
+        assert_eq!(r.status(), 400);
+        assert!(!r.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(payload(r).await["error"]["type"], "invalid_request_error");
     }
 }
 
