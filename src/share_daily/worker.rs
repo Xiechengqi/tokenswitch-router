@@ -293,6 +293,8 @@ pub(crate) fn start(state: ServerState, started_ms: i64) {
     let health = state.metrics.run_health.clone();
     guidance::start(state.store.clone(), &health);
     health.spawn_loop("Daily quota maintenance", async move {
+        let started = tokio::time::Instant::now();
+        let mut next_expiry_scan = 0;
         let mut next_listing_scan = 0;
         let mut next_service_flush = 0;
         let mut starts = restart::Tracker::new(started_ms);
@@ -310,6 +312,15 @@ pub(crate) fn start(state: ServerState, started_ms: i64) {
             .await
             {
                 tracing::error!(%error, "daily quota maintenance failed");
+            }
+            // A Token-only seller has no daily offers or pools, so tick can
+            // return early. Give reconnects their full grace before scanning.
+            let ts = now();
+            if ts >= next_expiry_scan && listing_expiring::ready(&state.config, started.elapsed()) {
+                next_expiry_scan = ts + HOUR_MS;
+                if let Err(error) = listing_expiring::run(&state, ts).await {
+                    tracing::error!(%error, "offline listing reminders deferred");
+                }
             }
         }
     });

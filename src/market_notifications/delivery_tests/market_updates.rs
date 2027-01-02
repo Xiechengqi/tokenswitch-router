@@ -130,6 +130,7 @@ fn every_kind_has_a_delivery_purpose_or_is_explicitly_in_app_only() {
         let role = match entry.kind {
             "voucher_order_updated" => "seller",
             "share_daily_self_use"
+            | "share_listing_expiring"
             | "share_daily_order_failed"
             | "share_daily_order_waiting"
             | "share_daily_private_use"
@@ -165,6 +166,7 @@ fn external_audiences_follow_the_event_and_actor() {
         ("share_daily_declined", "", true, false),
         ("share_daily_exit_available", "", true, false),
         ("share_daily_self_use", "", false, true),
+        ("share_listing_expiring", "", false, true),
         ("share_daily_private_use", "", false, true),
         ("token_dismissed", "", true, true),
         ("token_refunded", "", true, true),
@@ -1035,5 +1037,132 @@ fn claim_amounts_and_termination_stages_are_explicit() {
         if stage == "settled" {
             assert!(copy.zh.contains("$1.00") && copy.en.contains("$1.00"));
         }
+    }
+}
+
+#[test]
+fn offline_listing_warning_is_mandatory_and_waits_for_reconnect_without_holding_other_mail() {
+    let c = db();
+    let event = "share_listing_expiring";
+    c.execute(
+        "INSERT INTO market_notification_preferences VALUES('user',?1,0,?2)",
+        params![event, AT],
+    )
+    .unwrap();
+    let n = item(event, json!({"role":"provider","stage":24}));
+    let pref = preferences_tx(&c, "user")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event_kind == event)
+        .unwrap();
+    assert!(pref.enabled && pref.mandatory && !pref.in_app_only);
+    assert!(!recipient_tx(&c, &n).unwrap().opted_out);
+    enqueue_user_notification_tx(
+        &c,
+        "provider",
+        "user",
+        event,
+        "share_daily",
+        "s",
+        "offline-1",
+        n.payload,
+        AT,
+    )
+    .unwrap();
+    assert_eq!(
+        claim_ready_tx(&c, "worker", AT, false).unwrap()[0].event_kind,
+        "wallet_transfer_sent"
+    );
+    assert!(claim_ready_tx(&c, "worker", AT, false).unwrap().is_empty());
+    assert_eq!(
+        claim_ready_tx(&c, "worker", AT, true).unwrap()[0].event_kind,
+        event
+    );
+}
+
+#[test]
+fn listing_deadlines_use_the_same_copy_and_action_in_mail_telegram_and_the_bell() {
+    let event = "share_listing_expiring";
+    let host = "https://router.example";
+    let part = |name: &str, listings: i64, subscriptions: i64, resumes: bool| {
+        json!({
+        "installationId":"equipment","client":name,"listings":listings,"shareId":"one/two",
+        "subscriptions":subscriptions,"lastSeenMs":1_800_198_000_000_i64,
+        "deadlineMs":1_800_802_800_000_i64,"resumes":resumes})
+    };
+    let send = |stage: i64, parts: Vec<Value>, focus: bool| {
+        let n = item(
+            event,
+            json!({"role":"provider","stage":stage,"items":parts}),
+        );
+        let (subject, html, mail) = render_email(&n, host);
+        let mut tg = json!({});
+        delivery::telegram_content(&n, host, &mut tg);
+        let target = if focus {
+            "https://router.example/share-market/?view=selling&focus=one%2Ftwo"
+        } else {
+            "https://router.example/share-market/?view=selling"
+        };
+        assert_eq!(tg["button"], "查看挂售 / View listings");
+        assert_eq!(tg["url"], target);
+        assert!(html.contains(&escape_html(target)));
+        assert_eq!(mail.contains("focus="), focus);
+        let bell = localized_copy(event, &n.payload).unwrap();
+        for text in [mail.as_str(), tg["text"].as_str().unwrap()] {
+            assert!(text.contains(&bell.title_zh) && text.contains(&bell.title_en));
+            assert!(
+                text.contains(&bell.zh.replace('\n', "\n\n"))
+                    && text.contains(&bell.en.replace('\n', "\n\n"))
+            );
+            assert!(text.contains("2027-01-24 15:00 UTC"));
+            assert!(!text.contains("。 ") && !text.contains("equipment"));
+        }
+        assert!(subject.contains(&bell.title_zh) && subject.contains(&bell.title_en));
+        bell
+    };
+    let one = send(72, vec![part("west", 1, 1, true)], true);
+    assert_eq!(one.title_zh, "Client west 再不上线，1 份挂售会下架");
+    assert_eq!(one.title_en, "Bring Client west back to keep 1 listing");
+    assert!(
+        one.zh.contains(
+            "1 份订阅会结束，没用完的费用退给买家。启动 Client 并联网后，挂售会自动恢复。"
+        )
+    );
+    assert!(
+        one.en
+            .contains("1 listing will be removed, 1 subscription will end")
+    );
+    assert!(one.en.contains("Your listing will resume automatically."));
+    let paused = send(24, vec![part("buyer@example.org", 2, 0, false)], false);
+    assert_eq!(paused.title_zh, "不到 24 小时，2 份挂售会下架");
+    assert_eq!(
+        paused.title_en,
+        "2 listings will be removed within 24 hours"
+    );
+    assert!(paused.zh.starts_with("你的 Client 从 ") && paused.zh.contains("就能保留挂售"));
+    assert!(
+        paused.en.starts_with("Your Client has been offline")
+            && paused.en.contains("keep your listings")
+    );
+    for s in ["订阅", "退给", "自动恢复", "@"] {
+        assert!(!paused.zh.contains(s));
+    }
+    for s in ["subscription", "refund", "automatically", "@"] {
+        assert!(!paused.en.contains(s));
+    }
+    let unnamed = send(72, vec![part("", 1, 0, false)], true);
+    assert_eq!(unnamed.title_en, "Bring your Client back to keep 1 listing");
+    assert!(unnamed.title_zh.starts_with("你的 Client 再不上线"));
+    let batch = send(
+        24,
+        (1..=7)
+            .map(|i| part(&format!("host-{i}"), 2, 3, true))
+            .collect(),
+        false,
+    );
+    assert_eq!(batch.title_zh, "不到 24 小时，14 份挂售会下架");
+    assert!(batch.en.contains("21 subscriptions will end"));
+    for text in [batch.zh, batch.en] {
+        assert!(text.contains("host-5") && !text.contains("host-6"));
     }
 }

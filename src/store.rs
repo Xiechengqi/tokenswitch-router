@@ -15851,14 +15851,15 @@ impl AppStore {
             // Pending Client unlisting pins runtime while Share buyers exist.
             // Finish overdue subscriptions first, or each side waits for the
             // other forever. Leases and Client settlement keep their own locks.
-            let blocked = tx.prepare(
-                "SELECT DISTINCT b.share_id FROM online_client_listings l
+            let blocked = tx
+                .prepare(&format!(
+                    "SELECT DISTINCT b.share_id FROM online_client_listings l
                  JOIN installations i ON i.id=l.installation_id
                  JOIN online_client_share_buyers b ON b.installation_id=i.id
                  JOIN shares s ON s.share_id=b.share_id AND s.installation_id=i.id
-                 WHERE l.unlist_pending=1 AND i.last_seen_at<=?1
-                   AND NOT EXISTS(SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)",
-            )?.query_map(params![market_cutoff], |r| r.get::<_,String>(0))?
+                 WHERE {PENDING_SHARE_CLEANUP} AND i.last_seen_at<=?1",
+                ))?
+                .query_map(params![market_cutoff], |r| r.get::<_, String>(0))?
                 .collect::<crate::db::Result<Vec<_>>>()?;
             for share in blocked {
                 crate::share_market::retire_deleted_share_market_tx(
@@ -15935,13 +15936,12 @@ impl AppStore {
                 .collect::<HashSet<_>>();
             let stale_installation_shares = {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT s.share_id, s.installation_id
                          FROM shares s
                          INNER JOIN installations i ON i.id = s.installation_id
-                         WHERE i.last_seen_at < ?1
-                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)",
-                    )
+                         WHERE i.last_seen_at < ?1 AND {RUNTIME_CLEANUP}",
+                    ))
                     .map_err(|e| {
                         AppError::Internal(format!("prepare stale client shares failed: {e}"))
                     })?;
@@ -20409,6 +20409,13 @@ pub(crate) fn market_restore_by_tx(
         .map(|at| at + config.market_share_retention_secs() * 1000)
         .filter(|at| *at > now_ms))
 }
+
+// Also used by seller reminders. Pending unlisting retires the buyers'
+// Shares first, releasing the runtime pin before the ordinary stale pass.
+pub(crate) const PENDING_SHARE_CLEANUP: &str = "l.unlist_pending=1 AND NOT EXISTS(
+    SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)";
+pub(crate) const RUNTIME_CLEANUP: &str = "NOT EXISTS(
+    SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)";
 
 // The Share set also includes overdue commitments so retirement records
 // the correct reason. Only a recently seen Client defers runtime removal.

@@ -781,6 +781,30 @@ test("an ending account opens the focused Share and uses the Router copy", () =>
   assert.deepEqual(localizedNotice(entry, "en"), { title: entry.payload.title, summary: entry.payload.summaryEn });
 });
 
+test("offline listing warnings use the viewer's clock and only focus a single listing", () => {
+  const eventKind = "share_listing_expiring";
+  const one = { installationId: "c", shareId: "one/two", listings: 1 };
+  const entry: UserNotification = { ...item, category: "service", eventKind, objectKind: "share_daily", objectId: "old",
+    payload: { role: "provider", items: [one], titleZh: "Client west 再不上线，1 份挂售会下架", title: "Bring Client west back to keep 1 listing",
+      summaryZh: "从 2027-01-01 08:00 UTC 起离线。2027-01-08 08:00 UTC 前恢复。",
+      summaryEn: "Offline since 2027-01-01 08:00 UTC. Reconnect by 2027-01-08 08:00 UTC." } };
+  assert.ok(MARKET_NOTIFICATION_KINDS.includes(eventKind));
+  assert.equal(notificationKindKey(eventKind), "notificationCenter.kind.share_listing_expiring");
+  assert.equal(notificationTypeKey(eventKind), "marketNotifications.kind.share_listing_expiring");
+  assert.equal(notificationCategoryKey(entry), "notificationCenter.category.service");
+  assert.equal(messages.en[notificationKindKey(eventKind)], "Listings at risk while your Client is offline");
+  assert.equal(messages["zh-CN"][notificationKindKey(eventKind)], "Client 离线，挂售快下架");
+  const at = (ms: number) => ms === Date.UTC(2027, 0, 1, 8) ? "A" : ms === Date.UTC(2027, 0, 8, 8) ? "B" : "unexpected";
+  assert.equal(localizedNotice(entry, "zh-CN", at)?.summary, "从 A 起离线。B 前恢复。");
+  assert.equal(localizedNotice(entry, "en", at)?.summary, "Offline since A. Reconnect by B.");
+  assert.equal(notificationHref(entry), "/share-market/?view=selling&focus=one%2Ftwo");
+  for (const items of [[{ ...one, listings: 2 }], [one, { ...one, installationId: "d" }]]) {
+    assert.equal(notificationHref({ ...entry, payload: { ...entry.payload, items } }), "/share-market/?view=selling");
+  }
+  assert.equal(isNotificationUnread(entry), true);
+  assert.equal(isNotificationUnread({ ...entry, ended: true }), false);
+});
+
 test("a failed order opens the focused seller listing with the bilingual refund notice", () => {
   const eventKind = "share_daily_order_failed";
   const entry = { ...item, eventKind, objectKind: "share_daily", objectId: "one/two", payload: {
