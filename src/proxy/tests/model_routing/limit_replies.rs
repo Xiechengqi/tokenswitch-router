@@ -1323,6 +1323,162 @@ async fn mixed_limit_and_offline_cooldowns_have_distinct_reasons() {
 }
 
 #[tokio::test]
+async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes() {
+    use crate::proxy::tool_refusal::tests::{codex, fixture as fingerprint};
+    // A limit whose end is unknown, or close, always keeps the retries.
+    for (headers, settles) in [
+        (wait(7200), true),
+        (wait(50), false),
+        (HeaderMap::new(), false),
+    ] {
+        let f = QueueFixture::with_replies(
+            [true; 6],
+            [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+            ],
+            (headers, RAW),
+            (HeaderMap::new(), ""),
+        )
+        .await;
+        f.save_rules(1, vec![quota::rule("*", true)]).await;
+        f.quota_profile().await;
+        // The same slot as after a dropped SSH connection.
+        let tunnel = f
+            .state
+            .proxy
+            .routes
+            .write()
+            .await
+            .get_mut("queue-1")
+            .unwrap()
+            .active
+            .take()
+            .unwrap();
+        let down = async |seconds| {
+            let mut routes = f.state.proxy.routes.write().await;
+            routes.get_mut("queue-1").unwrap().reconnecting_since =
+                Instant::now() - Duration::from_secs(seconds);
+        };
+        let send = async |headers: HeaderMap| {
+            let headers: Vec<_> = headers
+                .iter()
+                .filter(|(k, _)| *k != header::CONTENT_TYPE)
+                .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                .collect();
+            f.send_with_headers(PATH, &headers).await
+        };
+        let retries = async |headers: HeaderMap| {
+            let r = send(headers).await;
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+            assert!(!r.headers().contains_key(limit_reply::PROMO));
+            payload(r).await["error"].take()
+        };
+        down(0).await;
+        assert_eq!(send(codex()).await.status(), 429); // The real limit.
+        let before = retries(codex()).await;
+        down(100).await;
+        assert_eq!(retries(codex()).await, before);
+        down(121).await;
+        for other in [
+            HeaderMap::new(),
+            fingerprint("claude-code/2.1.329.json", 0),
+            fingerprint("opencode/1.19.6.json", 1),
+            fingerprint("negative/2026-11-30.json", 1),
+            fingerprint("negative/2026-11-30.json", 3),
+        ] {
+            assert_eq!(retries(other).await["type"], before["type"]);
+        }
+        if !settles {
+            assert_eq!(retries(codex()).await, before);
+            continue;
+        }
+        let r = send(codex()).await;
+        let text = promo(&r).to_owned();
+        assert!(
+            text.contains("queue-0 upstream limit reached, queue-1 offline"),
+            "{text}"
+        );
+        assert_eq!(r.headers()["x-tokenswitch-error-code"], overflow::OFFLINE);
+        let v = payload(r).await;
+        assert_eq!(v["error"]["type"], "usage_limit_reached");
+        assert_eq!(v["error"]["code"], before["code"]);
+        assert_eq!(v["error"]["message"], before["message"]);
+        let wait = v["error"]["resets_at"].as_i64().unwrap() - Utc::now().timestamp();
+        assert!((7100..=7200).contains(&wait), "{wait}");
+        // A Router that does not know this tunnel can't tell how long it was gone.
+        let slot = f
+            .state
+            .proxy
+            .routes
+            .write()
+            .await
+            .remove("queue-1")
+            .unwrap();
+        retries(codex()).await;
+        let mut routes = f.state.proxy.routes.write().await;
+        routes.insert("queue-1".into(), slot);
+        // Dropped again after a short return: the two minutes start over.
+        routes.get_mut("queue-1").unwrap().mark_reconnecting();
+        drop(routes);
+        retries(codex()).await;
+        let mut routes = f.state.proxy.routes.write().await;
+        routes.get_mut("queue-1").unwrap().active = Some(tunnel);
+        drop(routes);
+        assert_eq!(send(codex()).await.status(), 200);
+        assert_eq!(f.counts(), [1, 1, 0, 0, 0, 0]);
+    }
+}
+
+#[tokio::test]
+async fn another_kind_of_failure_in_the_rule_keeps_codex_retrying() {
+    use crate::route_breaker::BreakerOutcome::Failure;
+    let f = fixture(RAW, wait(7200)).await;
+    let mut rule = quota::rule("*", true);
+    rule.candidates.push("queue-2".into());
+    f.save_rules(1, vec![rule]).await;
+    f.quota_profile().await;
+    for id in ["queue-1", "queue-2"] {
+        let mut routes = f.state.proxy.routes.write().await;
+        let slot = routes.get_mut(id).unwrap();
+        slot.active = None;
+        slot.reconnecting_since = Instant::now() - Duration::from_secs(600);
+    }
+    let fingerprint = tool_refusal::tests::codex();
+    let headers: Vec<_> = fingerprint
+        .iter()
+        .filter(|(k, _)| *k != header::CONTENT_TYPE)
+        .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+        .collect();
+    let send = async || f.send_with_headers(PATH, &headers).await.status();
+    assert_eq!(send().await, 429);
+    assert_eq!(send().await, 429);
+    // One of the two comes back, but only to a wait after failures.
+    let active = f.state.proxy.routes.read().await["queue-3"].active.clone();
+    let mut routes = f.state.proxy.routes.write().await;
+    let slot = routes.get_mut("queue-2").unwrap();
+    slot.active = active.map(|mut r| {
+        r.subdomain = "queue-2".into();
+        r
+    });
+    drop(routes);
+    f.state.store.route_breakers.record(
+        &f.target_scope().await,
+        "queue-2",
+        None,
+        Failure {
+            retry_after: Some(Duration::from_secs(600)),
+        },
+    );
+    assert_eq!(send().await, 503);
+}
+
+#[tokio::test]
 async fn gateway_limits_keep_each_protocol_and_counts_never_open_a_wait() {
     for (app, path, count) in [
         ("claude", "/v1/messages", Some("/v1/messages/count_tokens")),

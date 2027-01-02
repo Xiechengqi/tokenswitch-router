@@ -12,6 +12,9 @@ pub(super) struct Original(pub Bytes);
 pub(crate) struct Limit {
     reset_ms: Option<i64>,
     promo: HeaderValue,
+    /// The refusal itself is an offline 503. Only Codex needs it as a limit:
+    /// it retries a 503 thirty times and ignores x-should-retry.
+    codex_only: bool,
 }
 
 impl Limit {
@@ -42,6 +45,14 @@ impl Limit {
             reset_ms,
             promo: HeaderValue::from_str(promo.trim())
                 .unwrap_or_else(|_| HeaderValue::from_static("Check your TokenSwitch limits")),
+            codex_only: false,
+        }
+    }
+
+    pub(super) fn settled(reset_ms: Option<i64>, english: &str, url: &str) -> Self {
+        Self {
+            codex_only: true,
+            ..Self::new(reset_ms, english, url)
         }
     }
 
@@ -158,8 +169,15 @@ pub(crate) async fn finish(mut r: Response, path: &str, market: Option<&Config>)
     {
         return r;
     }
-    let limit = r.extensions_mut().remove::<Limit>();
-    let wait = retry_after_duration(r.headers());
+    let limit = r
+        .extensions_mut()
+        .remove::<Limit>()
+        .filter(|l| !l.codex_only || tool_refusal::codex(&r));
+    let wait = if limit.as_ref().is_some_and(|l| l.codex_only) {
+        None // Advice for the Share that is offline, not for this rule.
+    } else {
+        retry_after_duration(r.headers())
+    };
     if r.headers()
         .get_all("x-tokenswitch-upstream-sent")
         .iter()

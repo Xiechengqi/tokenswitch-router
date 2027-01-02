@@ -1476,6 +1476,13 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 多份 Share 逐项说明原因，例如“studio-pro 达到上游限额；grok-heavy 断线”。规则失败仍写“暂时不可用”。最多列出前三份，更多时附总数，只补充最终回复对应 Share 的恢复时间。最终为上游 429 时保留原协议的错误结构，原消息脱敏后放到 `details.upstreamMessage`。并发占满、排队超时等忙碌回复、等待不超过 60 秒的上游回复、非 JSON 和流式正文原样保留。已用 SSE 注释发出 200 后才收到的 JSON 拒绝，由原协议的错误事件带出提示。
 
+**限额加断线时让 Codex 停下**。Codex 对 503 共请求 30 次，每次按 `Retry-After: 5` 等待，约两分半后才显示原因，而且不认 `x-should-retry: false`。统一网关识别到 Codex 且使用 Responses 接口时，如果规则里每份 Share 都短时间用不了，就把最终的 503 改为只有限额时用的 `429 usage_limit_reached`，附 `x-codex-promo-message` 和最早的恢复时间，不带 `Retry-After`。Codex 收到后立即停下并显示原因和推荐。条件是规则里只有下面两种 Share，且两种都有：
+
+- 因上游限额在冷却，恢复时间在 60 秒以后；没给恢复时间的，剩余冷却超过 60 秒。
+- 隧道已连续断开至少 120 秒。
+
+每次请求都重新判断。刚断线、断线后连上又断、Router 刚启动、隧道状态不明，或有一份因其他原因不可用，都保留 `503` 和 `Retry-After: 5`。断线的 Share 在 120 秒内回来时，Codex 会自动继续。其他工具和未识别的工具不变。选路、冷却、计费和请求记录不变，错误代码和正文文字不变。
+
 冷却仍按原来的时长和顺序重试。网关单独记住上游 `Retry-After` 给出的恢复时间，不受 30 分钟冷却上限影响。再次尝试收到 429 时，有新时间就更新，没给时间就保留尚未到期的旧时间。成功或改为其他原因后清除。冷却回复仍为 `503 user_model_route_target_unavailable`，时间已知时附 `details.resumesAt`（Unix 毫秒），`details.retryAfterSeconds` 和 `Retry-After` 取剩余冷却和距恢复时间的较大值。已知恢复时间超过 60 秒时附 `x-should-retry: false`，未知时不附。Responses 沿用原有协议，短等待保留 503 和 `Retry-After`，长等待返回 429、`error.type=usage_limit_reached` 和包含 Share 名称的 `x-codex-promo-message`，已知时间时 `error.resets_at` 用 Unix 秒。WebSocket 首条错误沿用同一提示。
 
 实时 metrics 可选导出 `modelRouteFailoverTotal` 与 `modelRouteFailoverWindowCount`；后者为实例内最近约 10 分钟的一秒桶有界窗口。可切换失败后，实际向另一份 Share 发出请求才计一次切换。在同一份 Share 上重试不增加切换次数，也不计入切换告警。并发名额已满和排队超时不算失败，换下一份不计入；资格失效、模型禁用、熔断或离线跳过不增加计数。它不保证备选成功，continuedSearch 仍独立表示继续搜索事实。窗口达到 20 次产生 Router Owner 聚合告警（15 分钟防抖），不含用户/Share/模型；恢复仅表示滚动窗口低于阈值。历史 metrics 没有该进程计数字段，显示未知。转发尝试的最终服务结果另按上述管理端 LLM 指标统计。
