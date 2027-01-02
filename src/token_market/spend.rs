@@ -687,6 +687,10 @@ pub(super) fn request_error(
         return error;
     };
     match code {
+        keys::BUSY => keys::busy(
+            details["runningOrders"].as_i64().unwrap_or_default(),
+            crate::proxy::chinese(h.get(axum::http::header::ACCEPT_LANGUAGE)),
+        ),
         trial::BUSY => trial::busy(crate::proxy::chinese(
             h.get(axum::http::header::ACCEPT_LANGUAGE),
         )),

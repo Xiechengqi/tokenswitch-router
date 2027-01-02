@@ -588,6 +588,17 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         };
         return url.join(link).ok().map(Into::into);
     }
+    if item.event_kind == "share_listing_expiring" {
+        url.set_path("/share-market/");
+        url.query_pairs_mut().append_pair("view", "selling");
+        if let Some([one]) = item.payload["items"].as_array().map(Vec::as_slice)
+            && one["listings"] == 1
+            && let Some(id) = field(one, "shareId")
+        {
+            url.query_pairs_mut().append_pair("focus", id);
+        }
+        return Some(url.to_string());
+    }
     // Daily quota: sellers land on their offers, buyers on the subscription itself.
     if item.event_kind.starts_with("share_daily_") {
         url.set_path("/share-market/");

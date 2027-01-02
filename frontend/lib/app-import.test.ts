@@ -59,7 +59,19 @@ test("Codex uses one /v1 and the manual provider settings without env_key or a s
   const market = provider({ ...token, tool: "codex", model: "模型" });
   assert.equal(market.get("endpoint"), baseUrl + "/v1");
   assert.match(config(market), /model = "模型"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"/);
-  assert.doesNotMatch(config(market), /env_key|tm_live_example|supports_websockets|model_catalog_url/);
+  assert.doesNotMatch(config(market), /env_key|tm_live_example|supports_websockets/);
+  assert.ok(config(market).includes('model_catalog_url = "https://token.example.test/v1/models"'));
+});
+
+test("OpenCode imports one provider with the same limits for every source", () => {
+  for (const options of [share, token, { ...share, source: "gateway" as const }]) {
+    const p = provider({ ...options, tool: "opencode", model: "org/m", api: "responses", limits: { contextWindow: 128000 } });
+    assert.equal(p.get("configFormat"), "json");
+    const config = JSON.parse(Buffer.from(p.get("config")!, "base64").toString("utf8"));
+    assert.deepEqual(config.models["org/m"].limit, { context: 128000, output: 32000 });
+    assert.equal(config.options.baseURL, p.get("endpoint"));
+    assert.ok(!JSON.stringify(config).includes(options.apiKey));
+  }
 });
 
 test("Gemini uses an unversioned endpoint, and gateway names follow the UI language", () => {

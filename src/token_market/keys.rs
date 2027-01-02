@@ -10,6 +10,7 @@ use axum::{
 use chrono::Datelike;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const BUSY: &str = "token_market_key_busy";
 const MAX_KEYS: i64 = 20;
 /// Ten million dollars, far below any overflow.
 const MAX_LIMIT: i64 = 10_000_000 * 10 * billing::MINIMUM;
@@ -297,13 +298,14 @@ pub(super) fn spent_tx(c: &Connection, id: &str, since: i64) -> Result<i64> {
 
 // A replacement reservation takes the place of its own order only. All
 // other in-flight orders still count, including across a UTC reset.
-fn held_tx(c: &Connection, buyer: &str, id: &str, replacing: Option<&str>) -> Result<i64> {
+fn held_tx(c: &Connection, buyer: &str, id: &str, replacing: Option<&str>) -> Result<(i64, i64)> {
     if let Some(sub) = overflow::subscription(c, id)? {
         return overflow::held_tx(c, &sub, buyer, replacing);
     }
-    Ok(c.batch_scalar(
+    decode(&c.batch_scalar::<String>(
         crate::db::By::Key,
-        "SELECT coalesce(sum(reserve_units),0) FROM token_market_orders INDEXED BY token_market_orders_active
+        "SELECT json_array(coalesce(sum(reserve_units),0),count(*) FILTER (WHERE reserve_units>0))
+        FROM token_market_orders INDEXED BY token_market_orders_active
         WHERE buyer=?2 AND key_id=?1 AND settlement_seq IS NULL AND id IS NOT ?3",
         params![id, buyer, replacing],
     )?)
@@ -348,17 +350,30 @@ pub(super) fn admit_tx(
                 "limitPeriod":rules.limit_period.name(),"resetsAtMs":until.map(|d|d*DAY_MS)}),
         ));
     }
-    if spent
-        .saturating_add(held_tx(c, buyer, id, replacing)?)
-        .saturating_add(reserve)
-        > limit
-    {
-        return Err(AppError::RateLimited {
-            message: "The rest of this API key's limit is reserved for running requests".into(),
-            retry_after_secs: 1,
-        });
+    let (held, running) = held_tx(c, buyer, id, replacing)?;
+    if spent.saturating_add(held).saturating_add(reserve) > limit {
+        return Err(busy(running, false));
     }
     Ok(())
+}
+
+pub(super) fn busy(running: i64, zh: bool) -> AppError {
+    let message = if zh {
+        format!("这把 Key 的额度正被 {running} 个进行中的请求占用，请稍后重试。")
+    } else if running == 1 {
+        "1 running request is using this API key's remaining spending limit. Try again shortly."
+            .into()
+    } else {
+        format!(
+            "{running} running requests are using this API key's remaining spending limit. Try again shortly."
+        )
+    };
+    AppError::Coded {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        code: BUSY,
+        message,
+        details: json!({"runningOrders":running,"retryAfterSeconds":1}),
+    }
 }
 
 pub(super) async fn list(State(state): State<ServerState>, h: HeaderMap) -> Result<Json<Value>> {
@@ -543,7 +558,7 @@ pub(super) fn rows(
             let mut row = json!({"id":id,"suffix":suffix,"createdMs":created,"lastUsedMs":used,"state":state,
                 "subscriptionId":subscription,"allowWebSearch":r.allow_web_search,"label":r.label,"maxCoefficientPpm":r.cap(),"fallbackModel":r.fallback(),"scope":r.scope,"limitUnits":r.limit_units.map(|n|n.to_string()),
                 "limitPeriod":r.limit_period,"expiresMs":r.expires_ms,"paused":key.paused,"revision":key.revision,
-                "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.to_string(),
+                "spentUnits":spent.to_string(),"heldUnits":held_tx(c,buyer,&id,None)?.0.to_string(),
                 "monthUnits":spent_tx(c,&id,month(now,0))?.to_string(),
                 "periodStartMs":until.map(|_|since*DAY_MS),"resetsMs":until.map(|d|d*DAY_MS)});
             if state == "active" {

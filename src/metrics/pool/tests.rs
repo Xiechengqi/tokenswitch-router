@@ -188,3 +188,18 @@ async fn wal_is_reused_and_automatically_checkpointed_after_a_reader_finishes() 
     drop(store);
     assert!(!wal.exists());
 }
+
+#[test]
+fn write_jobs_do_not_expire_prepared_statements_on_checkout() {
+    let dir = TestDirectory::new().unwrap();
+    let pool = Pool::new(dir.path().join("metrics.db"), Schema::Metrics);
+    for n in 1..=2 {
+        let c = pool.clone().open().unwrap();
+        let mut stmt = c
+            .prepare_cached("SELECT cleared_through FROM metrics_projection_state")
+            .unwrap();
+        stmt.query_row([], |_| Ok(())).unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), n);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::RePrepare), 0);
+    }
+}

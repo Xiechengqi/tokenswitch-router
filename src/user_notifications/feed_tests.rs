@@ -673,3 +673,114 @@ fn exit_bells_show_the_remaining_choices_then_age_out_together() {
         2
     );
 }
+
+#[test]
+fn offline_listing_history_keeps_each_group_unread_until_its_last_client_is_done() {
+    use crate::share_daily::tests::{SHARE, market, share};
+    let (mut c, _) = market();
+    let seller = Viewer {
+        user_id: "seller",
+        email: "seller@example.org",
+        owner: false,
+    };
+    let now = c.page_time();
+    let seen = now - chrono::Duration::days(5);
+    let seen_ms = seen.timestamp_millis();
+    let deadline = (seen + chrono::Duration::days(7)).timestamp_millis();
+    share(&c, "second");
+    c.execute("INSERT INTO installations(id,public_key,platform,app_version,created_at,last_seen_at,control_secret_b64)
+        VALUES('b','b','linux','1',?1,?1,'local')",params![seen.to_rfc3339()]).unwrap();
+    c.execute(
+        "UPDATE installations SET last_seen_at=?1",
+        params![seen.to_rfc3339()],
+    )
+    .unwrap();
+    c.execute_batch("UPDATE shares SET installation_id='b' WHERE share_id='second';
+        INSERT INTO token_market_listings(operation,share_id,installation,owner,seller,market,pool,scope,created_ms,applied_ms)
+        VALUES('s','second','b','owner@example.org','seller','market@example.org','p','[]',1,1)").unwrap();
+    let part = |id: &str, share: &str| {
+        json!({"installationId":id,"shareId":share,"client":id,
+        "lastSeenMs":seen_ms,"deadlineMs":deadline,"listings":1,"subscriptions":0,"resumes":true})
+    };
+    let a = part("client-a", SHARE);
+    let b = part("b", "second");
+    let mut past = a.clone();
+    past["deadlineMs"] = json!(now.timestamp_millis() - 1);
+    for (key, parts) in [
+        ("both", json!([a, b])),
+        ("expired", json!([past])),
+        ("missing", json!([part("missing", SHARE)])),
+        ("invalid", json!([{"shareId":SHARE}])),
+    ] {
+        crate::market_notifications::enqueue_user_notification_tx(
+            &c,
+            "provider",
+            "seller",
+            "share_listing_expiring",
+            "share_daily",
+            SHARE,
+            key,
+            json!({"role":"provider","stage":72,"items":parts}),
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+    }
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    c.query_log = Some(log.clone());
+    let page = feed_tx(&c, &seller, None).unwrap();
+    c.query_log = None;
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| sql.contains("m.paid_seller"))
+            .count(),
+        1
+    );
+    assert_eq!(page.unread, 3);
+    assert_eq!(page.items.iter().filter(|n| n.ended).count(), 1);
+    assert!(page.items.iter().all(|n| n.category == "service"));
+    assert!(feed_tx(&c, &viewer(false), None).unwrap().items.is_empty());
+    let id = &page
+        .items
+        .iter()
+        .find(|n| n.payload["items"].as_array().unwrap().len() == 2)
+        .unwrap()
+        .id;
+    let group = || {
+        feed_tx(&c, &seller, None)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|n| &n.id == id)
+            .unwrap()
+    };
+    assert!(
+        group().payload["titleZh"]
+            .as_str()
+            .unwrap()
+            .contains("2 份挂售")
+    );
+    c.execute(
+        "UPDATE installations SET last_seen_at=?1 WHERE id='client-a'",
+        params![now.to_rfc3339()],
+    )
+    .unwrap();
+    let remaining = group();
+    assert!(!remaining.ended);
+    assert_eq!(remaining.payload["items"], json!([b]));
+    assert_eq!(
+        remaining.payload["title"],
+        "Bring Client b back to keep 1 listing"
+    );
+    assert_eq!(unread_tx(&c, &seller).unwrap(), 3);
+    c.execute(
+        "UPDATE token_market_listings SET retired_ms=?1",
+        params![now.timestamp_millis()],
+    )
+    .unwrap();
+    assert!(group().ended);
+    assert_eq!(group().payload["items"], json!([a, b]));
+    assert_eq!(unread_tx(&c, &seller).unwrap(), 2);
+    assert_eq!(feed_tx(&c, &seller, None).unwrap().unread, 2);
+}

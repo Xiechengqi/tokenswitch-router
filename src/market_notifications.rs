@@ -222,6 +222,12 @@ pub(crate) const KINDS: &[NotificationKind] = &[
         subject_zh: "账号或 Share 快到期",
     },
     NotificationKind {
+        kind: "share_listing_expiring",
+        mandatory: true,
+        subject_en: "Listings at risk while your Client is offline",
+        subject_zh: "Client 离线，挂售快下架",
+    },
+    NotificationKind {
         kind: "share_daily_order_waiting",
         mandatory: false,
         subject_en: "Orders are waiting for your Share",
@@ -1157,7 +1163,17 @@ struct Claimed {
     attempts: i64,
 }
 
+#[cfg(test)]
 fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, AppError> {
+    claim_ready_tx(conn, worker, now, true)
+}
+
+fn claim_ready_tx(
+    conn: &Connection,
+    worker: &str,
+    now: &str,
+    reconnected: bool,
+) -> Result<Vec<Claimed>, AppError> {
     let at = DateTime::parse_from_rfc3339(now)
         .map_err(|_| AppError::Internal("invalid notification claim time".into()))?;
     let expires = (at + chrono::Duration::seconds(CLAIM_SECS)).to_rfc3339();
@@ -1165,8 +1181,9 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
         let mut statement = conn
             .prepare(
                 "SELECT id FROM market_notification_outbox
-                 WHERE (status = 'queued' AND next_attempt_at <= ?1)
-                    OR (status = 'claimed' AND claim_expires_at <= ?1)
+                 WHERE ((status = 'queued' AND next_attempt_at <= ?1)
+                    OR (status = 'claimed' AND claim_expires_at <= ?1))
+                   AND (?3 OR event_kind!='share_listing_expiring')
                  ORDER BY CASE WHEN event_kind IN ('contract_suspended','contract_resumed',
                     'contract_terminating_soon','contract_terminated','wallet_low_runway',
                     'renewal_upcoming_shortfall','service_status_summary') THEN 1 ELSE 0 END,
@@ -1174,7 +1191,7 @@ fn claim_tx(conn: &Connection, worker: &str, now: &str) -> Result<Vec<Claimed>, 
             )
             .map_err(db_error("prepare notification claim"))?;
         statement
-            .query_map(params![now, 1], |row| row.get::<_, String>(0))
+            .query_map(params![now, 1, reconnected], |row| row.get::<_, String>(0))
             .map_err(db_error("query notification claim"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error("read notification claim"))?
@@ -2236,6 +2253,7 @@ fn copy_for(event: &str, p: &Value, external: bool) -> Option<LocalizedCopy> {
         "share_daily_refunded" => refund_copy(p),
         "share_daily_listing_idle" => Some(idle_copy(p)),
         "share_daily_ending" => Some(ending_copy(p, external)),
+        "share_listing_expiring" => updates::listing_expiring(p, external),
         "share_daily_order_waiting" => updates::copy(event, p, external),
         "share_daily_paused" if p["waitingStart"] == true => updates::copy(event, p, external),
         "share_daily_order_failed" => {
@@ -2340,6 +2358,7 @@ fn daily_action(item: &Claimed) -> Option<&'static str> {
     match item.event_kind.as_str() {
         "share_daily_listing_idle"
         | "share_daily_ending"
+        | "share_listing_expiring"
         | "share_daily_order_failed"
         | "share_daily_order_waiting" => Some("查看挂售 / View listings"),
         "share_daily_renewal" if item.payload["fit"]["dailyUsd"].is_i64() => {
@@ -2513,6 +2532,7 @@ pub async fn run_service(
         .timeout(Duration::from_secs(20))
         .build()?;
     let worker = format!("market-notify-{}", Uuid::new_v4());
+    let started = tokio::time::Instant::now();
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reminders = tokio::time::interval(Duration::from_secs(3_600));
@@ -2583,7 +2603,10 @@ pub async fn run_service(
                     let now = Utc::now().to_rfc3339();
                     let claimed = {
                         let conn = state.store.conn.lock().await;
-                        claim_tx(&conn, &worker, &now)
+                        // A warning queued before a restart needs the same
+                        // reconnect grace as a fresh scan. Other mail can go out.
+                        let ready = crate::share_daily::listing_expiring::ready(&state.config, started.elapsed());
+                        claim_ready_tx(&conn, &worker, &now, ready)
                     };
                     let item = match claimed {
                         Ok(mut claimed) if !claimed.is_empty() => claimed.remove(0),

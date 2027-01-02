@@ -119,7 +119,7 @@ const optional = [
 ].map((kind) => preference(kind));
 const mandatory = [
   "token_claim", "token_restricted", "token_released", "token_dismissed",
-  "token_refunded", "token_matured", "token_unlist_failed", "share_daily_changed",
+  "token_refunded", "token_matured", "token_unlist_failed", "share_daily_changed", "share_listing_expiring",
   "share_daily_renewal_short", "share_daily_claim", "share_daily_private_use", "voucher_order_updated",
   "voucher_card_redeemed", "voucher_seller_changed", "wallet_transfer_return_requested", "wallet_transfer_return_resolved",
   "wallet_passkey_registered", "wallet_passkey_recovery", "share_termination_updated", "client_price_increase",
@@ -200,6 +200,20 @@ test("the account and Share expiry reminder is a bilingual sales switch", () => 
   assert.deepEqual(groups[0].items, [reminder]);
   assert.ok(renderPanel("zh-CN", [reminder]).includes("账号或 Share 3 天内到期，还有买家没用完"));
   assert.ok(renderPanel("en", [reminder]).includes("Account or Share ending within 3 days while buyers are still covered"));
+});
+
+test("offline listing deadlines are always on and describe both warnings", () => {
+  const reminder = mandatory.find(p => p.eventKind === "share_listing_expiring")!;
+  const { groups, always } = groupPreferences([reminder]);
+  assert.deepEqual(groups, []);
+  assert.deepEqual(always, [reminder]);
+  assert.deepEqual(preferenceUpdates(always), []);
+  for (const locale of ["zh-CN", "en"] as const) {
+    const html = renderPanel(locale, always);
+    assert.ok(html.includes(locale === "zh-CN" ? "挂售下架前 72 小时和 24 小时提醒" : "72 and 24 hours before listings are removed"));
+    assert.match(html, /disabled/);
+    assert.doesNotMatch(html, /role="switch"/);
+  }
 });
 
 test("waiting orders have a bilingual seller switch among the 55 optional notices", () => {
@@ -312,20 +326,20 @@ test("both locales explain the two bell behaviors and show every preference unde
     const outage = html.split('id="market-notification-group-outage"')[1].split("<ul")[0];
     assert.ok(outage.includes(zh ? "关掉停服，就收不到对应的恢复；计划维护里也不再列出它。"
       : "Turning off an outage notice also stops its recovery notice, and planned maintenance no longer lists it."));
-    assert.ok(html.replace(/<[^>]+>/g, "").includes(zh ? "始终会收到49" : "Always on49"));
+    assert.ok(html.replace(/<[^>]+>/g, "").includes(zh ? "始终会收到50" : "Always on50"));
     const locked = html.split('id="market-notification-group-always"')[1];
     assert.ok(locked.split("<ul")[0].includes(messages[locale]["marketNotifications.mandatoryNote"]));
     assert.doesNotMatch(locked, /role="switch"/);
     const rows = locked.match(/<li\b.*?<\/li>/g) ?? [];
-    assert.equal(rows.length, 49);
+    assert.equal(rows.length, 50);
     mandatory.forEach(({ eventKind }, index) => {
       assert.ok(rows[index].includes(`id="market-notification-pref-${eventKind}"`));
       assert.match(rows[index], /disabled/);
     });
     assert.ok(locked.includes(zh ? "付款已退回" : "Payment returned"));
-    assert.ok(rows[47].includes(zh ? "Share 额度已开通" : "Share quota is ready"));
-    assert.ok(rows[48].includes(zh ? "卖出一份 Share 额度" : "Share quota sold"));
-    for (const row of rows.slice(47)) assert.ok(row.includes(zh ? "只在站内" : "In the bell only"));
+    assert.ok(rows[48].includes(zh ? "Share 额度已开通" : "Share quota is ready"));
+    assert.ok(rows[49].includes(zh ? "卖出一份 Share 额度" : "Share quota sold"));
+    for (const row of rows.slice(48)) assert.ok(row.includes(zh ? "只在站内" : "In the bell only"));
   }
 });
 

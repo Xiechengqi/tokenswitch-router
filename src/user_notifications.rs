@@ -35,7 +35,7 @@ fn visible_sql(query: &str) -> String {
             'share_quota_low', 'share_quota_exhausted',
             'share_daily_quota_low', 'share_daily_quota_used',
             'share_account_failed', 'share_account_ok',
-            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
+            'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_listing_expiring', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
             'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring',
@@ -171,7 +171,16 @@ fn position_tx(conn: &Connection, viewer: &Viewer<'_>, id: &str) -> Result<i64, 
     .ok_or_else(|| AppError::BadRequest("notification is unavailable".into()))
 }
 
+#[cfg(test)]
 fn unread_tx(conn: &Connection, viewer: &Viewer<'_>) -> Result<i64, AppError> {
+    unread_with_routes_tx(conn, viewer, None)
+}
+
+fn unread_with_routes_tx(
+    conn: &Connection,
+    viewer: &Viewer<'_>,
+    routes: Option<&crate::proxy::ProxyRegistry>,
+) -> Result<i64, AppError> {
     let unread: i64 = conn
         .query_row(
             &visible_sql("SELECT COUNT(*) FROM visible WHERE read_at IS NULL"),
@@ -179,18 +188,28 @@ fn unread_tx(conn: &Connection, viewer: &Viewer<'_>) -> Result<i64, AppError> {
             |row| row.get(0),
         )
         .map_err(db_error("count notification center unread"))?;
-    Ok(unread - ended::past_unread(conn, viewer, &mut []))
+    Ok(unread - ended::past_unread(conn, viewer, &mut [], routes))
 }
 
+#[cfg(test)]
 fn feed_tx(
     conn: &Connection,
     viewer: &Viewer<'_>,
     cursor: Option<&str>,
 ) -> Result<FeedPage, AppError> {
+    feed_with_routes_tx(conn, viewer, cursor, None)
+}
+
+fn feed_with_routes_tx(
+    conn: &Connection,
+    viewer: &Viewer<'_>,
+    cursor: Option<&str>,
+    routes: Option<&crate::proxy::ProxyRegistry>,
+) -> Result<FeedPage, AppError> {
     let snapshot = (!conn.is_page()).then(|| conn.page());
     let conn = snapshot.as_ref().unwrap_or(conn);
     let mut page = visible_page_tx(conn, viewer, cursor)?;
-    page.unread -= ended::past_unread(conn, viewer, &mut page.items);
+    page.unread -= ended::past_unread(conn, viewer, &mut page.items, routes);
     enrich_page(conn, viewer, &mut page.items);
     Ok(page)
 }
@@ -629,7 +648,7 @@ async fn list_feed(
                 email: &session.email,
                 owner: crate::api::is_finance_owner(&reader.config, &session.email),
             };
-            feed_tx(c, &viewer, query.cursor.as_deref())
+            feed_with_routes_tx(c, &viewer, query.cursor.as_deref(), Some(&reader.proxy))
         })
         .await?;
     let legacy = |item: &NotificationView| {
@@ -709,16 +728,18 @@ async fn mark_read(
         tx.commit().map_err(db_error("commit notification read"))?;
         at
     };
+    let proxy = state.proxy.clone();
     let unread = state
         .store
         .read(move |c| {
-            unread_tx(
+            unread_with_routes_tx(
                 c,
                 &Viewer {
                     user_id: &session.user_id,
                     email: &session.email,
                     owner,
                 },
+                Some(&proxy),
             )
         })
         .await?;

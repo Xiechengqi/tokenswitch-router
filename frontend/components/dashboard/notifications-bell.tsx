@@ -287,7 +287,7 @@ export function NotificationsBell() {
               const namesClient = summary && (item.eventKind === "client_offline" || item.eventKind === "client_recovered");
               const renewal = item.eventKind === "share_daily_renewal" || item.eventKind === "share_daily_renewal_short" || (item.eventKind === "share_daily_paused" && !waiting);
               const trial = shareTrialAction(item);
-              const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting";
+              const sellerListings = item.eventKind === "share_daily_listing_idle" || item.eventKind === "share_daily_ending" || item.eventKind === "share_listing_expiring" || item.eventKind === "share_daily_order_failed" || item.eventKind === "share_daily_order_waiting";
               const channelNotice = isChannelNotice(item);
               const advice = item.objectKind === "token_balance" ? noticeAdvice(item.payload) : null;
               const voucherCriteria = item.payload.criteria && typeof item.payload.criteria === "object" && !Array.isArray(item.payload.criteria)

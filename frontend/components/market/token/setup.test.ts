@@ -5,16 +5,16 @@ import { apiOf, firstApi, marketSearchText, marketToolsFor, pasteSteps, policyMo
 const target = { baseUrl: "https://token.example.org", model: "m-1", key: "tm_live_x", api: "messages" as const };
 
 test("Token Market keeps Claude Code and Codex visible and only shows Gemini CLI where supported", () => {
-  const tools = ["claude", "codex", "curl", "other"];
+  const tools = ["claude", "codex", "opencode", "curl", "other"];
   assert.deepEqual(marketToolsFor(["chat"]), tools);
   assert.deepEqual(marketToolsFor(["responses"]), tools);
   assert.deepEqual(marketToolsFor(["messages"]), tools);
-  assert.deepEqual(marketToolsFor(["messages", "responses", "gemini"]), ["claude", "codex", "gemini", "curl", "other"]);
+  assert.deepEqual(marketToolsFor(["messages", "responses", "gemini"]), ["claude", "codex", "gemini", "opencode", "curl", "other"]);
 });
 
 test("only offers the tools these APIs can serve", () => {
-  assert.deepEqual(toolsFor(["chat"]), ["curl", "other"]);
-  assert.deepEqual(toolsFor(["gemini", "responses"]), ["codex", "gemini", "curl", "other"]);
+  assert.deepEqual(toolsFor(["chat"]), ["opencode", "curl", "other"]);
+  assert.deepEqual(toolsFor(["gemini", "responses"]), ["codex", "gemini", "opencode", "curl", "other"]);
   assert.equal(toolOf("messages"), "claude");
   assert.equal(toolOf("chat"), "curl");
   assert.equal(apiOf("codex"), "responses");
@@ -37,7 +37,7 @@ test("starts with an API that has supply, the model's own one if possible", () =
 });
 
 test("every setup carries the key exactly once, where the tool reads it", () => {
-  for (const tool of ["claude", "codex", "gemini", "curl"] as const) {
+  for (const tool of ["claude", "codex", "gemini", "opencode", "curl"] as const) {
     const all = setupSteps(tool, target).map((s) => s.code);
     assert.equal(all.join("\n").split(target.key).length, 2, tool);
   }
@@ -62,7 +62,7 @@ const share = { ...target, share: true, key: "account-fixture-key-only" };
 test("Share tabs and native steps follow the app, a missing list leaves the CLI in charge", () => {
   for (const tool of ["claude", "codex", "gemini"] as const) {
     const api = apiOf(tool)!;
-    assert.deepEqual(toolsFor([api]), [tool, "curl", "other"]);
+    assert.deepEqual(toolsFor([api]), [tool, "opencode", "curl", "other"]);
     assert.deepEqual(toolsFor([api], false), [tool, "other"]);
     const fixed = setupSteps(tool, { ...share, api }).map((s) => s.code).join("\n");
     assert.ok(fixed.includes(share.model));
@@ -121,7 +121,7 @@ test("Share curl uses standard endpoints and the selected model before the sampl
 
 test("commands show only a mask and copy the full key, or a placeholder on a legacy account", () => {
   const placeholder = "<你的 API Key>";
-  for (const tool of ["claude", "codex", "gemini", "curl"] as const) {
+  for (const tool of ["claude", "codex", "gemini", "opencode", "curl"] as const) {
     for (const key of [share.key, "short"]) {
       const steps = pasteSteps(tool, { ...share, key }, placeholder);
       const shown = steps.map((s) => s.masked ?? s.code).join("\n");
@@ -154,7 +154,7 @@ test("Token Market commands disable Codex web search above the provider table", 
     "export ANTHROPIC_BASE_URL='https://token.example.org'\nexport ANTHROPIC_AUTH_TOKEN='tm_live_x'\nexport ANTHROPIC_MODEL='m-1'\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL='m-1'\nclaude",
   ]);
   assert.deepEqual(code("codex"), [
-    'model = "m-1"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"\n\n[model_providers.tokenswitch]\nname = "TokenSwitch"\nbase_url = "https://token.example.org/v1"\nenv_key = "TOKEN_MARKET_KEY"\nwire_api = "responses"',
+    'model = "m-1"\nmodel_provider = "tokenswitch"\nweb_search = "disabled"\n\n[model_providers.tokenswitch]\nname = "TokenSwitch"\nbase_url = "https://token.example.org/v1"\nmodel_catalog_url = "https://token.example.org/v1/models"\nwire_api = "responses"\nenv_key = "TOKEN_MARKET_KEY"',
     "export TOKEN_MARKET_KEY='tm_live_x'\ncodex",
   ]);
   assert.deepEqual(code("gemini"), [
@@ -176,4 +176,22 @@ test("only negotiated Codex Share examples opt into WebSocket", () => {
     assert.doesNotMatch(setupSteps("codex", other)[0].code, /supports_websockets/);
   }
   assert.ok(!setupSteps("claude", { ...opts, share: true }).some(row => row.code.includes("supports_websockets")));
+});
+
+test("OpenCode only writes a limit for a known window and respects the output cap", () => {
+  for (const setup of [share, target]) {
+    for (const [limits, expected] of [
+      [{}, {}],
+      [{ maxOutput: 2048 }, {}],
+      [{ contextWindow: 8192 }, { limit: { context: 8192, output: 8192 } }],
+      [{ contextWindow: 128000 }, { limit: { context: 128000, output: 32000 } }],
+      [{ contextWindow: 128000, maxOutput: 65536 }, { limit: { context: 128000, output: 65536 } }],
+    ] as const) {
+      const [config] = setupSteps("opencode", { ...setup, limits });
+      const provider = JSON.parse(config.code).provider.tokenswitch;
+      assert.deepEqual(provider.models[setup.model], expected);
+      assert.equal(provider.options.baseURL, setup.baseUrl + "/v1");
+      assert.ok(!config.code.includes(setup.key));
+    }
+  }
 });

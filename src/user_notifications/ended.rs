@@ -40,6 +40,7 @@ struct Notice {
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum Rule {
     Daily,
+    ListingExpiring,
     Key,
     Claim,
     Access,
@@ -70,6 +71,7 @@ const RULES: &[(&str, &str, &str, Rule)] = &[
     ("client_ai_unreachable", "market", "client_lease", Rule::Lease),
     ("client_lease_changed", "market", "client_lease", Rule::Lease),
     ("share_daily_down", "market", "share_daily", Rule::Daily),
+    ("share_listing_expiring", "market", "share_daily", Rule::ListingExpiring),
     ("share_daily_exit_available", "market", "share_daily", Rule::Daily),
     ("share_daily_renewal", "market", "share_daily", Rule::Daily),
     ("share_daily_renewal_short", "market", "share_daily", Rule::Daily),
@@ -576,7 +578,7 @@ fn voucher_status(status: &str) -> bool {
 
 #[cfg(test)]
 fn classify(c: &Connection, viewer: &Viewer<'_>, notices: &[Notice], now: i64) -> HashSet<String> {
-    classify_page(c, viewer, notices, now, &mut [])
+    classify_page(c, viewer, notices, now, &mut [], None)
 }
 
 fn classify_page(
@@ -585,6 +587,7 @@ fn classify_page(
     notices: &[Notice],
     now: i64,
     page: &mut [super::NotificationView],
+    routes: Option<&crate::proxy::ProxyRegistry>,
 ) -> HashSet<String> {
     let mut groups: HashMap<Rule, Vec<&Notice>> = HashMap::new();
     for n in notices {
@@ -612,6 +615,63 @@ fn classify_page(
         match group {
             Rule::Resolved => mark(&|_| Some(true)),
             Rule::Daily => daily(&mut db, &rows, viewer.user_id, now, &mut ended, page),
+            Rule::ListingExpiring => {
+                let ids = rows
+                    .iter()
+                    .flat_map(|n| n.payload["items"].as_array().into_iter().flatten())
+                    .filter_map(|v| v["installationId"].as_str())
+                    .collect();
+                let connected = routes
+                    .map(|r| r.connected_clients_in(&ids))
+                    .unwrap_or_default();
+                let clients = db.by_id(
+                    &format!(
+                        "SELECT i.id,i.last_seen_at,EXISTS(
+                        SELECT 1 FROM shares s WHERE s.installation_id=i.id
+                          AND EXISTS(SELECT 1 FROM ({}) m WHERE m.share_id=s.share_id
+                            AND coalesce(m.seller,m.paid_seller)=?2))
+                        FROM installations i WHERE i.id IN (SELECT value FROM json_each(?1))",
+                        crate::share_market::SHARE_COMMITMENTS
+                    ),
+                    &ids,
+                    user,
+                    |r| Ok((stamp(&r.get::<_, String>(1)?), r.get::<_, bool>(2)?)),
+                );
+                let past = |v: &Value| {
+                    let (Some(id), Some(seen), Some(deadline)) = (
+                        v["installationId"].as_str().filter(|s| !s.is_empty()),
+                        positive(&v["lastSeenMs"]),
+                        positive(&v["deadlineMs"]),
+                    ) else {
+                        return false;
+                    };
+                    deadline > seen
+                        && (deadline <= now
+                            || connected.contains(id)
+                            || clients.get(id).is_some_and(|(at, listed)| {
+                                !listed || at.is_some_and(|time| time > seen)
+                            }))
+                };
+                for n in rows {
+                    let Some(items) = n.payload["items"].as_array() else {
+                        continue;
+                    };
+                    if n.payload["role"] != "provider"
+                        || !matches!(n.payload["stage"].as_i64(), Some(24 | 72))
+                        || items.first().is_none_or(|v| v["shareId"] != n.object)
+                    {
+                        continue;
+                    }
+                    if items.iter().all(past) {
+                        ended.insert(n.id.clone());
+                    } else if let Some(entry) = page.iter_mut().find(|v| v.id == n.id)
+                        && let Some(parts) = entry.payload["items"].as_array_mut()
+                    {
+                        // Keep the outbox and completed history intact.
+                        parts.retain(|v| !past(v));
+                    }
+                }
+            }
             Rule::Listing | Rule::Offline => {
                 let latest = if group == Rule::Listing {
                     db.latest(LISTINGS, &ids, viewer.user_id)
@@ -909,6 +969,7 @@ pub(super) fn past_unread(
     c: &Connection,
     viewer: &Viewer<'_>,
     page: &mut [super::NotificationView],
+    routes: Option<&crate::proxy::ProxyRegistry>,
 ) -> i64 {
     let read_ids = page
         .iter()
@@ -919,7 +980,14 @@ pub(super) fn past_unread(
         tracing::warn!("notification history unavailable; keeping notices current");
         return 0;
     };
-    let mut ended = classify_page(c, viewer, &notices, c.page_time().timestamp_millis(), page);
+    let mut ended = classify_page(
+        c,
+        viewer,
+        &notices,
+        c.page_time().timestamp_millis(),
+        page,
+        routes,
+    );
     for n in page {
         n.ended = if n.read_at.is_some() {
             ended.remove(&n.id)

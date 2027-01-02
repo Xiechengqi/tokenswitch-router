@@ -408,7 +408,7 @@ pub(crate) fn filter_catalog(
     app: &str,
     mut allowed: impl FnMut(&str) -> bool,
 ) -> bool {
-    let mut changed = false;
+    let mut changed = app == "codex" && crate::store::catalog::codex_defaults(doc);
     for pointer in [
         "/data",
         "/models",
@@ -539,7 +539,7 @@ impl ModelList {
             Err(error) => return error.into_response(),
         }
 
-        if app_type == "gemini" {
+        if app_type == "gemini" && !self.openai {
             match state
                 .store
                 .gemini_model_catalog(
@@ -565,17 +565,28 @@ impl ModelList {
                 )
                 .await
             {
-                Ok(models) => self.names(models, &parts.headers),
+                Ok(models) => self.with_capabilities(models.capabilities(), &parts.headers),
                 Err(e) => e.into_response(),
             }
         }
     }
 
     pub(super) fn names(&self, names: Vec<String>, headers: &HeaderMap) -> Response {
+        self.with_capabilities(
+            names.into_iter().map(|name| (name, Default::default())),
+            headers,
+        )
+    }
+
+    fn with_capabilities(
+        &self,
+        names: impl Iterator<Item = (String, crate::store::catalog::Capabilities)>,
+        headers: &HeaderMap,
+    ) -> Response {
         let doc = if self.version.is_some() {
-            unified_codex_models_manifest(names)
+            json!({"models": names.map(|(id, caps)| caps.codex(&id)).collect::<Vec<_>>()})
         } else {
-            json!({"data":names.into_iter().map(|id|json!({"id":id})).collect::<Vec<_>>()})
+            json!({"data": names.map(|(id, caps)| caps.openai(json!({"id":id}))).collect::<Vec<_>>()})
         };
         self.render(doc, headers, &[])
     }
@@ -601,32 +612,6 @@ pub(super) fn invalid_app() -> Response {
         StatusCode::BAD_REQUEST,
         "Specify one valid app. 请指定一个有效的接口。",
     )
-}
-
-fn unified_codex_models_manifest(ids: Vec<String>) -> Value {
-    // An aggregate router catalog knows the routable names, not the capabilities of
-    // the selected Provider. Use the standard Responses dialect for these entries.
-    let models: Vec<_> = ids
-        .into_iter()
-        .map(|id| {
-            serde_json::json!({
-                "slug": id,
-                "display_name": id,
-                "base_instructions": "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task.",
-                "supported_reasoning_levels": [],
-                "shell_type": "shell_command",
-                "visibility": "list",
-                "supported_in_api": true,
-                "priority": 0,
-                "support_verbosity": false,
-                "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "experimental_supported_tools": [],
-                "input_modalities": ["text"],
-                "supports_reasoning_summary_parameter": false
-            })
-        })
-        .collect();
-    json!({ "models": models })
 }
 
 #[cfg(test)]

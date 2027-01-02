@@ -112,12 +112,10 @@ impl MetricsStore {
 
     pub(super) async fn projection_cursors(&self) -> Result<[i64; 2], AppError> {
         run(&self.pool, |conn| {
-            conn.query_row(
-                "SELECT share_cursor,gateway_cursor FROM metrics_projection_state",
-                [],
-                |r| Ok([r.get(0)?, r.get(1)?]),
-            )
-            .map_err(metrics_error)
+            conn.prepare_cached("SELECT share_cursor,gateway_cursor FROM metrics_projection_state")
+                .map_err(metrics_error)?
+                .query_row([], |r| Ok([r.get(0)?, r.get(1)?]))
+                .map_err(metrics_error)
         })
         .await
         .map_err(|e| AppError::Internal(format!("projection cursors: {e}")))?
@@ -134,11 +132,9 @@ impl MetricsStore {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(metrics_error)?;
             let floor: i64 = tx
-                .query_row(
-                    "SELECT cleared_through FROM metrics_projection_state",
-                    [],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT cleared_through FROM metrics_projection_state")
+                .map_err(metrics_error)?
+                .query_row([], |r| r.get(0))
                 .map_err(metrics_error)?;
             let cutoff = if retention_days == 0 {
                 0
@@ -152,12 +148,12 @@ impl MetricsStore {
             }
             // Clear can race a previously fetched page. Cursors may only move down.
             let next = tx
-                .query_row(
+                .prepare_cached(
                     "UPDATE metrics_projection_state SET share_cursor=MIN(share_cursor,?1),
                 gateway_cursor=MIN(gateway_cursor,?2) RETURNING share_cursor,gateway_cursor",
-                    cursors,
-                    |r| Ok([r.get(0)?, r.get(1)?]),
                 )
+                .map_err(metrics_error)?
+                .query_row(cursors, |r| Ok([r.get(0)?, r.get(1)?]))
                 .map_err(metrics_error)?;
             tx.commit().map_err(metrics_error)?;
             Ok(next)
@@ -804,19 +800,20 @@ fn retire_legacy_llm_request_metrics(conn: &Connection) -> Result<(), AppError> 
 }
 
 fn cpu_average(conn: &Connection, now: i64, interval_secs: u64) -> rusqlite::Result<Option<f64>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT CASE WHEN MAX(timestamp) = ?1 AND MAX(timestamp) - MIN(timestamp) >= 240
                           AND COUNT(DISTINCT timestamp) * ?3 >= 240
                      THEN AVG(cpu_percent) END
          FROM host_metrics WHERE timestamp BETWEEN ?1 - ?2 AND ?1 AND cpu_percent IS NOT NULL",
-        params![now, super::CPU_WINDOW_SECS, interval_secs],
-        |row| row.get(0),
-    )
+    )?
+    .query_row(params![now, super::CPU_WINDOW_SECS, interval_secs], |row| {
+        row.get(0)
+    })
 }
 
 fn insert_host_metrics(conn: &Connection, host: &HostMetricsStatus) -> Result<(), AppError> {
     let primary_disk = host.busiest_disk();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO host_metrics (
             timestamp, cpu_percent, load_1, load_5, load_15,
             memory_used_bytes, memory_total_bytes, memory_available_bytes,
@@ -826,7 +823,7 @@ fn insert_host_metrics(conn: &Connection, host: &HostMetricsStatus) -> Result<()
             process_threads, process_rss_bytes, process_cpu_percent,
             uptime_secs, process_uptime_secs,disks_json
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,?25)",
-        params![
+    ).map_err(metrics_error)?.execute(params![
             host.timestamp,
             host.cpu_percent,
             host.load_1,
@@ -863,7 +860,7 @@ fn insert_router_metrics(
     timestamp: i64,
     router: &RouterMetricsStatus,
 ) -> Result<(), AppError> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO router_metrics (
             timestamp, active_routes, pending_routes, health_probe_failure_cache,
             ssh_active_sessions, ssh_forward_listeners, ssh_forward_listener_created_total,
@@ -881,7 +878,7 @@ fn insert_router_metrics(
             health_probe_failures_total, health_probe_cached_failures_total, db_errors_total,
             http_connections_json, listener_fd_errors_json, process_id
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35,?36)",
-        params![
+    ).map_err(metrics_error)?.execute(params![
             timestamp,
             router.active_routes as i64,
             router.pending_routes as i64,
@@ -948,20 +945,21 @@ fn insert_client_metrics(
     conn: &Connection,
     clients: &ClientMetricsSnapshot,
 ) -> Result<(), AppError> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO client_metrics (
             timestamp, total, monitored, online, recovering, offline, unknown_count
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            clients.timestamp,
-            clients.total as i64,
-            clients.monitored as i64,
-            clients.online as i64,
-            clients.recovering as i64,
-            clients.offline as i64,
-            clients.unknown as i64,
-        ],
     )
+    .map_err(metrics_error)?
+    .execute(params![
+        clients.timestamp,
+        clients.total as i64,
+        clients.monitored as i64,
+        clients.online as i64,
+        clients.recovering as i64,
+        clients.offline as i64,
+        clients.unknown as i64,
+    ])
     .map_err(|error| AppError::Internal(format!("insert Client metrics failed: {error}")))?;
     Ok(())
 }

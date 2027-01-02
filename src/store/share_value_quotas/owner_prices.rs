@@ -429,7 +429,7 @@ fn join_error(error: tokio::task::JoinError) -> AppError {
 pub(crate) fn market_resources(
     conn: &Connection,
 ) -> Result<Option<Arc<PricingSnapshot>>, AppError> {
-    GlobalBase::read(conn, RESOURCE)?
+    crate::db::blocking(|| GlobalBase::read(conn, RESOURCE))?
         .map(|b| b.snapshot())
         .transpose()
 }
@@ -521,27 +521,31 @@ impl GlobalBase {
         }))
     }
     fn read_all(conn: &Connection) -> Result<Vec<Self>, AppError> {
-        Ok([TEXT, RESOURCE]
-            .into_iter()
-            .map(|kind| Self::read(conn, kind))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect())
+        crate::db::blocking(|| {
+            Ok([TEXT, RESOURCE]
+                .into_iter()
+                .map(|kind| Self::read(conn, kind))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect())
+        })
     }
     /// The base an installation is served: its negotiated kind, else text.
     fn read_served(conn: &Connection, installation: &str) -> Result<Option<Self>, AppError> {
-        let mut base = if resource_tariff::installation_supports_resources(conn, installation)?
-            && let Some(base) = Self::read(conn, RESOURCE)?
-        {
-            Some(base)
-        } else {
-            Self::read(conn, TEXT)?
-        };
-        if let Some(b) = &mut base {
-            b.supplier = quota::local(conn, installation)?;
-        }
-        Ok(base)
+        crate::db::blocking(|| {
+            let mut base = if resource_tariff::installation_supports_resources(conn, installation)?
+                && let Some(base) = Self::read(conn, RESOURCE)?
+            {
+                Some(base)
+            } else {
+                Self::read(conn, TEXT)?
+            };
+            if let Some(b) = &mut base {
+                b.supplier = quota::local(conn, installation)?;
+            }
+            Ok(base)
+        })
     }
     /// CPU work: call it off the async runtime unless the base is cached.
     fn snapshot(&self) -> Result<Arc<PricingSnapshot>, AppError> {
@@ -1429,10 +1433,12 @@ impl AppStore {
     ) -> Result<EffectivePrices, AppError> {
         let (prices, base) = {
             let conn = self.conn.lock().await;
-            (
-                read_owner_prices(&conn, installation)?,
-                GlobalBase::read_served(&conn, installation)?,
-            )
+            crate::db::blocking(|| {
+                Ok::<_, AppError>((
+                    read_owner_prices(&conn, installation)?,
+                    GlobalBase::read_served(&conn, installation)?,
+                ))
+            })?
         };
         let catalog = self.pricing_catalog();
         tokio::task::spawn_blocking(move || EffectivePrices::build(prices, base, &catalog))

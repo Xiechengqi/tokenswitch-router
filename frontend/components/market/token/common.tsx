@@ -67,6 +67,7 @@ export type Api = "responses" | "messages" | "chat" | "gemini";
 /** The buyer APIs each supplier accepts. */
 export type ApiRulesMap = Record<string, Api[]>;
 export type Model = {
+  capabilities?: import("../../../lib/share-catalog").ModelCapabilities;
   trialAvailable?: boolean;
   officialChange?: OfficialChange | null;
   searchPicos?: string | null;

@@ -136,6 +136,7 @@ impl AppError {
                     "model_temporarily_unavailable"
                     | "token_market_trial_busy"
                     | "token_market_balance_busy"
+                    | "token_market_key_busy"
                     | "token_market_rate_limit"
                     | "token_market_parallel_limit"
                     | "token_market_drop_limit"

@@ -5,11 +5,13 @@ import { Button } from "@heroui/react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { AppImport } from "@/components/dashboard/lazy-share-connect";
 import { ShareAppLogo } from "@/components/dashboard/share-app-logo";
+import { smallestLimits } from "@/lib/share-catalog";
+import { useModelLimits } from "@/lib/use-model-limits";
 import type { ImportSource } from "@/lib/app-import";
 import { CopyValue, modelName, muted, providerName, tab, useStatusNames, useWords, type Api, type Model } from "./common";
 import { apiNames } from "./endpoints";
 import { setupAlternatives, type OfferStatus } from "./model-groups";
-import { apiOf, marketSearchText, marketToolsFor, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
+import { apiOf, openCodeProtocol, marketSearchText, marketToolsFor, pasteSteps, toolNames, toolOf, toolsFor, type Tool } from "./setup";
 
 /** How to call one model, by the tool in use. With a key, what is copied is ready to paste. */
 export function SetupGuide({
@@ -35,7 +37,7 @@ export function SetupGuide({
   /** Whether an API has supply now. Anything but `ready` is shown on its tab. */
   statusOf?: (api: Api) => OfferStatus;
   market?: { models: Model[]; open: boolean; choose: (m: Model) => void; running?: boolean };
-  share?: { source: ImportSource; loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
+  share?: { shareId: string; source: ImportSource; loading: boolean; onCopied?: () => void; responsesWebsocket?: boolean; allowWebSearch?: boolean; sampleModel?: string | null; keyFor: (name: string) => { secret?: string; field: React.ReactNode } };
 }) {
   const w = useWords();
   const { t } = useLocaleText();
@@ -50,6 +52,9 @@ export function SetupGuide({
   const wanted = preview && apiOf(preview);
   const missing = wanted && !apis.includes(wanted) ? wanted : undefined;
   const tool = preview && tools.includes(preview) && (!wanted || missing) ? preview : toolOf(api);
+  const name = model || share?.sampleModel;
+  const shareLimits = useModelLimits(openCodeProtocol(api), tool === "opencode" && name && share
+    ? [{ shareId: share.shareId, model: name }] : []);
   const tabs = (
     <div role="group" aria-label={w("接入工具", "Client")} className="flex flex-wrap gap-1">
       {tools.map((id) => {
@@ -114,11 +119,14 @@ export function SetupGuide({
   const connection = share?.keyFor(tool === "other" ? w("其他工具", "Other clients") : toolNames[tool]);
   const secret = connection?.secret ?? suppliedKey;
   const options = {
-    baseUrl, model, sampleModel: share?.sampleModel, responsesWebsocket: share?.responsesWebsocket,
+    baseUrl, model, api, sampleModel: share?.sampleModel, responsesWebsocket: share?.responsesWebsocket,
+    limits: market ? smallestLimits(market.models
+      .filter(m => m.model === model && (m.api ?? "responses") === api && m.quote)
+      .map(m => m.capabilities)) : shareLimits,
     allowWebSearch: share ? share.allowWebSearch : allowWebSearch,
   };
   const steps = pasteSteps(tool, {
-    ...options, key: secret || "", api, share: !!share, powershell,
+    ...options, key: secret || "", share: !!share, powershell,
   }, "<" + w("你的 API Key", "YOUR_API_KEY") + ">");
   return (
     <div className="grid min-w-0 gap-3">
@@ -130,7 +138,7 @@ export function SetupGuide({
       {secret && !share?.loading && tool !== "curl" && (
         <AppImport key={tool} {...options} tool={tool} apis={apis} apiKey={secret} source={share?.source ?? "token"} onCopied={share?.onCopied} />
       )}
-      {tool === "curl" && apis.length > 1 ? (
+      {(tool === "curl" || tool === "opencode") && apis.length > 1 ? (
         <div role="group" aria-label="API" className="flex flex-wrap gap-1">
           {apis.map((id) => (
             <button

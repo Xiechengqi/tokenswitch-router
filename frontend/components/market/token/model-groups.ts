@@ -6,6 +6,19 @@ import { usageEstimate, type UsageView } from "./usage-view";
 export const requestText = (w: Words, n: number) =>
   n.toLocaleString() + w(" 次请求", n === 1 ? " request" : " requests");
 
+export function capabilityText(caps: Model["capabilities"], w: Words) {
+  if (!caps) return "";
+  const count = (n: number) => n % 1000 === 0 ? n / 1000 + "K" : n.toLocaleString();
+  return [
+    caps.contextWindow && w("上下文 ", "Context ") + count(caps.contextWindow),
+    caps.maxOutput && w("最大输出 ", "Max output ") + count(caps.maxOutput),
+    caps.inputs?.includes("image") ? w("支持图片", "Image input")
+      : caps.inputs?.length === 1 && caps.inputs[0] === "text" && w("仅文本", "Text only"),
+    caps.reasoning?.length && w("推理 ", "Reasoning ") + caps.reasoning.join("/"),
+    caps.tools != null && (caps.tools ? w("支持工具", "Tools supported") : w("不支持工具", "No tools")),
+  ].filter(Boolean).join(" · ");
+}
+
 export type OfferStatus = "ready" | "busy" | "offline" | "unpriced" | "paused";
 export type ModelSort = "default" | "price" | "first";
 

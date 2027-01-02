@@ -604,7 +604,7 @@ fn reason(error: &AppError) -> &'static str {
     match error.code() {
         Some("token_market_key_limit") => KEY_LIMIT,
         Some("token_market_balance_low") => BALANCE,
-        Some("token_market_balance_busy") => RESERVED,
+        Some("token_market_balance_busy" | "token_market_key_busy") => RESERVED,
         Some("model_not_found" | "api_not_supported") => NO_MODEL,
         Some("model_temporarily_unavailable") => match error {
             AppError::Coded { details, .. } if details["reason"] == "supplier_scope" => {
@@ -728,14 +728,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn balance_waits_keep_the_share_reserved_explanation() {
-        let error = AppError::Coded {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: "token_market_balance_busy",
-            message: String::new(),
-            details: serde_json::json!({}),
-        };
-        assert_eq!(reason(&error), RESERVED);
+    fn balance_and_key_waits_keep_the_share_reserved_explanation() {
+        for code in ["token_market_balance_busy", "token_market_key_busy"] {
+            let error = AppError::Coded {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code,
+                message: String::new(),
+                details: serde_json::json!({}),
+            };
+            assert_eq!(reason(&error), RESERVED);
+        }
     }
 
     #[test]

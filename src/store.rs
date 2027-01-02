@@ -3054,22 +3054,24 @@ impl AppStore {
         share: Option<&str>,
     ) -> Result<Option<String>, AppError> {
         let conn = self.conn.lock().await;
-        if let Some(id) = share
-            && !crate::online_client_market::allow_traffic(&conn, installation_id, id)?
-        {
-            return Err(AppError::Forbidden("Share workspace is inactive".into()));
-        }
-        let secret: Option<String> = conn
-            .query_row(
-                "SELECT control_secret_b64 FROM installations
+        crate::db::blocking(|| {
+            if let Some(id) = share
+                && !crate::online_client_market::allow_traffic(&conn, installation_id, id)?
+            {
+                return Err(AppError::Forbidden("Share workspace is inactive".into()));
+            }
+            let secret: Option<String> = conn
+                .query_row(
+                    "SELECT control_secret_b64 FROM installations
                  WHERE id = ?1 AND lifecycle = 'active'",
-                params![installation_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("read control secret failed: {e}")))?
-            .flatten();
-        Ok(secret)
+                    params![installation_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Internal(format!("read control secret failed: {e}")))?
+                .flatten();
+            Ok(secret)
+        })
     }
 
     pub async fn mark_client_subdomain_takeover_server_prepared(
@@ -3482,6 +3484,9 @@ impl AppStore {
         tx.commit().map_err(|error| {
             AppError::Internal(format!("commit Client subdomain takeover failed: {error}"))
         })?;
+        for id in &source_share_ids {
+            self.catalogs.forget_share(id);
+        }
         Ok(ClientSubdomainTakeoverCommit {
             id: row.id,
             target_installation_id: row.target_installation_id,
@@ -9089,8 +9094,12 @@ impl AppStore {
         user_email: &str,
         app_type: &str,
     ) -> Result<Vec<String>, AppError> {
-        self.list_agent_model_names(user_id, user_email, app_type, None, None)
-            .await
+        Ok(self
+            .list_agent_model_names(user_id, user_email, app_type, None, None)
+            .await?
+            .targets
+            .into_keys()
+            .collect())
     }
 
     /// Model names to advertise on the unified host for one app and Agent.
@@ -9112,71 +9121,19 @@ impl AppStore {
     /// Best-effort by design: an unprobed or no-longer-authorized wildcard target
     /// contributes nothing and the list may come back empty. That is not an error,
     /// and it does not limit which model names the wildcard route will forward.
-    pub async fn list_agent_model_names(
+    pub(crate) async fn list_agent_model_names(
         &self,
         user_id: &str,
         user_email: &str,
         app_type: &str,
         agent: Option<crate::agent_detect::AgentKey>,
         key: Option<&UserApiTokenPrincipal>,
-    ) -> Result<Vec<String>, AppError> {
+    ) -> Result<catalog::GatewayModels, AppError> {
         let email = normalize_email(user_email)?;
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
         let rules = load_effective_layer_rules(&conn, user_id, &app_type, agent)?;
-        let mut models = Vec::with_capacity(rules.len());
-        let exact: HashSet<_> = rules.iter().map(|r| r.requested_model.as_str()).collect();
-        let mut policies = HashMap::new();
-        for rule in &rules {
-            let mut targets = Vec::new();
-            if matches!(
-                inspect_model_route_target(&conn, &email, &rule.target_share_id, &app_type)?,
-                ModelRouteTargetAccess::Eligible { .. }
-            ) {
-                targets.push(rule.target_share_id.clone());
-            }
-            targets.extend(
-                load_route_candidates(&conn, &rule.id, &email, &app_type)?
-                    .into_iter()
-                    .filter(|c| c.unavailable.is_none())
-                    .map(|c| c.target_share_id),
-            );
-            if rule.requested_model != WILDCARD_REQUESTED_MODEL
-                && targets.is_empty()
-                && key.is_none_or(|k| k.share_ids.is_empty())
-            {
-                // Preserve configured model names when there is no current admission evidence.
-                models.push(rule.requested_model.clone());
-            }
-            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
-            for id in targets {
-                if !policies.contains_key(&id) {
-                    policies.insert(id.clone(), model_filters::stored_rules(&conn, &id)?);
-                }
-                let filter = policies[&id].get(&app_type).and_then(|r| r.filter.as_ref());
-                let names = if rule.requested_model == WILDCARD_REQUESTED_MODEL {
-                    let mut query = conn.prepare("SELECT DISTINCT requested_model FROM share_model_health_slots
-                        WHERE share_id=?1 AND app_type=?2 AND status IN ('success','degraded') AND requested_model!=''").map_err(|e|AppError::Internal(e.to_string()))?;
-                    query
-                        .query_map(params![id, app_type], |r| r.get::<_, String>(0))
-                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                        .map_err(|e| AppError::Internal(e.to_string()))?
-                        .into_iter()
-                        .filter(|name| !exact.contains(name.as_str()))
-                        .collect()
-                } else {
-                    vec![rule.requested_model.clone()]
-                };
-                models.extend(names.into_iter().filter(|name| {
-                    !self.is_requested_model_blocked(&id, &app_type, name)
-                        && filter.is_none_or(|f| f.allows(name))
-                }));
-            }
-        }
-
-        models.sort();
-        models.dedup();
-        Ok(models)
+        self.gateway_models(&conn, &rules, &email, &app_type, key)
     }
 
     pub(crate) async fn client_share_matches(
@@ -9911,57 +9868,10 @@ impl AppStore {
         agent: Option<crate::agent_detect::AgentKey>,
         key: Option<&UserApiTokenPrincipal>,
     ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, AppError> {
-        let email = normalize_email(user_email)?;
-        let conn = self.conn.lock().await;
-        let mut catalog = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-        let rules = load_effective_layer_rules(&conn, user_id, "gemini", agent)?;
-        let exact: HashSet<_> = rules.iter().map(|r| r.requested_model.as_str()).collect();
-        for rule in &rules {
-            let mut targets = Vec::new();
-            if matches!(
-                inspect_model_route_target(&conn, &email, &rule.target_share_id, "gemini")?,
-                ModelRouteTargetAccess::Eligible { .. }
-            ) {
-                targets.push(rule.target_share_id.clone());
-            }
-            targets.extend(
-                load_route_candidates(&conn, &rule.id, &email, "gemini")?
-                    .into_iter()
-                    .filter(|c| c.unavailable.is_none())
-                    .map(|c| c.target_share_id),
-            );
-            targets.retain(|id| key.is_none_or(|k| k.allows(id)));
-            for id in targets {
-                let Some(binding) = gemini_binding(&conn, &id)? else {
-                    continue;
-                };
-                let models = if rule.requested_model == WILDCARD_REQUESTED_MODEL {
-                    let mut stmt = conn.prepare("SELECT DISTINCT requested_model FROM share_model_health_slots WHERE share_id=?1 AND app_type='gemini' AND status IN ('success','degraded') AND requested_model != ''")
-                        .map_err(|e| AppError::Internal(format!("read Gemini catalog: {e}")))?;
-                    stmt.query_map(params![id], |r| r.get::<_, String>(0))
-                        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-                        .map_err(|e| AppError::Internal(format!("read Gemini models: {e}")))?
-                        .into_iter()
-                        .filter(|name| !exact.contains(name.as_str()))
-                        .collect()
-                } else {
-                    vec![rule.requested_model.clone()]
-                };
-                let rules = model_filters::stored_rules(&conn, &id)?;
-                let filter = rules.get("gemini").and_then(|r| r.filter.as_ref());
-                for model in models {
-                    if !self.is_requested_model_blocked(&id, "gemini", &model)
-                        && filter.is_none_or(|f| f.allows(&model))
-                    {
-                        catalog
-                            .entry(model)
-                            .or_default()
-                            .extend(binding.generation_methods().iter().map(|m| (*m).to_owned()));
-                    }
-                }
-            }
-        }
-        Ok(catalog)
+        Ok(self
+            .list_agent_model_names(user_id, user_email, "gemini", agent, key)
+            .await?
+            .gemini())
     }
 
     pub async fn gemini_share_allows(
@@ -9976,13 +9886,15 @@ impl AppStore {
 
     pub async fn ensure_not_blocked(&self, share_id: &str, email: &str) -> Result<(), AppError> {
         let c = self.conn.lock().await;
-        if share_protection::blocked(&c, share_id, email)? {
-            return Err(share_protection::denied());
-        }
-        if crate::share_daily::whole::refused_tx(&c, share_id, email)? {
-            return Err(crate::share_daily::whole::refused_error());
-        }
-        Ok(())
+        crate::db::blocking(|| {
+            if share_protection::blocked(&c, share_id, email)? {
+                return Err(share_protection::denied());
+            }
+            if crate::share_daily::whole::refused_tx(&c, share_id, email)? {
+                return Err(crate::share_daily::whole::refused_error());
+            }
+            Ok(())
+        })
     }
     pub async fn user_can_invoke_share(
         &self,
@@ -10027,35 +9939,41 @@ impl AppStore {
         };
         let app_type = normalize_share_app(app_type)?;
         let conn = self.conn.lock().await;
-        // The unified request already resolved and touched this key. Check
-        // revocation and unchanged identity/scope under the ACL lock, even
-        // after a slow upload or a failover. Never cache authorization.
-        if let Some((hash, user_id, has_daily_limit, catalog)) = verified {
-            let current =
-                match share_keys::lookup(&conn, hash, Utc::now().timestamp_millis(), catalog)? {
+        crate::db::blocking(|| {
+            // The unified request already resolved and touched this key. Check
+            // revocation and unchanged identity/scope under the ACL lock, even
+            // after a slow upload or a failover. Never cache authorization.
+            if let Some((hash, user_id, has_daily_limit, catalog)) = verified {
+                let current = match share_keys::lookup(
+                    &conn,
+                    hash,
+                    Utc::now().timestamp_millis(),
+                    catalog,
+                )? {
                     Ok(current) => current,
                     Err(KeyError::Revoked) => return Ok(Err(KeyError::Invalid)),
                     Err(reason) => return Ok(Err(reason)),
                 };
-            if current.user_id != user_id
-                || current.email != email
-                || !current.scopes.iter().any(|s| s == "share:invoke")
-            {
-                return Ok(Err(KeyError::Invalid));
+                if current.user_id != user_id
+                    || current.email != email
+                    || !current.scopes.iter().any(|s| s == "share:invoke")
+                {
+                    return Ok(Err(KeyError::Invalid));
+                }
+                if !current.allows(share_id) {
+                    return Ok(Err(KeyError::ShareRestricted));
+                }
+                // A limit added during upload or failover must also stop wallet purchases.
+                *has_daily_limit |= current.has_daily_limit;
             }
-            if !current.allows(share_id) {
-                return Ok(Err(KeyError::ShareRestricted));
-            }
-            // A limit added during upload or failover must also stop wallet purchases.
-            *has_daily_limit |= current.has_daily_limit;
-        }
-        let (access, scope, admission) =
-            inspect_share_access(&conn, &email, share_id, &app_type, shared)?;
-        Ok(Ok((
-            matches!(access, ModelRouteTargetAccess::Eligible { .. }),
-            scope,
-            admission,
-        )))
+            let (access, scope, admission) =
+                inspect_share_access(&conn, &email, share_id, &app_type, shared)?;
+            Ok(Ok((
+                matches!(access, ModelRouteTargetAccess::Eligible { .. }),
+                scope,
+                admission,
+            )))
+        })
     }
 
     pub async fn share_usage_by_email(
@@ -12316,38 +12234,41 @@ impl AppStore {
     ) -> Result<(), AppError> {
         let installation_owner = {
             let conn = self.conn.lock().await;
-            let installation = get_installation(&conn, &input.installation_id)?;
-            let Some(installation) = installation else {
-                return Err(AppError::Unauthorized("installation not found".into()));
-            };
-            let owner = installation
-                .owner_email
-                .as_deref()
-                .ok_or_else(|| {
-                    AppError::Conflict("installation owner email is not configured".into())
-                })
-                .and_then(normalize_email)?;
-            verify_signed_share_request_json(
-                &conn,
-                &installation.public_key,
-                &input.installation_id,
-                "share_sync",
-                input.signed_share.get(),
-                input.timestamp_ms,
-                &input.nonce,
-                &input.signature,
-            )
-            .inspect_err(|error| {
-                log_signed_share_request_failure(
+            let (owner, should_refresh_geo) = crate::db::blocking(|| {
+                let installation = get_installation(&conn, &input.installation_id)?;
+                let Some(installation) = installation else {
+                    return Err(AppError::Unauthorized("installation not found".into()));
+                };
+                let owner = installation
+                    .owner_email
+                    .as_deref()
+                    .ok_or_else(|| {
+                        AppError::Conflict("installation owner email is not configured".into())
+                    })
+                    .and_then(normalize_email)?;
+                verify_signed_share_request_json(
+                    &conn,
+                    &installation.public_key,
                     &input.installation_id,
                     "share_sync",
-                    Some(input.share.share_id.as_str()),
-                    error,
-                );
+                    input.signed_share.get(),
+                    input.timestamp_ms,
+                    &input.nonce,
+                    &input.signature,
+                )
+                .inspect_err(|error| {
+                    log_signed_share_request_failure(
+                        &input.installation_id,
+                        "share_sync",
+                        Some(input.share.share_id.as_str()),
+                        error,
+                    );
+                })?;
+                let should_refresh_geo =
+                    should_refresh_installation_geo(&installation, metadata.ip.as_deref());
+                touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+                Ok::<_, AppError>((owner, should_refresh_geo))
             })?;
-            let should_refresh_geo =
-                should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-            touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
             drop(conn);
             if should_refresh_geo {
                 self.refresh_installation_geo(&input.installation_id, &metadata.ip, false)
@@ -12505,6 +12426,7 @@ impl AppStore {
         retire_share_tx(&tx, &input.share_id, &input.installation_id)?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit share delete failed: {e}")))?;
+        self.catalogs.forget_share(&input.share_id);
         Ok(())
     }
 
@@ -12797,6 +12719,9 @@ impl AppStore {
         )?;
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit share prune failed: {e}")))?;
+        if pruned > 0 {
+            self.catalogs.prune_deleted(&conn);
+        }
         Ok(pruned)
     }
 
@@ -12828,41 +12753,46 @@ impl AppStore {
         strict_descriptors: bool,
     ) -> Result<Vec<ShareDescriptorSyncAck>, AppError> {
         let conn = self.conn.lock().await;
-        let installation = get_installation(&conn, &input.installation_id)?;
-        let Some(installation) = installation else {
-            return Err(AppError::Unauthorized("installation not found".into()));
-        };
-        let installation_owner = installation
-            .owner_email
-            .as_deref()
-            .ok_or_else(|| AppError::Conflict("installation owner email is not configured".into()))
-            .and_then(normalize_email)?;
-        verify_signed_share_request_json(
-            &conn,
-            &installation.public_key,
-            &input.installation_id,
-            signature_action,
-            input.signed_ops.get(),
-            input.timestamp_ms,
-            &input.nonce,
-            &input.signature,
-        )
-        .inspect_err(|error| {
-            log_signed_share_request_failure(
+        let (installation_owner, should_refresh_geo) = crate::db::blocking(|| {
+            let installation = get_installation(&conn, &input.installation_id)?;
+            let Some(installation) = installation else {
+                return Err(AppError::Unauthorized("installation not found".into()));
+            };
+            let installation_owner = installation
+                .owner_email
+                .as_deref()
+                .ok_or_else(|| {
+                    AppError::Conflict("installation owner email is not configured".into())
+                })
+                .and_then(normalize_email)?;
+            verify_signed_share_request_json(
+                &conn,
+                &installation.public_key,
                 &input.installation_id,
                 signature_action,
-                input.ops.iter().find_map(|op| {
-                    op.share
-                        .as_ref()
-                        .map(|share| share.share_id.as_str())
-                        .or(op.share_id.as_deref())
-                }),
-                error,
-            );
+                input.signed_ops.get(),
+                input.timestamp_ms,
+                &input.nonce,
+                &input.signature,
+            )
+            .inspect_err(|error| {
+                log_signed_share_request_failure(
+                    &input.installation_id,
+                    signature_action,
+                    input.ops.iter().find_map(|op| {
+                        op.share
+                            .as_ref()
+                            .map(|share| share.share_id.as_str())
+                            .or(op.share_id.as_deref())
+                    }),
+                    error,
+                );
+            })?;
+            let should_refresh_geo =
+                should_refresh_installation_geo(&installation, metadata.ip.as_deref());
+            touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+            Ok::<_, AppError>((installation_owner, should_refresh_geo))
         })?;
-        let should_refresh_geo =
-            should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-        touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
         drop(conn);
         if should_refresh_geo {
             self.refresh_installation_geo(&input.installation_id, &metadata.ip, false)
@@ -12870,6 +12800,18 @@ impl AppStore {
         }
 
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| {
+            self.apply_share_batch(&conn, input, &installation_owner, strict_descriptors)
+        })
+    }
+
+    fn apply_share_batch(
+        &self,
+        conn: &Connection,
+        input: ShareBatchSyncRequest,
+        installation_owner: &str,
+        strict_descriptors: bool,
+    ) -> Result<Vec<ShareDescriptorSyncAck>, AppError> {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| AppError::Internal(format!("begin batch sync tx failed: {e}")))?;
@@ -12887,6 +12829,10 @@ impl AppStore {
             .collect::<HashSet<_>>();
         let mut acks = Vec::new();
         let mut recoveries = HashMap::new();
+        let deleting = input
+            .ops
+            .iter()
+            .any(|op| matches!(op.kind.as_str(), "delete" | "delete_all"));
         for op in input.ops {
             match op.kind.as_str() {
                 "upsert" => {
@@ -12925,7 +12871,7 @@ impl AppStore {
                     let installation_owner = crate::online_client_market::share_owner(
                         &tx,
                         &input.installation_id,
-                        &installation_owner,
+                        installation_owner,
                     )?;
                     normalize_self_reported_share_owner(&mut share, &installation_owner)?;
                     let share_id = share.share_id.clone();
@@ -12978,6 +12924,9 @@ impl AppStore {
         }
         tx.commit()
             .map_err(|e| AppError::Internal(format!("commit batch sync failed: {e}")))?;
+        if deleting {
+            self.catalogs.prune_deleted(&conn);
+        }
         // Still under the Store connection. Failed signatures, stale descriptors
         // and rolled-back batches must never shorten a breaker.
         self.route_breakers.recover_claude_limits(&recoveries);
@@ -14331,14 +14280,17 @@ impl AppStore {
             return Err(AppError::BadRequest("too many Share request logs".into()));
         }
         let conn = self.conn.lock().await;
-        let installation = get_installation(&conn, &input.installation_id)?;
-        let Some(installation) = installation else {
-            return Err(AppError::Unauthorized("installation not found".into()));
-        };
-        verify_log_batch(&conn, &installation.public_key, &input)?;
-        let should_refresh_geo =
-            should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-        touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+        let should_refresh_geo = crate::db::blocking(|| {
+            let installation = get_installation(&conn, &input.installation_id)?;
+            let Some(installation) = installation else {
+                return Err(AppError::Unauthorized("installation not found".into()));
+            };
+            verify_log_batch(&conn, &installation.public_key, &input)?;
+            let should_refresh_geo =
+                should_refresh_installation_geo(&installation, metadata.ip.as_deref());
+            touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+            Ok::<_, AppError>(should_refresh_geo)
+        })?;
         drop(conn);
         if should_refresh_geo {
             self.refresh_installation_geo(&input.installation_id, &metadata.ip, false)
@@ -14349,6 +14301,29 @@ impl AppStore {
             .receipt_price_book(&input.installation_id, &input.logs)
             .await?;
         let conn = self.conn.lock().await;
+        let (result, health_evidence) = crate::db::blocking(|| {
+            self.apply_share_logs(&conn, input, live_request_context_by_id, &book)
+        })?;
+        drop(conn);
+        // Any completed upstream request, health checks included, is evidence.
+        self.record_share_request_health_batch(health_evidence)
+            .await;
+        Ok(result)
+    }
+
+    fn apply_share_logs(
+        &self,
+        conn: &Connection,
+        input: ShareRequestLogBatchSyncRequest,
+        live_request_context_by_id: HashMap<String, LiveRequestContext>,
+        book: &share_value_quotas::owner_prices::PriceBook,
+    ) -> Result<
+        (
+            ShareRequestLogBatchSyncResult,
+            Vec<request_health::RequestHealthEvidence>,
+        ),
+        AppError,
+    > {
         let tx = conn.unchecked_transaction().map_err(|e| {
             AppError::Internal(format!("begin request log batch sync tx failed: {e}"))
         })?;
@@ -14446,7 +14421,7 @@ impl AppStore {
             if let Some(evidence) = request_health::server_log_evidence(&log) {
                 health_evidence.push(evidence);
             }
-            if share_keys::save_log(&tx, &input.installation_id, &log, &book)? {
+            if share_keys::save_log(&tx, &input.installation_id, &log, book)? {
                 if self.metrics_enabled
                     && let Some(metric) = crate::metrics::share_metric(&log, subdomain.clone())
                 {
@@ -14459,15 +14434,14 @@ impl AppStore {
         tx.commit().map_err(|e| {
             AppError::Internal(format!("commit request log batch sync failed: {e}"))
         })?;
-        drop(conn);
-        // Any completed upstream request, health checks included, is evidence.
-        self.record_share_request_health_batch(health_evidence)
-            .await;
-        Ok(ShareRequestLogBatchSyncResult {
-            acks,
-            #[cfg(test)]
-            accepted_logs,
-        })
+        Ok((
+            ShareRequestLogBatchSyncResult {
+                acks,
+                #[cfg(test)]
+                accepted_logs,
+            },
+            health_evidence,
+        ))
     }
 
     pub async fn prepare_share_runtime_refresh(
@@ -14476,41 +14450,46 @@ impl AppStore {
         metadata: ClientMetadata,
     ) -> Result<ShareRuntimeRefreshPayload, AppError> {
         let conn = self.conn.lock().await;
-        let installation = get_installation(&conn, &input.installation_id)?;
-        let Some(installation) = installation else {
-            return Err(AppError::Unauthorized("installation not found".into()));
-        };
-        verify_signed_share_request(
-            &conn,
-            &installation.public_key,
-            &input.installation_id,
-            "share_runtime_refresh",
-            &input.refresh,
-            input.timestamp_ms,
-            &input.nonce,
-            &input.signature,
-        )?;
-        let should_refresh_geo =
-            should_refresh_installation_geo(&installation, metadata.ip.as_deref());
-        touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
+        let should_refresh_geo = crate::db::blocking(|| {
+            let installation = get_installation(&conn, &input.installation_id)?;
+            let Some(installation) = installation else {
+                return Err(AppError::Unauthorized("installation not found".into()));
+            };
+            verify_signed_share_request(
+                &conn,
+                &installation.public_key,
+                &input.installation_id,
+                "share_runtime_refresh",
+                &input.refresh,
+                input.timestamp_ms,
+                &input.nonce,
+                &input.signature,
+            )?;
+            let should_refresh_geo =
+                should_refresh_installation_geo(&installation, metadata.ip.as_deref());
+            touch_installation_activity(&conn, &input.installation_id, &metadata, Utc::now())?;
 
-        let subdomain = conn
-            .query_row(
-                "SELECT subdomain FROM shares WHERE share_id = ?1 AND installation_id = ?2",
-                params![&input.refresh.share_id, &input.installation_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(|e| AppError::Internal(format!("query share runtime target failed: {e}")))?;
-        let Some(subdomain) = subdomain else {
-            return Err(AppError::BadRequest("share not found".into()));
-        };
-        let Some(subdomain) = subdomain else {
-            return Err(AppError::BadRequest("share subdomain is not set".into()));
-        };
-        if subdomain != input.refresh.subdomain {
-            return Err(AppError::BadRequest("share subdomain mismatch".into()));
-        }
+            let subdomain = conn
+                .query_row(
+                    "SELECT subdomain FROM shares WHERE share_id = ?1 AND installation_id = ?2",
+                    params![&input.refresh.share_id, &input.installation_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::Internal(format!("query share runtime target failed: {e}"))
+                })?;
+            let Some(subdomain) = subdomain else {
+                return Err(AppError::BadRequest("share not found".into()));
+            };
+            let Some(subdomain) = subdomain else {
+                return Err(AppError::BadRequest("share subdomain is not set".into()));
+            };
+            if subdomain != input.refresh.subdomain {
+                return Err(AppError::BadRequest("share subdomain mismatch".into()));
+            }
+            Ok::<_, AppError>(should_refresh_geo)
+        })?;
         drop(conn);
 
         if should_refresh_geo {
@@ -15732,6 +15711,20 @@ impl AppStore {
             .map_err(|_| AppError::BadRequest("invalid Share history sequence".into()))?;
         let book = self.receipt_price_book(installation_id, logs).await?;
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| {
+            self.apply_recovery_page(&conn, installation_id, share_id, next_sequence, logs, &book)
+        })
+    }
+
+    fn apply_recovery_page(
+        &self,
+        conn: &Connection,
+        installation_id: &str,
+        share_id: &str,
+        next_sequence: i64,
+        logs: &[ShareRequestLogEntry],
+        book: &share_value_quotas::owner_prices::PriceBook,
+    ) -> Result<(), AppError> {
         let tx = conn.unchecked_transaction().map_err(|error| {
             AppError::Internal(format!(
                 "begin share request log recovery tx failed: {error}"
@@ -15750,7 +15743,7 @@ impl AppStore {
             .filter(|_| logs.iter().all(|log| log.share_id == share_id))
             .ok_or_else(|| AppError::Unauthorized("Share history owner changed".into()))?;
         for log in logs {
-            if share_keys::save_log(&tx, installation_id, log, &book)?
+            if share_keys::save_log(&tx, installation_id, log, book)?
                 && self.metrics_enabled
                 && let Some(metric) = crate::metrics::share_metric(log, subdomain.clone())
             {
@@ -15851,14 +15844,15 @@ impl AppStore {
             // Pending Client unlisting pins runtime while Share buyers exist.
             // Finish overdue subscriptions first, or each side waits for the
             // other forever. Leases and Client settlement keep their own locks.
-            let blocked = tx.prepare(
-                "SELECT DISTINCT b.share_id FROM online_client_listings l
+            let blocked = tx
+                .prepare(&format!(
+                    "SELECT DISTINCT b.share_id FROM online_client_listings l
                  JOIN installations i ON i.id=l.installation_id
                  JOIN online_client_share_buyers b ON b.installation_id=i.id
                  JOIN shares s ON s.share_id=b.share_id AND s.installation_id=i.id
-                 WHERE l.unlist_pending=1 AND i.last_seen_at<=?1
-                   AND NOT EXISTS(SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)",
-            )?.query_map(params![market_cutoff], |r| r.get::<_,String>(0))?
+                 WHERE {PENDING_SHARE_CLEANUP} AND i.last_seen_at<=?1",
+                ))?
+                .query_map(params![market_cutoff], |r| r.get::<_, String>(0))?
                 .collect::<crate::db::Result<Vec<_>>>()?;
             for share in blocked {
                 crate::share_market::retire_deleted_share_market_tx(
@@ -15935,13 +15929,12 @@ impl AppStore {
                 .collect::<HashSet<_>>();
             let stale_installation_shares = {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT s.share_id, s.installation_id
                          FROM shares s
                          INNER JOIN installations i ON i.id = s.installation_id
-                         WHERE i.last_seen_at < ?1
-                           AND NOT EXISTS(SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)",
-                    )
+                         WHERE i.last_seen_at < ?1 AND {RUNTIME_CLEANUP}",
+                    ))
                     .map_err(|e| {
                         AppError::Internal(format!("prepare stale client shares failed: {e}"))
                     })?;
@@ -16321,6 +16314,7 @@ impl AppStore {
             tx.commit()
                 .map_err(|e| AppError::Internal(format!("commit cleanup tx failed: {e}")))?;
 
+            self.catalogs.prune_deleted(&conn);
             (
                 CleanupResult {
                     unlisted_clients,
@@ -16746,8 +16740,17 @@ impl AppStore {
                 "too many gateway request observations".into(),
             ));
         }
-        let count = input.logs.len();
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| self.apply_gateway_observations(&conn, gateway, input))
+    }
+
+    fn apply_gateway_observations(
+        &self,
+        conn: &Connection,
+        gateway: &GatewayRegistryRecord,
+        input: GatewayRequestObservationBatch,
+    ) -> Result<usize, AppError> {
+        let count = input.logs.len();
         let tx = conn.unchecked_transaction().map_err(|error| {
             AppError::Internal(format!("begin gateway observation sync failed: {error}"))
         })?;
@@ -17590,7 +17593,7 @@ impl AppStore {
         check: ShareModelHealthCheckEntry,
     ) -> Result<(), AppError> {
         let conn = self.conn.lock().await;
-        record_share_model_health_check_conn(&conn, &check)?;
+        crate::db::blocking(|| record_share_model_health_check_conn(&conn, &check))?;
         Ok(())
     }
 
@@ -17722,6 +17725,18 @@ impl AppStore {
         result: ShareModelHealthSlotResult,
     ) -> Result<bool, AppError> {
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| {
+            Self::finish_health_slot(&conn, share_id, slot_start, claim_token, result)
+        })
+    }
+
+    fn finish_health_slot(
+        conn: &Connection,
+        share_id: &str,
+        slot_start: i64,
+        claim_token: &str,
+        result: ShareModelHealthSlotResult,
+    ) -> Result<bool, AppError> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -18215,7 +18230,7 @@ impl AppStore {
         log: ShareRequestLogEntry,
     ) -> Result<(), AppError> {
         let conn = self.conn.lock().await;
-        upsert_share_request_log_tx(&conn, installation_id, log).map(|_| ())
+        crate::db::blocking(|| upsert_share_request_log_tx(&conn, installation_id, log).map(|_| ()))
     }
 
     pub async fn record_share_runtime_snapshot(
@@ -18238,6 +18253,24 @@ impl AppStore {
         let observed_at = Utc::now();
 
         let conn = self.conn.lock().await;
+        crate::db::blocking(|| {
+            Self::apply_runtime_snapshot(
+                &conn,
+                &mut snapshot,
+                closes_model_probe_epoch,
+                refreshed_at,
+                observed_at,
+            )
+        })
+    }
+
+    fn apply_runtime_snapshot(
+        conn: &Connection,
+        snapshot: &mut ShareRuntimeSnapshotResponse,
+        closes_model_probe_epoch: bool,
+        refreshed_at: String,
+        observed_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| {
@@ -18250,8 +18283,8 @@ impl AppStore {
             &mut snapshot.app_providers,
             observed_at.timestamp_millis(),
         );
-        model_filters::reconcile_runtime(&tx, &mut snapshot, &stored_apps)?;
-        crate::gemini_ingress::reconcile_runtime(&mut snapshot, &stored_apps);
+        model_filters::reconcile_runtime(&tx, snapshot, &stored_apps)?;
+        crate::gemini_ingress::reconcile_runtime(snapshot, &stored_apps);
         let app_runtimes_json = serde_json::to_string(&snapshot.app_runtimes)
             .map_err(|e| AppError::Internal(format!("serialize app runtimes failed: {e}")))?;
         crate::provider_presentation::preserve_runtime_identities(
@@ -18292,8 +18325,8 @@ impl AppStore {
             let slot_start = Utc::now().timestamp().div_euclid(30 * 60) * (30 * 60);
             sync_share_model_probe_epoch_tx(&tx, &snapshot.share_id, slot_start, None)?;
         }
-        record_runtime_model_health_snapshot_conn(&tx, &snapshot)?;
-        model_health::record_server_manual(&tx, &snapshot, observed_at)?;
+        record_runtime_model_health_snapshot_conn(&tx, snapshot)?;
+        model_health::record_server_manual(&tx, snapshot, observed_at)?;
         crate::share_market::reconcile_share_contract_integrity_tx(
             &tx,
             &snapshot.share_id,
@@ -18311,15 +18344,18 @@ impl AppStore {
         mut share: ShareDescriptor,
     ) -> Result<(), AppError> {
         let conn = self.conn.lock().await;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| AppError::Internal(format!("begin share upsert tx failed: {e}")))?;
-        let existing_subdomain = get_share_owned_subdomain(&tx, installation_id, &share.share_id)?
-            .ok_or_else(|| AppError::Conflict("share subdomain is not claimed".into()))?;
-        share.subdomain = existing_subdomain;
-        upsert_share_tx(&tx, installation_id, share)?;
-        tx.commit().map_err(map_share_constraint_error)?;
-        Ok(())
+        crate::db::blocking(|| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| AppError::Internal(format!("begin share upsert tx failed: {e}")))?;
+            let existing_subdomain =
+                get_share_owned_subdomain(&tx, installation_id, &share.share_id)?
+                    .ok_or_else(|| AppError::Conflict("share subdomain is not claimed".into()))?;
+            share.subdomain = existing_subdomain;
+            upsert_share_tx(&tx, installation_id, share)?;
+            tx.commit().map_err(map_share_constraint_error)?;
+            Ok(())
+        })
     }
 
     async fn refresh_installation_geo(
@@ -18354,30 +18390,35 @@ impl AppStore {
         loop {
             let decision = {
                 let mut conn = self.conn.lock().await;
-                claim_registration_geo_cache(&mut conn, &source_scope, Utc::now())?
+                crate::db::blocking(|| {
+                    claim_registration_geo_cache(&mut conn, &source_scope, Utc::now())
+                })?
             };
             match decision {
                 RegistrationGeoCacheDecision::Positive(geo) => {
                     let conn = self.conn.lock().await;
-                    apply_installation_geo(&conn, installation_id, &geo, Utc::now())?;
-                    return Ok(());
+                    return crate::db::blocking(|| {
+                        apply_installation_geo(&conn, installation_id, &geo, Utc::now())
+                    });
                 }
                 RegistrationGeoCacheDecision::Negative => return Ok(()),
                 RegistrationGeoCacheDecision::Claim(claim_owner) => {
                     let geo = lookup_ip_im_geo_at(&self.geo_lookup_base_url, &canonical_ip).await;
                     let now = Utc::now();
                     let conn = self.conn.lock().await;
-                    finish_registration_geo_cache(
-                        &conn,
-                        &source_scope,
-                        &claim_owner,
-                        geo.as_ref(),
-                        now,
-                    )?;
-                    if let Some(geo) = geo {
-                        apply_installation_geo(&conn, installation_id, &geo, now)?;
-                    }
-                    return Ok(());
+                    return crate::db::blocking(|| {
+                        finish_registration_geo_cache(
+                            &conn,
+                            &source_scope,
+                            &claim_owner,
+                            geo.as_ref(),
+                            now,
+                        )?;
+                        if let Some(geo) = geo {
+                            apply_installation_geo(&conn, installation_id, &geo, now)?;
+                        }
+                        Ok(())
+                    });
                 }
                 RegistrationGeoCacheDecision::Wait => {
                     if wait_started.elapsed()
@@ -20409,6 +20450,13 @@ pub(crate) fn market_restore_by_tx(
         .map(|at| at + config.market_share_retention_secs() * 1000)
         .filter(|at| *at > now_ms))
 }
+
+// Also used by seller reminders. Pending unlisting retires the buyers'
+// Shares first, releasing the runtime pin before the ordinary stale pass.
+pub(crate) const PENDING_SHARE_CLEANUP: &str = "l.unlist_pending=1 AND NOT EXISTS(
+    SELECT 1 FROM online_client_protection p WHERE p.installation_id=i.id)";
+pub(crate) const RUNTIME_CLEANUP: &str = "NOT EXISTS(
+    SELECT 1 FROM client_runtime_gc_protection ml WHERE ml.installation_id=i.id)";
 
 // The Share set also includes overdue commitments so retirement records
 // the correct reason. Only a recently seen Client defers runtime removal.
@@ -32289,46 +32337,48 @@ fn consume_authenticated_installation_nonce(
     nonce: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
-    crate::online_client_market::check_nonce(conn, installation_id, action, nonce)?;
-    conn.execute_batch("SAVEPOINT authenticated_installation_request")
-        .map_err(|error| {
-            AppError::Internal(format!(
-                "begin authenticated presence savepoint failed: {error}"
-            ))
-        })?;
-    let result = (|| {
-        consume_request_nonce(conn, installation_id, action, nonce, now)?;
-        let updated = conn
-            .execute(
-                "UPDATE installations SET last_seen_at = ?2
-                 WHERE id = ?1 AND lifecycle = 'active'",
-                params![installation_id, now.to_rfc3339()],
-            )
+    crate::db::blocking(|| {
+        crate::online_client_market::check_nonce(conn, installation_id, action, nonce)?;
+        conn.execute_batch("SAVEPOINT authenticated_installation_request")
             .map_err(|error| {
                 AppError::Internal(format!(
-                    "update authenticated installation activity failed: {error}"
+                    "begin authenticated presence savepoint failed: {error}"
                 ))
             })?;
-        if updated != 1 {
-            return Err(AppError::Unauthorized("installation not found".into()));
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => conn
-            .execute_batch("RELEASE authenticated_installation_request")
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "commit authenticated presence savepoint failed: {error}"
-                ))
-            }),
-        Err(error) => {
-            let _ = conn.execute_batch(
+        let result = (|| {
+            consume_request_nonce(conn, installation_id, action, nonce, now)?;
+            let updated = conn
+                .execute(
+                    "UPDATE installations SET last_seen_at = ?2
+                 WHERE id = ?1 AND lifecycle = 'active'",
+                    params![installation_id, now.to_rfc3339()],
+                )
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "update authenticated installation activity failed: {error}"
+                    ))
+                })?;
+            if updated != 1 {
+                return Err(AppError::Unauthorized("installation not found".into()));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn
+                .execute_batch("RELEASE authenticated_installation_request")
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "commit authenticated presence savepoint failed: {error}"
+                    ))
+                }),
+            Err(error) => {
+                let _ = conn.execute_batch(
                 "ROLLBACK TO authenticated_installation_request; RELEASE authenticated_installation_request",
             );
-            Err(error)
+                Err(error)
+            }
         }
-    }
+    })
 }
 
 fn share_claim_payload(share: &ShareDescriptor) -> ShareClaimPayload {
@@ -37857,6 +37907,9 @@ pub(crate) mod tests {
                 .list_agent_model_names(&key.user_id, email, "codex", None, Some(key))
                 .await
                 .unwrap()
+                .targets
+                .into_keys()
+                .collect::<Vec<_>>()
         };
         assert!(
             names(&key).await.is_empty(),
@@ -38995,7 +39048,10 @@ pub(crate) mod tests {
             store
                 .list_agent_model_names(&user_id, email, "codex", Some(AgentKey::Grok), None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .targets
+                .into_keys()
+                .collect::<Vec<_>>(),
             vec!["grok-only".to_string()]
         );
         assert!(
@@ -51069,7 +51125,7 @@ pub(crate) mod tests {
             .catalogs
             .observe("menu", "inst-1", Some("b".repeat(64)))
             .await;
-        assert_eq!(public().await.unwrap()["apps"][0]["state"], "pending");
+        assert_eq!(public().await.unwrap()["apps"][0]["state"], "stale");
         server.abort();
         let _ = std::fs::remove_file(&config.database.path);
     }
