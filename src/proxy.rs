@@ -14469,9 +14469,10 @@ pub(crate) mod tests {
         assert!(manifest.get("data").is_none());
         assert_eq!(manifest["models"][0]["slug"], "gpt-5.6-sol");
         assert_eq!(manifest["models"][0]["shell_type"], "shell_command");
+        // Nothing is known about this model yet, so images stay usable.
         assert_eq!(
             manifest["models"][0]["input_modalities"],
-            serde_json::json!(["text"])
+            serde_json::json!(["text", "image"])
         );
         assert!(manifest["models"][0].get("use_responses_lite").is_none());
         assert_eq!(manifest["models"][0]["supported_in_api"], true);
