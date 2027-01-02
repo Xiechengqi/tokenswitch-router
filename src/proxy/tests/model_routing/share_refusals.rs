@@ -405,14 +405,38 @@ async fn direct_and_gateway_quota_messages_agree_for_one_or_all_exhausted_shares
     let reply = (headers, r#"{"resetsAt":"2020-01-06T01:39:00Z"}"#);
     let f = QueueFixture::with_replies([true; 6], [StatusCode::FORBIDDEN; 6], reply.clone(), reply)
         .await;
+    f.quota_profile().await;
     for (revision, backup) in [(1, false), (2, true)] {
         f.save_rules(revision, vec![quota::rule("*", backup)]).await;
         let gateway = payload(f.request().await).await;
         let id = gateway["details"]["shareName"].as_str().unwrap();
         let direct = payload(call_with_key(&f, id, "/v1/responses", Some(&f.token)).await).await;
-        assert_eq!(gateway["message"], direct["message"]);
+        let (original, extra) = gateway["message"]
+            .as_str()
+            .unwrap()
+            .rsplit_once('\n')
+            .unwrap();
+        assert_eq!(direct["message"], original);
+        assert_eq!(gateway["details"]["url"], direct["details"]["url"]);
+        assert!(direct["details"].get("alternative").is_none());
+        let other = gateway["details"]["alternative"].as_str().unwrap();
+        assert_ne!(other, ID);
+        if backup {
+            assert_ne!(other, "queue-1");
+        }
+        let url = format!(
+            "{}/gateway/?protocol=codex&add={other}",
+            f.config.web_origin()
+        );
+        assert_eq!(gateway["details"]["alternativeUrl"], url);
+        assert_eq!(
+            extra,
+            format!(
+                "Your Share {other} is available now. Add it to the rule: 你的 {other} 现在可用，打开链接加到规则里：{url}"
+            )
+        );
         assert_eq!(gateway["details"]["resetsAt"], "2020-01-06T01:39:00Z");
-        assert!(gateway["message"].as_str().unwrap().ends_with(&format!(
+        assert!(original.ends_with(&format!(
             "可以调高：\n{}/?limits={id}",
             f.config.web_origin()
         )));

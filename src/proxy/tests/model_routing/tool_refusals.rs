@@ -320,11 +320,13 @@ async fn only_codex_sees_400_history_traffic_metrics_and_breakers_keep_quota_403
     let r = call(&f, "api", codex(), true, false).await;
     assert_eq!(r.status(), 400);
     assert_eq!(r.headers()["x-tokenswitch-error-code"], overflow::CODE);
-    assert!(
-        bytes(r)
-            .await
-            .ends_with(b"/share-market/?view=mine&daily=sub")
-    );
+    let body = bytes(r).await;
+    let (quota, suggestion) = std::str::from_utf8(&body)
+        .unwrap()
+        .rsplit_once('\n')
+        .unwrap();
+    assert!(quota.ends_with("/share-market/?view=mine&daily=sub"));
+    assert!(suggestion.contains("/gateway/?protocol=codex&add=queue-"));
     let store = &f.state.store;
     let traffic = store
         .get_user_model_routing_traffic("owner@example.com", None, None)
