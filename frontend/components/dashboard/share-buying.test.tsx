@@ -6,7 +6,7 @@ import { guideTrials } from "@/components/market/guide/trials";
 import { interpolate } from "@/lib/i18n";
 import { messages, type MessageKey, type MessageValues } from "@/lib/i18n-all";
 import type { ShareView } from "@/lib/types";
-import { boardShareOffers, showShareBuyingHint } from "./board-share-view";
+import { boardShareOffers, searchFoundNothing, showShareBuyingHint } from "./board-share-view";
 import { NoShareOptions } from "./gateway-no-shares";
 import { ShareBuyingHint, ShareOfferRow } from "./share-offer-row";
 
@@ -80,6 +80,15 @@ for (const locale of ["zh-CN", "en"] as const) {
   test(`stock sold outside these cards is never called unavailable (${locale})`, () => {
     assert.ok(!render(<ShareBuyingHint t={t} count={0} total={3} settled elsewhere token />).includes("<p"));
     assert.ok(render(<ShareBuyingHint t={t} count={1} total={3} settled elsewhere token />).includes("<p"));
+  });
+
+  test(`a search that finds nothing hides the count but keeps its place (${locale})`, () => {
+    const board = (query: string, found: number) => render(<ShareBuyingHint t={t} count={1} total={3} token
+      settled={!searchFoundNothing(query, found)} />);
+    const none = board("missing", 0);
+    assert.ok(!none.includes("data-share-buying-hint"));
+    assert.ok(none.includes("invisible"));
+    for (const html of [board("a", 2), board("", 0), board("  ", 0)]) assert.ok(html.includes("data-share-buying-hint"));
   });
 
   test(`only the drawer explains a listed or private Share (${locale})`, () => {

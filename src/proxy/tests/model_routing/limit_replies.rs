@@ -145,7 +145,7 @@ async fn offline_suggestions_keep_each_protocols_error_and_retry_advice() {
         let msg = v["message"].as_str().unwrap();
         assert!(
             msg.ends_with(&format!(
-                "卖家的设备断线了。你的 {other} 现在可用，打开链接加到规则里：{url}"
+                "你自己的设备断线了，这份 Share 连不上。你的 {other} 现在可用，打开链接加到规则里：{url}"
             )),
             "{msg}"
         );
@@ -177,7 +177,8 @@ async fn paid_refusals_keep_refunds_and_only_append_after_an_existing_action() {
         .lock()
         .await
         .execute_batch(
-            "UPDATE shares SET enabled_codex=0 WHERE share_id NOT IN ('queue-0','queue-1')",
+            "UPDATE shares SET enabled_codex=0 WHERE share_id NOT IN ('queue-0','queue-1');
+            UPDATE shares SET owner_email='seller@example.org' WHERE share_id='queue-0'",
         )
         .unwrap();
     let origin = f.config.web_origin();
@@ -287,7 +288,7 @@ async fn invited_quota_keeps_the_owner_contact_and_limits_link() {
 
 #[tokio::test]
 async fn upstream_limit_and_offline_match_official_identities_on_custom_http_profiles() {
-    for (status, reason) in [(429, "已达到上游限额"), (503, "卖家的设备断线了")] {
+    for (status, reason) in [(429, "已达到上游限额"), (503, "你自己的设备断线了")] {
         let f = fixture(RAW, HeaderMap::new()).await;
         f.save_rules(1, vec![quota::rule("*", false)]).await;
         f.state.store.conn.lock().await.execute_batch(r#"
@@ -457,6 +458,14 @@ async fn offline_and_quota_wait_for_facts_after_the_suggestion_times_out() {
     let route = rule(&f, 1).await;
     enable_outage(&f).await;
     let store = &f.state.store;
+    store
+        .conn
+        .lock()
+        .await
+        .execute_batch(
+            "UPDATE shares SET owner_email='seller@example.org' WHERE share_id='queue-0'",
+        )
+        .unwrap();
     tokio::time::pause();
     let held = store.conn.lock().await;
     let offline = gateway(&f, &route, PATH, Cause::Offline(false), &[]);
@@ -612,9 +621,9 @@ async fn another_supplier_is_never_offered_as_the_alternative() {
     no_alternative(&body);
 
     let r = gateway(&f, &route, PATH, Cause::Offline(false), &[]).await;
-    let url = format!("{}/share-market/", f.config.web_origin());
+    let url = format!("{}/?focusKind=share&focusId={ID}", f.config.web_origin());
     let message = format!(
-        "The seller's device is offline. Choose another Share or check its status. 卖家的设备断线了。换一份或查看状态：{url}"
+        "Your own device running this Share is offline. Start TokenSwitch Client on it, or check its status. 你自己的设备断线了，这份 Share 连不上。请在那台机器上启动 TokenSwitch Client，或查看状态：{url}"
     );
     let expected = crate::key_errors::protocol_body(
         PATH,
@@ -625,6 +634,96 @@ async fn another_supplier_is_never_offered_as_the_alternative() {
         axum::body::to_bytes(r.into_body(), 8192).await.unwrap(),
         expected.to_string()
     );
+}
+
+#[tokio::test]
+async fn only_the_owner_is_told_their_own_device_is_offline() {
+    let f = fixture(RAW, HeaderMap::new()).await;
+    let user = f.state.store.ensure_user_by_email(OWNER).await.unwrap();
+    enable_outage(&f).await;
+    let own = (
+        "Your own device running this Share is offline. Start TokenSwitch Client on it, or check its status.",
+        "你自己的设备断线了，这份 Share 连不上。请在那台机器上启动 TokenSwitch Client，或查看状态",
+    );
+    let paid = (
+        "The seller's device is offline. You'll be refunded by the minute during the outage. Choose another Share or check its status.",
+        "卖家的设备断线了，断线期间按分钟退款。换一份或查看状态",
+    );
+    let invited = (
+        "The seller's device is offline. Choose another Share or check its status.",
+        "卖家的设备断线了。换一份或查看状态",
+    );
+    let seller = "UPDATE shares SET owner_email='seller@example.org' WHERE share_id='queue-0';";
+    for (sql, email, paid, (en, zh), link) in [
+        // A subscription in the same name never turns the owner into a buyer.
+        (
+            "UPDATE shares SET owner_email='Owner@Example.com' WHERE share_id='queue-0';",
+            OWNER,
+            true,
+            own,
+            "share-market/?view=mine",
+        ),
+        (
+            seller,
+            OWNER,
+            true,
+            paid,
+            "share-market/?view=mine&daily=sub",
+        ),
+        (
+            r#"UPDATE share_daily_subscriptions SET status='ended',ended_ms=1,overflow_key_id=NULL;
+                UPDATE shares SET user_grants_json='{"owner@example.com":{"email":"owner@example.com","role":"shareto"}}'
+                WHERE share_id='queue-0';"#,
+            OWNER,
+            false,
+            invited,
+            "share-market/",
+        ),
+        (
+            "UPDATE shares SET owner_email='' WHERE share_id='queue-0';",
+            "",
+            false,
+            invited,
+            "share-market/",
+        ),
+        (
+            "UPDATE shares SET owner_email='owner@example.com' WHERE share_id='queue-0';",
+            "OWNER@example.com",
+            false,
+            own,
+            "?focusKind=share&focusId=queue-0",
+        ),
+    ] {
+        f.state.store.conn.lock().await.execute_batch(sql).unwrap();
+        for (lang, text) in [("en", en), ("zh-CN", zh)] {
+            let (parts, _) = Request::post(PATH)
+                .header(header::ACCEPT_LANGUAGE, lang)
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            let r = overflow::offline(PATH, paid, "", None, StatusCode::SERVICE_UNAVAILABLE);
+            let r = refusals::tag(r, &parts, (ID, &user.id, email), Cause::Offline(paid));
+            let r = refusals::finish(&f.state, "127.0.0.1:12345".parse().unwrap(), r).await;
+            let r = limit_reply::finish(r, PATH, None).await;
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+            assert_eq!(r.headers()["x-tokenswitch-error-code"], overflow::OFFLINE);
+            assert!(!r.headers().contains_key("x-should-retry"));
+            let v = payload(r).await;
+            assert_eq!(v["code"], overflow::OFFLINE);
+            assert_eq!(v["error"]["message"], v["message"]);
+            let msg = v["message"].as_str().unwrap();
+            assert!(msg.starts_with(text), "{msg}");
+            assert!(
+                msg.ends_with(v["details"]["url"].as_str().unwrap()),
+                "{msg}"
+            );
+            assert_eq!(
+                v["details"]["url"],
+                format!("{}/{link}", f.config.web_origin())
+            );
+        }
+    }
 }
 
 #[tokio::test]

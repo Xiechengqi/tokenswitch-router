@@ -1475,7 +1475,7 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 | 上游限额 | 保留恢复时间或时间未知的说明，替换“查看状态” |
 | 本人或受邀账号达到官方限额 | 保留恢复时间，替换“查看状态” |
 | 卖家账号达到官方限额 | 保留退款说明。有“按量继续”时保留原文和链接，另起一行推荐，否则替换原链接 |
-| 设备断线 | 保留断线及适用的按分钟退款说明，替换“换一份或查看状态” |
+| 设备断线 | 保留断线及适用的按分钟退款说明，替换“换一份或查看状态”。主人调用自己的 Share 时写“你自己的设备断线了，这份 Share 连不上”，替换启动 Client 的建议 |
 | 本人额度用完 | 保留扩容、调高上限或联系主人的原文和链接，另起一行推荐。全部 Share 额度用完时也这样处理 |
 
 多份失败的汇总用推荐句替换“查看你的 Share”，保留原因和恢复时间。推荐句为“你的 claude-five 现在可用，打开链接加到规则里：URL”或“Your Share claude-five is available now. Add it to the rule: URL”。默认规则的链接为 `/gateway/?protocol=claude&add=claude-five`，命中工具单独规则时为 `/gateway/?protocol=claude&tool=claude-code&add=claude-five`。
@@ -1596,7 +1596,7 @@ Host 判断必须精确匹配 `api.<tunnel_domain>`（含配置中的端口语�
 | 403 | `value_quota_exhausted` | 额度用完。保留原始 `details.resetsAt`。每天额度订阅可直接打开该订阅扩容。自设上限和受邀使用的提示见下文。 |
 | 403 | `SHARE_CAPABILITY_DISABLED` | 请求带了网页搜索、生图等内置工具，而这份 Share 没有开放。含联网搜索的每日额度可直接使用搜索，仍不含生图。这时提示只说明其他工具不可用，不再让买家关掉搜索。未开放搜索时，Codex 默认每次都带网页搜索，提示在 `config.toml` 加 `web_search = "disabled"`，其他工具提示关掉内置工具。 |
 | 503 | `share_account_unavailable` | 买家已通过鉴权，卖家账号暂时不可用且未接上按量继续。中断成立前带 `Retry-After: 5`，成立后带 `x-should-retry: false`。仅付费按日订阅显示退款和接续设置链接。 |
-| 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接，带每日上限的 Key 仍返回 403。 |
+| 503 或 403 | `share_offline` | 重启重连超时或等待已满返回 503。平时卖家设备断线，每天额度订阅显示按分钟退款说明和订阅链接。主人调用自己的 Share 时，提示在自己的机器上启动 Client，不提退款，链接打开首页上的这份 Share。带每日上限的 Key 仍返回 403。 |
 | 404 | `share_address_unknown` | 地址写错或 Share 已删除，打开「我的 Share」核对。 |
 | 404 | `user_model_route_not_configured` | 有可用 Share 时提示到统一网关配规则。若 `details.strict` 为 true，提示该工具的单独规则未包含这个模型，可以补上模型或沿用默认规则。没有可用 Share 时提示去市场购买，最近 30 天有同接口订阅结束时显示名称和日期。 |
 

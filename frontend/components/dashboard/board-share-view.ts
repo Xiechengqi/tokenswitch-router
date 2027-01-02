@@ -74,6 +74,9 @@ export function showShareBuyingHint(shares: ShareView[], authed: boolean) {
   return !authed || !shares.some(share => share.canManage || canConnectShare(share));
 }
 
+/** A search that found nothing says nothing about which Shares can be bought. */
+export const searchFoundNothing = (query: string, found: number) => Boolean(query.trim()) && !found;
+
 export function canShowShareOffer(share: ShareView) {
   return !share.canManage && !share.userBlocked && !canConnectShare(share);
 }

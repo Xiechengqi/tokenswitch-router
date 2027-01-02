@@ -78,6 +78,8 @@ pub(super) struct Facts {
     pub subscription: Option<String>,
     pub daily: Option<i64>,
     pub quota_user: QuotaUser,
+    /// The caller owns the Share, even if they also subscribe to it.
+    pub own: bool,
     /// Web search is included, so a refused tool was another one.
     pub search: bool,
     pub access: Refusal,
@@ -139,6 +141,7 @@ pub(super) fn facts(
     let mut facts = Facts {
         name,
         listed,
+        own: matches!(quota_user, QuotaUser::Owner),
         quota_user,
         ..Default::default()
     };

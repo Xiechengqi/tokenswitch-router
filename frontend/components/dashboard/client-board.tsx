@@ -29,6 +29,7 @@ import {
   boardProviderTabs,
   boardShareOffers,
   boardViewFrom,
+  searchFoundNothing,
   showShareBuyingHint,
   groupSharesByClient,
   matchesProviders,
@@ -1159,7 +1160,7 @@ export function ClientBoard({
   const listsShares = boardView === "share";
   const searched = query.trim() ? visibleBoardShares : [];
   const buyingHint = listsShares && !personal && !favoritesScope && shares.length > 0 && showShareBuyingHint(shares, authed) && (
-    <ShareBuyingHint t={t} settled={guide.settled}
+    <ShareBuyingHint t={t} settled={guide.settled && !searchFoundNothing(query, searched.length)}
       count={searched.length ? searched.filter(share => offers.has(share.shareId)).length : offers.size}
       total={searched.length || shareById.size}
       elsewhere={stock?.share} token={stock?.token} trial={tokenTrial} />

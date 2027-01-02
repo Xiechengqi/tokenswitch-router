@@ -224,6 +224,7 @@ impl Refusal {
             {
                 format!("{LIMITS}{}", encoded(id))
             }
+            Self::Offline(_) if facts.own => status_link(id, facts, false),
             Self::Offline(true) | Self::Quota(_) => facts.subscription.as_deref().map_or_else(
                 || status_link(id, facts, false),
                 |id| format!("{MINE}&daily={}", encoded(id)),
@@ -322,6 +323,14 @@ impl Refusal {
                 let plural = if n == 1 { "" } else { "s" };
                 (format!("{en} didn't respond within {n} {unit}{plural}. This request may still use quota. Try again later or use another Share."),
                  format!("{zh} 等了 {n} {zh_unit}没有回应，这次可能已经产生用量。稍后再试或换一份"))
+            }
+            Self::Offline(_) if facts.own => {
+                let (mut en, mut zh) = ("Your own device running this Share is offline.".to_string(), "你自己的设备断线了，这份 Share 连不上。".to_string());
+                if !replacing {
+                    en.push_str(" Start TokenSwitch Client on it, or check its status.");
+                    zh.push_str("请在那台机器上启动 TokenSwitch Client，或查看状态");
+                }
+                (en, zh)
             }
             Self::Offline(refund) => {
                 let (en,zh) = if *refund {(" You'll be refunded by the minute during the outage.", "，断线期间按分钟退款")} else {("","")};
