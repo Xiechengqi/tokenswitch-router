@@ -649,10 +649,11 @@ async fn only_sellers_the_buyer_left_are_refused_without_an_order_until_restored
     assert!(message.contains("?view=usage"));
     {
         let c = state.store.conn.lock().await;
+        // The buyer's own choice is not a shortage of sellers.
         assert!(
             c.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM token_market_orders) AND (SELECT sum(requests)
-                 FROM token_market_refusals WHERE reason='token_market_excluded_sellers')=1",
+                "SELECT NOT EXISTS(SELECT 1 FROM token_market_orders)
+                 AND NOT EXISTS(SELECT 1 FROM token_market_refusals)",
                 [],
                 |r| r.get::<_, bool>(0)
             )
