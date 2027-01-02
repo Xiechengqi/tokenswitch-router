@@ -49,10 +49,11 @@ impl Limit {
         }
     }
 
-    pub(super) fn settled(reset_ms: Option<i64>, english: &str, url: &str) -> Self {
+    /// No reset time: the offline Share may be back long before the limit ends.
+    pub(super) fn settled(english: &str, url: &str) -> Self {
         Self {
             codex_only: true,
-            ..Self::new(reset_ms, english, url)
+            ..Self::new(None, english, url)
         }
     }
 

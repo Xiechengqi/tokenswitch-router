@@ -531,8 +531,8 @@ struct Hint {
     attempts: Vec<(String, Cause, Option<String>)>,
     total: usize,
     original: Option<(&'static str, Value)>,
-    // Every Share in the rule is limited or gone: when the first limit ends.
-    settled: Option<Option<i64>>,
+    // Every Share in the rule is limited or gone for a while.
+    settled: bool,
 }
 
 impl Hint {
@@ -603,7 +603,7 @@ pub(super) fn tag(
             attempts: Vec::new(),
             total: 0,
             original: None,
-            settled: None,
+            settled: false,
         });
     }
     r
@@ -882,7 +882,7 @@ pub(super) async fn settle(
         return;
     }
     let soon = Utc::now().timestamp_millis() + RETRY_SOON.as_millis() as i64;
-    let (mut limited, mut gone, mut first) = (false, false, None);
+    let (mut limited, mut gone) = (false, false);
     for (id, subdomain) in targets {
         if !trace
             .iter()
@@ -902,24 +902,20 @@ pub(super) async fn settle(
             gone = true;
             continue;
         }
-        let Some(c) = cooldown(id).filter(|c| {
+        if !cooldown(id).is_some_and(|c| {
             c.rate_limited()
                 && c.resets_at_ms
                     .map_or(c.remaining_secs > RETRY_SOON.as_secs(), |at| at > soon)
-        }) else {
+        }) {
             return;
-        };
+        }
         limited = true;
-        first = match (first, c.resets_at_ms) {
-            (Some(a), Some(b)) => Some(std::cmp::min::<i64>(a, b)),
-            (a, b) => a.or(b),
-        };
     }
     if limited
         && gone
         && let Some(hint) = r.extensions_mut().get_mut::<Hint>()
     {
-        hint.settled = Some(first);
+        hint.settled = true;
     }
 }
 
@@ -1394,9 +1390,9 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(at) = limit {
             r.extensions_mut()
                 .insert(limit_reply::Limit::new(at, &en, &url));
-        } else if let Some(at) = hint.settled {
+        } else if hint.settled {
             r.extensions_mut()
-                .insert(limit_reply::Limit::settled(at, &en, &url));
+                .insert(limit_reply::Limit::settled(&en, &url));
         }
     }
     details["url"] = json!(url);

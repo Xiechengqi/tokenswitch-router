@@ -1381,6 +1381,14 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         };
         down(0).await;
         assert_eq!(send(codex()).await.status(), 429); // The real limit.
+        let scope = f.target_scope().await;
+        let wait = |id| {
+            let breakers = &f.state.store.route_breakers;
+            breakers
+                .scoped_cooldown(&f.route_id, &scope, id)
+                .map(|c| (c.reason, c.opened_at_ms, c.resets_at_ms))
+        };
+        let limit = wait("queue-0");
         let before = retries(codex()).await;
         down(100).await;
         assert_eq!(retries(codex()).await, before);
@@ -1409,8 +1417,17 @@ async fn codex_stops_only_once_a_limited_rule_has_had_no_tunnel_for_two_minutes(
         assert_eq!(v["error"]["type"], "usage_limit_reached");
         assert_eq!(v["error"]["code"], before["code"]);
         assert_eq!(v["error"]["message"], before["message"]);
-        let wait = v["error"]["resets_at"].as_i64().unwrap() - Utc::now().timestamp();
-        assert!((7100..=7200).contains(&wait), "{wait}");
+        // The offline Share may be back sooner, so no time is promised.
+        assert!(v["error"].get("resets_at").is_none());
+        // Only the wire reply is a 429: records and waits keep what happened.
+        let seen = f
+            .state
+            .store
+            .get_user_model_routing_traffic(OWNER, None, None);
+        let seen = seen.await.unwrap().events.pop().unwrap();
+        assert_eq!(seen.status_code, Some(503));
+        assert_eq!(wait("queue-0"), limit);
+        assert!(wait("queue-1").is_none_or(|w| w.0 == "offline"));
         // A Router that does not know this tunnel can't tell how long it was gone.
         let slot = f
             .state
