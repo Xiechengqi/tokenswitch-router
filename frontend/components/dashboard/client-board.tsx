@@ -39,6 +39,7 @@ import {
   shareInStatusTab,
   type BoardView,
 } from "@/components/dashboard/board-share-view";
+import { clientMatchesQuery, includesQuery, shareMatchesQuery } from "./board-search";
 import { PendingClients } from "./pending-clients";
 import { ClientConsoleButton, ClientOpsMenu } from "@/components/dashboard/client-ops-menu";
 import { policyClientForShare } from "./client-ops";
@@ -129,10 +130,6 @@ const CLIENT_EXPANDED_STORAGE_KEY = "tokenswitch_router_client_expanded_v2";
 
 function normalizeEmail(value?: string) {
   return value?.trim().toLowerCase() || "";
-}
-
-function includesQuery(values: Array<string | undefined>, query: string) {
-  return values.some((value) => String(value || "").toLocaleLowerCase().includes(query));
 }
 
 function clientRegionLabel(installation: DashboardClient["installation"]) {
@@ -235,46 +232,6 @@ function ClientChatButton({ client }: { client: DashboardClient }) {
       ) : null}
     </ClientHeaderInlineButton>
   );
-}
-
-function clientMatchesQuery(client: DashboardClient, query: string) {
-  return includesQuery([
-    client.installation.id,
-    client.installation.ownerEmail,
-    client.installation.countryCode,
-    client.installation.region,
-    client.installation.platform,
-    client.installation.appVersion,
-    client.clientTunnel?.subdomain,
-    client.clientTunnel?.tunnelUrl,
-    client.clientTunnel?.ownerEmail,
-  ], query);
-}
-
-function shareMatchesQuery(share: ShareView, query: string) {
-  const runtimes = Object.values(share.appRuntimes || {});
-  const providers = Object.values(share.appProviders || {}).flat();
-  return includesQuery([
-    share.shareName,
-    share.shareId,
-    share.subdomain,
-    share.ownerEmail,
-    share.appType,
-    share.providerId,
-    share.description,
-    ...Object.keys(share.bindings || {}),
-    ...Object.values(share.bindings || {}),
-    ...runtimes.flatMap((runtime) => [
-      runtime?.providerName,
-      runtime?.providerType,
-      runtime?.kind,
-    ]),
-    ...providers.flatMap((provider) => [
-      provider?.name,
-      provider?.providerType,
-      provider?.kind,
-    ]),
-  ], query);
 }
 
 const ShareScroller = React.memo(function ShareScroller({
@@ -835,7 +792,7 @@ export function ClientBoard({
     const region = client?.installation.countryCode || client?.installation.region || lease.country || "";
     if (regionFilters.length && !regionFilters.includes(region)) return false;
     const term = query.trim().toLocaleLowerCase();
-    return !term || includesQuery([lease.installationId, lease.alias, lease.title || "", lease.clientUrl], term)
+    return !term || includesQuery([lease.installationId, lease.alias, lease.title || "", term.includes(".") ? lease.clientUrl : ""], term)
       || (client && clientMatchesQuery(client, term));
   });
   const scopedShares = React.useCallback((client: DashboardClient) => personal
@@ -1200,8 +1157,11 @@ export function ClientBoard({
     { value: "offline", label: t("common.offline"), count: clientSummary.offline },
   ];
   const listsShares = boardView === "share";
+  const searched = query.trim() ? visibleBoardShares : [];
   const buyingHint = listsShares && !personal && !favoritesScope && shares.length > 0 && showShareBuyingHint(shares, authed) && (
-    <ShareBuyingHint t={t} count={offers.size} total={shareById.size} settled={guide.settled}
+    <ShareBuyingHint t={t} settled={guide.settled}
+      count={searched.length ? searched.filter(share => offers.has(share.shareId)).length : offers.size}
+      total={searched.length || shareById.size}
       elsewhere={stock?.share} token={stock?.token} trial={tokenTrial} />
   );
   const mineCount = listsShares ? mineShares.length : mineClients.count;
