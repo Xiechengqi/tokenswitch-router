@@ -351,7 +351,7 @@ try {
   }
   const attention = page.getByRole("region", { name: "Needs attention", exact: true });
   await attention.getByText("Top-up $5.00 confirming", { exact: true }).waitFor();
-  await attention.getByText("It credits automatically once the payment is confirmed. Nothing to do.", { exact: true }).waitFor();
+  await attention.getByText("DujiaoPay closed the order with signs of payment. We’re checking it.", { exact: true }).waitFor();
   assert.equal(await attention.getByRole("button").count(), 0, "a confirming top-up offers no buyer actions");
   for (const width of [320, 375, 414, 768]) {
     await page.setViewportSize({ width, height: 900 });
@@ -781,8 +781,8 @@ try {
   });
   // The Provider center opens on Rented out; income is its own tab.
   await page.goto(`${baseUrl}/account/provider-settings/?tab=income`);
-  assert.equal(await page.getByRole("link", { name: "Provider earnings", exact: true }).count(), 0);
-  const earningsPanel = page.getByRole("region", { name: "Provider earnings", exact: true });
+  assert.equal(await page.getByRole("link", { name: "Seller earnings", exact: true }).count(), 0);
+  const earningsPanel = page.getByRole("region", { name: "Seller earnings", exact: true });
   assert.equal(await earningsPanel.getByRole("region", { name: "Client rental terminations", exact: true }).count(), 0, "income is separate from rental actions");
   assert.equal(await earningsPanel.getByRole("alert").count(), 0);
   await earningsPanel.getByText(`Your next credit of $90.00 arrives on ${creditDate}.`).waitFor();
@@ -806,7 +806,7 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "Provider income page overflows at " + width);
     assert.ok(await credits.evaluate(el => el.scrollWidth <= el.clientWidth), "Upcoming credits overflow at " + width);
     const rows = await earningSummary.evaluate(el => getComputedStyle(el).gridTemplateRows.split(" ").length);
-    assert.equal(rows, width < 640 ? 2 : 1);
+    assert.equal(rows, width < 768 ? 3 : 1);
   }
   credited = true;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));

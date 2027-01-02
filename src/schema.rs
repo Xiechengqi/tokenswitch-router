@@ -726,6 +726,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         242,
         include_str!("../schema/0242_token_market_fallback.sql"),
     ),
+    (
+        243,
+        include_str!("../schema/0243_market_service_dispute_notes.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {

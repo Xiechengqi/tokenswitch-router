@@ -12,6 +12,7 @@ export const DASHBOARD_ACCOUNT_WALLET_PATH = "/account/wallet/";
 export const WALLET_SELL_HREF = `${DASHBOARD_ACCOUNT_WALLET_PATH}?task=sell`;
 /** The balance page section the navbar balance focuses when that page is open. */
 export const WALLET_ACTIONS_ID = "wallet-actions";
+export const WALLET_DISPUTES_ID = "market-buyer-disputes";
 export const WALLET_UPCOMING_ID = "upcoming-charges";
 export const WALLET_UPCOMING_HREF = `${DASHBOARD_ACCOUNT_WALLET_PATH}#${WALLET_UPCOMING_ID}`;
 export const DASHBOARD_ACCOUNT_PROVIDER_SETTINGS_PATH = "/account/provider-settings/";

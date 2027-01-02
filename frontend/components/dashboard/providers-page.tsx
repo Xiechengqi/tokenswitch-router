@@ -439,11 +439,12 @@ function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySu
   const { t } = useLocaleText();
   const w = useWords();
   const verified = item.source?.verification;
+  const soldOut = dailySupplySoldOut(item);
   return (
     <OfferRow
       href={dailySupplyHref(item)}
       inDialog={inDialog}
-      unavailable={t(dailySupplySoldOut(item) ? "providers.detail.soldOut" : "providers.detail.unavailable")}
+      unavailable={t(soldOut ? "providers.detail.soldOut" : "providers.detail.unavailable")}
       title={(
         <>
           <ShareProviderLogo provider={{ providerIdentity: item.providerIdentity ?? undefined }} size={18} />
@@ -468,7 +469,7 @@ function DailyShareRow({ item, inDialog = false }: { item: MarketProviderDailySu
         {t("providers.uptimeDays", { days: 7 })} {item.uptimeMilli == null ? "—" : percent(item.uptimeMilli)}
       </span>
       <InterruptionTag steady={item.steady} w={w} />
-      {!item.whole ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
+      {!item.whole && !soldOut ? <span className="tabular-nums">{t("providers.detail.left", { amount: item.availableDailyUsd })}</span> : null}
     </OfferRow>
   );
 }

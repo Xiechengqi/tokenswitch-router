@@ -10,7 +10,6 @@ use serde_json::json;
 
 pub(super) fn enrich_service_tx(conn: &Connection, item: &mut Claimed) -> Result<(), AppError> {
     // Only this lookup can supply a destination for a bare contract ID.
-    // product_ref identifies the rental. service_ref may be the host installation.
     let Some(p) = item.payload.as_object_mut() else {
         return Ok(());
     };
@@ -20,16 +19,24 @@ pub(super) fn enrich_service_tx(conn: &Connection, item: &mut Claimed) -> Result
     let Some(id) = p.get("contractId").and_then(Value::as_str) else {
         return Ok(());
     };
-    let row = conn.query_row(
-        "SELECT c.product_kind,c.product_ref,COALESCE(s.share_name,j.host_label,j.alias)
-         FROM market_platform_contracts c
-         LEFT JOIN share_market_subscriptions rental ON c.product_kind='share' AND rental.id=c.product_ref
-         LEFT JOIN shares s ON s.share_id=rental.share_id
-         LEFT JOIN online_client_leases j ON c.product_kind='client_host' AND j.id=c.product_ref
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT c.product_kind,c.product_ref,c.service_name FROM ({}) c
          WHERE c.id=?1 AND c.buyer_user_id=?2 AND c.product_kind IN ('share','client_host')",
-        params![id,item.recipient_user_id],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))
-    ).optional().map_err(db_error("describe service notification"))?;
+                crate::market_service_disputes::services_sql()
+            ),
+            params![id, item.recipient_user_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_error("describe service notification"))?;
     if let Some((kind, reference, name)) = row {
         p.insert("rentalKind".into(), json!(kind));
         p.insert("rentalId".into(), json!(reference));

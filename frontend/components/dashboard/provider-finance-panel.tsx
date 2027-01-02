@@ -6,11 +6,12 @@ import { Button } from "@heroui/react";
 import { ChevronDown, ShieldAlert } from "lucide-react";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import { AccountSectionError } from "@/components/dashboard/account-section";
+import { MarketServiceDisputesList } from "@/components/dashboard/market-buyer-disputes-list";
 import { useNow } from "@/components/market/daily/common";
 import { WalletBadge } from "@/components/market/wallet-primitives";
 import {
   getMarketProviderFinance, getMarketProviderHolds, getMarketProviderIncomeDays,
-  type MarketProviderHold, type MarketProviderFinance, type MarketProviderIncomeDay,
+  type MarketProviderHold, type MarketProviderFinance, type MarketProviderIncomeDay, type MarketServiceDispute,
 } from "@/lib/market-wallet-api";
 import { formatWalletUnits, roundWalletUnits } from "@/lib/market-wallet-money";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -20,7 +21,7 @@ import { incomeText, mergeIncomeDays } from "@/lib/earning-settlement";
 
 function money2(raw: string) { return roundWalletUnits(raw, 2); }
 
-function IncomeHolds({ finance, now }: { finance: MarketProviderFinance; now: number }) {
+function IncomeHolds({ finance, now, disputes }: { finance: MarketProviderFinance; now: number; disputes: MarketServiceDispute[] }) {
   const { locale, t } = useLocaleText();
   // null = failed. `of` is the summary this list was read for.
   const [loaded, setLoaded] = React.useState<{ of: MarketProviderFinance; holds: MarketProviderHold[] | null }>();
@@ -41,7 +42,7 @@ function IncomeHolds({ finance, now }: { finance: MarketProviderFinance; now: nu
   if (!holds?.length && total === 0n) return null;
   // A settlement can land between the two reads. Never show a mismatched list.
   const matched = holds?.reduce((sum, h) => sum + BigInt(h.heldUnits), 0n) === total;
-  const rows = matched && holds ? incomeText(locale, t, now).holds(holds, now) : [];
+  const rows = matched && holds ? incomeText(locale, t, now).holds(holds, now, disputes) : [];
   const action = rows.some(row => row.href);
   return <aside id="income-holds" tabIndex={-1} aria-labelledby="income-holds-title"
     className={`grid min-w-0 scroll-mt-24 gap-2 rounded-lg border p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:p-4 ${action ? "border-amber-300 bg-amber-50 text-amber-950" : "border-slate-300 bg-slate-50 text-slate-800"}`}>
@@ -61,7 +62,7 @@ function IncomeHolds({ finance, now }: { finance: MarketProviderFinance; now: nu
           </div>
           <span className="font-semibold tabular-nums" title={formatWalletUnits(row.heldUnits, "$", locale)}>{money2(row.heldUnits)}</span>
           {row.href && <Link href={row.href} className="ml-auto inline-flex h-9 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 shadow-sm hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
-            {t("marketProviderFinance.respond")}
+            {row.action ?? t("marketProviderFinance.respond")}
           </Link>}
         </li>)}
       </ul>}
@@ -147,10 +148,13 @@ export function ProviderFinancePanel() {
     ) : !finance || loadedActor !== actor ? (
       !error && <p role="status" className="text-sm text-muted-foreground">{t("common.loading")}</p>
     ) : !finance.hasFinanceActivity ? (
-      <div className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
-        <p>{t("marketProviderFinance.noEarnings")}</p>
-        {finance.showStartSelling && <Link href={shareMarketHref({ workspace: "selling" })} className={linkClass}>{t("marketProviderFinance.startSelling")}</Link>}
-      </div>
+      <>
+        <div className="rounded-md border border-dashed border-slate-200 px-4 py-10 text-center text-sm text-slate-500">
+          <p>{t("marketProviderFinance.noEarnings")}</p>
+          {finance.showStartSelling && <Link href={shareMarketHref({ workspace: "selling" })} className={linkClass}>{t("marketProviderFinance.startSelling")}</Link>}
+        </div>
+        <MarketServiceDisputesList key={actor} side="seller" refresh={finance} />
+      </>
     ) : <>
       <dl className="flex flex-wrap gap-x-6 gap-y-3 sm:gap-x-12">
         {(["pending", "credited", "restricted"] as const).map(key => {
@@ -178,7 +182,9 @@ export function ProviderFinancePanel() {
       <p className="text-sm leading-6 text-slate-600" title={schedule.amountUnits ? exact(schedule.amountUnits) : undefined}>
         {schedule.text}
       </p>
-      <IncomeHolds key={actor} finance={finance} now={now} />
+      <MarketServiceDisputesList key={actor} side="seller" refresh={finance}>
+        {items => <IncomeHolds finance={finance} now={now} disputes={items} />}
+      </MarketServiceDisputesList>
       <section className="grid min-w-0 gap-2 border-t border-slate-200 pt-5" aria-labelledby="provider-income-days-title">
         <h4 id="provider-income-days-title" className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t("marketProviderFinance.daysTitle")}</h4>
         <div className="grid min-w-0 gap-2">

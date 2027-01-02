@@ -4,7 +4,7 @@ import { interpolate, type MessageKey, type MessageValues } from "./i18n";
 import { messages } from "./i18n-all";
 import { hrefWithConsumedModelRouteDeepLink, moveModelRouteTarget, supportedRoutingLayers, type DraftModelRoute } from "./model-routing";
 import {
-  attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, mixedAnswerModels, protocolOutlet, quotaMeters, requestHadFailure, requestTool, routeTargetViews,
+  attemptReason, copyRulesForLayer, findRuleLayer, firstRoutingProblem, fixedAnswerModel, mixedAnswerModels, protocolOutlet, quotaMeters, requestHadFailure, requestTool, routeTargetViews, sampleRouteModel,
   gatewayDeepLink, gatewayToolList, moveGatewayTool, requestRuleAction, requestedModelSuggestions, routingEdits, suggestedRouteTargets, suggestedRuleBackup, targetCooldown, toggleGatewayTool, visibleLayerProtocols, type RoutingDraft,
 } from "./model-routing-view";
 import type { ModelRouteCooldown, ModelRouteTrafficEvent, UserModelRoutingResponse, UserModelRoutingShare } from "./types";
@@ -358,6 +358,14 @@ test("a fixed-model Share is named only when it differs from the asked model", (
   assert.equal(fixedAnswerModel(fixed, "codex", "gpt"), "up");
   assert.equal(fixedAnswerModel(fixed, "codex", "up "), null);
   assert.equal(fixedAnswerModel(share("b"), "codex", "gpt"), null);
+});
+
+test("a tool setup gets a model the rule can answer: the fixed one, or the last one that passed a check", () => {
+  const checked = (state: string) => share("c", { appCapabilities: [{ app: "codex", modelHealthStatus: { state, model: "seen", reasonCode: "", recentResults: [] } }] } as never);
+  const pick = (...targets: [ReturnType<typeof share>, string?][]) => sampleRouteModel(targets.map(([share, state = "ready"]) => ({ share, state })) as never, "codex");
+  assert.equal(pick([share("b")], [share("a", left(50, "up"))]), "up");
+  assert.equal(pick([checked("unavailable")], [checked("healthy")]), "seen");
+  assert.equal(pick([share("a", left(50, "up")), "unavailable"]), null);
 });
 
 test("draft model counts ignore unavailable Shares, include offline ones and break ties in queue order", () => {

@@ -230,7 +230,7 @@ impl Refusal {
         }
     }
 
-    fn copy(&self, facts: &Facts, app: &str, now: i64) -> (String, String) {
+    fn copy(&self, facts: &Facts, app: &str, now: i64, replacing: bool) -> (String, String) {
         let (en, zh) = facts
             .name
             .as_deref()
@@ -289,6 +289,9 @@ impl Refusal {
                         zh.push_str("。打开「按量继续」，程序就不会停");
                     }
                 }
+                if replacing {
+                    zh.push('。');
+                }
                 (en, zh)
             }
             Self::Limited(at) => {
@@ -299,8 +302,11 @@ impl Refusal {
                     en.push_str(&format!(" Service should resume at {time}."));
                     zh.push_str(&format!("，预计 {time} 恢复"));
                 }
-                en.push_str(" Check its status.");
-                zh.push_str("。查看状态");
+                zh.push('。');
+                if !replacing {
+                    en.push_str(" Check its status.");
+                    zh.push_str("查看状态");
+                }
                 (en, zh)
             }
             Self::Timeout(wait) => {
@@ -316,7 +322,12 @@ impl Refusal {
             }
             Self::Offline(refund) => {
                 let (en,zh) = if *refund {(" You'll be refunded by the minute during the outage.", "，断线期间按分钟退款")} else {("","")};
-                (format!("The seller's device is offline.{en} Choose another Share or check its status."), format!("卖家的设备断线了{zh}。换一份或查看状态"))
+                let (mut en, mut zh) = (format!("The seller's device is offline.{en}"), format!("卖家的设备断线了{zh}。"));
+                if !replacing {
+                    en.push_str(" Choose another Share or check its status.");
+                    zh.push_str("换一份或查看状态");
+                }
+                (en, zh)
             }
             Self::Unknown => ("The address may be wrong or the seller may have deleted this Share. View your Shares.".into(),"这个地址没有对应的 Share，可能写错了，或卖家已删除。你的 Share".into()),
             Self::NoRoute(0) => (format!("You have no available {app} Share. Buy one."),format!("你没有可用的 {app} Share。购买")),
@@ -455,6 +466,16 @@ pub(super) enum Cause {
     Http(u16),
 }
 
+impl Cause {
+    fn suggests_alternative(self) -> bool {
+        match self {
+            Self::Upstream(_) | Self::Limited(_) | Self::Offline(_) | Self::Quota => true,
+            Self::Account(a) => a.reason == AccountReason::Limit,
+            _ => false,
+        }
+    }
+}
+
 pub(super) fn retry_soon(r: &Response, wait: Option<Duration>, cause: Option<&Cause>) -> bool {
     let status = r.status();
     model_route_status_is_failoverable(status)
@@ -486,6 +507,9 @@ pub(super) fn retry_soon(r: &Response, wait: Option<Duration>, cause: Option<&Ca
 struct Gateway {
     name: Option<String>,
     agent: Option<crate::agent_detect::AgentKey>,
+    // Exclude the whole rule, but match suppliers only for failed targets.
+    // An empty map disables suggestions for the entire reply.
+    shares: BTreeMap<String, bool>,
 }
 
 #[derive(Clone)]
@@ -507,6 +531,35 @@ struct Hint {
 }
 
 impl Hint {
+    fn suggests_alternative(&self) -> bool {
+        self.gateway.as_ref().is_some_and(|g| !g.shares.is_empty())
+            && self.cause.suggests_alternative()
+    }
+
+    fn suggestion(&self, other: &str, status: &str) -> (String, String, String) {
+        let Some(gateway) = &self.gateway else {
+            return (
+                format!(
+                    "Your Share {other} is available now. You can switch to its address. Check your Shares:"
+                ),
+                format!("你的 {other} 现在可用，可以改用它的地址。查看你的 Share"),
+                status.to_owned(),
+            );
+        };
+        let mut link = format!("/gateway/?protocol={}", self.app);
+        if let Some(agent) = gateway.agent {
+            link.push_str("&tool=");
+            link.push_str(agent.as_str());
+        }
+        link.push_str("&add=");
+        link.push_str(other);
+        (
+            format!("Your Share {other} is available now. Add it to the rule:"),
+            format!("你的 {other} 现在可用，打开链接加到规则里"),
+            link,
+        )
+    }
+
     fn display_name<'a>(&'a self, name: Option<&'a str>) -> &'a str {
         name.filter(|s| upstream::safe_name(s))
             .or_else(|| self.gateway.as_ref()?.name.as_deref())
@@ -758,7 +811,7 @@ pub(super) fn unknown(config: &Config, parts: &Parts, r: Response) -> Response {
         return r;
     }
     let url = format!("{}{MINE}", config.web_origin());
-    let (en, zh) = Refusal::Unknown.copy(&Facts::default(), "", 0);
+    let (en, zh) = Refusal::Unknown.copy(&Facts::default(), "", 0, false);
     let message = Language::from(parts.headers.get(header::ACCEPT_LANGUAGE)).message(en, zh, &url);
     response(
         r,
@@ -832,36 +885,49 @@ pub(super) fn summarize(
     hint.gateway = route.map(|r| Gateway {
         name: name(&hint.share),
         agent: r.agent_key,
+        shares: std::iter::once(&r.target_share_id)
+            .chain(r.candidates.iter().map(|c| &c.target_share_id))
+            .map(|id| (id.clone(), id == &hint.share))
+            .collect(),
     });
     // Keep the specific reset and increase link if every Share ran out.
-    if matches!(hint.cause, Cause::Account(_))
-        || trace.len() < 2
-        || trace.iter().all(|a| a.reason == Some("quota"))
-    {
-        return;
-    }
+    let summarize = !matches!(hint.cause, Cause::Account(_))
+        && trace.len() >= 2
+        && !trace.iter().all(|a| a.reason == Some("quota"));
     for a in trace.iter().filter(|a| a.outcome != "budget_exhausted") {
+        let noted = reasons.get(&a.target_share_id).copied();
+        let cause = match a.reason {
+            Some("no_model") => Some(Cause::Blocked),
+            Some("history") => Some(Cause::History),
+            Some("busy" | "own_limit") if a.status_code == Some(429) => Some(Cause::Busy),
+            // Only client() tags upstream candidates. A local 429 is
+            // insufficient evidence even when another Share hit a limit.
+            None if matches!(noted, Some(Cause::Http(429))) => Some(Cause::Upstream(None)),
+            _ => noted,
+        }
+        .unwrap_or_else(|| match a.outcome {
+            "offline" => Cause::Offline(false),
+            "unauthorized" | "app_unavailable" => Cause::Access,
+            "busy" => Cause::Busy,
+            "model_blocked" => Cause::Blocked,
+            "breaker_open" if a.reason == Some("rate_limited") => Cause::Upstream(None),
+            "response" => Cause::Http(a.status_code.unwrap_or(503)),
+            _ => Cause::Unavailable,
+        });
+        if let Some(g) = &mut hint.gateway {
+            // Some quota refusals are only recorded on the attempt itself.
+            let quota = noted.is_none() && a.reason == Some("quota");
+            if !(quota || cause.suggests_alternative()) {
+                g.shares.clear();
+            } else if let Some(failed) = g.shares.get_mut(&a.target_share_id) {
+                *failed = true;
+            }
+        }
+        if !summarize {
+            continue;
+        }
         hint.total += 1;
         if hint.total <= 3 {
-            let noted = reasons.get(&a.target_share_id).copied();
-            let cause = match a.reason {
-                Some("no_model") => Some(Cause::Blocked),
-                Some("history") => Some(Cause::History),
-                Some("busy" | "own_limit") if a.status_code == Some(429) => Some(Cause::Busy),
-                // Only client() tags upstream candidates. A local 429 is
-                // insufficient evidence even when another Share hit a limit.
-                None if matches!(noted, Some(Cause::Http(429))) => Some(Cause::Upstream(None)),
-                _ => noted,
-            }
-            .unwrap_or_else(|| match a.outcome {
-                "offline" => Cause::Offline(false),
-                "unauthorized" | "app_unavailable" => Cause::Access,
-                "busy" => Cause::Busy,
-                "model_blocked" => Cause::Blocked,
-                "breaker_open" if a.reason == Some("rate_limited") => Cause::Upstream(None),
-                "response" => Cause::Http(a.status_code.unwrap_or(503)),
-                _ => Cause::Unavailable,
-            });
             hint.attempts
                 .push((a.target_share_id.clone(), cause, name(&a.target_share_id)));
         }
@@ -873,6 +939,7 @@ fn summary(
     c: Option<&crate::db::Connection>,
     chosen: &Facts,
     now: i64,
+    replacing: bool,
 ) -> (String, String) {
     let (mut en, mut zh) = (Vec::new(), Vec::new());
     for (id, cause, fallback) in &hint.attempts {
@@ -932,10 +999,14 @@ fn summary(
         en.push_str(&format!(". {name} should resume at {time}"));
         zh.push_str(&format!("。{name} 预计 {time} 恢复"));
     }
-    (
-        format!("{en}. Check your Shares."),
-        format!("{zh}。查看你的 Share"),
-    )
+    if replacing {
+        (format!("{en}."), format!("{zh}。"))
+    } else {
+        (
+            format!("{en}. Check your Shares."),
+            format!("{zh}。查看你的 Share"),
+        )
+    }
 }
 
 async fn quota_reset(r: &mut Response) -> Option<Value> {
@@ -1082,6 +1153,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         None
     };
     let now = Utc::now().timestamp_millis();
+    let mut provider_error = None;
     if let Cause::Account(ref mut account) = hint.cause
         && account.reason == AccountReason::Limit
     {
@@ -1097,15 +1169,42 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(mut v) = body
             && v["error"].is_object()
         {
-            if let Some(raw) = v["error"]["message"].as_str()
-                && let Some(clean) = upstream::redacted(state, &hint, raw).await
-            {
-                details["upstreamMessage"] = json!(clean);
-            }
-            r.extensions_mut().insert(OriginalError(v["error"].take()));
+            provider_error = Some(v["error"].take());
         }
     }
-    // Never queue for the connection again after a limit lookup timed out.
+    // The cache takes the same connection as facts(). Finish its one bounded
+    // lookup first, including when redacting a seller's original error.
+    let suggest = upstream.is_some() || hint.suggests_alternative();
+    let raw = provider_error.as_ref().and_then(|v| v["message"].as_str());
+    let info = match &upstream {
+        Some(limit) => limit.info.clone(),
+        None if suggest || raw.is_some() => {
+            state
+                .store
+                .model_route_runtime
+                .limit_hints
+                .get(state, &hint)
+                .await
+        }
+        None => None,
+    };
+    if let (Some(raw), Some(info)) = (raw, &info) {
+        details["upstreamMessage"] = json!(info.redacted(raw));
+    }
+    if let Some(error) = provider_error {
+        r.extensions_mut().insert(OriginalError(error));
+    }
+    let other = info
+        .as_ref()
+        .filter(|_| suggest)
+        .and_then(|i| i.other.as_deref());
+    let append = hint.total <= 1
+        && matches!(
+            hint.cause,
+            Cause::Quota | Cause::Account(Account { offer: true, .. })
+        );
+    let replacing = other.is_some() && !append;
+    // Only upstream limits can skip waiting for the original reply's facts.
     let c = match &upstream {
         Some(limit) if hint.total <= 1 || limit.lookup_failed() => None,
         Some(_) => state.store.conn.try_lock().ok(),
@@ -1173,8 +1272,8 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         _ => &Refusal::Unavailable,
     };
     let code = override_code.unwrap_or_else(|| refusal.code());
-    let (en, zh, link) = if hint.total > 1 {
-        let (en, zh) = summary(&hint, c.as_deref(), &facts, now);
+    let (mut en, mut zh, mut link) = if hint.total > 1 {
+        let (en, zh) = summary(&hint, c.as_deref(), &facts, now, replacing);
         (en, zh, status_link(&hint.share, &facts, true))
     } else if let Some(limit) = &upstream {
         limit.single(&hint, &mut details)
@@ -1193,11 +1292,27 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
                 format!("{name} {zh}这次可能已经产生用量。查看你的 Share"),
             )
         } else {
-            refusal.copy(&facts, &hint.app, now)
+            refusal.copy(&facts, &hint.app, now, replacing)
         };
         (en, zh, refusal.link(&hint.share, &facts))
     };
     drop(c);
+    let origin = state.config.web_origin();
+    let mut extra = None;
+    if let Some(other) = other {
+        details["alternative"] = json!(other);
+        let (action, next, path) = hint.suggestion(other, &link);
+        if append {
+            let url = format!("{origin}{path}");
+            details["alternativeUrl"] = json!(url);
+            extra = Some(hint.lang.message(action, next, &url));
+        } else {
+            en.push(' ');
+            en.push_str(&action);
+            zh.push_str(&next);
+            link = path;
+        }
+    }
     let (en, zh) = match stopped {
         Some(overflow::Stopped(why)) => (
             format!("{why} {en}"),
@@ -1205,7 +1320,7 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         ),
         None => (en, zh),
     };
-    let url = format!("{}{link}", state.config.web_origin());
+    let url = format!("{origin}{link}");
     if hint.responses {
         let limit = match hint.cause {
             Cause::Account(a) if a.reason == AccountReason::Limit => Some(a.reset),
@@ -1218,13 +1333,17 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         }
     }
     details["url"] = json!(url);
-    let message = if link.starts_with(LIMITS) {
+    let mut message = if link.starts_with(LIMITS) {
         format!("{}\n{url}", hint.lang.text(en, format!("{zh}：")))
     } else {
         hint.lang.message(en, zh, &url)
     };
+    if let Some(extra) = extra {
+        message.push('\n');
+        message.push_str(&extra);
+    }
     if let Some(body) = upstream.and_then(|limit| limit.body) {
-        return upstream::reply(r, body, message, url);
+        return upstream::reply(r, body, message, url, other);
     }
     if local_summary {
         // These Router responses already have protocol-specific concurrency
@@ -1336,7 +1455,7 @@ pub(super) async fn no_route(
         path = link.into();
         text
     } else {
-        refusal.copy(&facts, app, now)
+        refusal.copy(&facts, app, now, false)
     };
     let url = format!("{}{path}", state.config.web_origin());
     details["url"] = json!(url);
@@ -1377,7 +1496,7 @@ mod tests {
                 (-1, "", ""),
             ] {
                 assert_eq!(
-                    Refusal::Quota(Some(at)).copy(&facts, "", at - minutes * 60_000),
+                    Refusal::Quota(Some(at)).copy(&facts, "", at - minutes * 60_000, false),
                     (
                         format!(
                             "demo has reached its quota. It resets on 2027-01-06 01:39 UTC{en}. {action}"
