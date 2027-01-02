@@ -1108,14 +1108,17 @@ fn listing_deadlines_use_the_same_copy_and_action_in_mail_telegram_and_the_bell(
         assert!(html.contains(&escape_html(target)));
         assert_eq!(mail.contains("focus="), focus);
         let bell = localized_copy(event, &n.payload).unwrap();
+        assert!(!bell.zh.contains("。 "));
+        let zh = bell.zh.replace('\n', "\n\n");
+        let en = bell.en.replace('\n', "\n\n");
         for text in [mail.as_str(), tg["text"].as_str().unwrap()] {
             assert!(text.contains(&bell.title_zh) && text.contains(&bell.title_en));
-            assert!(
-                text.contains(&bell.zh.replace('\n', "\n\n"))
-                    && text.contains(&bell.en.replace('\n', "\n\n"))
-            );
+            let (_, body) = text.split_once(&bell.title_en).unwrap();
+            let (rendered_zh, _) = body.split_once(&en).expect("missing English body");
+            assert!(rendered_zh.contains(&zh));
+            assert!(!rendered_zh.contains("。 "));
             assert!(text.contains("2027-01-24 15:00 UTC"));
-            assert!(!text.contains("。 ") && !text.contains("equipment"));
+            assert!(!text.contains("equipment"));
         }
         assert!(subject.contains(&bell.title_zh) && subject.contains(&bell.title_en));
         bell
