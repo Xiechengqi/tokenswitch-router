@@ -115,7 +115,7 @@ export function MarketFinanceOverviewSection({ refreshKey }: { refreshKey: numbe
             {group.stats.map((stat) => (
               <div key={stat.key} className="min-w-0 border-l border-border pl-3">
                 <dt className="text-xs text-muted-foreground">{t(stat.key)}</dt>
-                <dd className={cn("mt-1 break-all text-lg font-semibold tabular-nums tracking-tight sm:text-xl", stat.alert && "text-amber-700")}>
+                <dd className={cn("mt-1 break-words text-lg font-semibold tabular-nums tracking-tight sm:text-xl", stat.alert && "text-amber-700")}>
                   {stat.value}
                 </dd>
                 {stat.note ? <dd className="text-xs text-muted-foreground">{stat.note}</dd> : null}
