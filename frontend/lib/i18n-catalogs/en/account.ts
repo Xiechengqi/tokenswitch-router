@@ -575,6 +575,7 @@ export default {
  "notificationCenter.kind.share_daily_exit_available": "You can leave a Share early",
  "notificationCenter.kind.share_daily_failed": "Share quota did not start; nothing was charged",
  "notificationCenter.kind.share_daily_ending": "Account or Share ending soon",
+ "notificationCenter.kind.share_listing_expiring": "Listings at risk while your Client is offline",
  "notificationCenter.kind.share_daily_order_failed": "An order could not be activated",
  "notificationCenter.kind.share_daily_order_waiting": "Orders are waiting for your Share",
  "notificationCenter.kind.share_daily_listing_idle": "Share listings with no buyers yet",

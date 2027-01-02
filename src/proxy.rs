@@ -2371,6 +2371,22 @@ impl ProxyRegistry {
             .collect()
     }
 
+    // Bell history is a synchronous database read. Never wait for a route
+    // update under that snapshot. A later heartbeat can also prove recovery.
+    pub(crate) fn connected_clients_in(&self, ids: &HashSet<&str>) -> HashSet<String> {
+        let Ok(routes) = self.routes.try_read() else {
+            return HashSet::new();
+        };
+        routes
+            .values()
+            .filter_map(|slot| slot.active.as_ref())
+            .filter(|route| route.is_client_web())
+            .filter_map(|route| route.installation_id.as_deref())
+            .filter(|id| ids.contains(id))
+            .map(str::to_owned)
+            .collect()
+    }
+
     async fn route_for_share_request(
         &self,
         share_id: &str,

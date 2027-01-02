@@ -12244,12 +12244,15 @@ pub(crate) fn terminate_installation_for_takeover_tx(
 // A pool has no Share before binding. Binding creates the offer and all
 // members' subscriptions atomically. Only listings need a seller fallback
 // when no paid subscription will send its own end notice.
+// Keep paid sellers separate: a closed offer can still have paying buyers.
 pub(crate) const SHARE_COMMITMENTS: &str = "
-    SELECT share_id,provider_user_id AS seller,'share_daily' AS product FROM share_daily_offers WHERE status!='closed'
-    UNION ALL SELECT share_id,owner_user_id,'share_daily' FROM share_market_listings WHERE status='active' AND deleted_at IS NULL
-    UNION ALL SELECT share_id,seller,'token_listing' FROM token_market_listings WHERE retired_ms IS NULL
-    UNION ALL SELECT share_id,NULL,NULL FROM share_daily_subscriptions WHERE status!='ended'
-    UNION ALL SELECT share_id,NULL,NULL FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')";
+    SELECT share_id,provider_user_id AS seller,'share_daily' AS product,status='active' AS resumes,NULL AS paid_seller
+        FROM share_daily_offers WHERE status!='closed'
+    UNION ALL SELECT share_id,owner_user_id,'share_daily',1,NULL FROM share_market_listings WHERE status='active' AND deleted_at IS NULL
+    UNION ALL SELECT share_id,seller,'token_listing',applied_ms IS NOT NULL,NULL FROM token_market_listings WHERE retired_ms IS NULL
+    UNION ALL SELECT share_id,NULL,NULL,0,CASE WHEN kind='paid' AND status IN ('active','renewing') THEN provider_user_id END
+        FROM share_daily_subscriptions WHERE status!='ended'
+    UNION ALL SELECT share_id,NULL,NULL,0,NULL FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')";
 
 pub(crate) fn retire_deleted_share_market_tx(
     conn: &Connection,
