@@ -103,6 +103,13 @@ fn responses(method: &Method, path: &str) -> bool {
     method == Method::POST && matches!(path, "/v1/responses" | "/v1/responses/compact")
 }
 
+pub(super) fn codex(r: &Response) -> bool {
+    matches!(
+        r.extensions().get(),
+        Some(Client(AgentKey::Codex, Endpoint::Responses))
+    )
+}
+
 // Only the internal auth probe may opt a GET into the Responses refusal policy.
 pub(super) fn tag_request(r: Response, agent: Option<AgentKey>, parts: &Parts) -> Response {
     if r.status().is_success() {

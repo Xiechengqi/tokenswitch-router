@@ -13,6 +13,9 @@ pub(crate) use upstream::LimitCache;
 pub(super) use upstream::busy_limit;
 
 pub(super) const RETRY_SOON: Duration = Duration::from_secs(60);
+/// Most tunnels return within a minute. After this long without one, a tool
+/// that retries every five seconds only hides the reason from its user.
+const GONE: Duration = Duration::from_secs(120);
 
 const MARKET: &str = "/share-market/";
 const MINE: &str = "/share-market/?view=mine";
@@ -528,6 +531,8 @@ struct Hint {
     attempts: Vec<(String, Cause, Option<String>)>,
     total: usize,
     original: Option<(&'static str, Value)>,
+    // Every Share in the rule is limited or gone for a while.
+    settled: bool,
 }
 
 impl Hint {
@@ -598,6 +603,7 @@ pub(super) fn tag(
             attempts: Vec::new(),
             total: 0,
             original: None,
+            settled: false,
         });
     }
     r
@@ -856,6 +862,60 @@ pub(super) async fn note_limits(
             Ok(None) => {}
             Err(e) => warn!(error=%e, "Share account limit unavailable"),
         }
+    }
+}
+
+/// Whether no Share in this rule can answer soon, because at least one is at an
+/// upstream limit and every other one is too or has had no tunnel for `GONE`.
+/// Anything else, or anything unknown, keeps the ordinary retry advice.
+pub(super) async fn settle(
+    state: &ServerState,
+    r: &mut Response,
+    targets: impl Iterator<Item = (&str, &str)>,
+    trace: &[crate::models::ModelRouteAttempt],
+    inactive: &[&str],
+    cooldown: impl Fn(&str) -> Option<crate::route_breaker::Cooldown>,
+) {
+    if r.status() != StatusCode::SERVICE_UNAVAILABLE
+        || !r.extensions().get::<Hint>().is_some_and(|h| h.responses)
+    {
+        return;
+    }
+    let soon = Utc::now().timestamp_millis() + RETRY_SOON.as_millis() as i64;
+    let (mut limited, mut gone) = (false, false);
+    for (id, subdomain) in targets {
+        if !trace
+            .iter()
+            .any(|a| a.target_share_id == id && matches!(a.outcome, "offline" | "breaker_open"))
+        {
+            return;
+        }
+        if inactive.contains(&id) {
+            if !state
+                .proxy
+                .route_availability(subdomain, GONE)
+                .await
+                .is_some_and(|route| route.state == RouteAvailability::Offline)
+            {
+                return;
+            }
+            gone = true;
+            continue;
+        }
+        if !cooldown(id).is_some_and(|c| {
+            c.rate_limited()
+                && c.resets_at_ms
+                    .map_or(c.remaining_secs > RETRY_SOON.as_secs(), |at| at > soon)
+        }) {
+            return;
+        }
+        limited = true;
+    }
+    if limited
+        && gone
+        && let Some(hint) = r.extensions_mut().get_mut::<Hint>()
+    {
+        hint.settled = true;
     }
 }
 
@@ -1330,6 +1390,9 @@ pub(super) async fn finish(state: &ServerState, peer: SocketAddr, mut r: Respons
         if let Some(at) = limit {
             r.extensions_mut()
                 .insert(limit_reply::Limit::new(at, &en, &url));
+        } else if hint.settled {
+            r.extensions_mut()
+                .insert(limit_reply::Limit::settled(&en, &url));
         }
     }
     details["url"] = json!(url);

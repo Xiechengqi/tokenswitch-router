@@ -5289,6 +5289,18 @@ async fn execute_resolved_model_route(
             response = refusals::tag(response, &parts, (id, &actor.user_id, &actor.email), cause);
         }
     }
+    // Direct returns above always follow a real answer, which is never settled.
+    Box::pin(refusals::settle(
+        state,
+        &mut response,
+        candidates
+            .iter()
+            .map(|c| (c.target_share_id.as_str(), c.subdomain.as_str())),
+        &trace,
+        &inactive,
+        cooldown,
+    ))
+    .await;
     refusals::summarize(&mut response, &trace, &reasons, Some(resolution));
     ResolvedModelRouteExecution {
         response,
