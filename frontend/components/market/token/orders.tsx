@@ -57,6 +57,7 @@ import {
   type Order,
   type SchedulingStats,
 } from "./common";
+import { AvoidedSellers, OrderSeller } from "./avoided-sellers";
 import { reportedOutputRow } from "./bill";
 import { BillTable } from "./bill-table";
 import { apiNames } from "./endpoints";
@@ -634,6 +635,7 @@ export function Orders({
           {data?.events?.length ? <Changes events={data.events} labels={labels} names={data.names} /> : null}
         </DetailRows>
       ) : null}
+      {buyer ? <AvoidedSellers version={version} refresh={refresh} /> : null}
       {op ? (
         <OperationDialog
           op={op}
@@ -646,7 +648,7 @@ export function Orders({
           }}
         />
       ) : order ? (
-        <Details o={order} seller={seller} admin={admin} names={data?.names} prompt={act} close={() => select("")} />
+        <Details o={order} seller={seller} admin={admin} names={data?.names} prompt={act} refresh={refresh} close={() => select("")} />
       ) : null}
     </div>
   );
@@ -777,6 +779,7 @@ export function Details({
   seller,
   names: people,
   prompt,
+  refresh,
   close,
 }: {
   o: Order;
@@ -784,6 +787,8 @@ export function Details({
   seller: boolean;
   names?: Ledger["names"];
   prompt: (op: Operation) => void;
+  /** Reload the page behind after the buyer stops using a seller. */
+  refresh?: () => void;
   close: () => void;
 }) {
   const w = useWords(),
@@ -1018,6 +1023,7 @@ export function Details({
           {w("复核期限", "Review by")} {date(h.reviewMs)}
         </div>
       ))}
+      {!admin && !seller ? <OrderSeller o={o} refresh={refresh} /> : null}
       <BillTable o={o} seller={seller} admin={admin}>
         {estimated(o) && o.referenceId ? (
           <p className={muted}>

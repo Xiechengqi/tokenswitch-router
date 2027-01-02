@@ -419,6 +419,7 @@ export default {
  "metrics.refusals.reason.token_market_price_limit": "超过限价",
  "metrics.refusals.reason.token_market_search_unavailable": "不能联网搜索",
  "metrics.refusals.reason.token_market_supplier_scope": "Key 限定的供应商没有卖家",
+ "metrics.refusals.reason.token_market_excluded_sellers": "只剩买家不再用的卖家",
  "metrics.refusals.reason.upstream_error": "上游故障",
  "metrics.refusals.reason.upstream_timeout": "上游超时",
  "metrics.refusals.reason.window_exhausted": "上游额度已用完",

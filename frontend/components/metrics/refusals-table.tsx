@@ -10,7 +10,7 @@ const reasons = [
   "invalid_response_body", "invalid_stream", "missing_usage", "model_capacity", "model_throttled",
   "not_listed", "outcome_unknown", "probing", "rate_limited", "rejected", "share_busy",
   "stream_error", "supply_unreachable", "suspended_seller",
-  "token_market_balance_busy", "token_market_balance_low", "token_market_key_busy", "token_market_key_limit", "token_market_price_limit",
+  "token_market_balance_busy", "token_market_balance_low", "token_market_excluded_sellers", "token_market_key_busy", "token_market_key_limit", "token_market_price_limit",
   "token_market_search_unavailable", "token_market_supplier_scope", "upstream_error", "upstream_timeout", "window_exhausted",
 ] as const;
 

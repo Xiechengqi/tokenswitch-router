@@ -140,6 +140,7 @@ export function names(w: Words): Record<string, string> {
     model_temporarily_unavailable: w("暂无可用卖家", "No seller available"),
     market_busy: w("卖家都在忙", "All sellers busy"),
     token_market_supplier_scope: w("Key 限定的供应商没有卖家", "Key's suppliers have no seller"),
+    token_market_excluded_sellers: w("只剩买家不再用的卖家", "Only sellers the buyer stopped using"),
     reach: w("用户账号数已达上限", "Buyer's account limit"),
     token_market_price_limit: w("超出 Key 限价", "Over the key's price cap"),
     token_market_key_busy: w("进行中的请求占用了 Key 额度", "Running requests are using the key’s spending limit"),
@@ -193,6 +194,7 @@ export function emptyRouteReason(labels: Record<string, string>, reason: string 
   if (
     reason === "market_closed" || reason === "token_market_buyer_paused" ||
     reason === "model_temporarily_unavailable" || reason === "market_busy" || reason === "token_market_supplier_scope" ||
+    reason === "token_market_excluded_sellers" ||
     reason === "token_market_rate_limit" || reason === "token_market_parallel_limit" || reason === "token_market_drop_limit"
   ) return labels[reason];
 }

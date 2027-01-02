@@ -60,6 +60,14 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.doesNotMatch(html, /token_market_supplier_scope/);
   });
 
+  test(`sellers the buyer stopped using are a translated buyer limit in ${locale}`, () => {
+    const html = render(locale, [{
+      ...row, unavailable: 0, busy: 0, limited: 4, admitted: 0, reason: "token_market_excluded_sellers",
+    }]);
+    assert.ok(html.includes(zh ? "只剩买家不再用的卖家" : "Only sellers the buyer stopped using"));
+    assert.doesNotMatch(html, /token_market_excluded_sellers/);
+  });
+
   test(`empty refusals show the range-specific message in ${locale}`, () => {
     const html = render(locale, []);
     assert.match(html, zh ? /这段时间没有被拒的请求。/ : /No requests were refused during this period\./);

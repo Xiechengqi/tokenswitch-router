@@ -623,6 +623,50 @@ async fn third_request_waits_without_the_database_lock_then_gets_a_trial_order()
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_sellers_the_buyer_left_are_refused_without_an_order_until_restored() {
+    let buyer = "left-sellers";
+    let (state, key) = queued_trial(buyer).await;
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "INSERT INTO token_market_avoided_sellers VALUES(?1,'s',1)",
+            params![buyer],
+        )
+        .unwrap();
+    let response = inference::handle(state.clone(), trial_request(&key)).await;
+    assert_eq!(response.status(), 503);
+    assert!(!response.headers().contains_key("x-tokenswitch-order-id"));
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["details"], json!({"reason":"excluded_sellers"}));
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("除了你不再用的卖家，现在没有别人能提供 astra。"));
+    assert!(message.contains("?view=usage"));
+    {
+        let c = state.store.conn.lock().await;
+        assert!(
+            c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM token_market_orders) AND (SELECT sum(requests)
+                 FROM token_market_refusals WHERE reason='token_market_excluded_sellers')=1",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        c.execute("DELETE FROM token_market_avoided_sellers", [])
+            .unwrap();
+    }
+    // An order ID proves admission independently of the transport outcome.
+    let response = inference::handle(state.clone(), trial_request(&key)).await;
+    assert!(response.headers().contains_key("x-tokenswitch-order-id"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_exhausted_admission_budget_distinguishes_buyer_and_seller_capacity() {
     use axum::http::header::RETRY_AFTER;
     use tokio::time::{Duration, Instant};

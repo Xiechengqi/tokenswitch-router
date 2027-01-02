@@ -754,6 +754,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sellers_a_buyer_stopped_using_are_a_buyer_limit_and_never_an_alert() {
+        let items = [61_000, 121_000].map(|at_ms| {
+            let mut d = decision(at_ms, None);
+            d.requests = 2;
+            d.reason = Some("token_market_excluded_sellers".into());
+            d.candidates = json!([]);
+            d
+        });
+        let conn = routes(&items);
+        let row = &model_refusals(&conn, 0, 600_000, Some(10)).unwrap()[0];
+        assert_eq!(row.reason, "token_market_excluded_sellers");
+        assert_eq!((row.limited, row.unavailable, row.busy), (4, 0, 0));
+        assert!(!supply_refused(&conn, 0, 600_000).unwrap());
+        assert!(at(&conn, 600_000).is_none());
+    }
+
+    #[test]
     fn buyer_limits_never_count_as_supply_or_extend_its_window() {
         let mut items = Vec::new();
         for (i, code) in [

@@ -646,6 +646,7 @@ pub(super) fn refusal_reason(error: &AppError) -> &'static str {
             Some("busy") => "market_busy",
             Some("market_closed") => "market_closed",
             Some("supplier_scope") => "token_market_supplier_scope",
+            Some("excluded_sellers") => "token_market_excluded_sellers",
             _ => "model_temporarily_unavailable",
         },
         AppError::RateLimited { .. }
@@ -891,7 +892,11 @@ async fn execute(
                 code: "model_temporarily_unavailable",
                 details,
                 ..
-            } if details["reason"] != "supplier_scope" && details["trial"] != "busy" => {
+            } if !matches!(
+                details["reason"].as_str(),
+                Some("supplier_scope" | "excluded_sellers")
+            ) && details["trial"] != "busy" =>
+            {
                 let mut e = availability_error(&model, details, zh);
                 if suggest
                     && fallback::unavailable_error(&e)
@@ -978,6 +983,7 @@ async fn execute(
             let closed = state.metrics.closed_buyer(&b.uid);
             let mut candidates = 0;
             let mut outside = None;
+            let mut avoided = None;
             let mut result = atomic(&c, |c| {
                 let ts = now();
                 verify(c, b, ts)?;
@@ -1108,6 +1114,10 @@ async fn execute(
                 // supplier. Allocation verifies it before this transaction commits.
                 let items =
                     crate::store::matching_shares(c, None, Some(&state.store.market_email))?;
+                let (items, blocked) = avoid::split(c, &b.uid, items)?;
+                if !blocked.is_empty() {
+                    avoided = Some((blocked, product.clone(), ts));
+                }
                 // Waiting for a rate turn is not a seller wait. Such a request
                 // may still wait for a restarting Client.
                 let queued = ticket.as_ref().is_some_and(|t| !t.paced());
@@ -1327,7 +1337,47 @@ async fn execute(
             {
                 tracing::warn!(error=%e, "market pause check failed");
             }
+            let mut excluded_available = false;
             if final_refusal
+                && matches!(&result, Err(AppError::Coded {
+                    code: "model_temporarily_unavailable",
+                    details,
+                    ..
+                }) if details["reason"] == "no_supply")
+                && let Some((items, product, ts)) = avoided
+            {
+                match supply::outside_suppliers(
+                    &c,
+                    &state.store,
+                    &snapshot,
+                    &items,
+                    &product,
+                    ts,
+                    &b.uid,
+                    closed,
+                    ceiling,
+                    request.search.as_ref(),
+                    search_enabled,
+                ) {
+                    Ok(available) => excluded_available = !available.is_empty(),
+                    Err(err) => {
+                        tracing::warn!(error=%err, "excluded seller availability check failed")
+                    }
+                }
+            }
+            if excluded_available {
+                let link = format!("{}?view=usage", KeySite::Market.url(&state.config));
+                result = match result {
+                    Err(AppError::Coded {
+                        code: "model_temporarily_unavailable",
+                        details,
+                        ..
+                    }) => Err(excluded_sellers_error(&model, details, &link, zh)),
+                    other => other,
+                };
+            }
+            if final_refusal
+                && !excluded_available
                 && let Err(AppError::Coded {
                     code: "model_temporarily_unavailable",
                     details,
@@ -1867,6 +1917,7 @@ async fn forward(
                                     None,
                                     Some(&state.store.market_email),
                                 )?;
+                                let (items, _) = avoid::split(c, &b.uid, items)?;
                                 let mut eligible = supply::evaluate(
                                     c,
                                     &state.store,
@@ -3991,6 +4042,51 @@ pub(crate) mod tests {
                     body["details"],
                     json!({"reason":"supplier_scope","allowed":["codex_oauth"],
                     "available":["router_verified"],"retryAfterSeconds":3,"limited":true})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn excluded_sellers_are_explained_in_every_protocol() {
+        let config = crate::proxy::tests::proxy_test_config("excluded-sellers");
+        let link = "https://example.org/token-market/?view=usage";
+        for (zh, expected) in [
+            (
+                true,
+                format!(
+                    "除了你不再用的卖家，现在没有别人能提供 m。可到 {link} 恢复。这次没有收费。"
+                ),
+            ),
+            (
+                false,
+                format!(
+                    "Only sellers you've stopped using can offer m right now. Restore them at {link}. You weren't charged."
+                ),
+            ),
+        ] {
+            for path in [
+                "/v1/responses",
+                "/v1/messages",
+                "/v1beta/models/m:generateContent",
+            ] {
+                let AppError::Coded { details, .. } = unavailable_until("m", Some(2002), 1, true)
+                else {
+                    unreachable!()
+                };
+                let err = excluded_sellers_error("m", details, link, zh);
+                assert_eq!(refusal_reason(&err), "token_market_excluded_sellers");
+                assert!(fallback::unavailable_error(&err));
+                let response = inference_error(&config, path, err);
+                assert_eq!(response.status(), 503);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+                let body = payload(response).await;
+                assert_eq!(body["code"], "model_temporarily_unavailable");
+                assert_eq!(body["message"], expected);
+                assert_eq!(body["error"]["message"], expected);
+                assert_eq!(
+                    body["details"],
+                    json!({"reason":"excluded_sellers","retryAfterSeconds":3,"limited":true})
                 );
             }
         }

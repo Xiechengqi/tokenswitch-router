@@ -66,6 +66,14 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v1/token-market/me/intents/:action", post(intent))
         .route("/v1/token-market/me/orders", get(orders))
         .route(
+            "/v1/token-market/me/avoided-sellers",
+            get(avoid::list).post(avoid::add),
+        )
+        .route(
+            "/v1/token-market/me/avoided-sellers/:id",
+            axum::routing::delete(avoid::remove),
+        )
+        .route(
             "/v1/token-market/me/conversations",
             get(buyer_conversations),
         )

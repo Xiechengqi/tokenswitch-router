@@ -374,3 +374,4 @@ separate and is not versioned here.
 | 0242 | `0242_token_market_fallback.sql` | Store an optional fallback model on Token Market keys and the requested model on substituted orders. / Token 市场密钥可设备用模型，仅换用时在订单记录原模型。 |
 | 0243 | `0243_market_service_dispute_notes.sql` | Record notes on service disputes. / 记录服务纠纷备注。 |
 | 0244 | `0244_user_login_devices.sql` | Remember sign-in devices per user and backfill live sessions, including parked accounts. / 按用户记录登录设备，回填有效会话及可切回的账号，不保存 IP 或原始 User-Agent。 |
+| 0245 | `0245_token_market_avoided_sellers.sql` | Remember the sellers a Token Market buyer no longer uses. / 记录 Token 市场买家不再使用的卖家。 |

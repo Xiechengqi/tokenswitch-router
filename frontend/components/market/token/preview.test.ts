@@ -16,6 +16,17 @@ test("a trial names its selected supplier even when a cooldown is known", () => 
   assert.equal(unavailableText(en, "m", "new_reason"), "Service temporarily unavailable. Try again later.");
 });
 
+test("a preview says when only sellers the buyer stopped using are left", () => {
+  assert.equal(
+    unavailableText((zh) => zh, "m", "excluded_sellers", 5, true),
+    "除了你不再用的卖家，现在没有别人能提供 m。可在「我的用量」里恢复。",
+  );
+  assert.equal(
+    unavailableText((_, en) => en, "m", "excluded_sellers"),
+    "Only sellers you've stopped using can offer m right now. Restore them under My usage.",
+  );
+});
+
 test("a preview distinguishes busy sellers from absent supply in both languages", () => {
   const zh = (text: string) => text;
   const en = (_: string, text: string) => text;

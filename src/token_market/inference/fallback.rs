@@ -90,7 +90,7 @@ pub(super) async fn failed_unpaid(state: &ServerState, id: &str) -> bool {
 
 pub(super) fn unavailable_error(error: &AppError) -> bool {
     matches!(error, AppError::Coded { code:"model_temporarily_unavailable",details,.. }
-        if matches!(details["reason"].as_str(), Some("no_supply" | "busy" | "seller_failed" | "supplier_scope"))
+        if matches!(details["reason"].as_str(), Some("no_supply" | "busy" | "seller_failed" | "supplier_scope" | "excluded_sellers"))
             && details["trial"] != "busy")
 }
 

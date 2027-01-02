@@ -1339,6 +1339,62 @@ fn a_conversation_keeps_its_share_until_it_is_gone() {
     assert_eq!(share(ask("chat", "k1", &offers, later, false)), "a");
 }
 
+/// A seller the buyer stopped using is simply absent from the offers.
+#[test]
+fn leaving_a_seller_moves_the_conversation_but_opens_no_extra_account() {
+    let c = memory(1000);
+    let t = terms(&c);
+    let input = [hash("1")];
+    let ask = |offers: &[Offer]| {
+        atomic(&c, |c| {
+            let order = pending(c, &t, T)?;
+            let session = Session {
+                key: "k",
+                input: &input,
+                home: "chat",
+            };
+            select_tx(
+                c,
+                &order,
+                offers,
+                Some(session),
+                T,
+                Options::default(),
+                &any,
+            )
+        })
+    };
+    let mut second = offer("b", "b");
+    second.seller = "s2".into();
+    let both = [offer("a", "a"), second];
+    let left = ask(&both).unwrap().offer.seller;
+    assert_eq!(ask(&both).unwrap().offer.seller, left);
+    let rest = both
+        .iter()
+        .filter(|o| o.seller != left)
+        .cloned()
+        .collect::<Vec<_>>();
+    let moved = ask(&rest).unwrap().offer.seller;
+    assert_ne!(moved, left);
+    // The new Share is the conversation's own from now on.
+    assert_eq!(ask(&both).unwrap().offer.seller, moved);
+
+    // The accounts of a seller left behind still count towards today's five.
+    for pool in ["a", "b", "x", "y", "z"] {
+        c.execute(
+            "INSERT OR REPLACE INTO token_market_sessions(session_key,share_id,binding,expires_ms)
+             VALUES('reach/b/'||?1,'codex_oauth',?1,?2)",
+            params![pool, T + 1],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        ask(&[offer("new", "new")]).unwrap_err().code(),
+        Some("model_temporarily_unavailable")
+    );
+    assert_eq!(ask(&rest).unwrap().offer.seller, moved);
+}
+
 #[test]
 fn a_refused_home_is_left_only_when_the_account_is_in_trouble() {
     let c = memory(500);

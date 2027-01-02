@@ -731,6 +731,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../schema/0243_market_service_dispute_notes.sql"),
     ),
     (244, include_str!("../schema/0244_user_login_devices.sql")),
+    (
+        245,
+        include_str!("../schema/0245_token_market_avoided_sellers.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -2269,7 +2273,8 @@ mod tests {
     const TABLES_AT_TRIALS: i64 = 446;
     // Migration 238 adds buyer conversations, 240 the upstream's own model reports.
     // Migration 244 remembers devices seen at interactive sign-in.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 3;
+    // Migration 245 remembers the sellers a buyer no longer uses.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 4;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
