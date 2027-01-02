@@ -38,7 +38,7 @@ fn visible_sql(query: &str) -> String {
             'market_maintenance', 'share_daily_down', 'share_daily_back', 'share_daily_listing_idle', 'share_daily_ending', 'share_listing_expiring', 'share_daily_order_failed', 'share_daily_order_waiting', 'share_daily_changed',
             'share_daily_renewal', 'share_daily_renewal_short', 'share_daily_paused',
             'token_claim','share_daily_claim','token_key_limit_low', 'token_key_limit_used', 'token_price_blocked', 'token_price_up', 'secret_exposed', 'usage_high',
-            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'token_source_expiring',
+            'token_listing_stopped', 'token_listing_resumed', 'token_offer_changed', 'login_password_changed', 'login_new_device', 'token_source_expiring',
             'share_account_low', 'share_account_used_up'
         ) THEN 'service' ELSE 'wallet' END AS category,
         event_kind, object_kind, object_id, payload_json, read_at,
@@ -384,6 +384,7 @@ fn enrich_page(conn: &Connection, viewer: &Viewer<'_>, items: &mut [Notification
                     | "token_source_expiring"
                     | "secret_exposed"
                     | "login_password_changed"
+                    | "login_new_device"
                     | "usage_high"
             ))
             && let Some(copy) =

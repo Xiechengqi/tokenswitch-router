@@ -4,6 +4,7 @@ import { Alert, Button } from "@heroui/react";
 import { KeyRound, LockKeyhole, RefreshCw, ShieldCheck, WalletCards } from "lucide-react";
 import * as React from "react";
 import { useAuth } from "@/components/auth/auth-provider";
+import { AccountDevices } from "@/components/dashboard/account-devices";
 import { AccountSectionHeader } from "@/components/dashboard/account-section";
 import { ApiTokenCard } from "@/components/dashboard/api-token-card";
 import { useLocaleText } from "@/components/i18n/locale-provider";
@@ -59,6 +60,8 @@ export function AccountSecurityPage() {
           </Button>
         </section>
       ) : null}
+      <AccountDevices key={`${login}:${passwordVersion}`} openPassword={openPasswordSettings}
+        passwordLabel={password && t(password.hasPassword ? "auth.password.changeTitle" : "auth.password.setTitle")} />
       {walletStatus ? (
         <section id="payment-confirmation" aria-labelledby="payment-confirmation-title" className="flex min-w-0 items-start gap-3 rounded-xl border border-border bg-card p-4 sm:p-5">
           <WalletCards className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />

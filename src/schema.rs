@@ -730,6 +730,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         243,
         include_str!("../schema/0243_market_service_dispute_notes.sql"),
     ),
+    (244, include_str!("../schema/0244_user_login_devices.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -2267,7 +2268,8 @@ mod tests {
     // Migration 235 adds trial columns and replaces two views without adding tables.
     const TABLES_AT_TRIALS: i64 = 446;
     // Migration 238 adds buyer conversations, 240 the upstream's own model reports.
-    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 2;
+    // Migration 244 remembers devices seen at interactive sign-in.
+    const CURRENT_SCHEMA_TABLE_COUNT: i64 = TABLES_AT_TRIALS + 3;
 
     /// The C2C reservation evidence view still proves the order's hold.
     fn c2c_reservation_preserved(conn: &Connection, order_id: &str) -> bool {
@@ -3001,6 +3003,7 @@ mod tests {
 
     mod client_trials;
     mod control_recovery;
+    mod login_devices;
     mod notification_safety;
     mod suspension;
     mod ultrafast;

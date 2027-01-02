@@ -879,6 +879,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_window_ends_when_another_browser_signs_its_device_out() {
+        let (store, config, grant) = fixture().await;
+        let now = Utc::now();
+        let user = AuthUser {
+            id: grant.user_id.clone(),
+            email: grant.owner.clone(),
+        };
+        let actor = {
+            let conn = store.conn.lock().await;
+            conn.execute_batch(
+                "INSERT INTO auth_devices(id,public_key,kind,platform,app_version,status,created_at,last_seen_at)
+                 VALUES('this','key','browser','test','1','active','2026-01-01','2026-01-01')",
+            )
+            .unwrap();
+            let session = AuthSession {
+                session_id: "this-session".into(),
+                user_id: user.id,
+                email: user.email,
+                auth_source_kind: AUTH_SOURCE_AUTH_DEVICE.into(),
+                auth_source_id: "this".into(),
+                access_token_hash: hash_token("this-access"),
+                refresh_token_hash: hash_token("this-refresh"),
+                access_expires_at: now + Duration::hours(1),
+                refresh_expires_at: now + Duration::days(1),
+                created_at: now,
+                last_used_at: now,
+                financial_proof_id: None,
+            };
+            persist_session(&conn, &session).unwrap();
+            session
+        };
+        store
+            .client_web_sessions
+            .lock()
+            .await
+            .sessions
+            .insert(hash_token("window-token"), grant.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "client-alpha.router.test".parse().unwrap());
+        headers.insert(WINDOW_HEADER, "window-token".parse().unwrap());
+        headers.insert(
+            header::ORIGIN,
+            origin_for(&config, "client-alpha")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        assert!(store.validate_window(&grant).await.is_ok());
+        let left = store
+            .login_devices(&actor, super::login_devices::Operation::SignOutOthers)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(store.validate_window(&grant).await.is_err());
+        assert!(
+            store
+                .client_window_principal(&config, &headers, "installation", "client-alpha")
+                .await
+                .is_err()
+        );
+        assert!(
+            rotate_client_window(&store, &config, &headers)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn client_window_old_binding_cannot_revive_after_owner_returns() {
         let (store, _, grant) = fixture().await;
         store.conn.lock().await.execute("UPDATE installations SET owner_email='next@example.test',owner_verified_at='2026-11-21T00:00:00Z' WHERE id='installation'", []).unwrap();

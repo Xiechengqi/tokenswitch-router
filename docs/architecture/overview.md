@@ -388,7 +388,7 @@ Router 侧并发只按三类键限制:`share_id`(Share 并发池)、免费 Share
 | 通知 | `installation_notification_state`、`client_notification_events`、`client_notification_runtime`、`notification_deliveries`、`notification_delivery_items`、`notification_delivery_attempts`、`user_notification_channels`、`telegram_bot_runtime`、`telegram_bind_tokens`、`telegram_inbound_updates`、`telegram_poll_cursors`、`bark_binding_attempts`、`bark_provider_runtime` |
 | 运维告警信号 | `operator_alert_signal_outbox` |
 | 聊天 | `chat_rooms`、`chat_messages`、`chat_visits`、`share_presence_state`、`client_chat_system_outbox`、`chat_rate_limit`、`chat_email_events`、`chat_email_deliveries`、`chat_email_delivery_items` |
-| 认证 | `users`（含用量卡片公开开关与 auth version）、`user_sessions`、`user_api_tokens`、`email_login_challenges`、`user_password_credentials`、`auth_password_attempts`、`auth_password_events`、`auth_password_notifications` |
+| 认证 | `users`（含用量卡片公开开关与 auth version）、`user_sessions`、`user_api_tokens`、`email_login_challenges`、`user_password_credentials`、`auth_password_attempts`、`auth_password_events`、`auth_password_notifications`、`user_login_devices` |
 | 用户模型路由 | `user_model_routing_profiles`、`user_model_routes`、`user_model_route_candidates`（按 priority 排序的备选 Share）、`user_model_routing_agents`（各 Agent 规则组的开关）、`user_model_route_events` |
 | Share 收藏 | `user_share_favorites`（迁移 176：按会话邮箱保存的 Share 星标，不级联删除，读取时与 `shares` 连接） |
 | Agent 识别审计 | `agent_capture_sessions`、`agent_capture_signatures`、`agent_capture_signature_users`（迁移 138、167、174、194） |

@@ -129,7 +129,7 @@ const mandatory = [
   "topup_credited", "topup_review_required", "topup_payment_not_found", "topup_reversed",
   "contract_suspended", "service_status_summary", "contract_resumed", "contract_terminating_soon",
   "contract_terminated", "dispute_resolved", "earnings_held", "earnings_released",
-  "usage_high", "secret_exposed", "login_password_changed",
+  "usage_high", "secret_exposed", "login_password_changed", "login_new_device",
 ].map((kind) => ({ ...preference(kind), mandatory: true }));
 const inAppOnly = ["share_daily_started", "share_daily_sold"].map((kind) => ({ ...preference(kind), inAppOnly: true }));
 const accountOk = { ...preference("share_account_ok"), inAppOnly: true };

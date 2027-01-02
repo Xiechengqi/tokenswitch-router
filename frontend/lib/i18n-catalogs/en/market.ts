@@ -1,4 +1,5 @@
 export default {
+ "marketNotifications.kind.login_new_device": "New device signed in",
  "marketWallet.error.aggregate": "The top-up limit has been reached. Try later or contact the site owner.",
  "marketWallet.error.cancelling": "The payment channel hasn’t confirmed cancellation. Refresh to check the status and avoid paying twice.",
  "marketWallet.error.changed": "The top-up status has changed. Refresh to check it before continuing.",

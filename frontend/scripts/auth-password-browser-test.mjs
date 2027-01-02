@@ -183,6 +183,8 @@ try {
       }
       return json(route, response);
     }
+    if (path === "/v1/auth/devices")
+      return json(route, { devices: [{ id: "this", label: "Chrome · Linux", country: null, method: "email", signedInAt: "2026-12-31T00:00:00Z", lastUsedAt: "2026-12-31T00:00:00Z", current: true, parked: false }] });
     if (path === "/v1/auth/devices/register") {
       const body = route.request().postDataJSON();
       publicKey = createPublicKey({

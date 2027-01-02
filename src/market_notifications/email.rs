@@ -341,6 +341,11 @@ pub(super) fn destination(item: &Claimed, dashboard: &str) -> Option<String> {
         url.set_path("/account/security/");
         return Some(url.to_string());
     }
+    if item.event_kind == "login_new_device" {
+        url.set_path("/account/security/");
+        url.set_fragment(Some("devices"));
+        return Some(url.to_string());
+    }
     if item.event_kind == "secret_exposed" {
         if item.payload["tokenMarket"] == true {
             url.set_path("/token-market/");
@@ -754,7 +759,7 @@ pub(super) fn render(item: &Claimed, dashboard: &str) -> (String, String, String
         return chat_email(notice);
     }
     let footer = match item.event_kind.as_str() {
-        "login_password_changed" => {
+        "login_password_changed" | "login_new_device" => {
             "不要把验证码或密码告诉任何人。 / Never share your sign-in codes or password."
         }
         _ => {

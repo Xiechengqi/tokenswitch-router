@@ -1557,7 +1557,7 @@ fn financial_receipts_stay_bilingual_without_a_service_snapshot() {
         .filter(|event| {
             !matches!(
                 *event,
-                "email_check" | "owner_alert" | "login_password_changed"
+                "email_check" | "owner_alert" | "login_password_changed" | "login_new_device"
             )
         })
         .chain(["refund_status"])

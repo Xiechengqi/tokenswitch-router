@@ -702,14 +702,17 @@ export async function getShareListingPricing(listingId: string) {
   );
 }
 
-async function keyRequest<T>(path: string, method = "GET", rules?: ShareKeyRules | { block: boolean }, signal?: AbortSignal) {
+const keyRequest = <T>(path: string, method?: string, rules?: ShareKeyRules | { block: boolean }, signal?: AbortSignal) =>
+  ownRequest<T>("/v1/me/" + path, method, rules, signal);
+
+async function ownRequest<T>(url: string, method = "GET", body?: object, signal?: AbortSignal) {
   const started = readAuthState();
   const timeout = AbortSignal.timeout(12_000);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   requestSignal.throwIfAborted();
-  const result = await parseJson<T>(await authFetch("/v1/me/" + path, {
+  const result = await parseJson<T>(await authFetch(url, {
     method, cache: "no-store", signal: requestSignal,
-    ...(rules && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(rules) }),
+    ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   }, started));
   requestSignal.throwIfAborted();
   assertCurrentLoginContext(started);
@@ -726,6 +729,20 @@ export type SecretProtection = {
 export const getSecretProtection = (signal?: AbortSignal) => keyRequest<SecretProtection>("secret-protection", "GET", undefined, signal);
 export const setSecretProtection = (block: boolean) => keyRequest<void>("secret-protection", "PUT", { block });
 export const markSecretReplaced = (id: number) => keyRequest<void>(`secret-protection/${id}/replaced`, "POST");
+
+export type LoginDevice = {
+  id: string; label: string | null; country: string | null; method: string;
+  signedInAt: string; lastUsedAt: string; current: boolean; parked: boolean;
+};
+async function deviceRequest(path = "", method?: string, signal?: AbortSignal) {
+  const { devices } = await ownRequest<{ devices: LoginDevice[] }>("/v1/auth/devices" + path, method, undefined, signal);
+  if (!Array.isArray(devices)) throw new Error("Invalid device list");
+  return devices;
+}
+export const getLoginDevices = (signal?: AbortSignal) => deviceRequest("", "GET", signal);
+/** Both answer with the devices still signed in. */
+export const signOutDevice = (id: string) => deviceRequest(`/${encodeURIComponent(id)}/sign-out`, "POST");
+export const signOutOtherDevices = () => deviceRequest("/sign-out-others", "POST");
 
 export async function getShareKeys(signal?: AbortSignal) {
   const rows = await keyRequest<ShareKey[]>("share-keys", "GET", undefined, signal);

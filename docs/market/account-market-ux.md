@@ -90,6 +90,14 @@
 
 New accounts start without a management key. Existing **Account management keys** retain their permissions. This key can also change your Share and Client settings. Do not put it in tools or give it to anyone. **Allow calls only** keeps the same key working in tools and removes management access immediately. **Reset** invalidates it and any Client keys derived from it. Reconnect tools set up through the Client. Sign in to manage keys.
 
+### 已登录的设备
+
+「账户 → 安全 → 已登录的设备」列出还登录着这个账号的浏览器，显示设备、国家或地区、上次使用时间和登录方式。本机排第一。点「退出」立即退出那台设备。「退出其他设备」只留下本机，其他浏览器需要重新登录，API Key 不受影响。看到不认识的设备时，先退出它，再修改登录密码，并检查 API Key。
+
+没登录过的设备登录后，铃铛会提醒你。如果对方用的是密码，还会发邮件和已绑定的 Telegram。
+
+**Account → Security → Signed-in devices** · Review every browser still signed in to your account and sign one out, or choose **Sign out other devices** to keep only this one. API keys keep working. The bell tells you when a new device signs in. Password sign-ins also send an email and, if linked, a Telegram message.
+
 ### 密钥保护
 
 「账户 → 安全 → 密钥保护」默认选「发现后提醒我」。发给他人 Share 或 Token 市场供应商的密钥首次出现后，买家可在站内、已配置的邮件和 Telegram 收到提醒。同一账号在同一 UTC 日的新发现合并，已发出的邮件和 Telegram 不重复发送。列表按密钥、卖家和接收方区分，显示类型、掩码、首次和最近发送时间及次数。请先在对应服务更换密钥，再点「我已更换」移除提醒。旧密钥再次发出会重新提醒。

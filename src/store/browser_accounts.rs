@@ -202,13 +202,13 @@ fn retire(tx: &Connection, id: &str, park: bool, now: DateTime<Utc>) -> Result<(
     Ok(())
 }
 
-// With a conventional session logout, remove just the matching active
-// account. An unrelated browser cookie must not log out a different user.
+// A conventional logout can only present an active token. A remote sign-out
+// can also target a parked account, which must bump the browser revision too.
 pub(super) fn logout(tx: &Connection, id: &str) -> Result<(), AppError> {
     let browser: Option<(String, String)> = tx
         .query_row(
             "SELECT browser_hash,session_id FROM router_browser_accounts
-               WHERE active=1 AND session_id IN (
+               WHERE session_id IN (
                  SELECT id FROM user_sessions WHERE id=?1 OR login_event_id=(
                    SELECT login_event_id FROM user_sessions WHERE id=?1))",
             params![id],
