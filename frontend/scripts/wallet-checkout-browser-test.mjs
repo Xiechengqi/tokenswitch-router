@@ -190,6 +190,9 @@ try {
       minTopupMinor, maxTopupMinor, minCreditMinor, maxCreditMinor,
       maintenanceFeeBps: feeBps, policyVersion, channelRevision: 1, channelSettingsVersion };
   };
+  let transferQuotes = 0, transferChecks = 0;
+  let resolveCheck;
+  const checked = new Promise(resolve => { resolveCheck = resolve; });
   const transferKeys = [];
   const transferStepups = [];
   let transferAmount = "8640001";
@@ -207,21 +210,26 @@ try {
     const input = route.request().postDataJSON();
     assert.equal(input.recipientEmail, "recipient@example.invalid");
     assert.equal(input.all, true);
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ id: "transfer-quote", senderEmail: "buyer@example.invalid", recipientEmail: input.recipientEmail, amountUnits: transferAmount, expiresAt: new Date(Date.now() + 900_000).toISOString(), firstRecipient: true }) });
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ id: `transfer-quote-${++transferQuotes}`, senderEmail: "buyer@example.invalid", recipientEmail: input.recipientEmail, amountUnits: transferAmount, expiresAt: new Date(Date.now() + 900_000).toISOString(), firstRecipient: true }) });
   });
   await page.context().route("**/v1/market-wallet/transfer-quotes/*/code", async () => {
     assert.fail("retired financial OTP endpoint must not be called");
   });
-  // First transfer to a new recipient: the server asks for the login password
-  // (428), the first response after confirmation is uncertain (504) and the
-  // retry replays the same business request with the same idempotency key.
+  await page.context().route("**/v1/market-wallet/transfer-quotes/transfer-quote-1/close", async route => {
+    transferChecks++;
+    assert.equal(route.request().method(), "POST");
+    assert.deepEqual(route.request().postDataJSON(), {});
+    assert.ok(route.request().headers()["x-router-request-signature"]);
+    await checked;
+    await route.fulfill({ json: { status: "notSent" } });
+  });
   await page.context().route("**/v1/market-wallet/transfers", async (route) => {
     transferCalls += 1;
     const headers = route.request().headers();
     transferKeys.push(headers["idempotency-key"]);
     transferStepups.push(headers["x-router-stepup"] || null);
     assert.ok(headers["x-router-request-signature"], "transfers are signed by the login device");
-    assert.deepEqual(route.request().postDataJSON(), { quoteId: "transfer-quote" });
+    assert.deepEqual(route.request().postDataJSON(), { quoteId: transferCalls <= 2 ? "transfer-quote-1" : "transfer-quote-2" });
     if (transferCalls === 1) {
       await route.fulfill({ status: 428, contentType: "application/json", body: JSON.stringify({
         code: "FINANCIAL_STEPUP_REQUIRED", message: "confirm", details: { challengeId: "transfer-challenge", method: "password", risk: "confirm" },
@@ -524,9 +532,7 @@ try {
   assert.equal(closeCalls, 1);
   assert.equal(await attention.getByText("Top-up $5.00 awaiting payment", { exact: true }).count(), 0);
 
-  // No real transfer is sent. A first transfer credits instantly once the
-  // login password confirms it (one typo, then the right password) and an
-  // uncertain response is retried with the same idempotency key, without OTP.
+  // A lost response closes confirmation. Only a definite refusal allows a new quote.
   await page.getByRole("tab", { name: "Send", exact: true }).click();
   const transferPanel = page.locator("#wallet-actions-panel-send");
   await transferPanel.getByLabel("Recipient email").fill("recipient@example.invalid");
@@ -552,14 +558,26 @@ try {
   await passwordDialog.getByLabel("Login password", { exact: true }).fill("correct horse");
   await passwordDialog.getByRole("button", { name: "Confirm", exact: true }).click();
   await passwordDialog.waitFor({ state: "hidden" });
-  await confirmation.getByRole("alert").waitFor();
+  await confirmation.waitFor({ state: "hidden" });
+  const transferStatus = transferPanel.getByRole("status");
+  await transferStatus.filter({ hasText: /^Checking this transfer…$/ }).waitFor();
+  await until(() => transferChecks === 1, "the first quote must be checked automatically");
+  assert.equal(await transferPanel.getByRole("button", { name: "Review send" }).count(), 0);
+  resolveCheck();
+  await transferStatus.filter({ hasText: /^Nothing was sent\. Your balance hasn’t changed\. You can submit again\.$/ }).waitFor();
   assert.equal(confirmCalls, 2);
   assert.equal(transferCalls, 2);
+  await transferPanel.getByRole("button", { name: "Review send" }).click();
+  await confirmation.getByText("recipient@example.invalid", { exact: true }).waitFor();
   await confirmation.getByRole("button", { name: /^Send \$/ }).click();
   await transferPanel.getByRole("status").filter({ hasText: /^Sent .+ to recipient@example\.invalid\.$/ }).waitFor();
   assert.equal(transferCalls, 3);
   assert.ok(transferKeys[0]);
-  assert.deepEqual(new Set(transferKeys).size, 1, "one idempotency key across confirmation and retry");
+  assert.equal(transferChecks, 1);
+  assert.equal(transferQuotes, 2);
+  assert.equal(transferKeys[1], transferKeys[0], "password confirmation reuses the original key");
+  assert.ok(transferKeys[2]);
+  assert.notEqual(transferKeys[2], transferKeys[0], "a new quote starts a new transfer");
   assert.deepEqual(transferStepups, [null, "transfer-challenge", null]);
 
   // The result receives focus inside the Send tab.
@@ -734,9 +752,9 @@ try {
     await route.fulfill({ contentType: "application/json", body: "{}" });
   });
   await page.goto(`${baseUrl}/account/provider-settings/?tab=access`);
-  const accessForm = page.locator("form").filter({ has: page.getByRole("heading", { name: "Add a trusted buyer", exact: true }) });
+  const accessForm = page.locator("form").filter({ has: page.getByRole("heading", { name: "Add a buyer rule", exact: true }) });
   await accessForm.getByLabel("Buyer email", { exact: true }).fill("trusted@example.invalid");
-  await accessForm.getByLabel("Client Host Market · Paid", { exact: true }).check();
+  await accessForm.getByLabel("Client Market · Paid", { exact: true }).check();
   await accessForm.getByRole("button", { name: "Add", exact: true }).click();
   await page.waitForFunction(() => document.querySelector('input[type="email"]')?.value === "");
   assert.equal(accessUpdates, 1);
@@ -830,9 +848,13 @@ try {
   let commissionWrites = 0;
   let conflictCommission = false;
   const overview = Object.fromEntries(["walletPostedUnits", "walletHeldUnits", "voucherOutstandingUnits", "unfulfilledUnits", "providerPendingUnits",
-    "providerAvailableUnits", "providerHeldUnits", "buyerRefundHeldUnits", "ownerLossUnits", "maintenanceRevenueUnits"].map((key) => [key, "0"]));
+    "providerAvailableUnits", "providerHeldUnits", "buyerRefundHeldUnits", "ownerLossUnits", "maintenanceRevenueUnits",
+    "platformCoverUnits", "commissionPendingUnits", "commissionRevenueUnits", "commissionReversedUnits", "earningConvertedUnits",
+    "sellerPendingUnits", "sellerFrozenUnits", "sellerCreditedUnits", "unusedUnits", "commissionOutstandingUnits", "uncreditedCoverUnits"].map((key) => [key, "0"]));
   Object.assign(overview, { estimatedGatewayCostMinor: 0, creditedTopupMinor: 0, grossTopupMinor: 0,
-    openCases: 0, openCriticalCases: 0, heldEarningLots: 0 });
+    openCases: 2, openCriticalCases: 1, heldEarningLots: 0, frozenEarningLots: 1,
+    walletPostedUnits: "8640000000000000000", walletHeldUnits: "8640000", unusedUnits: "-8640000",
+    sellerPendingUnits: "25920000", uncreditedCoverUnits: "8640000", sellerFrozenUnits: "17280000", sellerCreditedUnits: net });
   await page.context().route("**/v1/auth/session/me", async (route) => {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({
       authenticated: true, isAdmin: true, canManageFinance: policy.canEdit, user: { id: "buyer", email: "buyer@example.invalid" },
@@ -853,6 +875,14 @@ try {
       criticalCases: 0, staleTopupReviews: 0, verifiedLiveTopups: 1,
       paymentChannelBlockers: [], canEnable: false };
     else if (path === "/v1/admin/market-finance/overview") data = overview;
+    else if (path === "/v1/admin/market-finance/users") {
+      assert.equal(new URL(route.request().url()).searchParams.get("email"), "seller@example.invalid");
+      data = { email: "seller@example.invalid", userId: "seller", transactions: [], topups: [],
+        wallet: { postedUnits: "0", heldUnits: "0", availableUnits: "0" },
+        provider: { pendingUnits: overview.sellerPendingUnits, restrictedUnits: overview.sellerFrozenUnits, creditedUnits: net },
+        earningHolds: [{ reasonKind: "claim", reasonRef: "claim", claimId: "claim", market: "share", label: "Blue",
+          day: 20000, problem: "slow", stage: "owner", lots: 1, heldUnits: overview.sellerFrozenUnits }] };
+    }
     else if (path === "/v1/admin/market/client-termination-policy") data = { version: 1, rateBps: 1000, canEdit: true };
     else if (path === "/v1/admin/market/client-terminations") data = { items: [], nextCursor: null };
     else if (path === "/v1/admin/market/trial-policy") {
@@ -911,6 +941,23 @@ try {
     }
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
   });
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto(`${baseUrl}/operations/?section=finance&view=overview`);
+  await page.getByText("$1,000,000,000,004.00", { exact: true }).waitFor();
+  await page.getByText("−$1.00", { exact: true }).waitFor();
+  await page.getByText("Includes $1.00 in downtime payments funded by the platform at credit time.", { exact: true }).waitFor();
+  await page.locator('a[href="/operations/?section=finance&view=cases&severity=critical"]').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.goto(`${baseUrl}/operations/?section=finance&view=accounts`);
+  const lookup = page.getByRole("region", { name: "Look up a user", exact: true });
+  await lookup.getByLabel("Email", { exact: true }).fill("seller@example.invalid");
+  await lookup.getByRole("button", { name: "Look up", exact: true }).click();
+  await lookup.locator('a[href="/share-market/?view=manage#daily-claims-0"]').filter({ hasText: "Blue" }).waitFor();
+  const seller = lookup.locator("dl").filter({ hasText: "Seller" });
+  assert.deepEqual(await seller.locator("dd").allTextContents(), ["$3.00", "$2.00", "$90.00"]);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.setViewportSize({ width: 1360, height: 900 });
+
   // Owner-only top-up limits and circuit breaker now live in Settings, not on
   // the buyer's balance page. Saving is a signed finance write with CAS.
   let risk = { version: 1, topupUserDayMinor: 200000, topupChannelDayMinor: 2000000,
@@ -1070,7 +1117,7 @@ try {
   // Retired: wallet security and transfer-correction requests. Requests made
   // earlier still wait for the recipient under Needs attention, and any
   // received transfer can be sent back as an ordinary transfer.
-  const time = new Date().toISOString();
+  const time = "2026-12-01T12:00:00Z";
   const json = (route, data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
   const receivedId = "33333333-3333-4333-8333-333333333333";
   const otherId = "44444444-4444-4444-8444-444444444444";
@@ -1099,7 +1146,7 @@ try {
   // Twelve entries over two server pages: the Activity card pages them eight
   // at a time and fetches the second server page only when it is needed.
   const older = Array.from({ length: 11 }, (_, i) => ({
-    id: `entry-old-${i}`, sourceKind: "topup", action: "credit", deltaUnits: "8640000", heldDeltaUnits: "0",
+    id: `entry-old-${i}`, kind: "topup", detail: {}, sourceKind: "topup", action: "credit", deltaUnits: "8640000", heldDeltaUnits: "0",
     createdAt: new Date(Date.parse(time) - (i + 1) * 60_000).toISOString(), transferId: null, counterpartyEmail: null,
   }));
   const ledgerCursors = [];
@@ -1109,7 +1156,7 @@ try {
     return json(route, cursor === "older"
       ? { items: older.slice(7), nextCursor: null }
       : { items: [{
-        id: "entry-received", sourceKind: "wallet_transfer", action: "transfer", deltaUnits: "8640000", heldDeltaUnits: "0",
+        id: "entry-received", kind: "transfer_in", detail: {}, sourceKind: "wallet_transfer", action: "transfer", deltaUnits: "8640000", heldDeltaUnits: "0",
         createdAt: time, transferId: receivedId, counterpartyEmail: "sender@example.invalid",
       }, ...older.slice(0, 7)], nextCursor: "older" });
   });
@@ -1127,8 +1174,9 @@ try {
   await needs.getByText("other@example.invalid asks you to return $2.00", { exact: true }).waitFor({ state: "detached" });
   assert.deepEqual(decisions, [[receivedId, "approve"], [otherId, "decline"]]);
   const activity = page.getByRole("region", { name: "Activity", exact: true });
-  await activity.getByText("Received from sender@example.invalid", { exact: true }).waitFor();
-  await activity.getByRole("button", { name: "Send back", exact: true }).click();
+  const received = activity.getByRole("listitem").filter({ has: page.getByText("Transfer received", { exact: true }) });
+  await received.getByText(/^From sender@example\.invalid · /).waitFor();
+  await received.getByRole("button", { name: "Send back", exact: true }).click();
   const sendBack = page.locator("#wallet-actions-panel-send");
   await sendBack.waitFor();
   assert.equal(await sendBack.getByLabel("Recipient email").inputValue(), "sender@example.invalid");
@@ -1148,13 +1196,13 @@ try {
   assert.equal(await activity.getByRole("button", { name: "Next page", exact: true }).isDisabled(), true);
   await activity.getByRole("button", { name: "Previous page", exact: true }).click();
   await activity.getByText("1–8 of 12", { exact: true }).waitFor();
-  await activity.getByText("Received from sender@example.invalid", { exact: true }).waitFor();
+  await received.getByText(/^From sender@example\.invalid · /).waitFor();
   for (const width of [320, 375, 414, 768]) {
     await page.setViewportSize({ width, height: 900 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `wallet attention/activity page overflows at ${width}`);
   }
   assert.deepEqual(pageErrors, []);
-  console.log("wallet checkout: fixed $1–$1,000 range with $1 default, dynamic fees, stale-quote races, safe payment tabs, automatic recheck, Don't pay, password-confirmed instant first transfer with idempotent retry, automatic earnings credit, Owner policies, risk-policy CAS in Settings, legacy return decisions, send-back and fixed-height Activity paging passed; four widths; no screenshots or real payments");
+  console.log("wallet checkout: fixed $1–$1,000 range with $1 default, dynamic fees, stale-quote races, safe payment tabs, automatic recheck, Don't pay, password-confirmed transfer with automatic check and fresh quote, automatic earnings credit, Owner policies, risk-policy CAS in Settings, legacy return decisions, send-back and fixed-height Activity paging passed; four widths; no screenshots or real payments");
 } finally {
   await browser?.close();
   if (server) await new Promise((resolveStop, rejectStop) => {

@@ -70,7 +70,7 @@ pub fn router() -> Router<ServerState> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
+pub(crate) struct Summary {
     #[serde(serialize_with = "serialize_units")]
     gross_earned_units: i64,
     #[serde(serialize_with = "serialize_units")]
@@ -78,13 +78,13 @@ struct Summary {
     #[serde(serialize_with = "serialize_units")]
     net_earned_units: i64,
     #[serde(serialize_with = "serialize_units")]
-    pending_units: i64,
+    pub(crate) pending_units: i64,
     #[serde(serialize_with = "serialize_units")]
     ready_units: i64,
     #[serde(serialize_with = "serialize_units")]
-    restricted_units: i64,
+    pub(crate) restricted_units: i64,
     #[serde(serialize_with = "serialize_units")]
-    credited_units: i64,
+    pub(crate) credited_units: i64,
 }
 
 #[derive(Serialize)]
@@ -153,7 +153,7 @@ fn upcoming_tx(
 ) -> Result<(Option<NextPayout>, Vec<Arrival>), AppError> {
     let mut stmt = conn
         .prepare(&format!(
-            "WITH covers AS ({}), {INCOME}
+            "WITH covers AS ({} AND x.seller_user_id=?1), {INCOME}
          SELECT date(unlock_at),sum(pending),min(unlock_at) FROM income
          WHERE pending>0 GROUP BY date(unlock_at) ORDER BY date(unlock_at)",
             covers::INCOME
@@ -188,64 +188,96 @@ const CLIENT_COVERS: &str = "SELECT date(s.ended_at) AS day,l.installation_id AS
     JOIN market_platform_monthly_segments s ON s.id=j.source_id
     JOIN market_platform_periods p ON p.id=s.period_id
     JOIN market_platform_contracts c ON c.id=p.contract_id
-    LEFT JOIN online_client_leases l ON l.id=c.product_ref AND l.seller_id=?1
-    WHERE w.account_kind='wallet_available' AND w.subject_id=?1 AND c.provider_user_id=?1
+    LEFT JOIN online_client_leases l ON l.id=c.product_ref AND l.seller_id=c.provider_user_id
+    WHERE w.account_kind='wallet_available' AND w.subject_id=c.provider_user_id
       AND c.product_kind='client_host' AND j.source_kind='monthly_segment' AND j.action='platform_cover'";
 
-fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError> {
-    let summary = crate::market_finance::provider_summary_tx(conn, user)?;
-    // Independent wallet credits belong only in the read model.
-    let (gross, fees, market_pending, market_frozen, credited, sales): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        bool,
-    ) = conn
-        .query_row(
-            &format!(
-                "SELECT coalesce(sum(gross),0),coalesce(sum(fee),0),coalesce(sum(pending),0),
-                coalesce(sum(disputed),0),coalesce(sum(credited),0),count(*)>0 FROM (
-            SELECT gross,fee,pending,disputed,credited FROM token_market_daily
-            WHERE audience='seller' AND subject=?1 AND (gross>0 OR first_sale_ms IS NOT NULL)
+pub(crate) struct SellerTotals {
+    pub summary: Summary,
+    active: bool,
+    pub escrow_net: i64,
+    pub share_fees_due: i64,
+    pub uncredited_cover: i64,
+    pub frozen_lots: i64,
+}
+
+// Scope each source before aggregation so seller reads keep their equality lookups.
+fn totals_sql(single: bool) -> String {
+    let filter = |sql: &'static str| if single { sql } else { "" };
+    format!(
+        "WITH income(kind,gross,fee,pending,frozen,credited,ready,payout) AS (
+            SELECT 'legacy',amount_units-reversed_units-commission_reversed_units,
+                   commission_units-commission_reversed_units,
+                   CASE WHEN disputed=0 THEN net_amount_units-reversed_units-held_units-paid_units-converted_units ELSE 0 END,
+                   CASE WHEN disputed=0 THEN held_units ELSE net_amount_units-reversed_units-paid_units-converted_units END,
+                   converted_units,
+                   CASE WHEN disputed=0 THEN unlocked_units-held_units-paid_units-converted_units ELSE 0 END,NULL
+            FROM market_provider_income_view {legacy}
             UNION ALL
-            SELECT CASE WHEN payout!='refunded' THEN fee_units-refund_units ELSE 0 END,
+            SELECT 'token',gross,fee,pending,disputed,credited,0,NULL FROM token_market_daily
+            WHERE audience='seller' {token} AND (gross>0 OR first_sale_ms IS NOT NULL)
+            UNION ALL
+            SELECT 'share',CASE WHEN payout!='refunded' THEN fee_units-refund_units ELSE 0 END,
                    CASE WHEN payout!='refunded' THEN commission_units ELSE 0 END,
                    CASE WHEN payout='pending' THEN net ELSE 0 END,
                    CASE WHEN payout='disputed' THEN net ELSE 0 END,
-                   CASE WHEN payout='credited' THEN net ELSE 0 END
+                   CASE WHEN payout='credited' THEN net ELSE 0 END,0,payout
             FROM (SELECT d.*,fee_units-refund_units-commission_units AS net
                   FROM share_daily_lots l JOIN share_daily_settlements d ON d.lot_id=l.id
-                  WHERE l.provider_user_id=?1 AND d.payout!='none')
-            UNION ALL SELECT amount,0,pending,restricted,credited FROM ({})
-            UNION ALL SELECT amount,0,0,0,amount FROM ({CLIENT_COVERS})
-        )",
-                covers::INCOME
-            ),
-            params![user],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+                  WHERE d.payout!='none' {share})
+            UNION ALL SELECT 'cover',amount,0,pending,restricted,credited,0,NULL FROM ({} {cover})
+            UNION ALL SELECT 'cover',amount,0,0,0,amount,0,NULL FROM ({CLIENT_COVERS} {client})
         )
-        .map_err(db_error("read Token and daily subscription earnings"))?;
-    let (restricted, pending, rentals): (i64, i64, bool) = conn.query_row(
-        "SELECT COALESCE(SUM(CASE WHEN disputed != 0
-            THEN net_amount_units - reversed_units - paid_units - converted_units ELSE held_units END),0),
-            COALESCE(SUM(CASE WHEN disputed = 0 THEN net_amount_units - reversed_units - unlocked_units ELSE 0 END),0),
-            count(*)>0
-         FROM market_provider_income_view WHERE provider_user_id = ?1",
-        params![user],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).map_err(db_error("read pending and restricted earnings"))?;
-    let has_finance_activity = sales || rentals;
+        SELECT coalesce(sum(gross),0),coalesce(sum(fee),0),coalesce(sum(pending),0),
+               coalesce(sum(frozen),0),coalesce(sum(credited),0),coalesce(sum(ready),0),count(*)>0,
+               coalesce(sum(pending+frozen) FILTER (WHERE kind IN ('share','token')),0),
+               coalesce(sum(fee) FILTER (WHERE payout IN ('pending','disputed')),0),
+               coalesce(sum(pending+frozen) FILTER (WHERE kind='cover'),0),
+               count(*) FILTER (WHERE (kind='legacy' AND frozen>0) OR payout='disputed')
+        FROM income",
+        covers::INCOME,
+        legacy = filter("WHERE provider_user_id=?1"),
+        token = filter("AND subject=?1"),
+        share = filter("AND l.provider_user_id=?1"),
+        cover = filter("AND x.seller_user_id=?1"),
+        client = filter("AND w.subject_id=?1"),
+    )
+}
+
+pub(crate) fn seller_totals_tx(
+    conn: &Connection,
+    user: Option<&str>,
+) -> Result<SellerTotals, AppError> {
+    conn.query_row(
+        &totals_sql(user.is_some()),
+        crate::db::params_from_iter(user),
+        |r| {
+            let gross_earned_units: i64 = r.get(0)?;
+            let commission_units: i64 = r.get(1)?;
+            Ok(SellerTotals {
+                summary: Summary {
+                    gross_earned_units,
+                    commission_units,
+                    net_earned_units: gross_earned_units - commission_units,
+                    pending_units: r.get(2)?,
+                    restricted_units: r.get(3)?,
+                    credited_units: r.get(4)?,
+                    ready_units: r.get(5)?,
+                },
+                active: r.get(6)?,
+                escrow_net: r.get(7)?,
+                share_fees_due: r.get(8)?,
+                uncredited_cover: r.get(9)?,
+                frozen_lots: r.get(10)?,
+            })
+        },
+    )
+    .map_err(db_error("read seller earnings"))
+}
+
+fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError> {
+    let totals = seller_totals_tx(conn, Some(user))?;
+    let has_finance_activity = totals.active;
     // A claimed identity alone doesn't mean the user has anything listed.
     let show_start_selling = !has_finance_activity && conn.query_row(
         "SELECT NOT (
@@ -263,15 +295,7 @@ fn finance_tx(conn: &Connection, user: &str) -> Result<FinanceResponse, AppError
         has_finance_activity,
         show_start_selling,
         automatic_credit: true,
-        summary: Summary {
-            gross_earned_units: summary.gross_earned_units + gross,
-            commission_units: summary.commission_units + fees,
-            net_earned_units: summary.net_earned_units + (gross - fees),
-            pending_units: pending + summary.withdrawable_units + market_pending,
-            ready_units: summary.withdrawable_units,
-            restricted_units: restricted + market_frozen,
-            credited_units: summary.converted_units + credited,
-        },
+        summary: totals.summary,
         next,
         upcoming,
     })
@@ -359,7 +383,8 @@ fn income_days_tx(
     // Pick the page before grouping or resolving display names. Token counters
     // already exclude refunds. Keep settlement_day independent of order start time.
     let mut stmt = conn.prepare(
-        &format!("WITH covers AS ({} AND ?4), client_covers AS ({CLIENT_COVERS} AND ?4), {INCOME},
+        &format!("WITH covers AS ({} AND x.seller_user_id=?1 AND ?4),
+        client_covers AS ({CLIENT_COVERS} AND w.subject_id=?1 AND ?4), {INCOME},
         page_days AS MATERIALIZED (
             SELECT day FROM (
                 SELECT date(fulfilled_at) AS day FROM market_provider_income_view WHERE provider_user_id=?1
@@ -631,7 +656,7 @@ async fn list_days(
 // Count each income lot once, even if the admin console lists several causes.
 // Likewise, token_market_daily counts a disputed order once regardless of how
 // many restrictions it has. Only read the partial index of frozen orders.
-fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, AppError> {
+pub(crate) fn holds_tx(conn: &Connection, user: &str) -> Result<Vec<serde_json::Value>, AppError> {
     let mut stmt = conn.prepare(&format!(
         "WITH legacy AS (
             SELECT coalesce(h.reason_kind,CASE WHEN v.disputed!=0 THEN 'dispute' ELSE 'other' END) AS kind,coalesce(h.reason_ref,'income') AS ref,
@@ -737,7 +762,7 @@ pub(crate) fn checked_holds(conn: &Connection, seller: &str) -> Vec<serde_json::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const DAY_MS: i64 = 86_400_000;
@@ -781,7 +806,7 @@ mod tests {
             .to_string()
     }
 
-    fn seed_daily(
+    pub(crate) fn seed_daily(
         conn: &Connection,
         seller: &str,
         share: &str,
@@ -827,7 +852,7 @@ mod tests {
         ).unwrap();
     }
 
-    fn seed_token(
+    pub(crate) fn seed_token(
         conn: &Connection,
         seller: &str,
         order: &str,

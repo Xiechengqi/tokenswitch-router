@@ -11,7 +11,7 @@ pub(crate) const INCOME: &str = "SELECT date(x.day*86400,'unixepoch') AS day, d.
     CASE WHEN d.payout='disputed' THEN x.cover_units ELSE 0 END AS restricted,
     strftime('%Y-%m-%dT%H:%M:%fZ',d.unlock_ms/1000.0,'unixepoch') AS unlock_at
     FROM share_daily_covers x JOIN share_daily_settlements d USING(lot_id,day)
-    WHERE x.seller_user_id=?1 AND x.status!='void' AND d.payout!='refunded'";
+    WHERE x.status!='void' AND d.payout!='refunded'";
 
 /// Preserve the escrow view. Only explicit covers need payment evidence,
 /// so a day settled before rollout is never inferred to be missing money.
