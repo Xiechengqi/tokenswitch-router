@@ -5,6 +5,7 @@
 //
 // Every snippet records the base form the CLI documents. The Router accepts
 // that form with or without `/v1`, so these notes no longer warn about it.
+import type { ModelLimits } from "./share-catalog";
 import type { AgentKey } from "@/lib/types";
 import type { ModelRoutingProtocol } from "@/lib/model-routing";
 
@@ -72,7 +73,7 @@ function claudeCodeSpecs(): Spec[] {
 }
 
 /** `baseUrl` includes the inference /v1 path. */
-export function codexAccessConfig(baseUrl: string, responsesWebsocket = false, allowWebSearch = false): string {
+export function codexAccessConfig(baseUrl: string, responsesWebsocket = false, allowWebSearch = false, keyName = AGENT_ACCESS_API_KEY_ENV): string {
   return [
     `model_provider = ${tomlString(AGENT_ACCESS_PROVIDER_ID)}`,
     ...(allowWebSearch ? [] : ['web_search = "disabled"']),
@@ -83,7 +84,7 @@ export function codexAccessConfig(baseUrl: string, responsesWebsocket = false, a
     `model_catalog_url = ${tomlString(`${baseUrl}/models`)}`,
     `wire_api = "responses"`,
     ...(responsesWebsocket ? ["supports_websockets = true"] : []),
-    `env_key = ${tomlString(AGENT_ACCESS_API_KEY_ENV)}`,
+    `env_key = ${tomlString(keyName)}`,
   ].join("\n");
 }
 
@@ -148,25 +149,35 @@ const OPENCODE_PACKAGES: Record<ModelRoutingProtocol, { npm: string; segment: Ag
   gemini: { npm: "@ai-sdk/google", segment: "v1beta" },
 };
 
-function openCodeSpecs(): Spec[] {
-  const config = (baseUrl: string, npm: string) => json({
+export type OpenCodeProtocol = ModelRoutingProtocol | "chat";
+
+export function openCodeProvider(base: string, protocol: OpenCodeProtocol, model: string, limits?: ModelLimits) {
+  const { npm, segment } = protocol === "chat"
+    ? { npm: "@ai-sdk/openai-compatible", segment: "v1" as const } : OPENCODE_PACKAGES[protocol];
+  const context = limits?.contextWindow;
+  const limit = context ? { context, output: limits?.maxOutput || Math.min(32000, context) } : undefined;
+  return {
+    npm, name: "TokenSwitch Router",
+    options: { baseURL: withVersion(agentEntryBase(base), segment) },
+    models: { [model]: limit ? { limit } : {} },
+  };
+}
+
+export function openCodeConfig(base: string, protocol: OpenCodeProtocol, model: string, limits?: ModelLimits) {
+  const provider = openCodeProvider(base, protocol, model, limits);
+  return json({
     $schema: "https://opencode.ai/config.json",
-    provider: {
-      [AGENT_ACCESS_PROVIDER_ID]: {
-        npm,
-        name: "TokenSwitch Router",
-        options: {
-          baseURL: baseUrl,
-          apiKey: `{env:${AGENT_ACCESS_API_KEY_ENV}}`,
-        },
-        models: { [AGENT_ACCESS_MODEL_PLACEHOLDER]: {} },
-      },
-    },
+    provider: { [AGENT_ACCESS_PROVIDER_ID]: {
+      ...provider, options: { ...provider.options, apiKey: `{env:${AGENT_ACCESS_API_KEY_ENV}}` },
+    } },
   });
+}
+
+function openCodeSpecs(): Spec[] {
   const specs: Spec[] = (["claude", "codex", "gemini"] as const).map(protocol => {
     const { npm, segment } = OPENCODE_PACKAGES[protocol];
     return { protocol, variant: npm, file: "opencode.json", language: "json", versionSegment: segment,
-      notes: segment === "v1beta" ? ["v1beta"] : [], render: (baseUrl: string) => config(baseUrl, npm) } satisfies Spec;
+      notes: segment === "v1beta" ? ["v1beta"] : [], render: (baseUrl: string) => openCodeConfig(baseUrl.replace(/\/v1(?:beta)?$/, ""), protocol, AGENT_ACCESS_MODEL_PLACEHOLDER) } satisfies Spec;
   });
   return specs;
 }

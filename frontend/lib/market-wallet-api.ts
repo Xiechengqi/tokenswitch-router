@@ -1081,7 +1081,7 @@ export const MARKET_NOTIFICATION_KINDS = [
   "share_daily_quota_low", "share_daily_quota_used",
   "chat_reply", "client_console_down", "client_console_back",
   "share_account_failed", "share_account_ok",
-  "share_daily_down", "share_daily_back", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_daily_order_failed", "share_daily_order_waiting",
+  "share_daily_down", "share_daily_back", "share_daily_changed", "share_daily_listing_idle", "share_daily_ending", "share_listing_expiring", "share_daily_order_failed", "share_daily_order_waiting",
   "share_daily_renewal", "share_daily_renewal_short", "share_daily_paused",
   "token_balance_low", "token_balance_out", "token_key_limit_low", "token_key_limit_used",
   "token_claim", "secret_exposed", "login_password_changed", "usage_high", "token_price_blocked", "token_price_up", "token_offer_changed", "token_source_expiring",

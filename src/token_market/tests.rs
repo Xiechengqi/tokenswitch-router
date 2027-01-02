@@ -1389,10 +1389,7 @@ fn rules(limit: Option<i64>, period: &str) -> keys::Rules {
     .unwrap()
 }
 fn refusal(result: Result<()>) -> String {
-    match result.unwrap_err() {
-        AppError::RateLimited { .. } => "busy".into(),
-        e => e.code().unwrap_or("other").into(),
-    }
+    result.unwrap_err().code().unwrap_or("other").into()
 }
 /// A published model, and a buyer who may create keys for it.
 fn catalog(c: &Connection) {
@@ -1452,7 +1449,7 @@ fn subscription_limit_caps_parallel_settlements_and_survives_revoke_and_reenable
             None,
         )
     };
-    assert_eq!(refusal(admit(T)), "busy");
+    assert_eq!(refusal(admit(T)), keys::BUSY);
     for id in [&first, &second, &first] {
         atomic(&c, |c| settle_tx(c, id, complete(50_000), T + 1)).unwrap();
     }
@@ -1501,7 +1498,7 @@ fn a_key_spends_only_its_limit_and_only_on_its_models() {
     let a = start_as(&c, &id, &t, &[offer("p", "s")], T).unwrap();
     admit(MODEL, T).unwrap();
     let b = start_as(&c, &id, &t, &[offer("p", "s")], T).unwrap();
-    assert_eq!(refusal(admit(MODEL, T)), "busy");
+    assert_eq!(refusal(admit(MODEL, T)), keys::BUSY);
     for order in [&a.order, &b.order] {
         atomic(&c, |c| settle_tx(c, order, complete(50_000), T + 1)).unwrap();
     }
@@ -2047,7 +2044,7 @@ fn actual_supplier_reservation_replaces_only_this_orders_hold() {
     };
     for (limit, expected) in [
         (MINIMUM, Some("token_market_key_limit")),
-        (3 * MINIMUM, Some("busy")),
+        (3 * MINIMUM, Some(keys::BUSY)),
         (4 * MINIMUM, None),
     ] {
         let key = create(limit);

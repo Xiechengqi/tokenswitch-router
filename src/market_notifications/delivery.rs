@@ -86,6 +86,7 @@ pub(super) fn purpose(item: &Claimed) -> Option<&'static str> {
         "share_daily_down" | "share_daily_back" => Some("share_daily_outage_notice"),
         "share_daily_listing_idle" => Some("share_daily_listing_idle"),
         "share_daily_ending" => Some("share_daily_ending"),
+        "share_listing_expiring" if role == "provider" => Some("share_listing_expiring"),
         "share_daily_order_waiting" if role == "provider" => Some("share_daily_order_waiting"),
         "share_daily_order_failed" if role == "provider" => Some("share_daily_order_failed"),
         "market_maintenance" => Some("market_maintenance"),
@@ -876,6 +877,8 @@ pub(super) async fn deliver(
             let live = policy::supply_live(state, item).await;
             let online = if purpose == "account_quota" {
                 Some(state.proxy.active_subdomains().await)
+            } else if purpose == "share_listing_expiring" {
+                Some(state.proxy.active_client_installation_ids().await)
             } else {
                 None
             };
@@ -982,6 +985,7 @@ pub(super) async fn deliver(
                     purpose,
                     "share_daily_listing_idle"
                         | "share_daily_ending"
+                        | "share_listing_expiring"
                         | "share_daily_order_failed"
                         | "share_daily_order_waiting"
                 ) {
@@ -990,8 +994,12 @@ pub(super) async fn deliver(
                     } else {
                         "shareId"
                     };
-                    let Some(live) =
-                        policy::current_listings_tx(&conn, item, Utc::now().timestamp_millis())?
+                    let Some(live) = policy::current_listings_tx(
+                        &conn,
+                        item,
+                        Utc::now().timestamp_millis(),
+                        online.as_deref().map(|ids| (&state.config, ids)),
+                    )?
                     else {
                         return Ok(false);
                     };
@@ -999,7 +1007,14 @@ pub(super) async fn deliver(
                         .as_array()
                         .map_or(std::slice::from_ref(&live), Vec::as_slice)
                         .iter()
-                        .map(|p| p[id].clone())
+                        .map(|p| {
+                            if purpose == "share_listing_expiring" {
+                                // Counts can change without changing the first Share.
+                                p.clone()
+                            } else {
+                                p[id].clone()
+                            }
+                        })
                         .collect();
                     content.payload = live;
                     return Ok(true);

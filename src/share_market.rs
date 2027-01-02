@@ -11312,7 +11312,8 @@ fn validate_managed_grant_applied_at(
     let latest_allowed = parse_time(observed_at)?
         .checked_add_signed(Duration::seconds(MANAGED_GRANT_MAX_FUTURE_SKEW_SECS))
         .ok_or_else(|| AppError::Internal("managed grant clock-skew boundary overflowed".into()))?;
-    if applied_at < subscription_created_at || applied_at > latest_allowed {
+    // Clients report whole milliseconds, so compare the start at that precision.
+    if applied_at_ms < subscription_created_at.timestamp_millis() || applied_at > latest_allowed {
         return Err(AppError::Conflict(
             "client reported a managed grant application time outside the rental lifetime".into(),
         ));
@@ -12244,12 +12245,15 @@ pub(crate) fn terminate_installation_for_takeover_tx(
 // A pool has no Share before binding. Binding creates the offer and all
 // members' subscriptions atomically. Only listings need a seller fallback
 // when no paid subscription will send its own end notice.
+// Keep paid sellers separate: a closed offer can still have paying buyers.
 pub(crate) const SHARE_COMMITMENTS: &str = "
-    SELECT share_id,provider_user_id AS seller,'share_daily' AS product FROM share_daily_offers WHERE status!='closed'
-    UNION ALL SELECT share_id,owner_user_id,'share_daily' FROM share_market_listings WHERE status='active' AND deleted_at IS NULL
-    UNION ALL SELECT share_id,seller,'token_listing' FROM token_market_listings WHERE retired_ms IS NULL
-    UNION ALL SELECT share_id,NULL,NULL FROM share_daily_subscriptions WHERE status!='ended'
-    UNION ALL SELECT share_id,NULL,NULL FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')";
+    SELECT share_id,provider_user_id AS seller,'share_daily' AS product,status='active' AS resumes,NULL AS paid_seller
+        FROM share_daily_offers WHERE status!='closed'
+    UNION ALL SELECT share_id,owner_user_id,'share_daily',1,NULL FROM share_market_listings WHERE status='active' AND deleted_at IS NULL
+    UNION ALL SELECT share_id,seller,'token_listing',applied_ms IS NOT NULL,NULL FROM token_market_listings WHERE retired_ms IS NULL
+    UNION ALL SELECT share_id,NULL,NULL,0,CASE WHEN kind='paid' AND status IN ('active','renewing') THEN provider_user_id END
+        FROM share_daily_subscriptions WHERE status!='ended'
+    UNION ALL SELECT share_id,NULL,NULL,0,NULL FROM share_market_subscriptions WHERE status NOT IN ('released','grant_failed')";
 
 pub(crate) fn retire_deleted_share_market_tx(
     conn: &Connection,
@@ -21110,6 +21114,15 @@ pub(crate) mod tests {
             )
             .expect("read retried billing revoke");
         assert_eq!(action, "revoke");
+    }
+
+    #[test]
+    fn a_grant_applied_in_the_millisecond_of_the_rental_is_valid() {
+        let created = "2027-01-02T02:25:04.123900+00:00";
+        let check = |ms| validate_managed_grant_applied_at(created, ms, created);
+        let ms = parse_time(created).unwrap().timestamp_millis();
+        assert!(check(ms).is_ok());
+        assert!(check(ms - 1).is_err());
     }
 
     #[tokio::test]

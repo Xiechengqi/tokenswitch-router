@@ -35,6 +35,7 @@ mod guidance;
 mod limits;
 pub(crate) use limits::{Forecast, account_window, five_hour_full, forecast};
 mod listing_advice;
+pub(crate) mod listing_expiring;
 pub(crate) mod listing_notices;
 mod load;
 pub(crate) mod maintenance;

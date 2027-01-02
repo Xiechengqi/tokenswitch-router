@@ -443,6 +443,7 @@ export default {
  "marketNotifications.kind.share_daily_down": "Share 订阅停服",
  "marketNotifications.kind.share_daily_ended": "Share 额度或试用已结束",
  "marketNotifications.kind.share_daily_ending": "账号或 Share 3 天内到期，还有买家没用完",
+ "marketNotifications.kind.share_listing_expiring": "Client 持续离线，挂售下架前 72 小时和 24 小时提醒",
  "marketNotifications.kind.share_daily_order_failed": "有一笔订单没开通",
  "marketNotifications.kind.share_daily_order_waiting": "有订单在等你恢复",
  "marketNotifications.kind.share_daily_listing_idle": "Share 挂满 3 天还没有人买",

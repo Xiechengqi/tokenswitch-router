@@ -1,4 +1,4 @@
-//! Read-only explanation of a final Share 429. Never cache an authorization,
+//! Read-only explanation of a final Share refusal. Never cache an authorization,
 //! an overflow grant or anything taken from the upstream response.
 use super::*;
 use crate::db::{Connection, params};
@@ -12,16 +12,16 @@ const TTL: Duration = Duration::from_secs(30);
 const MISS_TTL: Duration = Duration::from_secs(1);
 const CAPACITY: usize = 2048;
 
-struct Info {
+pub(super) struct Info {
     name: String,
     status: String,
-    other: Option<String>,
+    pub(super) other: Option<String>,
     reset: Option<i64>,
     aliases: AccountAliases,
 }
 
 impl Info {
-    fn redacted(&self, raw: &str) -> String {
+    pub(super) fn redacted(&self, raw: &str) -> String {
         crate::request_moderation::redact::redact(&self.aliases.display_text(raw))
             .chars()
             .take(300)
@@ -29,19 +29,7 @@ impl Info {
     }
 }
 
-pub(super) async fn redacted(state: &ServerState, h: &Hint, raw: &str) -> Option<String> {
-    Some(
-        state
-            .store
-            .model_route_runtime
-            .limit_hints
-            .get(state, h)
-            .await?
-            .redacted(raw),
-    )
-}
-
-type Key = (String, String, String, bool);
+type Key = (String, String, String, bool, BTreeMap<String, bool>);
 type Slot = Arc<OnceCell<Cached>>;
 
 struct Cached {
@@ -72,12 +60,20 @@ impl LimitCache {
         });
     }
 
-    async fn get(&self, state: &ServerState, hint: &Hint) -> Option<Arc<Info>> {
+    pub(super) async fn get(&self, state: &ServerState, hint: &Hint) -> Option<Arc<Info>> {
+        let direct;
+        let shares = if let Some(gateway) = &hint.gateway {
+            &gateway.shares
+        } else {
+            direct = BTreeMap::from([(hint.share.clone(), true)]);
+            &direct
+        };
         let key = (
             hint.share.clone(),
             hint.buyer.clone(),
             hint.app.clone(),
             hint.responses,
+            shares.clone(),
         );
         let slot = {
             let mut entries = self.entries.lock().ok()?;
@@ -102,7 +98,7 @@ impl LimitCache {
                 .and_then(|c| {
                     #[cfg(test)]
                     self.reads.fetch_add(1, Ordering::Relaxed);
-                    lookup(&c, state, hint, Utc::now().timestamp_millis())
+                    lookup(&c, state, hint, shares, Utc::now().timestamp_millis())
                         .ok()
                         .flatten()
                         .map(Arc::new)
@@ -127,28 +123,40 @@ fn alternative(
     c: &Connection,
     state: &ServerState,
     h: &Hint,
+    shares: &BTreeMap<String, bool>,
     now: i64,
 ) -> Result<Option<String>, AppError> {
+    // Match the reported identity shown on the rules page, even on a custom HTTP profile.
+    let mut families = HashSet::new();
+    for (id, failed) in shares {
+        if *failed
+            && let Some(s) = crate::share_market::daily::share_tx(c, id)?
+            && s.reported.category != CUSTOM_SOURCE
+        {
+            families.insert(s.reported.family_id);
+        }
+    }
+    if families.is_empty() {
+        return Ok(None);
+    }
     // A public free Share isn't one of the caller's Shares. Check a personal
     // grant (or ownership), the enabled binding and the live tunnel together.
     let quotas = usage::routing_quotas(c, &h.buyer, now)?;
-    // Another supplier may not answer the same models at all.
-    let own = crate::share_market::daily::share_tx(c, &h.share)?;
-    let Some(own) = own.filter(|s| s.reported.category != CUSTOM_SOURCE) else {
-        return Ok(None);
-    };
     let mut stmt = c.prepare(
         "SELECT s.share_id,s.subdomain,s.owner_email,s.share_access_policy_version,
                 s.bindings_json,s.user_grants_json,s.capability_policy_json
          FROM share_bindings b JOIN shares s ON s.share_id=b.share_id
-         WHERE b.app_type=?1 AND s.share_id!=?2 AND s.share_status='active'
+         WHERE b.app_type=?1 AND s.share_status='active'
          AND CASE b.app_type WHEN 'claude' THEN s.enabled_claude WHEN 'codex' THEN s.enabled_codex
                              WHEN 'gemini' THEN s.enabled_gemini END
          AND NOT EXISTS (SELECT 1 FROM share_user_blocks u WHERE u.share_id=s.share_id
-                         AND u.user_id=?3 AND u.released_ms IS NULL)",
+                         AND u.user_id=?2 AND u.released_ms IS NULL)",
     )?;
-    let candidates = stmt.query_map(params![h.app, h.share, h.buyer], |row| {
+    let candidates = stmt.query_map(params![h.app, h.buyer], |row| {
         let id: String = row.get(0)?;
+        if shares.contains_key(&id) {
+            return Ok(None);
+        }
         let name: Option<String> = row.get(1)?;
         let Some(name) = name.filter(|s| safe_name(s)) else {
             return Ok(None);
@@ -192,7 +200,7 @@ fn alternative(
         if let Some(s) = crate::share_market::daily::share_tx(c, &id)?
             && s.app == h.app
             && s.reported.category != CUSTOM_SOURCE
-            && s.reported.family_id == own.reported.family_id
+            && families.contains(&s.reported.family_id)
             && !s.quota_blocked
             && !s.authentication_failed
             && !s.tokens_exhausted
@@ -209,6 +217,7 @@ fn lookup(
     c: &Connection,
     state: &ServerState,
     h: &Hint,
+    shares: &BTreeMap<String, bool>,
     now: i64,
 ) -> Result<Option<Info>, AppError> {
     let facts = lookup::facts(c, h, &h.share, h.cause, now)?;
@@ -234,7 +243,7 @@ fn lookup(
     Ok(Some(Info {
         name: name.clone(),
         status: status_link(&h.share, &facts, false),
-        other: alternative(c, state, h, now)?,
+        other: alternative(c, state, h, shares, now)?,
         reset,
         aliases,
     }))
@@ -287,27 +296,11 @@ fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, S
         en.push_str(" The upstream gave no reset time.");
         zh.push_str("上游没说什么时候恢复。");
     }
-    let link = if let Some(other) = info
-        .and_then(|i| i.other.as_deref())
-        .filter(|s| safe_name(s))
-    {
-        en.push_str(&format!(
-            " Your Share {other} is available now. Add it to the rule:"
-        ));
-        zh.push_str(&format!("你的 {other} 现在可用，打开链接加到规则里"));
-        let mut link = format!("/gateway/?protocol={}", h.app);
-        if let Some(agent) = h.gateway.as_ref().and_then(|g| g.agent) {
-            link.push_str("&tool=");
-            link.push_str(agent.as_str());
-        }
-        link.push_str("&add=");
-        link.push_str(other);
-        link
-    } else {
+    if info.is_none_or(|i| i.other.is_none()) {
         en.push_str(" Check its status");
         zh.push_str("查看状态");
-        info.map_or_else(|| MINE.to_owned(), |i| i.status.clone())
-    };
+    }
+    let link = info.map_or_else(|| MINE.to_owned(), |i| i.status.clone());
     (en, zh, link)
 }
 
@@ -315,7 +308,7 @@ fn copy(h: &Hint, info: Option<&Info>, reset: Option<i64>) -> (String, String, S
 pub(super) struct Explanation {
     pub body: Option<Value>,
     pub reset: Option<i64>,
-    info: Option<Arc<Info>>,
+    pub info: Option<Arc<Info>>,
 }
 
 impl Explanation {
@@ -341,7 +334,7 @@ pub(super) async fn explain(
     if let Cause::Upstream(reset) = h.cause {
         // The gateway already checked for a known official limit. Never
         // substitute the cached account reset for this caller's Retry-After.
-        let info = if h.total <= 1 {
+        let info = if h.total <= 1 || h.suggests_alternative() {
             cache.get(state, h).await
         } else {
             None
@@ -410,12 +403,21 @@ pub(super) async fn explain(
     })
 }
 
-pub(super) fn reply(mut r: Response, mut v: Value, message: String, url: String) -> Response {
+pub(super) fn reply(
+    mut r: Response,
+    mut v: Value,
+    message: String,
+    url: String,
+    other: Option<&str>,
+) -> Response {
     if v.get("message").is_some() {
         v["message"] = json!(message);
     }
     v["error"]["message"] = json!(message);
     v["details"]["url"] = json!(url);
+    if let Some(other) = other {
+        v["details"]["alternative"] = json!(other);
+    }
     limit_reply::replace(&mut r, v);
     r
 }

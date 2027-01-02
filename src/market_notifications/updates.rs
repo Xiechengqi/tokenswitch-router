@@ -71,6 +71,130 @@ fn utc_before_han(ms: &Value, external: bool, compact: bool) -> Option<(String, 
     Some((zh, en))
 }
 
+pub(super) fn listing_expiring(p: &Value, external: bool) -> Option<LocalizedCopy> {
+    let items = p["items"].as_array()?;
+    let first = items.first()?;
+    let single = items.len() == 1;
+    let total = |key: &str| {
+        items
+            .iter()
+            .try_fold(0_u64, |sum, v| sum.checked_add(v[key].as_u64()?))
+    };
+    let n = total("listings")?;
+    let m = total("subscriptions")?;
+    let listings = |count| if count == 1 { "listing" } else { "listings" };
+    let name = |v: &Value| {
+        v["client"]
+            .as_str()
+            .map(crate::client_clock::client_name)
+            .filter(|s| *s != "Client")
+            .map(|s| format!("Client {s}"))
+    };
+    let label = name(first);
+    let zh_name = label.as_deref().unwrap_or("你的 Client");
+    let en_name = label.as_deref().unwrap_or("Your Client");
+    let (title_zh, title_en) = match p["stage"].as_i64()? {
+        24 => (
+            format!("不到 24 小时，{n} 份挂售会下架"),
+            format!("{n} {} will be removed within 24 hours", listings(n)),
+        ),
+        72 => {
+            let zh = if single { zh_name } else { "这些 Client" };
+            let en = if single {
+                label.as_deref().unwrap_or("your Client")
+            } else {
+                "your Clients"
+            };
+            (
+                format!("{zh} 再不上线，{n} 份挂售会下架"),
+                format!("Bring {en} back to keep {n} {}", listings(n)),
+            )
+        }
+        _ => return None,
+    };
+    // Keep complete UTC dates in the stored-language copy. The bell converts
+    // these to the viewer's clock, including across a year boundary.
+    let date = |ms: &Value| utc(ms, true, false).map(|(time, _)| time);
+    let (mut zh, mut en) = if single {
+        let since = date(&first["lastSeenMs"])?;
+        let deadline = date(&first["deadlineMs"])?;
+        (
+            format!("{zh_name} 从 {since} 起离线。{deadline} 前没恢复，"),
+            format!("{en_name} has been offline since {since}. If it is not back by {deadline}, "),
+        )
+    } else {
+        (
+            "如果这些 Client 没在各自的期限前恢复，".into(),
+            "If these Clients are not back by their deadlines, ".into(),
+        )
+    };
+    zh += &format!("{n} 份挂售会下架");
+    en += &format!("{n} {} will be removed", listings(n));
+    if m > 0 {
+        zh += &format!("，{m} 份订阅会结束，没用完的费用退给买家");
+        let unit = if m == 1 {
+            "subscription"
+        } else {
+            "subscriptions"
+        };
+        en += &format!(", {m} {unit} will end and buyers will be refunded for unused time");
+    }
+    if items.iter().any(|v| v["resumes"] == true) {
+        zh += if n == 1 {
+            "。启动 Client 并联网后，挂售会自动恢复。"
+        } else {
+            "。启动 Client 并联网后，原先在售的挂售会自动恢复。"
+        };
+        en += if single {
+            ". Start the Client and connect it to the internet."
+        } else {
+            ". Start the Clients and connect them to the internet."
+        };
+        en += if n == 1 {
+            " Your listing will resume automatically."
+        } else {
+            " Previously active listings will resume automatically."
+        };
+    } else if single {
+        zh += "。启动 Client 并联网，就能保留挂售。";
+        en += if n == 1 {
+            ". Start the Client and connect it to the internet to keep your listing."
+        } else {
+            ". Start the Client and connect it to the internet to keep your listings."
+        };
+    } else {
+        zh += "。启动这些 Client 并联网，就能保留挂售。";
+        en += ". Start the Clients and connect them to the internet to keep your listings.";
+    }
+    if !single {
+        let line = if external { "\n\n" } else { "\n" };
+        for v in items.iter().take(5) {
+            let label = name(v);
+            let deadline = date(&v["deadlineMs"])?;
+            let count = v["listings"].as_u64()?;
+            zh += &format!(
+                "{line}{}，{deadline} 前，{count} 份挂售",
+                label.as_deref().unwrap_or("你的 Client")
+            );
+            en += &format!(
+                "{line}{} · by {deadline} · {count} {}",
+                label.as_deref().unwrap_or("Your Client"),
+                listings(count)
+            );
+        }
+        if items.len() > 5 {
+            zh += &format!("{line}等 {} 台", items.len());
+            en += &format!("{line}and {} more", items.len() - 5);
+        }
+    }
+    Some(LocalizedCopy {
+        title_zh,
+        title_en,
+        zh,
+        en,
+    })
+}
+
 fn source_expiry(p: &Value, external: bool) -> (String, String) {
     let name = p["share"]
         .as_str()

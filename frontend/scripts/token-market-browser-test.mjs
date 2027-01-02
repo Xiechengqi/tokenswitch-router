@@ -29,6 +29,8 @@ const stubs = new Map([
   // The dashboard layout provides the console around every page.
   ["@/components/dashboard/client-console", "export const useClientConsole=()=>({openConsole(){}})"],
   ["./dashboard-data", "export const useDashboardData=()=>({})"],
+  // Loading this lazily would bundle the whole Share connection dialog.
+  ["@/components/dashboard/lazy-share-connect", 'export { AppImport } from "./components/market/token/app-import"'],
 ]);
 const bundle = await build({
   stdin: {

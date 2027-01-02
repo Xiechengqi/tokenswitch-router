@@ -8,13 +8,14 @@ import { Button, Drawer } from "@heroui/react";
 import { Copy } from "lucide-react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { field } from "@/components/market/token/common";
-import { maskKey, setupSteps, toolNames } from "@/components/market/token/setup";
+import { apiOf, maskKey, setupSteps, toolNames } from "@/components/market/token/setup";
+import { useModelLimits, type ModelTarget } from "@/lib/use-model-limits";
 import { useShareConnectionToken } from "@/lib/use-share-connection-token";
 import { AppImport } from "./lazy-share-connect";
 import { ToolKey } from "./tool-key";
 import { useLocaleText } from "@/components/i18n/locale-provider";
 import {
-  AGENT_ACCESS_API_KEY_ENV, AGENT_ACCESS_API_KEY_PLACEHOLDER, AGENT_ACCESS_MODEL_PLACEHOLDER, agentAccessSnippets, agentEntryBase, type AgentAccessNote,
+  AGENT_ACCESS_API_KEY_ENV, AGENT_ACCESS_API_KEY_PLACEHOLDER, AGENT_ACCESS_MODEL_PLACEHOLDER, agentAccessSnippets, agentEntryBase, openCodeConfig, type AgentAccessNote,
 } from "@/lib/agent-access";
 import type { MessageKey } from "@/lib/i18n";
 import { AGENT_DISPLAY_NAMES, type ModelRoutingProtocol } from "@/lib/model-routing";
@@ -32,11 +33,12 @@ const NOTE_KEYS: Record<AgentAccessNote, MessageKey> = {
   httpsOnly: "modelHub.agent.access.note.httpsOnly",
 };
 
-export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, sampleModel, requests, viaSeller, allowWebSearch, onCopy }: {
+export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBaseUrl, model, modelTargets, sampleModel, requests, viaSeller, allowWebSearch, onCopy }: {
   open: boolean; onOpenChange: (open: boolean) => void;
   agentKey: AgentKey | null; app: ModelRoutingProtocol; apiBaseUrl: string;
   /** Fills the model placeholder; empty when no model name is known yet. */
   model: string;
+  modelTargets?: (protocol: ModelRoutingProtocol, model: string) => ModelTarget[];
   /** Only for an import that must name a model. */
   sampleModel?: string | null;
   /** Requests recognised as this tool in the traffic window; null when unknown. */
@@ -53,15 +55,21 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
   React.useEffect(() => { setPicked(null); setModelId(""); }, [agentKey, app, credentials.actor]);
   const snippets = React.useMemo(() => agentKey ? agentAccessSnippets(agentKey, apiBaseUrl, allowWebSearch) : [], [agentKey, apiBaseUrl, allowWebSearch]);
   const agent = agentKey ? AGENT_DISPLAY_NAMES[agentKey] : toolNames.gemini;
-  const tool = !agentKey ? "gemini" : agentKey === "claude-code" ? "claude" : agentKey === "codex" ? "codex" : null;
+  const tool = !agentKey ? "gemini" : agentKey === "claude-code" ? "claude" : agentKey === "codex" || agentKey === "opencode" ? agentKey : null;
   const rawToken = credentials.secret?.tool === agent ? credentials.secret.value : "";
   const maskedToken = rawToken ? maskKey(rawToken) : "";
   // Suggestions can come from request logs. Keep substitutions safe in JSON, TOML and shell strings.
   const modelPattern = /^[a-z0-9][a-z0-9._+:/@\[\]-]*$/i;
   const suggested = modelPattern.test(model) ? model : "";
   const selectedModel = suggested || (modelPattern.test(modelId.trim()) ? modelId.trim() : "");
+  const sample = sampleModel && modelPattern.test(sampleModel) ? sampleModel : null;
+  const limitModel = selectedModel || sample;
+  const variant = snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0];
+  const protocol = variant?.protocol ?? app;
+  const limits = useModelLimits(protocol, open && tool === "opencode" && limitModel
+    ? modelTargets?.(protocol, limitModel) ?? [] : []);
   const snippet = agentKey
-    ? snippets.find(item => item.id === picked) || snippets.find(item => item.protocol === app) || snippets[0]
+    ? variant
     : apiBaseUrl && {
         file: null, notes: [],
         code: setupSteps("gemini", {
@@ -95,7 +103,7 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
           </div> : null}
           {open && <ToolKey key={credentials.actor + agent} name={agent} credentials={credentials} />}
           {open && rawToken && tool && snippet && (
-            <AppImport key={tool} tool={tool} source="gateway" apiKey={rawToken} baseUrl={apiBaseUrl} model={selectedModel} sampleModel={sampleModel && modelPattern.test(sampleModel) ? sampleModel : null} allowWebSearch={allowWebSearch} />
+            <AppImport key={tool} tool={tool} api={apiOf(protocol)} limits={limits} source="gateway" apiKey={rawToken} baseUrl={apiBaseUrl} model={selectedModel} sampleModel={sample} allowWebSearch={allowWebSearch} />
           )}
           {snippet ? <>
             <p>{snippet.file ? t("gateway.connect.file", { file: snippet.file }) : t("gateway.connect.shell")}</p>
@@ -103,7 +111,8 @@ export function ModelHubConnectDrawer({ open, onOpenChange, agentKey, app, apiBa
               <input className={field} value={modelId} onChange={e => setModelId(e.target.value)} placeholder={AGENT_ACCESS_MODEL_PLACEHOLDER} />
               {modelId.trim() && !selectedModel && <span role="alert" className="text-xs text-danger">{t("gateway.connect.modelInvalid")}</span>}
             </label> : null}
-            {block(snippet.code)}
+            {block(tool === "opencode" && limits.contextWindow
+              ? openCodeConfig(apiBaseUrl, protocol, AGENT_ACCESS_MODEL_PLACEHOLDER, limits) : snippet.code)}
             {snippet.notes.length ? <ul className="grid gap-1 text-xs text-slate-500">{snippet.notes.map(note =>
               <li key={note}>{t(NOTE_KEYS[note])}</li>)}</ul> : null}
             {snippet.code.includes(AGENT_ACCESS_API_KEY_ENV) ? <><p>{t("gateway.connect.env")}</p>{block(`export ${AGENT_ACCESS_API_KEY_ENV}="${AGENT_ACCESS_API_KEY_PLACEHOLDER}"`)}</>

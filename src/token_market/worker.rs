@@ -122,12 +122,14 @@ async fn tick(state: &ServerState) -> Result<()> {
             }
             for id in ids {
                 let c = state.store.conn.lock().await;
-                if let Err(e) = atomic(&c, |c| process(c, kind, &id, now())) {
-                    tracing::error!(order=%id,?kind,error=%e,"token order maintenance deferred");
-                    if let Err(e) = atomic(&c, |c| defer(c, kind, &id, now())) {
-                        tracing::error!(order=%id,error=%e,"token order retry scheduling failed")
+                crate::db::blocking(|| {
+                    if let Err(e) = atomic(&c, |c| process(c, kind, &id, now())) {
+                        tracing::error!(order=%id,?kind,error=%e,"token order maintenance deferred");
+                        if let Err(e) = atomic(&c, |c| defer(c, kind, &id, now())) {
+                            tracing::error!(order=%id,error=%e,"token order retry scheduling failed")
+                        }
                     }
-                }
+                });
             }
             if start.elapsed() > Duration::from_millis(300) {
                 break;
@@ -218,48 +220,60 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
     // reminders. No connection guard is held while awaiting a snapshot.
     {
         let c = state.store.conn.lock().await;
-        atomic(&c, |c| review::reminders(c, now()))?;
-        let ts = now();
-        c.execute(
-            "DELETE FROM token_market_stopped_intents WHERE created_ms<?1",
-            params![ts - 7 * 86400000],
-        )?;
-        c.execute(
-            "DELETE FROM token_market_refusals WHERE minute<?1",
-            params![ts / 60000 - 1440],
-        )?;
-        c.execute(
-            "DELETE FROM token_market_capacity WHERE observed_ms<?1",
-            params![ts - 60000],
-        )?;
-        c.execute("DELETE FROM token_market_circuits WHERE failures=0 AND until_ms>0 AND until_ms<=?1 AND generation=0 AND probe IS NULL AND suspects=0",params![ts])?;
-        c.execute(
-            "DELETE FROM token_market_sessions WHERE expires_ms<=?1",
-            params![ts],
-        )?;
-        c.execute(
-            "DELETE FROM token_market_availability WHERE minute<?1",
-            params![ts / 60000 - 2880],
-        )?;
+        crate::db::blocking(|| {
+            atomic(&c, |c| review::reminders(c, now()))?;
+            let ts = now();
+            c.execute(
+                "DELETE FROM token_market_stopped_intents WHERE created_ms<?1",
+                params![ts - 7 * 86400000],
+            )?;
+            c.execute(
+                "DELETE FROM token_market_refusals WHERE minute<?1",
+                params![ts / 60000 - 1440],
+            )?;
+            c.execute(
+                "DELETE FROM token_market_capacity WHERE observed_ms<?1",
+                params![ts - 60000],
+            )?;
+            c.execute("DELETE FROM token_market_circuits WHERE failures=0 AND until_ms>0 AND until_ms<=?1 AND generation=0 AND probe IS NULL AND suspects=0",params![ts])?;
+            c.execute(
+                "DELETE FROM token_market_sessions WHERE expires_ms<=?1",
+                params![ts],
+            )?;
+            c.execute(
+                "DELETE FROM token_market_availability WHERE minute<?1",
+                params![ts / 60000 - 2880],
+            )?;
+            Ok::<_, AppError>(())
+        })?;
     }
     let network = supply::Snapshot::new(state).await;
     let ts = now();
     let mut skip_notices = std::collections::HashSet::new();
-    let (mut shares, products) = {
+    let snapshot = {
         let c = state.store.conn.lock().await;
-        if !network.open(&c, &state.store)? {
-            drop(c);
-            state
-                .store
-                .token_market_readiness
-                .replace(ts, Default::default());
-            return Ok(());
-        }
-        listing_notices::ended_tx(&c, &state.store.market_email, ts, ends)?;
-        (
-            crate::store::sampled_shares(&c, &state.store.market_email, None, &mut skip_notices)?,
-            supply::products(&c)?,
-        )
+        crate::db::blocking(|| {
+            if !network.open(&c, &state.store)? {
+                return Ok(None);
+            }
+            listing_notices::ended_tx(&c, &state.store.market_email, ts, ends)?;
+            Ok::<_, AppError>(Some((
+                crate::store::sampled_shares(
+                    &c,
+                    &state.store.market_email,
+                    None,
+                    &mut skip_notices,
+                )?,
+                supply::products(&c)?,
+            )))
+        })?
+    };
+    let Some((mut shares, products)) = snapshot else {
+        state
+            .store
+            .token_market_readiness
+            .replace(ts, Default::default());
+        return Ok(());
     };
     for signal in shares.iter().flat_map(|(_, s)| health_signals(s)) {
         state.metrics.record_account(signal);
@@ -271,32 +285,37 @@ async fn maintain(state: &ServerState, ends: &mut Option<i64>) -> Result<()> {
         .flat_map(|p| p.endpoints())
     {
         let c = state.store.conn.lock().await;
-        let s = supply::evaluate(
-            &c,
-            &state.store,
-            &network,
-            &shares,
-            &p,
-            ts,
-            supply::View::Sample,
-        )?;
-        // Nobody sells this offer. An empty sample would say nothing more.
-        if s.authorized == 0 {
-            continue;
-        }
-        c.execute(
-            "INSERT OR IGNORE INTO token_market_availability VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                ts / 60000,
-                p.model,
-                supplier,
-                s.pools as i64,
-                s.busy as i64,
-                p.api.id()
-            ],
-        )?;
+        let sample = crate::db::blocking(|| {
+            let s = supply::evaluate(
+                &c,
+                &state.store,
+                &network,
+                &shares,
+                &p,
+                ts,
+                supply::View::Sample,
+            )?;
+            // Nobody sells this offer. An empty sample would say nothing more.
+            if s.authorized == 0 {
+                return Ok(None);
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO token_market_availability VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    ts / 60000,
+                    p.model,
+                    supplier,
+                    s.pools as i64,
+                    s.busy as i64,
+                    p.api.id()
+                ],
+            )?;
+            Ok::<_, AppError>(Some(s.samples))
+        })?;
         drop(c);
-        samples.merge(s.samples);
+        if let Some(sample) = sample {
+            samples.merge(sample);
+        }
     }
     state
         .store
@@ -355,7 +374,8 @@ async fn failed_sampling_preserves_the_last_set_and_a_pause_clears_it() {
 /// The streams of the previous process are gone. Give their buyers the hold
 /// back and free the seller's slots now, not at each order's own deadline.
 async fn recover(state: &ServerState, before: i64) -> Result<()> {
-    release(&*state.store.conn.lock().await, before)
+    let c = state.store.conn.lock().await;
+    crate::db::blocking(|| release(&c, before))
 }
 pub(super) fn release(c: &Connection, before: i64) -> Result<()> {
     let ids = c
@@ -409,24 +429,26 @@ pub(crate) fn start(state: ServerState) {
             interval.tick().await;
             {
                 let c = metrics.store.conn.lock().await;
-                let market = metrics.store.market_email.as_str();
-                if let Err(e) = atomic(&c, |c| admission::expiry::scan_tx(c, market, now())) {
-                    tracing::warn!(error=%e,"source verification reminder scan failed");
-                }
-                match atomic(&c, |c| {
-                    offer_changes::scan_tx(
-                        c,
-                        market,
-                        booted,
-                        now(),
-                        &metrics.store.pricing_catalog(),
-                        price_watch.as_ref(),
-                        || crate::store::observed_shares(c, Some(market), None),
-                    )
-                }) {
-                    Ok(watch) => price_watch = Some(watch),
-                    Err(e) => tracing::warn!(error=%e,"market price notice scan failed"),
-                }
+                crate::db::blocking(|| {
+                    let market = metrics.store.market_email.as_str();
+                    if let Err(e) = atomic(&c, |c| admission::expiry::scan_tx(c, market, now())) {
+                        tracing::warn!(error=%e,"source verification reminder scan failed");
+                    }
+                    match atomic(&c, |c| {
+                        offer_changes::scan_tx(
+                            c,
+                            market,
+                            booted,
+                            now(),
+                            &metrics.store.pricing_catalog(),
+                            price_watch.as_ref(),
+                            || crate::store::observed_shares(c, Some(market), None),
+                        )
+                    }) {
+                        Ok(watch) => price_watch = Some(watch),
+                        Err(e) => tracing::warn!(error=%e,"market price notice scan failed"),
+                    }
+                });
             }
             if let Err(e) = spend_notices(&metrics, &mut spend_cursor, &mut pending).await {
                 tracing::warn!(error=%e,"token spending notice scan failed");

@@ -179,6 +179,12 @@ Client Web 邮箱登录使用 `/v1/client-web/auth/email/request-code` 和 `/v1/
 
 切走时立即作废该次登录的访问令牌、刷新令牌、并发轮换宽限和旧窗口授权。切回时校验原刷新期限、用户状态及凭据版本，签发新会话并继承原始认证时间和登录事件。过期或撤销的记录可在清理前短期提供邮箱提示，通常保留至失效后七天。移除当前账号后保持未登录。普通 `POST /v1/auth/session/logout` 只退出对应登录。上述操作不变更账号的 API Token、Share 或租约。
 
+#### 首页增量刷新
+
+`GET /v1/dashboard` 可同时带 `If-None-Match` 和 `X-Dashboard-Patch: 1`。当前 ETag 命中仍返回 304。否则仅当请求启用补丁、同一访客身份有对应的基准指纹且补丁 gzip 大小小于整份的一半时，返回 200、`X-Dashboard-Patch: 1`、`Cache-Control: private, no-store` 和新整份的 ETag（gzip 时加 `-gzip`）。其他情况返回整份。
+
+补丁形如 `{"base":"旧标签","generatedAt":"…","set":{"stats":{}},"unset":["pendingClients"],"lists":{"shares":[0,[1,{"requestsCount":5}],{"shareId":"s"}]}}`。`base` 去掉 `W/`、引号和 `-gzip`。`set` 整体替换新增或变化的顶层字段，`unset` 删除消失的字段。`lists` 仅重建新旧都是数组且有变化的 `shares`、`tickerShares`（按 `shareId`）、`clients`（按 `installation.id`）和 `recentRequestEvents`（按 `requestId`）。按新顺序逐项给出旧下标（从 0 起）、`[旧下标, 覆盖字段]` 或完整新对象。嵌套字段整体替换，身份缺失、重复或旧字段消失时发整条。页面仅凭响应头识别补丁，基准不符、下标越界或格式错误时丢弃缓存，去掉两个请求头重取一次整份。
+
 ### 3.3 Client Web 窗口登录
 
 #### 安装与 Client 登录
@@ -1111,6 +1117,8 @@ Router 收完正文后，第90秒仍没收到响应头时，先发 HTTP 200、`C
 
 #### Token 市场保活
 
+**Client 兼容说明**　建单前，Router 会等待在途请求释放余额或 Key 额度。HTTP 429 的 `token_market_balance_busy` 和 `token_market_key_busy` 均可按 `Retry-After` 重试，分别为 5 秒和 1 秒。`details.runningOrders` 给出占用数。收到 402 `token_market_key_limit` 时应等待额度重置或调整上限。旧版 Client 可沿用通用 429 处理。Share 按量继续沿用原 Share 拒绝格式。
+
 Token 市场的买家 Key 和网页试用也从收完请求正文起算。四种接口的非流式请求按上述方式发送空白。建单前不先发 200，排队或等重启超过 90 秒时，建单后才开始保活。提前响应带上 `x-tokenswitch-order-id` 和已知的删减头。由 Share 转来的请求只由直连或网关保活一次。
 
 Token 市场的 Responses、Chat Completions 和 Messages 流式请求在建单后，若到第 90 秒仍未收到上游响应头，先发 HTTP 200、`Content-Type: text/event-stream` 和一条 `: keepalive\n\n` 注释。响应头发出后，每静默 15 秒发一条注释，收到字节就重新计时。注释只在事件之间发送，终态后停止，不计首字或输出，不延长任何时限。Gemini 流式不发注释，也不提前发 200，因为 Google SDK 从缓冲区开头匹配 `data:`。
@@ -1442,7 +1450,25 @@ Router 到 Client 的连接断开、取消、隧道响应头超时、签名入�
 
 没有真实响应且仍有未禁用目标离线或限流时返回 503，只有模型禁用及资格失效时返回模型禁用 403，全部资格失效时保留首选原错误。精确规则耗尽不跨到 `*`。模型列表透传与旧版 primary 测试仍只用首选。
 
-**上游限额提示**。网关只根据当前用户在这个协议下通过这份 Share 收到的 429 解释账号级限额。单份 Share 的首次拒绝和后续冷却都写明“X 已达到上游限额”。有时间就写预计恢复的 UTC 时间，否则写“上游没说什么时候恢复”。如有本人可用的同供应商 Share，提示“你的 claude-five 现在可用，打开链接加到规则里”，英文为“Your Share claude-five is available now. Add it to the rule:”。默认规则的链接为 `/gateway/?protocol=claude&add=claude-five`，命中工具单独规则时为 `/gateway/?protocol=claude&tool=claude-code&add=claude-five`。没有可推荐的 Share 就提供状态链接。主人和直接受邀者已有的有效官方限额提示优先。买家的提示不引用卖家上报的账号信息。
+**上游限额提示**。网关只根据当前用户在这个协议下通过这份 Share 收到的 429 解释账号级限额。单份 Share 的首次拒绝和后续冷却都写明“X 已达到上游限额”。有时间就写预计恢复的 UTC 时间，否则写“上游没说什么时候恢复”。主人和直接受邀者已有的有效官方限额提示优先。买家的提示不引用卖家上报的账号信息。
+
+统一网关命中规则后，只有本次所有失败都属于以下五种原因时才推荐其他 Share。判断覆盖全部尝试，包括汇总未列出的第四份及以后各份。只推荐当前用户拥有或获授权、支持该协议、现在可用且与某份失败 Share 同供应商的 Share。排除这条规则的首选和所有候选。其他失败、重启重连、没有合适的 Share 或查询超时均保留原提示。
+
+网关和规则页都按 Share 上报的 `providerIdentity` 匹配供应商。双方的 `category` 都不能是 `custom`，且 `familyId` 必须相同。即使 `market_source` 的 `profile` 是 `codex.custom_http`，上报的官方身份仍可匹配。为兼容旧版，网关允许两边都缺少 `familyId` 时匹配，规则页会跳过缺少 `familyId` 的 Share。
+
+| 失败原因 | 有推荐时的提示 |
+| --- | --- |
+| 上游限额 | 保留恢复时间或时间未知的说明，替换“查看状态” |
+| 本人或受邀账号达到官方限额 | 保留恢复时间，替换“查看状态” |
+| 卖家账号达到官方限额 | 保留退款说明。有“按量继续”时保留原文和链接，另起一行推荐，否则替换原链接 |
+| 设备断线 | 保留断线及适用的按分钟退款说明，替换“换一份或查看状态” |
+| 本人额度用完 | 保留扩容、调高上限或联系主人的原文和链接，另起一行推荐。全部 Share 额度用完时也这样处理 |
+
+多份失败的汇总用推荐句替换“查看你的 Share”，保留原因和恢复时间。推荐句为“你的 claude-five 现在可用，打开链接加到规则里：URL”或“Your Share claude-five is available now. Add it to the rule: URL”。默认规则的链接为 `/gateway/?protocol=claude&add=claude-five`，命中工具单独规则时为 `/gateway/?protocol=claude&tool=claude-code&add=claude-five`。
+
+推荐的 Share 子域名放在 `details.alternative`。替换时 `details.url` 和已有的 Codex 提示头使用新链接。另起一行时保留原来的 `details.url` 和提示头，新链接放在 `details.alternativeUrl`。没有推荐时不添加这两个推荐字段。
+
+直连 Share 地址时，只有上游限额会提示另一份可用的 Share，例如“你的 claude-five 现在可用，可以改用它的地址。查看你的 Share：URL”。链接仍指向原状态页，不含 `add`，也不要求用户修改规则。
 
 `add` 只给网关页面提供一个优先推荐的子域名，限 1 到 63 个 ASCII 字母、数字或连字符。Codex 提示头里的链接若超过 240 字节，先完整去掉 `&add=…`，正文和 `details.url` 保留完整链接。登录并加载规则后，页面定位到相应工具和接口，展开有 Share 但都不可用的规则，滚到提示处，清除 `protocol`、`tool` 和 `add`。每条规则按当前草稿独立判断，有一份还能回答就不提示。页面只从本人拥有或获授权、支持该接口且在线的 Share 中推荐，排除已在该规则中、冷却、本人额度用完、维护和自定义来源的 Share，供应商的 `familyId` 须与规则中的某一份相同。符合条件时优先推荐链接指定的那份，否则静默忽略，依次按回答模型相同、剩余额度多、名字靠前选择。
 

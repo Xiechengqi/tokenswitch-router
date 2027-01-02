@@ -166,6 +166,7 @@ where
 }
 
 mod browser_accounts;
+pub(crate) mod dashboard_patch;
 mod login_devices;
 #[cfg(test)]
 mod email_code_tests;
@@ -2429,7 +2430,10 @@ async fn dashboard(
     let viewer_key = dashboard_viewer_cache_key(session.as_ref());
     let snapshot = state
         .dashboard_cache
-        .get_or_build(viewer_key, build_dashboard(&state, session.as_ref()))
+        .get_or_build(
+            viewer_key.clone(),
+            build_dashboard(&state, session.as_ref(), &viewer_key),
+        )
         .await?;
     Ok(dashboard_cached_response(&headers, snapshot))
 }
@@ -2437,6 +2441,7 @@ async fn dashboard(
 async fn build_dashboard(
     state: &ServerState,
     session: Option<&AuthSession>,
+    viewer_key: &str,
 ) -> Result<DashboardSnapshot, AppError> {
     let viewer_email = session.map(|a| a.email.as_str());
     let mut runtime_config = state.config.clone();
@@ -2464,9 +2469,10 @@ async fn build_dashboard(
         .await?;
     populate_visible_ticker(&mut response, snapshot, global_ticker_logs);
     apply_dashboard_request_log_visibility(&mut response, viewer_is_admin, viewer_email);
-    let (body, etag) = dashboard_body_and_etag(&response)?;
-    drop(response);
-    Ok(DashboardSnapshot::new(body, etag).await)
+    let history = state.dashboard_cache.fingerprints(viewer_key);
+    tokio::task::spawn_blocking(move || dashboard_patch::snapshot(response, history))
+        .await
+        .map_err(|error| AppError::Internal(format!("build dashboard failed: {error}")))?
 }
 
 /// The signed-in account's own latest AI requests for the map's "mine only"
@@ -2531,48 +2537,30 @@ fn dashboard_viewer_cache_key(session: Option<&AuthSession>) -> String {
 
 /// Strong ETag of the dashboard minus `generatedAt`. That timestamp changes on
 /// every build, and the three maps would otherwise hash in unstable key order.
-fn dashboard_body_and_etag(response: &DashboardResponse) -> Result<(Bytes, String), AppError> {
-    let mut value = serde_json::to_value(response).map_err(|error| {
-        AppError::Internal(format!("encode dashboard response failed: {error}"))
-    })?;
-    let fingerprint = canonical_json(&value);
-    if let Some(object) = value.as_object_mut() {
-        object.remove("generatedAt");
-    }
-    let etag = format!(
-        "\"{}\"",
-        sha256_hex(
-            &serde_json::to_vec(&canonical_json(&value)).map_err(|error| {
-                AppError::Internal(format!("encode dashboard etag failed: {error}"))
-            })?
-        )
-    );
-    let body = serde_json::to_vec(&fingerprint).map_err(|error| {
-        AppError::Internal(format!("encode dashboard response failed: {error}"))
-    })?;
-    Ok((body.into(), etag))
+fn dashboard_body_and_etag(
+    response: impl Serialize,
+) -> Result<(Bytes, String, serde_json::Value), AppError> {
+    let encode_error =
+        |error| AppError::Internal(format!("encode dashboard response failed: {error}"));
+    let mut value = serde_json::to_value(response).map_err(encode_error)?;
+    value.sort_all_objects();
+    let fields: BTreeMap<_, _> = value
+        .as_object()
+        .expect("dashboard is an object")
+        .iter()
+        .filter(|(key, _)| *key != "generatedAt")
+        .collect();
+    let etag = sha256_hex(&serde_json::to_vec(&fields).map_err(encode_error)?);
+    let body = serde_json::to_vec(&value).map_err(encode_error)?;
+    Ok((body.into(), format!("\"{etag}\""), value))
 }
 
-fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(entries) => {
-            let mut sorted = entries
-                .iter()
-                .map(|(key, child)| (key.clone(), canonical_json(child)))
-                .collect::<Vec<_>>();
-            sorted.sort_by(|left, right| left.0.cmp(&right.0));
-            serde_json::Value::Object(sorted.into_iter().collect())
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonical_json).collect())
-        }
-        other => other.clone(),
-    }
-}
-
-fn dashboard_cached_response(headers: &HeaderMap, snapshot: DashboardSnapshot) -> Response {
-    let DashboardSnapshot { body, gzip, etag } = snapshot;
-    let not_modified = etag_matches(headers, &etag);
+fn dashboard_cached_response(headers: &HeaderMap, mut snapshot: DashboardSnapshot) -> Response {
+    let not_modified = etag_matches(headers, &snapshot.etag);
+    let patch = !not_modified && dashboard_patch::select(headers, &mut snapshot);
+    let DashboardSnapshot {
+        body, gzip, etag, ..
+    } = snapshot;
     let gzip = gzip.filter(|_| accepts_gzip(headers));
     let send_gzip = gzip.is_some();
     let etag = if send_gzip {
@@ -2595,9 +2583,17 @@ fn dashboard_cached_response(headers: &HeaderMap, snapshot: DashboardSnapshot) -
         }
         response
     };
+    let cache_control = if patch {
+        response
+            .headers_mut()
+            .insert(dashboard_patch::HEADER, HeaderValue::from_static("1"));
+        "private, no-store"
+    } else {
+        "private, no-cache"
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
+        HeaderValue::from_static(cache_control),
     );
     response.headers_mut().insert(
         header::VARY,
@@ -5483,7 +5479,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    async fn llm_metrics_state() -> (crate::test_support::TestDirectory, ServerState) {
+    pub(super) async fn llm_metrics_state() -> (crate::test_support::TestDirectory, ServerState) {
         use crate::proxy::tests::{proxy_test_config, proxy_test_state};
         let dir = crate::test_support::TestDirectory::new().unwrap();
         let mut config = proxy_test_config("llm-metrics");
@@ -5886,27 +5882,19 @@ mod tests {
     }
 
     fn dashboard_etag_from_value(value: &serde_json::Value) -> (Bytes, String) {
-        let mut value = value.clone();
-        let fingerprint = canonical_json(&value);
-        if let Some(object) = value.as_object_mut() {
-            object.remove("generatedAt");
-        }
-        let etag = format!(
-            "\"{}\"",
-            sha256_hex(&serde_json::to_vec(&canonical_json(&value)).unwrap())
-        );
-        (serde_json::to_vec(&fingerprint).unwrap().into(), etag)
+        let (body, etag, _) = dashboard_body_and_etag(value).unwrap();
+        (body, etag)
     }
 
     fn dashboard_fixture(body: Bytes, etag: impl Into<String>) -> DashboardSnapshot {
         DashboardSnapshot {
             body,
             etag: etag.into(),
-            gzip: None,
+            ..Default::default()
         }
     }
 
-    fn gunzip_dashboard(bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn gunzip_dashboard(bytes: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         flate2::read::GzDecoder::new(bytes)
             .read_to_end(&mut body)
@@ -5917,7 +5905,7 @@ mod tests {
     #[tokio::test]
     async fn dashboard_negotiates_gzip_and_revalidates_both_encodings() {
         let body = Bytes::from_static(br#"{"generatedAt":"now","shares":[]}"#);
-        let mut snapshot = DashboardSnapshot::new(body.clone(), "\"dash\"".into()).await;
+        let mut snapshot = DashboardSnapshot::new(body.clone(), "\"dash\"".into());
         for (encoding, tag) in [
             (None, "\"dash\""),
             (Some("gzip;q=0"), "\"dash\""),
@@ -5982,7 +5970,10 @@ mod tests {
     async fn dashboard_reuses_one_gzip_per_viewer_until_a_write() {
         let cache = crate::server_state::DashboardSnapshotCache::new();
         let build = |key: &'static str| async move {
-            Ok(DashboardSnapshot::new(Bytes::from(key), format!("\"{key}\"")).await)
+            Ok(DashboardSnapshot::new(
+                Bytes::from(key),
+                format!("\"{key}\""),
+            ))
         };
         let first = cache
             .get_or_build("a".into(), build("owner"))
@@ -7933,7 +7924,7 @@ mod tests {
         assert_eq!(response.recent_request_events[0].request_id, "visible");
     }
 
-    fn ticker_share(
+    pub(super) fn ticker_share(
         recent_requests: Vec<crate::models::ShareRequestLogEntry>,
     ) -> crate::models::DashboardTickerShare {
         crate::models::DashboardTickerShare {
@@ -7945,7 +7936,7 @@ mod tests {
         }
     }
 
-    fn live_event(
+    pub(super) fn live_event(
         request_id: &str,
         user_email: Option<&str>,
         user_country: Option<&str>,

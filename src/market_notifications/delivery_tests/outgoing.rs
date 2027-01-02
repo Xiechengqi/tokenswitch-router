@@ -47,6 +47,10 @@ fn example(event: &str) -> Value {
         "share_daily_listing_idle" | "share_daily_ending" => {
             json!({"role":"provider","items":[{"share":"west","kind":"share","atMs":ms,"lastEndMs":ms,"days":7}]})
         }
+        "share_listing_expiring" => json!({"role":"provider","stage":72,"items":[{
+            "installationId":"a","shareId":"s","client":"west","listings":1,"subscriptions":1,
+            "lastSeenMs":ms,"deadlineMs":ms+604800000,"resumes":true
+        }]}),
         "share_daily_refunded" => {
             json!({"day":20000,"amountMinor":100,"items":[{"share":"east","amountMinor":100}]})
         }

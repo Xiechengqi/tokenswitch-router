@@ -16,6 +16,7 @@ pub use libsql::TransactionBehavior;
 use libsql::params::Params as LibsqlParams;
 use thiserror::Error;
 
+mod cache;
 mod page;
 pub(crate) use page::By;
 
@@ -370,6 +371,8 @@ pub struct Connection {
     // Shared by the reader, its transaction, page and statements. A caller
     // may translate or swallow a driver error before returning from read().
     reader_failed: Option<Arc<AtomicBool>>,
+    // Drop cached statements before the last connection to their SQLite handle.
+    statements: Option<Arc<cache::Cache>>,
     inner: libsql::Connection,
     database: Arc<libsql::Database>,
     mode: ConnectionMode,
@@ -398,6 +401,8 @@ impl fmt::Debug for Connection {
 // Negative cache_size is KiB, allocated on demand. Keep hot local pages in
 // SQLite instead of repeatedly copying them from the OS cache. Readers have
 // independent caches and several can be open at once on a 4 GiB host.
+const LOCAL_STATEMENTS: usize = 256;
+const READER_STATEMENTS: usize = 64;
 const LOCAL_CACHE_KIB: i64 = -32 * 1024;
 const READER_CACHE_KIB: i64 = -8 * 1024;
 
@@ -412,6 +417,7 @@ impl Connection {
                 ConnectionMode::Local,
                 0,
                 file_backed.then(|| path.into()),
+                LOCAL_STATEMENTS,
             )
         })
     }
@@ -420,7 +426,7 @@ impl Connection {
     pub fn open_in_memory() -> Result<Self> {
         database_runtime().run(ConnectionMode::Local, async move {
             let database = libsql::Builder::new_local(":memory:").build().await?;
-            Self::from_database(database, ConnectionMode::Local, 0, None)
+            Self::from_database(database, ConnectionMode::Local, 0, None, LOCAL_STATEMENTS)
         })
     }
 
@@ -442,6 +448,7 @@ impl Connection {
                     ConnectionMode::TursoReplica,
                     replicated.frames_synced(),
                     None,
+                    0,
                 )
             })
             .map_err(|error| classify_error(ConnectionMode::TursoReplica, error))
@@ -452,6 +459,7 @@ impl Connection {
         mode: ConnectionMode,
         frames_synced: usize,
         local_path: Option<Arc<Path>>,
+        statement_capacity: usize,
     ) -> Result<Self> {
         let database = Arc::new(database);
         let inner = database.connect()?;
@@ -459,6 +467,7 @@ impl Connection {
             local_path,
             page: None,
             reader_failed: None,
+            statements: cache::Cache::new(mode, statement_capacity),
             inner,
             database,
             mode,
@@ -500,7 +509,13 @@ impl Connection {
                 .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .build()
                 .await?;
-            Self::from_database(database, ConnectionMode::Local, 0, Some(path))
+            Self::from_database(
+                database,
+                ConnectionMode::Local,
+                0,
+                Some(path),
+                READER_STATEMENTS,
+            )
         })
     }
 
@@ -513,6 +528,7 @@ impl Connection {
             inner,
             page: None,
             reader_failed: Some(Arc::default()),
+            statements: cache::Cache::new(self.mode, READER_STATEMENTS),
             ..self.clone()
         };
         if self.mode == ConnectionMode::Local {
@@ -561,9 +577,16 @@ impl Connection {
         {
             log.lock().unwrap().push(sql.to_owned());
         }
+        let cache = self.cache_for(sql, &params);
         let sql = sql.to_string();
         let connection = self.inner.clone();
         let result = database_runtime().run(self.mode, async move {
+            if let Some(cache) = cache {
+                let stmt = cache.take(&connection, &sql).await?;
+                let changed = stmt.execute(cache::complete(params, &stmt)).await?;
+                cache.put(sql, stmt);
+                return Ok(changed);
+            }
             let changed = connection.execute(&sql, params).await?;
             usize::try_from(changed)
                 .map_err(|_| Error::Runtime("affected row count overflow".into()))
@@ -572,6 +595,14 @@ impl Connection {
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        // The signed-request and conversation savepoints use the batch API.
+        // Leave actual batches (especially rollback + release) to libsql.
+        if self.is_local()
+            && (sql.starts_with("SAVEPOINT ") || sql.starts_with("RELEASE "))
+            && !sql.contains(';')
+        {
+            return self.execute(sql, []).map(|_| ());
+        }
         #[cfg(test)]
         if self.log_writes
             && let Some(log) = &self.query_log
@@ -609,15 +640,7 @@ impl Connection {
     where
         P: Params,
     {
-        #[cfg(test)]
-        if let Some(log) = &self.query_log {
-            log.lock().unwrap().push(sql.to_owned());
-        }
-        let params = into_libsql_params(params)?;
-        let sql = sql.to_string();
-        let connection = self.inner.clone();
-        let result = database_runtime().run(self.mode, async move {
-            let mut rows = connection.query(&sql, params).await?;
+        self.read_rows(sql, params, |mut rows| async move {
             let column_count = usize::try_from(rows.column_count())
                 .map_err(|_| Error::Runtime("negative database column count".into()))?;
             let Some(row) = rows.next().await? else {
@@ -631,23 +654,11 @@ impl Connection {
                 values,
                 marker: PhantomData,
             }))
-        });
-        self.track_remote_query(result)
+        })
     }
 
-    fn query_owned<P>(&self, sql: &str, params: P) -> Result<Vec<Row<'static>>>
-    where
-        P: Params,
-    {
-        #[cfg(test)]
-        if let Some(log) = &self.query_log {
-            log.lock().unwrap().push(sql.to_owned());
-        }
-        let params = into_libsql_params(params)?;
-        let sql = sql.to_string();
-        let connection = self.inner.clone();
-        let result = database_runtime().run(self.mode, async move {
-            let mut rows = connection.query(&sql, params).await?;
+    fn query_owned<P: Params>(&self, sql: &str, params: P) -> Result<Vec<Row<'static>>> {
+        self.read_rows(sql, params, |mut rows| async move {
             let column_count = usize::try_from(rows.column_count())
                 .map_err(|_| Error::Runtime("negative database column count".into()))?;
             let mut output = Vec::new();
@@ -662,6 +673,37 @@ impl Connection {
                 });
             }
             Ok(output)
+        })
+    }
+
+    fn read_rows<T, F>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        read: impl FnOnce(libsql::Rows) -> F + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send,
+    {
+        #[cfg(test)]
+        if let Some(log) = &self.query_log {
+            log.lock().unwrap().push(sql.to_owned());
+        }
+        let params = into_libsql_params(params)?;
+        let cache = self.cache_for(sql, &params);
+        let sql = sql.to_string();
+        let connection = self.inner.clone();
+        let result = database_runtime().run(self.mode, async move {
+            if let Some(cache) = cache {
+                let stmt = cache.take(&connection, &sql).await?;
+                // Local query steps once (including prepare_v2 schema retries)
+                // before read inspects column_count. Drop all rows before reset.
+                let output = read(stmt.query(cache::complete(params, &stmt)).await?).await?;
+                cache.put(sql, stmt);
+                return Ok(output);
+            }
+            read(connection.query(&sql, params).await?).await
         });
         self.track_remote_query(result)
     }

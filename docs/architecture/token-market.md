@@ -318,7 +318,7 @@ Key 列表只提供末六位。仅所属买家的有效 Router 登录会话可�
 - 可用余额至少 $0.10 且没有在途付费单时，有信用就能发一笔。信用为零时，可用余额须达到本单估价与 $1 中较小的金额。
 - 已有在途付费单时，可用余额加上这些订单已占住的金额和信用，须覆盖这些订单和新单的估价总和。已建单的请求继续执行，换卖家重试不再检查这一条。下一笔新单按各在途订单当时的价目计算。
 
-每次派单先选定实际可用的供应商，再在同一事务中检查「本周期已结算 + 其他在途预留 + 本次预留 ≤ 额度」。Key 预留取 $0.10 与该供应商未缓存输入估价中较高者。换池时替换本单的旧预留，其他订单的预留跨周期仍计入。已结算金额加本次预留超限返回 402 `token_market_key_limit`，`details.resetsAtMs` 为重置时间。初次准入的余额 402 `token_market_balance_low` 与 Key 额度 402 会在错误正文和 `details.topupUrl` / `details.manageUrl` 中给出恢复入口；状态、错误码和原有 details 不变。仅因其他在途预留不足返回 429。初次准入被拒不建单。换池被拒时保留前一次尝试记录，免单并释放冻结。最终输出量无法预知，按实结算时最后几个请求仍可能超出 Key 额度。已用额度来自可重建的 `token_market_daily`（`audience='key'`），只用于准入，不参与结算。
+每次派单先选定实际可用的供应商，再在同一事务中检查「本周期已结算 + 其他在途预留 + 本次预留 ≤ 额度」。Key 预留取 $0.10 与该供应商未缓存输入估价中较高者。换池时替换本单的旧预留，其他订单的预留跨周期仍计入。已结算金额加本次预留超限返回 402 `token_market_key_limit`，`details.resetsAtMs` 为重置时间。初次准入的余额 402 `token_market_balance_low` 与 Key 额度 402 会在错误正文和 `details.topupUrl` / `details.manageUrl` 中给出恢复入口；状态、错误码和原有 details 不变。仅因其他在途预留不足时，首次派单先排队，仍受限才返回 429 `token_market_key_busy`。初次准入被拒不建单。换池被拒时保留前一次尝试记录，免单并释放冻结。最终输出量无法预知，按实结算时最后几个请求仍可能超出 Key 额度。已用额度来自可重建的 `token_market_daily`（`audience='key'`），只用于准入，不参与结算。
 
 每把 Key 只能查询和停止自己的订单，幂等键、上游缓存与会话亲和都按 Key 区分。登录后的网页可以看到账号下全部订单，并按 Key 筛选。创建、修改、换新和撤销需要当前设备的签名。请求体上传结束后和每次换池前再次核对凭证。暂停、过期、换新、撤销和买家风控暂停均会阻止新的派单，已执行的请求照常结算。换池必须同时满足初次授权和当前权限。网页体验的幂等校验包含所选供应商。
 
@@ -374,6 +374,8 @@ curl -iN "$MARKET_BASE/responses" \
 | 准入失败 | 400 `model_not_found` 表示模型未在售，或请求的 API 未开放且当前 Key 看不到其他入口。调用 `GET /v1/models` 核对。其他 400 检查请求字段。403 Key 已暂停、过期、无权使用该模型或报价超过最高价格，402 Key 额度用尽，429 并发、请求速率或 Key 在途预留受限 |
 | 402 `token_market_balance_low` | 余额不足。`details` 给出可用余额 `availableUnits`、最低需要的金额 `neededUnits` 和充值入口 `topupUrl`。信用为零时也可调低最大输出 Token 数 |
 | 429 `token_market_rate_limit`、`token_market_parallel_limit`、`token_market_drop_limit` | 分别表示请求太快、同时请求太多、免费断开过多。按 `Retry-After` 重试，速率受限时为距放行时间向上取整的秒数，并发受限时为 5 秒。「未接单的请求」保留具体原因，统计归为买家侧 `rate_limited`，不算卖家失败或缺货 |
+| 402 `token_market_key_limit` | 本周期已结算金额加本次预留超过 Key 上限，立即拒绝。按 `details.resetsAtMs` 等待重置或调整额度 |
+| 429 `token_market_key_busy` | 其他进行中的请求占用了 Key 额度。`details.runningOrders` 是占用该额度的请求数。按 `Retry-After: 1` 重试，计入买家限制 |
 | 429 `token_market_balance_busy` | 在途付费单可能用完余额。按 `Retry-After: 5` 重试。`details` 给出 `availableUnits`、在途单数 `runningOrders` 和 `topupUrl`。拒绝统计记为 `rate_limited` |
 | 503 `model_temporarily_unavailable` | 按 `Accept-Language` 提示，默认英文。`details.reason=seller_failed` 表示卖家上游失败、订单已结束且实付为零。`busy` 表示卖家都忙或正在试探，`retryAfterSeconds` 和 `Retry-After` 均为 5。`no_supply` 表示没有可用卖家。未建单且只有范围外的供应商能按请求条件提供同型号、同接口时，返回 `supplier_scope`，`details.allowed` 和 `details.available` 各列出最多 3 个供应商 ID。提示买家修改 Key 或更换试用供应商，不自动切换。后两种情况有明确冷却时间时均返回重试秒数，限流或额度用尽时用 `details.limited=true` 区分 |
 | 买家、卖家、Owner | 控制域名下的 `/v1/token-market/me/orders`、`/v1/token-market/me/earnings`、`/v1/admin/token-market/orders` 通过同一订单 ID 对账。按 UTC 汇总 |
@@ -439,7 +441,7 @@ Client 上报了限流的结束时间时，到时即解除，原因为 `quota`�
 
 首次派单没选到卖家，且至少一名候选仅因并发已满、正在试探恢复或首次核验被跳过时，同一模型按买家轮流派单，买家内部先来先到。等待试探或首次核验最多 20 秒，有别的卖家能接单就直接派单。卖家队列满或超时返回繁忙，拒绝统计记为 `market_busy`。高度可疑的买家不排队，限价和权限限制均不能触发排队。普通订单遇到冷却不排队。试用请求在买家名额占满，或接试用的卖家全忙、冷却有恢复时间时，也按同一套上限排队，见[试用额度与排队](../market/token-balance-notifications.md#免费试用额度与排队)。
 
-余额暂时不够同时发多笔请求时，只等同一买家的在途单结算，不占卖家名额，不进模型队列。与试用和买家并发限制共用买家队列，最多等 20 秒，距截止不足 30 秒时不等。结算后唤醒队首重新准入，等满仍受限时返回 429 `token_market_balance_busy`。
+余额或 Key 额度被在途单占用时，请求与试用和买家并发限制共用买家队列，不占卖家名额，不进模型队列。最多等 20 秒，距截止不足 30 秒时不等。结算、取消或失败释放预留后，唤醒同一买家的队首重新准入。等满仍受限时返回 429，余额占用为 `token_market_balance_busy`，Key 额度占用为 `token_market_key_busy`。按日订阅转按量时，合计同一订阅历次 Key 的在途预留。
 
 排队前回滚事务，不留订单、冻结或锁。取消、断连或关机即退出，已取的速率号不归还。切换等待原因时保留原截止时间。名额释放只通知下一位重新准入，不预留名额。每个买家约每 2 秒也能复查一次 Client 侧容量。每次都重新检查权限、幂等、价格、余额和容量，准入完成后才发送响应头。
 

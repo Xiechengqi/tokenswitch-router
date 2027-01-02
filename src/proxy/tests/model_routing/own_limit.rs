@@ -102,6 +102,7 @@ async fn owner_and_invited_caller_learn_when_the_official_limit_ends() {
         format!("UPDATE shares SET owner_email='seller@example.org',user_grants_json='{INVITED}'"),
     ] {
         let f = fixture(false).await;
+        f.quota_profile().await;
         run(&f, &sql).await;
         // Keep the upstream wait as an absolute reset, without a long retry.
         let first = told(f.request().await).await;
@@ -112,7 +113,24 @@ async fn owner_and_invited_caller_learn_when_the_official_limit_ends() {
         caller_limit(&told(f.request().await).await, 10_800);
         report(&f, 0, true, Some(10_800)).await;
         for turn in [None, Some(responses_ws::Turn::first())] {
-            let t = told(f.stream_call(0, turn).await).await;
+            let r = f.stream_call(0, turn).await;
+            let promo = limit_replies::promo(&r).to_owned();
+            let t = told(r).await;
+            let other = t.body["details"]["alternative"].as_str().unwrap();
+            let url = format!(
+                "{}/gateway/?protocol=codex&add={other}",
+                f.config.web_origin()
+            );
+            assert_eq!(t.body["details"]["url"], url);
+            assert!(t.body["details"].get("alternativeUrl").is_none());
+            assert!(promo.ends_with(&format!(
+                "Your Share {other} is available now. Add it to the rule: {url}"
+            )));
+            assert!(
+                t.message
+                    .ends_with(&format!("你的 {other} 现在可用，打开链接加到规则里：{url}"))
+            );
+            assert!(!t.message.contains("查看状态"));
             assert_eq!((t.status, &t.body["code"]), (429, &json!(CODE)));
             assert!(
                 t.stop && t.after == -1,

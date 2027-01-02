@@ -1,0 +1,73 @@
+{
+  "old": {
+    "generatedAt": "2027-01-01T00:00:00Z",
+    "stats": { "clients": 2, "activeShares": 3, "totalActiveRequests": 1 },
+    "map": { "server": null, "countries": [] },
+    "pendingClients": [{ "installationId": "invite" }],
+    "countryCounts": { "USA": 1 },
+    "clients": [
+      { "installation": { "id": "c1" }, "online": true },
+      { "installation": { "id": "c2" }, "online": false }
+    ],
+    "shares": [
+      { "shareId": "a", "requestsCount": 4, "healthTimeline": [1], "recentRequests": [{ "id": "r1" }], "appRuntimes": { "x": 1, "y": 2 } },
+      { "shareId": "b", "requestsCount": 7 },
+      { "shareId": "private", "ownerEmail": "owner@example.test" },
+      { "shareId": "removed" },
+      { "shareId": "old-duplicate", "n": 1 },
+      { "shareId": "old-duplicate", "n": 2 },
+      { "shareId": "new-duplicate", "n": 3 },
+      { "label": "missing" }
+    ],
+    "tickerShares": [],
+    "recentRequestEvents": [{ "requestId": "r1" }, { "requestId": "r2", "isInflight": true }]
+  },
+  "patch": {
+    "base": "d221bda82717576bbecea2d6d2cebfd40d0569b30a7625043bec35350ae7913c",
+    "generatedAt": "2027-01-01T00:00:05Z",
+    "set": {
+      "stats": { "clients": 2, "activeShares": 3, "totalActiveRequests": 0 },
+      "countryCounts": null,
+      "userCountryCounts": { "CAN": 1 }
+    },
+    "unset": ["pendingClients"],
+    "lists": {
+      "clients": [1, [0, { "online": false }]],
+      "shares": [
+        1,
+        [0, { "requestsCount": 5, "recentRequests": [{ "id": "r2" }], "appRuntimes": { "x": 3 } }],
+        { "shareId": "private" },
+        { "shareId": "added" },
+        { "shareId": "old-duplicate", "n": 1 },
+        { "shareId": "new-duplicate", "n": 3 },
+        { "shareId": "new-duplicate", "n": 4 },
+        { "label": "missing" }
+      ],
+      "tickerShares": [{ "shareId": "a" }],
+      "recentRequestEvents": [[1, { "isInflight": false }], { "requestId": "r3" }]
+    }
+  },
+  "new": {
+    "generatedAt": "2027-01-01T00:00:05Z",
+    "stats": { "clients": 2, "activeShares": 3, "totalActiveRequests": 0 },
+    "map": { "server": null, "countries": [] },
+    "countryCounts": null,
+    "userCountryCounts": { "CAN": 1 },
+    "clients": [
+      { "installation": { "id": "c2" }, "online": false },
+      { "installation": { "id": "c1" }, "online": false }
+    ],
+    "shares": [
+      { "shareId": "b", "requestsCount": 7 },
+      { "shareId": "a", "requestsCount": 5, "healthTimeline": [1], "recentRequests": [{ "id": "r2" }], "appRuntimes": { "x": 3 } },
+      { "shareId": "private" },
+      { "shareId": "added" },
+      { "shareId": "old-duplicate", "n": 1 },
+      { "shareId": "new-duplicate", "n": 3 },
+      { "shareId": "new-duplicate", "n": 4 },
+      { "label": "missing" }
+    ],
+    "tickerShares": [{ "shareId": "a" }],
+    "recentRequestEvents": [{ "requestId": "r2", "isInflight": false }, { "requestId": "r3" }]
+  }
+}
