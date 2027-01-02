@@ -735,6 +735,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         245,
         include_str!("../schema/0245_token_market_avoided_sellers.sql"),
     ),
+    (
+        246,
+        include_str!("../schema/0246_share_daily_account_meter.sql"),
+    ),
 ];
 
 pub fn apply(conn: &Connection) -> Result<(), AppError> {
@@ -8793,6 +8797,32 @@ mod tests {
             )
             .unwrap();
         assert!(strict);
+    }
+
+    #[test]
+    fn migration_246_forgets_old_capacity_figures_but_keeps_private_use() {
+        let conn = memory_connection();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        install_schema_through(&conn, 245);
+        conn.execute_batch(
+            "INSERT INTO share_daily_capacity(share_id,window_days,used_milli,metered_picos,observed_ms)
+             VALUES('sh',7,760,'3433765452000000',1);
+             INSERT INTO share_daily_readings(share_id,subscription_id,best_picos,from_milli,from_picos,used_milli,
+               metered_picos,observed_ms)
+             VALUES('sh','sub','4518112436842',0,'0',760,'3433765452000000',1);
+             INSERT INTO share_daily_private_use(id,subscription_id,share_id,provider_user_id,day,source,gap_milli,
+               status,created_ms)
+             VALUES('found','sub','sh','seller',1,'official',90,'suspected',1);",
+        )
+        .unwrap();
+        apply(&conn).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("share_daily_capacity"), 0);
+        assert_eq!(count("share_daily_readings"), 0);
+        assert_eq!(count("share_daily_private_use"), 1);
     }
 
     #[test]

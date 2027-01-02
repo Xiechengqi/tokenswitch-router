@@ -522,6 +522,10 @@ pub(crate) fn unsupported_tx(c: &Connection, installation: &str) -> Result<()> {
     Ok(())
 }
 
+/// The Client counts each request once, however many apps its Provider
+/// serves. Older figures can be a multiple of the truth and are not kept.
+pub(crate) const ACCOUNT_METER: &str = "accountMeterV2";
+
 /// What the account behind a Share can serve, as its Client metered it. Only
 /// its seller sees the individual reading. Nothing is refused or limited by it.
 #[derive(Debug, Clone, Deserialize)]
@@ -534,11 +538,15 @@ pub(crate) struct Capacity {
     /// What that part cost at platform prices.
     pub metered_picos: String,
     pub observed_ms: i64,
+    /// 2 once the Client counts each request a single time.
+    #[serde(default)]
+    pub meter: Option<i64>,
 }
 
 /// True when it was kept. A figure that makes no sense is dropped, not an error.
 pub(crate) fn capacity_tx(c: &Connection, installation: &str, item: &Capacity) -> Result<bool> {
-    let sane = (1..=31).contains(&item.window_days)
+    let sane = item.meter == Some(2)
+        && (1..=31).contains(&item.window_days)
         && (1..=1000).contains(&item.used_milli)
         && (1..=now() + HOUR_MS).contains(&item.observed_ms)
         && crate::share_value_pricing::unsigned_decimal(&item.metered_picos).is_ok();

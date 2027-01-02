@@ -2291,7 +2291,7 @@ fn new_seats_stop_while_daily_quota_is_on_sale() {
 #[test]
 fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
     let (c, _) = market();
-    let report = |installation: &str, used_milli, observed_ms| {
+    let report = |installation: &str, used_milli, observed_ms, meter| {
         let item = usage::Capacity {
             share_id: SHARE.into(),
             window_days: 7,
@@ -2299,15 +2299,22 @@ fn a_reported_capacity_becomes_dollars_a_day_for_its_own_share() {
             // $840 for 40 % of a week: $300 a day.
             metered_picos: quota_picos(840).to_string(),
             observed_ms,
+            meter,
         };
         usage::capacity_tx(&c, installation, &item).unwrap()
     };
     let at = now();
-    assert!(!report("someone-else", 400, at));
-    assert!(!report("client-a", 0, at));
-    assert!(!report("client-a", 400, at + 2 * HOUR_MS));
+    // An older Client may have counted each request several times.
+    for meter in [None, Some(1)] {
+        assert!(!report("client-a", 400, at, meter));
+    }
     assert_eq!(usage::capacity(&c, SHARE, at).unwrap(), Value::Null);
-    assert!(report("client-a", 400, at));
+    assert_eq!(total(&c, "SELECT COUNT(*) FROM share_daily_readings"), 0);
+    assert!(!report("someone-else", 400, at, Some(2)));
+    assert!(!report("client-a", 0, at, Some(2)));
+    assert!(!report("client-a", 400, at + 2 * HOUR_MS, Some(2)));
+    assert_eq!(usage::capacity(&c, SHARE, at).unwrap(), Value::Null);
+    assert!(report("client-a", 400, at, Some(2)));
     assert_eq!(usage::capacity(&c, SHARE, at).unwrap()["dailyUsd"], 300);
     // An old figure says nothing about the account today.
     assert_eq!(

@@ -375,3 +375,4 @@ separate and is not versioned here.
 | 0243 | `0243_market_service_dispute_notes.sql` | Record notes on service disputes. / 记录服务纠纷备注。 |
 | 0244 | `0244_user_login_devices.sql` | Remember sign-in devices per user and backfill live sessions, including parked accounts. / 按用户记录登录设备，回填有效会话及可切回的账号，不保存 IP 或原始 User-Agent。 |
 | 0245 | `0245_token_market_avoided_sellers.sql` | Remember the sellers a Token Market buyer no longer uses. / 记录 Token 市场买家不再使用的卖家。 |
+| 0246 | `0246_share_daily_account_meter.sql` | Clear capacity figures and readings that could count a request several times; Clients report them again within the hour. Private-use records stay. / 清空可能重复计数的容量参考和读数，Client 一小时内重新上报，已有的私用记录保留。 |

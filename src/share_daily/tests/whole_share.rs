@@ -429,6 +429,32 @@ fn use_outside_the_client_counts_only_after_an_administrator_agrees() {
 }
 
 #[test]
+fn a_corrected_meter_is_not_taken_for_private_use() {
+    let (c, _, _) = rented();
+    let reading = |used: i64, metered: i64, ts: i64| {
+        whole::reconcile(&c, "pro", used, quota_picos(metered), ts).unwrap()
+    };
+    let records = || total(&c, "SELECT COUNT(*) FROM share_daily_private_use");
+    // The old Client counted every request twice: $2 per thousandth.
+    reading(300, 600, T + HOUR_MS);
+    reading(500, 1000, T + 2 * HOUR_MS);
+    c.execute_batch(include_str!(
+        "../../../schema/0246_share_daily_account_meter.sql"
+    ))
+    .unwrap();
+    reading(520, 520, T + 3 * HOUR_MS);
+    reading(600, 600, T + 4 * HOUR_MS);
+    assert_eq!(records(), 0);
+    // Use that never passed through the Client is still noticed.
+    reading(700, 610, T + 5 * HOUR_MS);
+    assert_eq!(records(), 1);
+    assert_eq!(
+        total(&c, "SELECT gap_milli FROM share_daily_private_use"),
+        90
+    );
+}
+
+#[test]
 fn a_smaller_plan_lets_the_renter_leave() {
     let (c, _, id) = rented();
     let level = |level: &str| {
